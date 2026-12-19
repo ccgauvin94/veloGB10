@@ -73,6 +73,14 @@ pub(crate) fn run_server(args: &[String]) {
         eprintln!("error: --model-dir {model_path} does not exist on this box (TP nodes do not need it; the head does)");
         std::process::exit(2);
     }
+    // MISTRAL5: Mistral 5 Nano (NemoChonk-Nano-95B-A7B) — own tree src/mistral5/.
+    if gb10_inference::mistral5::config::Mistral5Config::is_dir(std::path::Path::new(&model_path)) {
+        if let Err(e) = gb10_inference::mistral5::serve::run(args, &model_path) {
+            gb10_inference::boot_report::error(&format!("mistral5 serve: {e:#}"));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+        }
+        return;
+    }
     // MINICPM5: openbmb/MiniCPM5-15B-A2.5B (Asym-TFQ5 + Raw BF16) + DotH-DWarp-v1 (block-16 speculator).
     if gb10_inference::minicpm5::cli::is_minicpm5_pack(&model_path) {
         if let Err(e) = gb10_inference::minicpm5::cli::run_serve(args, &model_path) {

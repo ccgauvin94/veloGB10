@@ -1,0 +1,251 @@
+# Mistral 5 Nano (NemoChonk-Nano-95B-A7B) — survey + port plan for veloGB10
+
+Status: survey complete (2026-12-18). Nothing implemented yet. Branch: `feature/kv-pool-tp`
+(v0.8.3 base; upstream main is at v0.8.6 and has no Mistral support either — decide whether to
+rebase/merge before starting the family tree).
+
+## 1. Target checkpoint
+
+**Recommended NVFP4 pack for now:** `sojufx/NemoChonk-Nano-95B-A7B-Preview-NVFP4` (public,
+created 2026-12-17, 66.2 GB across 4 consolidated shards: `consolidated-0000{1..4}-of-00004.safetensors`
++ `consolidated.safetensors.index.json` + `params.json` + `tekken.json` + `verification.json`).
+- Same tensor names and file layout as `mistralai/NemoChonk-Nano-95B-A7B-Preview` (Mistral's
+  consolidated checkpoint format; no config.json — everything is in `params.json`).
+- Routed experts (28 MoE layers + MTP layer, `layers.N.experts.M.w1|w2.*`) are NVFP4:
+  - `.weight` U8 `[N, K/2]` (two E2M1 codes/byte, low nibble = earlier element),
+  - `.weight_scale` F8_E4M3 `[N, K/16]` row-major, no swizzle,
+  - `.weight_scale_2` F32 `[1]` per matrix = **multiplier** (largest source block / 256).
+  Dequant: `e2m1(q) * e4m3(scale) * weight_scale_2`.
+- Everything else is byte-identical to Mistral's release: BF16 trunk/vision/embed/head/MTP with
+  F32 `*.qscale_weight` block-32 calibrated scales on the projections Mistral quantizes to MXFP8
+  (GDP, sparse attention, dense/shared FFNs, MTP linear), and 8 sparse-attention layers also carry
+  `qscale_weight` on wq/wk/wv/wo/indexer.wq_b.
+- `params.json` adds `quantization.routed_experts_qformat:"nvfp4"`,
+  `routed_experts_source_qformat:"mxfp4"`, `routed_experts_block_size_in:16`,
+  `routed_experts_scale_format:"float8_e4m3fn"`,
+  `routed_experts_global_scale_format:"float32_multiplier"`,
+  `converted.PackNvfp4RoutedExperts:true` (and `moe.experts_fake_quant` remains `"mxfp4"`).
+- Verified on a DGX Spark in the author's vLLM recipe: 50.8 tok/s single, 121 tok/s at 4 users,
+  full 1M context, vision, tools, MTP. Conversion check: 99.325% of expert blocks bit-exact vs
+  source MXFP4, worst per-matrix rel-L2 9.4e-7.
+
+Other NVFP4/FP4 candidates checked (not primary):
+- `primitive-ai/NemoChonk-Nano-95B-A7B-Preview-NVFP4A16` — same consolidated layout + sm120
+  recipe/patch and `sm120/convert_nvfp4.py` (use this script if we convert the archived MXFP4
+  pack ourselves). Tested on RTX PRO 6000 only; 0 downloads; created Dec 18 08:21Z.
+- `Xylolabs/NemoChonk-Nano-95B-A7B-Preview-NVFP4` — compressed-tensors (`nvfp4-pack-quantized`),
+  quantizes routed experts **and** the 4 dense FFN blocks to FP4 with calibrated global
+  weight/activation scales; has WikiText/chat KL tables (W4A16 mean KL 0.00298, W4A4 0.02599).
+  Different format (not Mistral consolidated) and no Spark-specific evidence — interesting later
+  for an aggressive speed lever, not the first loader target.
+- `hxyulin/NemoChonk-Nano-95B-A7B-NVFP4` — lossless MXFP4→NVFP4 repack, 58.4 GiB, 15 standard
+  shards, per-layer `weight_scale_2` naming, vision encoder stripped, text-only; custom engine.
+- `PCIFIC/NemoChonk-Nano-5-NVFP4` — custom `.ncbin` format, not safetensors; skip.
+- `pribeiro99/...-NVFP4-Thor` — same 66.3 GB files + Thor recipe; likely re-upload/mirror.
+- GGUF NVFP4 repos (`Nu0p`, `WhiskyAKM`) and custom block formats (`Grawnch Weave`) — not
+  usable by velo's native loaders.
+
+Local copies: official MXFP4 preview is archived on phaethon at
+`/mnt/data/model-archive/mistral-5-nano-95b-a7b-preview-mxfp4` (58 GB) and present on both Sparks
+(`~/models/NemoChonk-Nano-95B-A7B-Preview`, 59 GB); phaethon also has
+`mistral-5-flash-422b-a24b-preview-mxfp4`.
+
+## 2. Architecture (from official params.json + 60,861-tensor census)
+
+Shapes: dim 3072, `n_layers: 72` sublayer slots in **44 physical layer indices** (indices are not
+contiguous; driven by `hybrid_layer_pattern`, `layer_naming_convention:"megatron"`), 44 layer
+indices. Sublayers = 40 attention-like mixers + 32 FFNs:
+- **32 GDP linear-attention mixers** (Gated DeltaProduct): 24 qk/v heads, qk dim 128, v dim 64,
+  3 Householder factors, causal conv1d width 4, softplus decay (`decay.A_log`, `dt_bias`,
+  `w_decay`), `w_beta`, output gate (`wo_gate`, Mamba2-style), `o_norm`. Tensors:
+  `layers.N.attention.{wq,wk,wv,wo,w_beta,w_decay,wo_gate,q/k/v_conv1d,o_norm,decay.*}`.
+- **8 DSA NoPE sparse MQA mixers** (layers 5,12,21,30,39,48,57,64 and MTP layer): 16 query heads,
+  1 KV head, head_dim 256, NoPE, top_k 2048, FP8 indexer (4 heads × dim 128, q_input_norm,
+  k_norm, weights_proj, wq_b/wk), `dsa.sharing` per-layer list, `fp8_kv_cache:true`,
+  `fp8_indexer:true`, `match_nope:true`. Tensors: `attention.{wq,wk,wv,wo}`, `attention.indexer.*`.
+- **28 shortcut latent MoE FFNs**: 512 routed experts, top-10, latent dim 768, expert hidden 4096,
+  routed_scale 3.16, `renorm_strategy: NORMALIZED_SIGMOID`, `use_load_balancing_bias: true`
+  (`router_biases` in score space), shared expert ×1, latent down/up projection with RMSNorm
+  (`routed_expert_{down,up}_proj`, `routed_expert_norm`, `shortcut_moe_pre_norm`,
+  `shortcut_moe_reader.read_logit`), clamped squared-ReLU (scale 16: `ffn_type: squared_relu`,
+  `squared_relu_tanh_clamp_scale: 16.0`). Tensors: `gate.weight`, `router_biases`,
+  `shared_experts.w{1,2}`, `experts.M.w{1,2}`.
+- **4 dense squared-ReLU FFNs**: `layers.N.ffn.ffn.w{1,2}` (indices 1,3,69,71).
+- **Wide residual**: 3-stream BF16 residual (`num_residuals: 3`, retention `write_init 0.01`,
+  `max_forget 0.1`), per-sublayer `attention_connection` / `ffn_connection`
+  `.reader.read_logit` [3], `.writer.write_logit` [3], `.writer.discount.retention_logit` [3];
+  final `wide_residual_readout.read_logit` [3]. `residual.wide_embedding:false`,
+  `residual_discount:null`.
+- **MTP**: 1 layer (`depth: 3`), DSA + MoE + shared expert + `mtp_linear`, `mtp_norm*`,
+  `target_activation_layers:"-1"`, `norm_strategy:"megatron"`, `is_moe:true`,
+  `shortcut_moe:true`. MTP KV cache is BF16 per params.json.
+- **Vision**: Pixtral 30-layer ViT (`hidden 2048`, 16 heads, 6144 SwiGLU, patch 14, image max
+  1540, spatial merge 2×2, patch conv, interleaved complex 2D RoPE, GeLU-tanh projector,
+  `pre_mm_projector_norm`, `vision_language_adapter.w_in/w_out`, `patch_merger`); image tokens
+  10/12/13.
+- **Tokenizer/chat**: `tekken.json` (Tekken v15, 262144 vocab), Mistral v15 wire format
+  (`[INST]`, `[THINK]..[/THINK]`, `[TOOL_CALLS]..[ARGS]`, `[MODEL_SETTINGS]`),
+  `reasoning_effort` low/high/max (default max in our recipe), recommended sampling
+  temp 1.0 / top_p 1.0 / min_p 0.005.
+- Context: max_position_embeddings 1,048,576; cos/sin rope_theta 10,000 for DSA; vocab 262,144;
+  `unemb_logits_in_fp32:true`.
+
+## 3. What veloGB10 already has (and the gaps)
+
+Existing assets to reuse:
+- **NVFP4 is already first-class in the engine.** `W::Nvfp4` / `W::Nvfp4Raw` (`src/gpu/mod.rs`),
+  loaders for ModelOpt triples (`weight` U8 + `weight_scale` E4M3 + `weight_scale_2` multiplier)
+  at `src/gpu/load.rs:1884`, per-expert NVFP4 stacking at `src/gpu/load.rs:929`,
+  `src/dsv4_moe.rs` (`fuse_nvfp4` + `repack_nvfp4_mma`), `src/mxfp4.rs` (OMMA `mxf4nvf4`
+  repack), `src/w4a4.rs` + `kernels/gpu_w4a4.cu`, `kernels/gpu_batch/{09_gemm_mma_fp4,
+  11_moe_fp4_warp_tc,12_moe_fold_descriptor}.cuh` (`gemm_moe_mma_fp4`,
+  `gemm_moe_grouped_mma_fp4`), `kernels/gpu_gemma4/60_nvfp4.cuh` (W4A4 prefill + grouped GEMV),
+  `kernels/gpu_flint/10_nvfp4_gemm.cuh` (W4A16 NVFP4 GEMM/MoE), `src/fp4l` (CSF codec),
+  `src/ling32` ModelOpt NVFP4 loading, `src/gptq`.
+- **MXFP8 block-32** path and block dequant helpers (`src/ling32/pack.rs::dequant_mxfp8`,
+  `W::Fp8Blk`/`W::Fp8`), useful for the trunk's calibrated `qscale_weight` projections.
+- **Family templates** (own `src/<fam>/` tree, own `kernels/gpu_<fam>.cu`, own `serve` shell,
+  registered in `src/lib.rs` + `src/cli/serve.rs` + `src/family_caps.rs` + `build.rs` kernel table):
+  - `src/ling32` — hybrid KDA linear attention + MLA+DSA + latent MoE + ViT + ModelOpt
+    MXFP8/NVFP4, TP=1..8. Closest overall skeleton (28 files).
+  - `src/kimi31` — KDA + DSA lightning indexer + Block AttnRes + latent MoE + SiTU-GLU + MoonViT
+    + DSpark/MTP; 30 files / ~15k LOC, 73 kernels. Closest DSA + linear-attention kernels.
+  - `src/dsv41` — DSA indexer, sparse attention, native MXFP4 MoE, vision, TP; big tree, good
+    reference for band layout/tests/gates.
+  - `src/gemma4` / `src/flint` / `src/inkling2` — NVFP4 dense/MoE kernels, MTP and vision.
+  - Shared server shell pieces: `crate::server::{apply_common_shell, health_response,
+    model_one_response}`, `family_caps`, tool scrub/trace, prefix/stage cache helpers.
+- **Working oracle/reference on phaethon's Spark:** `~/chonkengine-dual-sparks` on pyrois
+  (Apache-2.0 C++20/CUDA engine, 43k LOC, 66 files; source + tests) implements this exact model
+  (GDP, DSA, wide residual, shortcut MoE, MTP-3, Pixtral, Tekken/Mistral v15) and currently
+  serves `mistral-5-nano` TP=1 on pyrois:8002 for golden token/logit comparisons.
+
+Gaps that need new work:
+1. `src/mistral5/` family tree: `config.rs` (parse `params.json`, validate all geometry/census),
+   consolidated-shard loader (`consolidated.safetensors.index.json`, 4 shards), weight binder
+   supporting both official MXFP4 (`UE8M0` block-32 scales) and sojufx NVFP4 (`weight_scale_2`
+   multiplier) formats, detection `is_mistral5_pack` (no `config.json`; key on `params.json`
+   keys + `converted.Pack*RoutedExperts`).
+2. New kernels (`kernels/gpu_mistral5.cu` bands): **GDP** (3-Householder DeltaProduct, conv1d 4,
+   softplus decay, output gate, BF16 state checkpoints), **wide 3-stream residual** (reader/
+   writer/retention logits, readout; not Kimi's AttnRes), **DSA MQA** (16 Q / 1 KV / head 256 /
+   top-2048 + 4-head FP8 indexer with sharing + fp8 KV 528B/tok), **shortcut latent MoE**
+   (latent 768 ↔ 4096 experts NVFP4, shared expert, normalized-sigmoid router + bias,
+   clamped squared-ReLU, latent RMSNorm), **Pixtral-30L ViT**, **MTP-3** (1-layer DSA+MoE draft,
+   CUDA-graphed draft+verify, dynamic depth/auto-nomtp).
+3. Mistral MXFP8 load-time quantization using the checkpoint's F32 `qscale_weight` block-32
+   power-of-two scales (reference semantics in chonkengine `kernels/linear/linear.h`:
+   BF16 → E4M3FN + UE8M0 with checkpoint scales) — or a data-free quant path as fallback.
+4. Tekken v15 tokenizer (`tekken.json`) + Mistral v15 chat/tool/thinking renderer
+   (`reasoning_effort` low/high/max) — `src/mistral5/{tok,chat}.rs`.
+5. MTP/latent engine integration: 1-layer built-in MTP at depth 3, MTP KV BF16 cache,
+   spec-compatible lossless verification, plus batching/prefix cache/scheduler wiring in a
+   `serve` shell (pattern on ling32/kimi31).
+
+## 4. Phased plan (TP=1 on eous first; TP=2+ later)
+
+**P0 — bootstrap + golden data (1-2 d)**
+- Branch `feature/mistral5-nano` (decide base: current kv-pool-tp or upstream main v0.8.6).
+- Stage target pack on eous (`~/models/NemoChonk-Nano-95B-A7B-Preview-NVFP4` from sojufx, 66 GB;
+  eous has 535 GB free) or generate locally from archived MXFP4 with `convert_nvfp4.py`.
+- Write `Mistral5Config` (params.json typed/validated), tensor census test (60,861 tensors,
+  expected formats per category), `is_mistral5_pack`, dispatch stub in `cli/serve.rs` and
+  `family_caps`.
+- Tekken v15 tokenizer + Mistral v15 chat/tool renderer; verify token ids/prompt strings against
+  chonkengine `/tokenize` and the reference encoding on prose/code/tools/thinking/vision prompts.
+- Capture golden fixtures from chonkengine TP1 on pyrois: prompt token ids, greedy generations
+  (prose/code/math/tool-call/JSON), sampled outputs at fixed seed, MTP drafts, needle, image
+  prompt; also verify against official MXFP4 reference build.
+
+**P1 — CPU oracles + weights (2-4 d)**
+- Host dequant/req helpers: NVFP4 (`weight_scale_2` multiplier), MXFP4, MXFP8+`qscale_weight`,
+  BF16/F32. Unit tests with tiny synthetic tensors + one real expert matrix.
+- Per-layer CPU F32 oracles for GDP, DSA/indexer, wide residual, router/shortcut MoE (clamped
+  squared-ReLU, shared), MTP, Pixtral block; compare against reference dumps.
+- Loader that binds every checkpoint group to the family's device structs; supports TP slicing
+  from day 1 in the design (expert/row/col layout), even if TP=1 first.
+
+**P2 — GPU forward, TP=1 eager (5-10 d)**
+- `kernels/gpu_mistral5.cu` bands, starting with simplest numerics:
+  1. norms + wide-residual reader/writer + readout,
+  2. GDP decode + chunked prefill,
+  3. DSA MQA attention + FP8 indexer + KV pages,
+  4. router (normalized sigmoid + score bias) + shared expert + NVFP4 routed expert grouped MoE,
+  5. dense FFN + lm_head + sampling,
+  6. MTP-3 layer + draft/verify,
+  7. Pixtral vision tower + vision splice.
+- Single-layer GPU parity vs CPU oracle / reference dumps; then full 44-layer forward.
+- Server shell: OpenAI chat/completions (SSE streaming, `reasoning_content`, tools/JSON schema,
+  `reasoning_effort`, thinking budget, stop/loop handling), `/v1/models`, `/health`,
+  `/v1/tokenize`/`detokenize`, `/metrics`, prefix cache, continuous batching.
+
+**P3 — correctness gates (2-3 d)**
+- Greedy bit-exact parity vs chonkengine/reference on MXFP4 first, then NVFP4 pack (expect tiny
+  NV4 conversion drift vs MXFP4; record KL/top-1 on a fixed eval set like primitive-ai's drift
+  table and the recipe's GSM8K-50 / 174-task suites).
+- Batch invariance (column 0 identical across batch widths), verify-batch invariance, MTP
+  losslessness (greedy verify == sequential), TP byte-identity later.
+- 1M context needle smoke, prefix-cache hits, vision/tool/JSON e2e tests (port chonkengine
+  `e2e_verify.py` checks).
+
+**P4 — make it fast on one GB10 (then TP=2)**
+Targets to beat: sojufx vLLM TP1 50.8 tok/s single / 121 @4 users; chonkengine TP2 112-124 tok/s
+B=1, 220/283/361/541 B=4/8/16/32, ~5.9k tok/s pure prefill. Baseline velo goal on TP=1:
+decode ~2-3 GB/token bandwidth-bound; full 1M ctx; MTP-3 + dynamic depth + auto-nomtp at B>=4;
+CUDA graphs across (B,T,max_keys); chunked/packed prefill (2048 chunk, 512-token GDP panels);
+radix prefix cache; continuous batching 32 lanes.
+Kernel priorities:
+- NVFP4 experts: grouped W4A16 decode + W4A4/W4A16 prefill tuned for K=768/N=4096, fuse
+  router+quant, T<=32 grouped path, launch-bound fixes (PDL, persistent CTAs, L2 hints where
+  measured beneficial). Reuse `gpu_w4a4.cu`/`gpu_batch` MoE FP4 kernels & OMMA repack.
+- Dense/GDP/shared: load as MXFP8 using checkpoint `qscale_weight` (matches reference); optional
+  MSE-clipped NVFP4 quant for bandwidth-bound GDP/shared/MTP-head as a flag (`--mistral5-nvfp4-*`),
+  gated on quality (chonkengine measured +12% live decode, zero task score loss under gate).
+- GDP decode: register-resident state, zero-barrier single-warp CTAs, bank-conflict-free swizzle;
+  chunked WY Tensor-Core prefill; BF16 radix checkpoints for prefix cache.
+- DSA: FP8 TC indexer + radix top-2048, paged fp8 KV (528 B/tok/layer), 4-key split-K decode.
+- Wide residual: fused RDMA AllReduce (TP2+) + WideRes write/read + RMSNorm + optional quant in
+  one kernel; on TP1 pure fused elementwise + norm.
+- MTP: CUDA-graphed draft, lossless rejection sampling (temp/top_p/min_p/top_k/penalties),
+  adaptive per-request depth {1,2,3}, auto-no-MTP at B>=4; fast prompt-lookup/suffix draft toggles
+  if velo's shared drafters plug in.
+- Track every change with A/B bench (chonkengine `ab_bench.py` + e2e_verify) and retain a
+  lossless fallback mode (`--mistral5-nvfp4-gdp 0` etc.) for validation.
+
+**P5 — deploy on eous / Spark switcher**
+- `spark-weights` pack + manifest entry, server launch script/unit under `services/llm/spark-velo`
+  or new `spark-mistral5`, llama-swap/guard wiring when ready. (Currently pyrois runs chonkengine
+  TP1:8002; eous is the velo dev box.)
+
+## 5. Immediate next actions
+1. Fetch/verify sojufx pack metadata (already checked) and download to eous (or convert from the
+   archived MXFP4 pack) once the plan is accepted.
+2. Read chonkengine's exact reference semantics for GDP (`src/kernels/gdp`), wide residual
+   (`src/kernels/wide_res`), DSA (`src/kernels/dsa`), MoE/router (`src/kernels/moe`),
+   vision and text chat/tokenizer; mirror its test vectors.
+3. Branch `feature/mistral5-nano`; scaffold `src/mistral5/{config,census,tok,chat}.rs`,
+   detection/dispatch, and the census test. Sync dev checkout on eous (`~/velo-src`).
+
+## 6. Status (2026-12-18): TP1 + TP2 working on eous/pyrois
+
+- TP1 on eous: NVFP4 (sojufx) and MXFP4 (official) packs both serve through
+  `/v1/chat/completions`; MTP greedy speculation, NVFP4 dense GDP/shared copies,
+  grouped expert prefill, long-context (>2048) sparse DSA verified.
+- TP2 on eous (head, rank 0) + pyrois (node, rank 1) over Velo-Fabric dual-rail RDMA:
+  - `mistral5::tp::{shard,xport,launch,mod}` + `TpBranch::Mistral5` + node dispatch
+    in `cli/tp_cluster.rs` + `--tp` head boot in `mistral5::serve`.
+  - Sharded: GDP (12 heads/rank), DSA (8 Q heads/rank, KV replicated), dense FFN,
+    shared expert, routed expert inner dim (2048/rank); embedding, lm_head, wide
+    residual, indexer, norms, MTP draft head replicated (draft head run on head only).
+  - Head broadcasts lockstep ops over the retained cluster control stream:
+    `Reset`, `Forward{tokens}`, `Verify{tokens}`, `Commit{acc}`.
+  - Measured official pack: Count 1..30 ~108 tok/s (TP1 ~70), essay ~66 tok/s
+    (TP1 ~45), temp=1 essay ~51 tok/s (TP1 ~39); TP2 verify 25.6ms/rd + draft 7.6ms/rd.
+  - Start:
+    - node: `~/velo-dev/bin/gb10_inference --node --port 29500` on pyrois
+    - head: `./target/release/gb10_inference --server --model-dir <pack> --host 127.0.0.1
+      --port 9100 --max-seq-len 4096 --tp 2 --nodes 10.0.0.1:29500` on eous
+  - First head sync ships the whole pack (~63 GB, cached afterwards in `~/.cache/gb10_tp`).
+  - Note: pyrois chonkengine `mistral5-nano.service` is stopped while the TP2 node runs.
+- Next TP2 optimizations: vocab-sharded lm_head (trunk + MTP draft), node skipping
+  redundant lm_head/MTP loads, fused/shared collectives, sequence-parallel prefill.

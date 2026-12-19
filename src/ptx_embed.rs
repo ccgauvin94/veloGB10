@@ -74,3 +74,5 @@ pub static GPU_MINICPM5: &str = include_str!("ptx/gpu_minicpm5.ptx");
 pub static GPU_FLINT: &str = include_str!("ptx/gpu_flint.ptx");
 /// `gpu_kimi31.cu` (sm_121a): the moonshotai/Kimi-K3.1-Pro family kernels (src/kimi31/gpu/mod.rs only).
 pub static GPU_KIMI31: &str = include_str!("ptx/gpu_kimi31.ptx");
+/// `gpu_mistral5.cu` (sm_121a): the Mistral 5 Nano family kernels (src/mistral5/gpu only).
+pub static GPU_MISTRAL5: &str = include_str!("ptx/gpu_mistral5.ptx");

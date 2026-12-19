@@ -54,6 +54,7 @@ pub mod inkling2; // INKLING2: looped Inkling-2 family (PLAN/INKLING2_MINI_PORT.
 pub mod ling32; // LING32: inclusionAI/Ling-3.2-air (bailing_moe_v3_vl) — own tree src/ling32/, kernels/gpu_ling32*
 pub mod flint; // FLINT: RecursiveSI/flint-v1.1 & flint-v1.1-nvfp4 — own tree src/flint/, kernels/gpu_flint*
 pub mod kimi31; // KIMI31: moonshotai/Kimi-K3.1-Pro (kimi_k31, EXL3 MCG/MUL1 + AttnRes + KDA + DSA + Latent MoE)
+pub mod mistral5; // MISTRAL5: Mistral 5 Nano (NemoChonk-Nano-95B-A7B) — own tree src/mistral5/, kernels/gpu_mistral5*
 pub mod naive; // NAIVE: Naive-N0.5-Flash family (PLAN/NAIVE_N05_PORT.md) — own tree, copies + one-line dispatches
 pub mod dsv41; // DSV41: DeepSeek-V4.1-Flash family (PLAN/DSV41_PLAN_2026-11-18.md) — own tree src/dsv41/, kernels/gpu_dsv41*
 pub mod gemma4; // GEMMA4: Google Gemma 4 family (EXL3 2-8b + Velo-Fabric TP1/2/3/4/6/8 + DFlash + 550M ViT)

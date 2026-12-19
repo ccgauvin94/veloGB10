@@ -100,6 +100,8 @@ fn main() {
         ("gpu_flint.cu", "gpu_flint.ptx", "sm_121a"),
         // KIMI31: moonshotai/Kimi-K3.1-Pro (`kimi_k31` / `kimi_linear`) module (EXL3 MCG/MUL1 + BF16 + AttnRes + KDA + DSA + BF12 + SiTU + MoonViT + DSpark).
         ("gpu_kimi31.cu", "gpu_kimi31.ptx", "sm_121a"),
+        // MISTRAL5: Mistral 5 Nano (NemoChonk-Nano-95B-A7B) family kernels (src/mistral5/).
+        ("gpu_mistral5.cu", "gpu_mistral5.ptx", "sm_121a"),
     ];
 
     for (src_name, _, _) in &kernels {

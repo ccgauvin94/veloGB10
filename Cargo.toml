@@ -23,6 +23,7 @@ env_logger = "0.10"
 half = { version = "2.4", features = ["bytemuck"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 base64 = "0.22"
+unicode-general-category = "1"
 # preserve_order: tool definitions are rendered by the chat template's `tojson` filter and the
 # reference (transformers/vLLM) preserves the request's key insertion order (Python dicts).
 # Without this serde_json sorts keys and our <tools> block diverged from the reference at
