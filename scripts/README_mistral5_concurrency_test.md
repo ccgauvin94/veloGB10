@@ -1,0 +1,101 @@
+# Mistral 5 Nano concurrency test / benchmark harness
+
+`scripts/mistral5_concurrency_test.py` is a read-only, stdlib-only concurrency
+acceptance/benchmark harness for the Mistral 5 Nano OpenAI-compatible server.
+It does not restart, reconfigure, or write to the server; it only issues HTTP
+requests (and optionally scans a local mirror of the server log).
+
+## Quick start
+
+```bash
+# Full default run (throughput, parity, mixed, cancel, stress, log)
+python3 scripts/mistral5_concurrency_test.py \
+  --base-url http://127.0.0.1:9100 --model mistral-5-nano \
+  --concurrency 1,2,4,8 --max-tokens 64 --stream \
+  --json-out /tmp/mistral5_conc.json
+
+# Pick suites (comma-separated; --mode is an alias for --suites)
+python3 scripts/mistral5_concurrency_test.py --suites throughput,parity
+python3 scripts/mistral5_concurrency_test.py --mode mixed,cancel,stress
+
+# Include vision (2 concurrent image requests; skipped cleanly if unsupported)
+python3 scripts/mistral5_concurrency_test.py --include-vision
+```
+
+Useful flags: `--nonstream` (default), `--timeout`, `--requests-per-level`
+(default `max(concurrency)`), `--parity-max-tokens`, `--burst`,
+`--burst-max-tokens`, `--abort-repeats`, `--abort-max-tokens`, `--seed`,
+`--run-id`, `--log-path`, `--log-start-offset`, `--json-out`.
+
+## Suites
+
+1. **throughput** — N fresh prompts (unique early-prefix salt so prefix caching
+   cannot confound results) at each `--concurrency` level. Reports per-request
+   latency, wall time, aggregate completion tok/s, streaming TTFT, speedup /
+   effective parallelism vs a serial request, and latency inflation.
+   `effective_parallelism = (N * single_request_latency) / wall`:
+   ~1.0 means a global lock serializes work; ~c means genuine parallelism.
+2. **parity** — greedy outputs at concurrency N must byte-for-byte match the
+   same requests run serially (content, reasoning, tool calls, finish reason,
+   prompt/completion token counts). Also checks `temperature=1` + fixed seed
+   determinism between a serial reference and two concurrent identical calls.
+3. **mixed** — simultaneous short/long prompts, streaming + non-streaming, one
+   tool-call request, one JSON-schema request. Verifies all HTTP 200, complete
+   SSE (`[DONE]`, no data after `[DONE]`, no parse errors), valid tool/JSON
+   structure, and output equality with serial references (no cross-talk).
+4. **vision** (`--include-vision`) — two concurrent requests with a tiny
+   in-process red|blue PNG data URI; verifies 200 and coherent left=red /
+   right=blue answers. Skips cleanly if the server rejects image input as
+   unsupported.
+5. **cancel** — starts a long streaming generation, closes the client socket
+   after the first delta, immediately sends a normal probe request, and
+   classifies whether the server stopped the aborted generation or kept
+   generating (probe queued). Reports the observed behavior rather than
+   assuming cancellation works.
+6. **stress** — burst of 12 (default) requests. Verifies every request ends as
+   200, a clean 429 with JSON error, or a clean client timeout; no 5xx,
+   connection errors, or hangs; `/health` remains OK.
+7. **log** (`--log-path`) — scans only bytes appended during the run for
+   error/panic/desync/abort/fatal/exception/failed/warning signatures while
+   ignoring normal `[pipe]`, `[mistral5-prefix]`, `[spec]`, and `[spec-dbg]`
+   lines. Remote logs (e.g. on `eous`) cannot be read directly by the script:
+   mirror the log locally or pull a slice. For a static slice use
+   `--log-start-offset 0`:
+
+   ```bash
+   # Option A: live local mirror while the test runs (script records start offset)
+   ssh eous 'tail -n 0 -f /tmp/velo-tp2-head.log' > /tmp/velo-mirror.log &
+   python3 scripts/mistral5_concurrency_test.py --log-path /tmp/velo-mirror.log ...
+   kill $!
+
+   # Option B: pre-pull a slice around the run, then scan it separately
+   ssh eous 'wc -c < /tmp/velo-tp2-head.log'   # start offset before run
+   # ... run tests ...
+   ssh eous 'tail -c +$((OFFSET + 1)) /tmp/velo-tp2-head.log' > /tmp/velo-slice.log
+   python3 scripts/mistral5_concurrency_test.py --suites log \
+     --log-path /tmp/velo-slice.log --log-start-offset 0
+   ```
+
+## What to expect once batching / a scheduler lands
+
+Today the server guards model execution with a single global
+`Arc<Mutex<Mistral5Model>>`. All concurrency tests should still pass
+correctness-wise (parity, mixed, vision, stress), but throughput shows pure
+queueing:
+
+- wall time is ~constant at `N * single_request_latency` for every
+  concurrency level;
+- speedup / `effective_parallelism` stays ~1.0 even at c=8, and aggregate
+  completion tok/s is flat (~single-stream decode rate);
+- per-request mean latency and TTFT inflate with queue position (~4x at c=8
+  for an 8-request burst);
+- cancellation: closing the client socket typically does **not** free the
+  server quickly — the probe waits for the aborted generation to finish unless
+  the server implements disconnect-aware cancellation.
+
+After true batching/scheduling lands, keep the same harness as the acceptance
+gate: parity and mixed must remain deterministic and isolated, SSE clean, and
+stress must stay free of 5xx/hangs, while `effective_parallelism` should rise
+toward `c`, aggregate completion tok/s should scale up, and queueing latency /
+TTFT under load should drop. Cancellation classification should move to
+"stopped/freed quickly" if abort handling is added.
