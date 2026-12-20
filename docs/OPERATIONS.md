@@ -28,7 +28,7 @@ Head unit (`/etc/systemd/system/velogb10-head.service`):
     [Service]
     User=<user>
     WorkingDirectory=/opt/velogb10
-    ExecStart=/opt/velogb10/gb10_inference --server --model-dir /opt/models/<model> --host 0.0.0.0 --port 9000 --tp 2 --nodes <node-ip>:29500 --exit-on-fatal
+    ExecStart=/opt/velogb10/velo_inference --server --model-dir /opt/models/<model> --host 0.0.0.0 --port 9000 --tp 2 --nodes <node-ip>:29500 --exit-on-fatal
     Restart=on-failure
     RestartSec=5
 
@@ -44,7 +44,7 @@ Node unit (`/etc/systemd/system/velogb10-node.service`), on each peer:
     [Service]
     User=<user>
     WorkingDirectory=/opt/velogb10
-    ExecStart=/opt/velogb10/gb10_inference --node --host 0.0.0.0 --port 29500
+    ExecStart=/opt/velogb10/velo_inference --node --host 0.0.0.0 --port 29500
     Restart=always
     RestartSec=5
 
@@ -154,7 +154,7 @@ Post-incident triage: the exit status (`systemctl show -p ExecMainStatus` or the
 ## 7. Soak watch-list
 
 Every minute, record: a full `/metrics` scrape to a dated file; `ps -o pid,etime,nlwp,rss -C
-gb10_inference` on every rank box; the fd count of the head pid; GPU utilization+memory;
+velo_inference` on every rank box; the fd count of the head pid; GPU utilization+memory;
 `free -g`; the tails of head AND node logs. Failure thresholds: RSS +10%/h sustained;
 fds/threads monotonic; `requests_waiting` > 4× `--max-batch` sustained;
 `scheduler_busy == 1 AND scheduler_last_step_age_seconds > 120` with work in flight; any TP

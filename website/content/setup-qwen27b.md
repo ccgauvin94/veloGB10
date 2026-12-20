@@ -26,7 +26,7 @@ On every machine (nodes included), the directory must look like this:
 
 ```
 .
-├── gb10_inference
+├── velo_inference
 └── src
     └── ptx
         ├── fused_decode.ptx
@@ -66,7 +66,7 @@ needs automatically (see §4). Only the **head** needs the full model directory 
 On each node machine, first ensure the directory from §1 is in place (binary + `src/ptx/`), then run:
 
 ```bash
-./gb10_inference --node --port 29500
+./velo_inference --node --port 29500
 ```
 
 Expected output:
@@ -118,7 +118,7 @@ directory. For this example, copy the models next to the binary, each in its own
 │   ├── config.json
 │   ├── dl.log
 │   └── model.safetensors
-├── gb10_inference
+├── velo_inference
 └── src
     └── ptx
         └── ... (as in §1)
@@ -131,7 +131,7 @@ model directories before launching.
 ### TP=4 (three nodes + head)
 
 ```bash
-./gb10_inference --server \
+./velo_inference --server \
   --model-dir ~/veloGB10/3.8-27b-nvfp4-full-all \
   --tp 4 \
   --nodes node-b:29500,node-c:29500,node-d:29500 \
@@ -149,7 +149,7 @@ model directories before launching.
 ### TP=2 (one node + head)
 
 ```bash
-./gb10_inference --server \
+./velo_inference --server \
   --model-dir ~/veloGB10/3.8-27b-nvfp4-full-all \
   --tp 2 \
   --nodes node-b:29500 \
@@ -167,7 +167,7 @@ model directories before launching.
 ### Single node
 
 ```bash
-./gb10_inference --server \
+./velo_inference --server \
   --model-dir ~/veloGB10/3.8-27b-nvfp4-full-all \
   --port 9000 \
   --max-seq-len 262144 \
@@ -187,7 +187,7 @@ speed). To serve **multiple concurrent clients** instead, raise `--max-batch` to
 simultaneous requests you want to handle, e.g.:
 
 ```bash
-./gb10_inference --server \
+./velo_inference --server \
   --model-dir ~/veloGB10/3.8-27b-nvfp4-full-all \
   --tp 4 \
   --nodes node-b:29500,node-c:29500,node-d:29500 \

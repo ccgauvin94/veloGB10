@@ -1,5 +1,13 @@
 # Changelog
 
+> **Binary renamed: `gb10_inference` → `velo_inference`.** From the next release on, the engine
+> binary is called `velo_inference` (the library crate name is unchanged). The release assets are
+> named `veloengine-<tag>-linux-aarch64-sm121.tar.gz`; `install.sh` and `--update` still accept the
+> older `velogb10-<tag>-gb10-sm121.tar.gz` tarballs and the `gb10_inference` binary inside them, so
+> upgrading keeps working. If you installed before the rename, remove the stale
+> `~/.local/bin/gb10_inference`. A binary from a pre-rename release (`gb10_inference`) cannot
+> self-update into the renamed one — re-run the installer once.
+
 ## v0.8.6 — Hotfix for withdrawn v0.8.5 + Qwen4-35B-A3B huge speed upgrade, VeloQ1 SM121a, TP=1..8 SP-HC4
 
 > **v0.8.5 has been withdrawn.** Its release tarball was built from a tree missing 15 updated

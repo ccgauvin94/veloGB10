@@ -6,7 +6,7 @@
 **A GB10-specific inference engine for one or two GB10-based systems — NVIDIA DGX Spark and
 compatible OEM machines built around the NVIDIA GB10 chipset.**
 
-VeloEngine (`gb10_inference`) is a from-scratch Rust + CUDA inference engine for a hand-selected
+VeloEngine (`velo_inference`) is a from-scratch Rust + CUDA inference engine for a hand-selected
 set of large language models — currently including the Qwen3.5/3.6/3.8 family and Tencent Hy3 — with
 support for hybrid GatedDeltaNet + GQA architectures, dense models, and MoE models. More model
 families are added deliberately rather than generically; each one is ported, measured, and gated
@@ -193,7 +193,7 @@ in **[CHANGELOG.md](changelog.html)**.
 cargo build --release
 ```
 
-This produces `target/release/gb10_inference` plus the two PTX kernel artifacts in `src/ptx/`.
+This produces `target/release/velo_inference` plus the two PTX kernel artifacts in `src/ptx/`.
 **The binary is not self-contained — it loads `src/ptx/*.ptx` relative to its working directory**,
 so run it from a directory that has both (a build-fingerprint handshake refuses to run mismatched
 binary/PTX pairs, so the two never silently drift apart).
@@ -211,14 +211,14 @@ Don't want to build? Use the prebuilt package on the [**Releases** page](https:/
 **Single node, single user (maximum speed):**
 
 ```bash
-./gb10_inference --server --model-dir=/path/to/model --port=9000 \
+./velo_inference --server --model-dir=/path/to/model --port=9000 \
   --max-seq-len=32768 --max-batch=1 --prefix-cache=on --mtp=auto
 ```
 
 **Single node, ~4 concurrent users (maximum aggregate throughput):**
 
 ```bash
-./gb10_inference --server --model-dir=/path/to/model --port=9000 \
+./velo_inference --server --model-dir=/path/to/model --port=9000 \
   --max-seq-len=32768 --max-batch=4 --mtp-lanes=on --prefix-cache=on
 ```
 
@@ -226,8 +226,8 @@ Don't want to build? Use the prebuilt package on the [**Releases** page](https:/
 ships weights, settings, and calibration at sync):
 
 ```bash
-./gb10_inference --node --port 29500                                    # on the second GB10
-./gb10_inference --server --model-dir=/path/to/model --tp \
+./velo_inference --node --port 29500                                    # on the second GB10
+./velo_inference --server --model-dir=/path/to/model --tp \
   --nodes <peer-ip>:29500 --port=9000 --max-seq-len=32768 --prefix-cache=on   # on the head
 ```
 
@@ -406,7 +406,7 @@ large-model + long-context + multi-lane combinations fit.
 
 ## Command-line reference
 
-Complete surface of `gb10_inference` (same content as `--help`). Square brackets show defaults.
+Complete surface of `velo_inference` (same content as `--help`). Square brackets show defaults.
 
 ### Modes
 

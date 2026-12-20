@@ -34,7 +34,7 @@ This guide walks through bringing up **Gemma 4 31B-it** (Dense, NVFP4 or EXL3 `m
 
 ### Binary (every machine)
 
-`gb10_inference` is a **single self-contained static binary** with all Blackwell (`sm_121a`) CUDA PTX kernels embedded inside — no separate `src/ptx/` folder is required. Copy the exact same binary to the head and every peer node. Head and nodes **must** run the same build.
+`velo_inference` is a **single self-contained static binary** with all Blackwell (`sm_121a`) CUDA PTX kernels embedded inside — no separate `src/ptx/` folder is required. Copy the exact same binary to the head and every peer node. Head and nodes **must** run the same build.
 
 ### Model pack & optional drafter (head only)
 
@@ -100,7 +100,7 @@ gemma-4-31B-it-DFlash/
 On **each peer machine**, start one worker node process before starting the head:
 
 ```bash
-./gb10_inference --node --port 29500
+./velo_inference --node --port 29500
 ```
 
 Expected output:
@@ -121,7 +121,7 @@ The launch commands are identical for **31B-it NVFP4**, **31B-it EXL3**, and **2
 ### Single machine (TP=1) — 31B-it NVFP4 + DFlash
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./gemma-4-31B-it-NVFP4 \
   --draft-dir ./gemma-4-31B-it-DFlash \
   --max-batch 4 --max-seq-len 65536 --max-tokens 32768 \
@@ -131,7 +131,7 @@ The launch commands are identical for **31B-it NVFP4**, **31B-it EXL3**, and **2
 ### Single machine (TP=1) — 26B-A4B-it MoE NVFP4 + DFlash
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./gemma-4-26B-A4B-it-NVFP4 \
   --draft-dir ./gemma-4-26B-A4B-it-DFlash \
   --max-batch 8 --max-seq-len 131072 --max-tokens 32768 \
@@ -141,7 +141,7 @@ The launch commands are identical for **31B-it NVFP4**, **31B-it EXL3**, and **2
 ### TP=2 (1 node + head)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./gemma-4-31B-it-NVFP4 \
   --draft-dir ./gemma-4-31B-it-DFlash \
   --max-batch 8 --max-seq-len 262144 --max-tokens 65536 \
@@ -153,7 +153,7 @@ The launch commands are identical for **31B-it NVFP4**, **31B-it EXL3**, and **2
 ### TP=3 (2 nodes + head)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./gemma-4-31B-it-NVFP4 \
   --draft-dir ./gemma-4-31B-it-DFlash \
   --max-batch 8 --max-seq-len 262144 --max-tokens 65536 \
@@ -165,7 +165,7 @@ The launch commands are identical for **31B-it NVFP4**, **31B-it EXL3**, and **2
 ### TP=4 (3 nodes + head)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./gemma-4-31B-it-NVFP4 \
   --draft-dir ./gemma-4-31B-it-DFlash \
   --max-batch 8 --max-seq-len 262144 --max-tokens 65536 \
@@ -177,7 +177,7 @@ The launch commands are identical for **31B-it NVFP4**, **31B-it EXL3**, and **2
 ### TP=6 (5 nodes + head)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./gemma-4-31B-it-NVFP4 \
   --draft-dir ./gemma-4-31B-it-DFlash \
   --max-batch 8 --max-seq-len 262144 --max-tokens 65536 \
@@ -189,7 +189,7 @@ The launch commands are identical for **31B-it NVFP4**, **31B-it EXL3**, and **2
 ### TP=8 (7 nodes + head — peak throughput & 256K headroom)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./gemma-4-31B-it-NVFP4 \
   --draft-dir ./gemma-4-31B-it-DFlash \
   --max-batch 8 --max-seq-len 262144 --max-tokens 65536 \
@@ -203,7 +203,7 @@ The launch commands are identical for **31B-it NVFP4**, **31B-it EXL3**, and **2
 ### What you should see
 
 ```text
-gb10_inference v0.8.1 (veloGB10) — ...
+velo_inference v0.8.1 (VeloEngine) — ...
 configuration:
   mode           server (OpenAI-compatible HTTP API)
   model          ./gemma-4-31B-it-NVFP4

@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B (`VeloQ1-2.26bpw`, `Asym-TFQ5` Quality Ladder, Stock `FP8`, Stock `BF16` & `RadixArk` NVFP4) + `DotH-DWarp-v2` / `DFlash2` / Native `MTP` — step-by-step setup
 
-This guide walks through bringing up **[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** on **VeloEngine** (`gb10_inference`) across **all 6 Velo-Fabric topologies — TP=1, TP=2, TP=3, TP=4, TP=6, and TP=8** — using our latest **`VeloQ1-2.26bpw`** variable-rate RTAQ + CHALICE-NVFP4 hybrid pack ([`doth4580/Qwen4-35B-A3B-VeloQ1-2.26bpw`](https://huggingface.co/doth4580/Qwen4-35B-A3B-VeloQ1-2.26bpw), **`25 GiB`**), our **5-tier Sensitivity-Asymmetric `L=16` Trellis (`Asym-TFQ5`) quality ladder**, **[Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)** (official stock 128×128 block-scaled FP8 MoE + FP8 PLE + lossless BF16 dense, GPU-resident on 1× GB10), **[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** (official stock unquantized BF16: `--ple-offload ssd` on 1× GB10 with zero-config local NVMe caching, or 100% GPU-resident with full CUDA graphs on TP=2..8), or **[RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)** (ModelOpt mixed-precision), paired with our recommended pre-baked **[`doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4`](https://huggingface.co/doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4)** causal drafter (`448 MiB`, ready out of the box; unquantized BF16 source at [`doth4580/Qwen4-35B-A3B-DotH-DWarp-v2`](https://huggingface.co/doth4580/Qwen4-35B-A3B-DotH-DWarp-v2); auto-enables calibrated `conf_head` adaptive depth, Dual-Block `B=8`/`B=16` + `B=4` packed CUDA graphs, lossless Pass-2 `B=4` 2-Branch Pivot-Tree, shortlist-gated Carry-Over Edit, persistent cross-slot GPU `PrefixPool` with DWarp ring carry, CUDA-graphed concurrent `b=2..4` packed DWarp, and seamless `c >= 5` burst survival), our pre-baked **[`doth4580/Qwen4-35B-A3B-Dflash2-NVFP4`](https://huggingface.co/doth4580/Qwen4-35B-A3B-Dflash2-NVFP4)**, or the model's bundled **Native `MTP.0` head**.
+This guide walks through bringing up **[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** on **VeloEngine** (`velo_inference`) across **all 6 Velo-Fabric topologies — TP=1, TP=2, TP=3, TP=4, TP=6, and TP=8** — using our latest **`VeloQ1-2.26bpw`** variable-rate RTAQ + CHALICE-NVFP4 hybrid pack ([`doth4580/Qwen4-35B-A3B-VeloQ1-2.26bpw`](https://huggingface.co/doth4580/Qwen4-35B-A3B-VeloQ1-2.26bpw), **`25 GiB`**), our **5-tier Sensitivity-Asymmetric `L=16` Trellis (`Asym-TFQ5`) quality ladder**, **[Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)** (official stock 128×128 block-scaled FP8 MoE + FP8 PLE + lossless BF16 dense, GPU-resident on 1× GB10), **[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** (official stock unquantized BF16: `--ple-offload ssd` on 1× GB10 with zero-config local NVMe caching, or 100% GPU-resident with full CUDA graphs on TP=2..8), or **[RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)** (ModelOpt mixed-precision), paired with our recommended pre-baked **[`doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4`](https://huggingface.co/doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4)** causal drafter (`448 MiB`, ready out of the box; unquantized BF16 source at [`doth4580/Qwen4-35B-A3B-DotH-DWarp-v2`](https://huggingface.co/doth4580/Qwen4-35B-A3B-DotH-DWarp-v2); auto-enables calibrated `conf_head` adaptive depth, Dual-Block `B=8`/`B=16` + `B=4` packed CUDA graphs, lossless Pass-2 `B=4` 2-Branch Pivot-Tree, shortlist-gated Carry-Over Edit, persistent cross-slot GPU `PrefixPool` with DWarp ring carry, CUDA-graphed concurrent `b=2..4` packed DWarp, and seamless `c >= 5` burst survival), our pre-baked **[`doth4580/Qwen4-35B-A3B-Dflash2-NVFP4`](https://huggingface.co/doth4580/Qwen4-35B-A3B-Dflash2-NVFP4)**, or the model's bundled **Native `MTP.0` head**.
 
 > **100% Lossless Sampled (`T > 0`) Speculation:** All `VeloQ1`, `Asym-TFQ5`, `Stock FP8`, `Stock BF16`, and `RadixArk-NVFP4` paths run CUDA-graphed **exact Leviathan / 2-stage without-replacement Pivot-Tree rejection sampling** at `temperature > 0` (`T=1.0`, `top_p=0.95`, `top_k=20`, full OpenAI penalties) — across both `b=1` and concurrent `b=2..4` packed multi-lane DWarp, plus distributed vocab-parallel top-64 verification (`1-RTT` gather, zero full-vocab all-gather) — with **zero greedy-only gating**. All hardware verification gates (`--probe-state` `0.0000000` `N=1..=8`, `--bench-mtp` `LOSSLESS_OK`, `--bench-mtp-sample` / `--bench-df2-sample-realq` `DISTRIBUTION_OK`), `ptx_local_spill_ratchet` (`0` new spills), and `compute-sanitizer --tool memcheck` (`0` errors) pass on NVIDIA GB10 (`sm_121a`).
 
@@ -32,7 +32,7 @@ This guide walks through bringing up **[Qwen/Qwen4-35B-A3B](https://huggingface.
 
 ### Binary (every machine)
 
-`gb10_inference` is a **single self-contained static binary** with all Blackwell (`sm_121a`) CUDA PTX kernels embedded inside — no separate `src/ptx/` folder is required. Copy the exact same binary to the head and every peer node.
+`velo_inference` is a **single self-contained static binary** with all Blackwell (`sm_121a`) CUDA PTX kernels embedded inside — no separate `src/ptx/` folder is required. Copy the exact same binary to the head and every peer node.
 
 ### Target pack (head only)
 
@@ -77,7 +77,7 @@ hf download doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 \
 
 # Option 2 (Unquantized BF16 source — 765 MiB; run BF16 directly or re-bake NVFP4 locally in ~3s):
 # hf download doth4580/Qwen4-35B-A3B-DotH-DWarp-v2 --local-dir ./Qwen4-35B-A3B-DotH-DWarp-v2
-# ./gb10_inference --df2-bake-nvfp4 --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2 --out ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4
+# ./velo_inference --df2-bake-nvfp4 --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2 --out ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4
 
 # Option 3: Pre-baked NVFP4 Stock DFlash2 (438 MiB)
 # hf download doth4580/Qwen4-35B-A3B-Dflash2-NVFP4 --local-dir ./Qwen4-35B-A3B-Dflash2-NVFP4
@@ -110,7 +110,7 @@ Qwen4-35B-A3B-Asym-TFQ5-3.00bpw/
 On **each peer machine**, start one worker node process before starting the head:
 
 ```bash
-./gb10_inference --node --port 29500
+./velo_inference --node --port 29500
 ```
 
 Nodes require **no model path and no other flags**. The head preslices **2D `(EP × Inner-TP)`** MoE shards on the fly (`12.54 GB -> 1.6 GB` per rank at TP=8, `3.2 GB` at TP=4 on `Asym-TFQ5`; `18.3 GB -> 2.3 GB` per rank on `RadixArk-NVFP4`) and ships only each peer's slice into `~/.cache/gb10_tp`. Replace the RFC 5737 `192.0.2.x` example IPs below with your own peer node addresses.
@@ -123,7 +123,7 @@ Nodes require **no model path and no other flags**. The head preslices **2D `(EP
 
 ```bash
 # TP=1 (single box — 25.0 GB, 107-149 tok/s T=1.0, 170.7 c=4, 256K ctx / 64K output)
-./gb10_inference --server --host 0.0.0.0 --port 9000 \
+./velo_inference --server --host 0.0.0.0 --port 9000 \
   --model-dir ./Qwen4-35B-A3B-VeloQ1-2.26bpw \
   --spec-source dwarp --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 \
   --kv-cache k8v4 --dense-dtype auto \
@@ -131,7 +131,7 @@ Nodes require **no model path and no other flags**. The head preslices **2D `(EP
   --prefix-cache on --prefix-pool-gb 32 --thermal-guard off
 
 # TP=4 (3 nodes + head — 2.67 GB/rank MoE, 158.3 T=1.0, 308.8 c=4, 256K ctx / 64K output)
-./gb10_inference --server --host 0.0.0.0 --port 9000 \
+./velo_inference --server --host 0.0.0.0 --port 9000 \
   --model-dir ./Qwen4-35B-A3B-VeloQ1-2.26bpw \
   --spec-source dwarp --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 \
   --tp 4 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 \
@@ -140,7 +140,7 @@ Nodes require **no model path and no other flags**. The head preslices **2D `(EP
   --prefix-cache on --prefix-pool-gb 32 --thermal-guard off
 
 # TP=8 (7 nodes + head — 1.47 GB/rank MoE, 320K full 256K prompt + 64K output simultaneously)
-./gb10_inference --server --host 0.0.0.0 --port 9000 \
+./velo_inference --server --host 0.0.0.0 --port 9000 \
   --model-dir ./Qwen4-35B-A3B-VeloQ1-2.26bpw \
   --spec-source dwarp --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 \
   --tp 8 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500,192.0.2.17:29500,192.0.2.18:29500 \
@@ -154,7 +154,7 @@ Nodes require **no model path and no other flags**. The head preslices **2D `(EP
 ### Alternative: Uniform `Asym-TFQ5` (`3.00bpw` / `4.00bpw`) — Single Machine (TP=1) with `DotH-DWarp-v2-NVFP4` (`112.6` Macro / `133–145` `c=2..4` `T=1.0`, `2.06K tok/s` QSA prefill, `PrefixPool` + `df2_carry` auto-ON)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen4-35B-A3B-Asym-TFQ5-3.00bpw \
   --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 \
   --kv-cache k8v4 --max-batch 8 --max-seq-len 65536 --max-tokens 16384 \
@@ -167,7 +167,7 @@ Nodes require **no model path and no other flags**. The head preslices **2D `(EP
 
 ```bash
 # 256K x 16 lanes on ONE box with SealKV-K4V2 (3.69 bpw, 23.1 GiB free; k8v4 OOMs at mb=16!)
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen4-35B-A3B-Asym-TFQ5-3.00bpw \
   --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 \
   --max-batch 16 --max-seq-len 262144 --kv-cache sealkv --max-tokens 32768 \
@@ -176,7 +176,7 @@ Nodes require **no model path and no other flags**. The head preslices **2D `(EP
 # Full 1M context (1,048,576 tokens) on ONE GB10:
 # - Simultaneous active 1M slots: up to 6-7 (--kv-cache sealkv / sealkv-k2v2), or 7-8 with --ple-offload ssd
 # - Interleaved warm full-1M sessions via PrefixPool (zero re-prefill, df2_carry=true): up to 8-10 (10-12 w/ --ple-offload ssd)
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen4-35B-A3B-Asym-TFQ5-3.00bpw \
   --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 \
   --max-batch 2 --max-seq-len 1048576 --kv-cache sealkv-k2v2 --max-tokens 32768 \
@@ -188,7 +188,7 @@ Nodes require **no model path and no other flags**. The head preslices **2D `(EP
 ### Single machine (TP=1) — Zero Extra Drafter Download (Bundled Native `MTP.0`)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen4-35B-A3B-Asym-TFQ5-3.00bpw \
   --max-batch 8 --max-seq-len 65536 --max-tokens 16384 \
   --prefix-cache on --thermal-guard off
@@ -197,7 +197,7 @@ Nodes require **no model path and no other flags**. The head preslices **2D `(EP
 ### TP=2 (1 node + head — `197–206 tok/s` `T=1.0`, `201 tok/s` `c=4`, `307 tok/s` `c=8`)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen4-35B-A3B-Asym-TFQ5-3.00bpw \
   --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 \
   --tp 2 --nodes 192.0.2.12:29500 \
@@ -208,7 +208,7 @@ Nodes require **no model path and no other flags**. The head preslices **2D `(EP
 ### TP=4 (3 nodes + head — `206–283 tok/s` `T=1.0`, `256+ tok/s` `c=4`, `405 tok/s` `c=8`)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen4-35B-A3B-Asym-TFQ5-3.00bpw \
   --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 \
   --tp 4 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 \
@@ -219,7 +219,7 @@ Nodes require **no model path and no other flags**. The head preslices **2D `(EP
 ### TP=8 (7 nodes + head — Peak Cluster Speed: `235–304 tok/s` `c=1` `DWarp-v2` `T=1.0`, `266–276` `c=4` packed DWarp, `444–491` `c=8`, `3.70K tok/s` QSA prefill, `0.40 ms` `PrefixPool` restore)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen4-35B-A3B-Asym-TFQ5-4.00bpw \
   --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 \
   --tp 8 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500,192.0.2.17:29500,192.0.2.18:29500 \
@@ -233,14 +233,14 @@ Nodes require **no model path and no other flags**. The head preslices **2D `(EP
 
 ```bash
 # TP=1
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen4-35B-A3B-NVFP4 \
   --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 \
   --max-batch 8 --max-seq-len 65536 --max-tokens 16384 \
   --prefix-cache on --thermal-guard off
 
 # TP=8
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen4-35B-A3B-NVFP4 \
   --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 \
   --tp 8 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500,192.0.2.17:29500,192.0.2.18:29500 \
@@ -254,14 +254,14 @@ Fits **100% GPU-resident with full trunk + DWarp CUDA graphs on a single GB10** 
 
 ```bash
 # TP=1 (1x GB10 — 47.9 tok/s T=1.0 / 50.0 tok/s T=0.0, 84.9 agg tok/s c=4, 100% GPU-resident + CUDA graphs)
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen4-35B-A3B-FP8 \
   --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2 \
   --kv-cache bf16 --max-batch 4 --max-seq-len 131072 --max-tokens 32768 \
   --prefix-cache on --thermal-guard off
 
 # TP=4 (4x GB10 — 101.1 tok/s T=1.0 / 97.1 tok/s T=0.0, 162.6 agg tok/s c=4, 1,573 tok/s prefill, 169 ms prefix-hit)
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen4-35B-A3B-FP8 \
   --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2 \
   --tp 4 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 \
@@ -276,7 +276,7 @@ Runs **100% unquantized stock BF16 weights everywhere** (zero load-time quantiza
 
 ```bash
 # TP=1 (1x GB10 — 36.7 tok/s T=1.0 / 32.4 tok/s T=0.0, 58.8 agg tok/s c=4; auto-caches PLE to local NVMe if on NAS)
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen4-35B-A3B \
   --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2 \
   --ple-offload ssd --kv-cache bf16 \
@@ -284,7 +284,7 @@ Runs **100% unquantized stock BF16 weights everywhere** (zero load-time quantiza
   --prefix-cache on --thermal-guard off
 
 # TP=4 (4x GB10 — 72.6 tok/s T=1.0 / 85.7 tok/s T=0.0, 112.1 agg tok/s c=4, 100% GPU-resident BF16 PLE + CUDA graphs!)
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen4-35B-A3B \
   --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2 \
   --tp 4 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 \

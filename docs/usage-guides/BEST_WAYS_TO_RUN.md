@@ -1,6 +1,6 @@
 # Best ways to run — all supported models & recommended recipes
 
-Copy-paste launch recipes and verified Hugging Face sources for **every model family and target + drafter combination** supported on **VeloEngine** (`gb10_inference`, single self-contained static binary — no external `src/ptx/` folder needed).
+Copy-paste launch recipes and verified Hugging Face sources for **every model family and target + drafter combination** supported on **VeloEngine** (`velo_inference`, single self-contained static binary — no external `src/ptx/` folder needed).
 
 ---
 
@@ -29,10 +29,10 @@ Copy-paste launch recipes and verified Hugging Face sources for **every model fa
 
 ## Before You Start
 
-1. **Single static binary on every machine:** Copy the exact same `gb10_inference` binary to the head and every peer node. No separate `src/ptx/` folder is needed.
+1. **Single static binary on every machine:** Copy the exact same `velo_inference` binary to the head and every peer node. No separate `src/ptx/` folder is needed.
 2. **Start peer nodes once (multi-node only):**
    ```bash
-   ./gb10_inference --node --port 29500
+   ./velo_inference --node --port 29500
    ```
 3. **Download models on the head only:** Use `hf download <repo> --local-dir ./<folder>`. You never copy models or drafters to peer nodes — the head ships each rank's required shards automatically into `~/.cache/gb10_tp` (see [MANAGING_CACHE.md](MANAGING_CACHE.md)).
 4. **Replace `192.0.2.x` example IPs** with your own peer node addresses.
@@ -45,14 +45,14 @@ Copy-paste launch recipes and verified Hugging Face sources for **every model fa
 
 ```bash
 # TP=1 (single box, ~73.6 tok/s median)
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Inkling-2-Mini \
   --spec-source dwarp --draft-dir ./Inkling-2-Mini-DotH-DWarp-v1 \
   --max-batch 8 --max-seq-len 65536 --inkling2-expert-act native \
   --prefix-cache on --thermal-guard off
 
 # TP=4 (head + 3 nodes, ~168 tok/s median / 233 tok/s c=4)
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Inkling-2-Mini \
   --spec-source dwarp --draft-dir ./Inkling-2-Mini-DotH-DWarp-v1 \
   --max-batch 8 --max-seq-len 65536 --inkling2-expert-act native \
@@ -68,7 +68,7 @@ Copy-paste launch recipes and verified Hugging Face sources for **every model fa
 ### DeepSeek-V4.1-Flash (EXL3 2.9 bpw + Engram — TP=4 / TP=8)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram \
   --max-batch 8 --max-seq-len 1048576 --max-tokens 131072 \
   --prefix-cache on --tp 8 \
@@ -85,14 +85,14 @@ hf download doth4580/Qwen4-35B-A3B-VeloQ1-2.26bpw --local-dir ./Qwen4-35B-A3B-Ve
 hf download doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 --local-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4
 
 # TP=1 latest VeloQ1-2.26bpw (107-149 tok/s T=1.0, 170.7 c=4, 256K ctx / 64K output)
-./gb10_inference --server --host 0.0.0.0 --port 9000 \
+./velo_inference --server --host 0.0.0.0 --port 9000 \
   --model-dir ./Qwen4-35B-A3B-VeloQ1-2.26bpw \
   --spec-source dwarp --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 \
   --kv-cache k8v4 --dense-dtype auto --max-batch 8 --max-seq-len 262144 --max-tokens 65536 \
   --prefix-cache on --prefix-pool-gb 32 --thermal-guard off
 
 # TP=8 latest VeloQ1-2.26bpw (1.47 GB/rank MoE, full 256K prompt + 64K output simultaneously)
-./gb10_inference --server --host 0.0.0.0 --port 9000 \
+./velo_inference --server --host 0.0.0.0 --port 9000 \
   --model-dir ./Qwen4-35B-A3B-VeloQ1-2.26bpw \
   --spec-source dwarp --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 \
   --tp 8 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500,192.0.2.17:29500,192.0.2.18:29500 \
@@ -100,28 +100,28 @@ hf download doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 --local-dir ./Qwen4-35B-A
   --prefix-cache on --prefix-pool-gb 32 --thermal-guard off
 
 # Alternative: TP=1 Asym-TFQ5-3.00bpw (112.6 Macro / 133-145 c=2..4 T=1.0, 2.06K QSA prefill, PrefixPool + df2_carry auto-ON)
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen4-35B-A3B-Asym-TFQ5-3.00bpw \
   --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 \
   --kv-cache k8v4 --max-batch 8 --max-seq-len 65536 --max-tokens 16384 \
   --prefix-cache on --prefix-pool-gb 32 --thermal-guard off
 
 # TP=1 Stock FP8 (60.2 GB — 47.9 tok/s T=1.0 / 50.0 T=0.0, 84.9 agg c=4, 100% GPU-resident + CUDA graphs, kv=bf16)
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen4-35B-A3B-FP8 \
   --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2 \
   --kv-cache bf16 --max-batch 4 --max-seq-len 131072 --max-tokens 32768 \
   --prefix-cache on --thermal-guard off
 
 # TP=1 Stock BF16 (113.7 GB — 36.7 tok/s T=1.0 / 32.4 T=0.0, 58.8 agg c=4; auto-stages PLE to local NVMe if on NAS)
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen4-35B-A3B \
   --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2 \
   --ple-offload ssd --kv-cache bf16 --max-batch 4 --max-seq-len 131072 --max-tokens 32768 \
   --prefix-cache on --thermal-guard off
 
 # TP=4 Stock FP8 (101.1 tok/s T=1.0, 162.6 agg c=4) or Stock BF16 (72.6 T=1.0 / 85.7 T=0.0, 112.1 agg c=4, GPU-resident PLE + graphs!)
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen4-35B-A3B-FP8 \
   --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2 \
   --tp 4 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 \
@@ -129,14 +129,14 @@ hf download doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 --local-dir ./Qwen4-35B-A
   --prefix-cache on --thermal-guard off
 
 # TP=1 single-box 256K x 16 lanes (or 1M x 6-12 sessions) with optional SealKV (--kv-cache sealkv / sealkv-k2v2)
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen4-35B-A3B-Asym-TFQ5-3.00bpw \
   --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 \
   --max-batch 16 --max-seq-len 262144 --kv-cache sealkv --max-tokens 32768 \
   --prefix-cache on --thermal-guard off
 
 # TP=4 mid-cluster sweet spot (206.2 Macro / 270 math T=1.0, 256+ c=4, 405 c=8)
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen4-35B-A3B-Asym-TFQ5-3.00bpw \
   --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 \
   --tp 4 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 \
@@ -144,7 +144,7 @@ hf download doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 --local-dir ./Qwen4-35B-A
   --prefix-cache on --thermal-guard off
 
 # TP=8 peak cluster speed (235-304 c=1 T=1.0, 266-276 c=4 packed DWarp, 444-491 c=8, 3.70K QSA prefill, 0.40 ms PrefixPool)
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen4-35B-A3B-Asym-TFQ5-4.00bpw \
   --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 \
   --tp 8 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500,192.0.2.17:29500,192.0.2.18:29500 \
@@ -157,7 +157,7 @@ hf download doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 --local-dir ./Qwen4-35B-A
 
 ```bash
 # TP=4 sweet spot (~127.7 tok/s greedy / 191.3 tok/s c=4)
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen3.8-Flash-Next-EXL3-3.05bpw-DotH-MTP \
   --max-batch 4 --max-seq-len 262144 --max-tokens 65536 \
   --prefix-cache on --tp 4 \
@@ -169,7 +169,7 @@ hf download doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 --local-dir ./Qwen4-35B-A
 ### Gemma 4 31B-it NVFP4 + DFlash (TP=1 / TP=8)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./gemma-4-31B-it-NVFP4 \
   --draft-dir ./gemma-4-31B-it-DFlash \
   --max-batch 8 --max-seq-len 262144 --max-tokens 65536 \
@@ -182,7 +182,7 @@ hf download doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 --local-dir ./Qwen4-35B-A
 ### Ling-3.2-Air NVFP4 + Bundled NextN/MTP v2 (TP=1 / TP=8)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Ling-3.2-Air-NVFP4 \
   --max-batch 16 --max-seq-len 262144 --max-tokens 65536 \
   --kv-cache bf12 --prefix-cache on --tp 8 \
@@ -194,7 +194,7 @@ hf download doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 --local-dir ./Qwen4-35B-A
 
 ```bash
 # TP=8 peak speed (40-50 GiB/box, 70-81 GiB free, 94.6 T=0 / 88.3 T=0.85 / 115.7 math / 266 c=8, 320K full FP16 KV)
-./gb10_inference --server --host 0.0.0.0 --port 9000 \
+./velo_inference --server --host 0.0.0.0 --port 9000 \
   --model-dir ./Inkling-2-Small-VeloQ1-2.00bpw \
   --max-batch 8 --max-seq-len 327680 --max-tokens 65536 \
   --mtp auto --prefix-cache on --tp 8 \
@@ -202,7 +202,7 @@ hf download doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 --local-dir ./Qwen4-35B-A
   --thermal-guard off
 
 # TP=2 minimum 2-box footprint (48.5 T=0 / 35.7 T=0.85 / 63.5 m=4, 256K auto FP8 KV, unlocks DP4xTP2)
-./gb10_inference --server --host 0.0.0.0 --port 9000 \
+./velo_inference --server --host 0.0.0.0 --port 9000 \
   --model-dir ./Inkling-2-Small-VeloQ1-2.00bpw \
   --max-batch 4 --max-seq-len 262144 --max-tokens 65536 \
   --mtp auto --prefix-cache on --tp 2 \
@@ -213,7 +213,7 @@ hf download doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 --local-dir ./Qwen4-35B-A
 ### Naive-N0.5-Flash EXL3 3.5 bpw + FP8 Draft (TP=4 / TP=8)
 
 ```bash
-./gb10_inference --server --host 0.0.0.0 --port 9000 \
+./velo_inference --server --host 0.0.0.0 --port 9000 \
   --model-dir ./Naive-N0.5-Flash-EXL3-3.5bpw \
   --draft-dir ./Naive-N0.5-Flash-FP8-Draft \
   --tp 8 \
@@ -225,7 +225,7 @@ hf download doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 --local-dir ./Qwen4-35B-A
 ### Qwen3.8-27B NVFP4 + DFlash 2 (TP=1 / TP=2 / TP=4)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen3.8-27B-NVFP4-FULL \
   --tp 4 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 \
   --kv-cache k8v8 --max-seq-len 262144 --max-batch 1 --max-tokens 65536 \
@@ -239,7 +239,7 @@ hf download doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 --local-dir ./Qwen4-35B-A
 ### Qwen3.6-35B-A3B NVFP4 + DFlash (TP=1 / TP=2 / TP=4)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen3.6-35B-A3B-NVFP4-FULL \
   --tp 4 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 \
   --kv-cache k8v8 --fp8-prefill off \
@@ -253,7 +253,7 @@ hf download doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 --local-dir ./Qwen4-35B-A
 
 ```bash
 # TP=8 recommended — doth4580/Ergo-Asym-TFQ5-3.0bpw + 131K SealKvK4V2 (35-40 tok/s @ T=0.7, 40.8 tok/s @ T=0.6+pen, 51.1 tok/s greedy, 634-726 pf_tok/s!)
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Ergo-Asym-TFQ5-3.0bpw \
   --ergo-draft ./Ergo-dspark \
   --ergo-moe-layout ep --ergo-ep-mirror 20 \
@@ -265,7 +265,7 @@ hf download doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 --local-dir ./Qwen4-35B-A
   --thermal-guard on
 
 # TP=6 serve — doth4580/Ergo-Asym-TFQ5-3.0bpw + 64K SealKvK4V2 (34-35 tok/s live HTTP @ T=0.7)
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Ergo-Asym-TFQ5-3.0bpw \
   --ergo-draft ./Ergo-dspark \
   --ergo-moe-layout ep --ergo-ep-mirror 16 \
@@ -277,7 +277,7 @@ hf download doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 --local-dir ./Qwen4-35B-A
   --thermal-guard on
 
 # TP=8 / TP=6 — Stock 626 GB MXFP4 (34-40 tok/s @ TP=8; 29-33 tok/s @ TP=6)
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Ergo \
   --ergo-draft ./Ergo-dspark \
   --ergo-moe-layout inner-tp \
@@ -293,7 +293,7 @@ hf download doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 --local-dir ./Qwen4-35B-A
 
 ```bash
 # TP=1 fastest high-quality sweet spot (15.95 GB + 0.33 GB DF2, -36.7% KL vs NVFP4; 161 tok/s math, 256 B=4, 581 COPYPF)
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Flint-v1.1-Asym-TFQ5-3.0bpw \
   --flint-stock-weights nvfp4 \
   --draft-dir ./Flint-DFlash2 \
@@ -307,7 +307,7 @@ hf download doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 --local-dir ./Qwen4-35B-A
 
 ```bash
 # TP=8 fastest single-lane (682 tok/s math T=0.7, 621 T=1.0, 473 think, 1,366 c=32)
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw \
   --draft-dir ./MiniCPM5-15B-A2.5B-DotH-DWarp-v1 \
   --tp 8 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500,192.0.2.17:29500,192.0.2.18:29500 \
@@ -315,7 +315,7 @@ hf download doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 --local-dir ./Qwen4-35B-A
   --max-batch 32 --max-seq-len 131072 --thermal-guard off
 
 # 8-box DP4xTP2 Elastic Pool peak multi-user (2,341 tok/s agg c=32 @ 94.2 tok/s/lane!)
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --exec-mode elastic-pool --pool-tp 2 \
   --model-dir ./MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw \
   --draft-dir ./MiniCPM5-15B-A2.5B-DotH-DWarp-v1 \
@@ -329,7 +329,7 @@ hf download doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 --local-dir ./Qwen4-35B-A
 
 ```bash
 # TP=8 production launch (665.4 GiB -> 82.03 GiB/box, 733-782 pf_tok/s, 32.2-45.6 solo T=1.0, 75.0-80.3 c=8, 256K ctx / 64K out)
-./gb10_inference --server --host 0.0.0.0 --port 9000 \
+./velo_inference --server --host 0.0.0.0 --port 9000 \
   --model-dir ./Kimi-K3.1-Pro-VeloQ1-1.86bpw \
   --draft-dir ./Kimi-K3.1-Pro-DSpark-CHALICE-NVFP4 \
   --tp 8 --head \
@@ -347,7 +347,7 @@ hf download doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 --local-dir ./Qwen4-35B-A
 Add `--exec-mode elastic-pool --pool-tp 4` (or `2` or `1`) on 8 nodes to split into independent TP sub-clusters behind a prefix-affinity streaming HTTP router — delivering **`+43–52%` higher `c=32` e2e throughput** and **`5.7×–10.5×` lower TTFT** than a single symmetric TP=8 group:
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Ling-3.2-Air-NVFP4 \
   --exec-mode elastic-pool --pool-tp 4 \
   --max-batch 16 --max-seq-len 65536 --kv-cache bf12 --prefix-cache on \

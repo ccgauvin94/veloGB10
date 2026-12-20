@@ -3,12 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>veloGB10 — GB10-optimized LLM inference engine</title>
-<meta name="description" content="veloGB10 is a from-scratch Rust + CUDA inference engine for NVIDIA GB10 systems (DGX Spark and compatible): NVFP4 tensor-core serving, bitwise-lossless MTP speculation, and TP=2/TP=4 as a speed mode.">
+<title>VeloEngine — GB10-optimized LLM inference engine</title>
+<meta name="description" content="VeloEngine is a from-scratch Rust + CUDA inference engine for NVIDIA GB10 systems (DGX Spark and compatible): NVFP4 tensor-core serving, bitwise-lossless MTP speculation, and TP=2/TP=4 as a speed mode.">
 <link rel="canonical" href="https://veloengine.ai/">
-<meta property="og:site_name" content="veloGB10 by veloEngine">
+<meta property="og:site_name" content="VeloEngine">
 <meta property="og:type" content="website">
-<meta property="og:title" content="veloGB10 — GB10-optimized LLM inference engine">
+<meta property="og:title" content="VeloEngine — GB10-optimized LLM inference engine">
 <meta property="og:description" content="A from-scratch Rust + CUDA inference engine for NVIDIA GB10 systems: NVFP4 tensor-core serving, bitwise-lossless MTP speculation, and TP=2/TP=4 as a speed mode.">
 <meta property="og:url" content="https://veloengine.ai/">
 <meta property="og:image" content="https://veloengine.ai/assets/img/velogb10/tp4_min_max.png">
@@ -22,7 +22,7 @@
   <div class="container">
     <a class="brand" href="index.html">
       <svg width="22" height="22" viewBox="0 0 24 24" fill="none"><path d="M3 4l9 16 9-16" stroke="#5b8cff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M8.5 4l3.5 6.2L15.5 4" stroke="#8392ff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      veloGB10 <span class="sub">by veloEngine</span>
+      VeloEngine <span class="sub">for GB10</span>
     </a>
     <div class="nav-links">
       <a href="index.html" class="active">Overview</a>
@@ -30,7 +30,7 @@
       <a href="#traces">Throughput</a>
       <a href="docs/index.html">Docs</a>
       <a href="https://velobenchmark.com" rel="noopener">VeloBenchmark</a>
-      <a class="nav-cta" href="https://github.com/sf-stav/veloGB10" target="_blank" rel="noopener">
+      <a class="nav-cta" href="https://github.com/sf-stav/VeloEngine" target="_blank" rel="noopener">
         <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
         GitHub</a>
     </div>
@@ -42,7 +42,7 @@
     <span class="eyebrow">Apache-2.0 · Rust + CUDA · NVIDIA GB10</span>
     <div class="hero-grid" style="gap:44px">
       <div>
-        <h1>veloGB10</h1>
+        <h1>VeloEngine</h1>
         <p class="lede">A from-scratch Rust + CUDA inference engine for one to four GB10
           machines — NVIDIA DGX Spark and compatible OEM systems. Built for a hand-selected
           set of large models (Qwen3.5/3.6/3.8 family, Tencent Hy3, KAT-Coder), each ported,
@@ -50,7 +50,7 @@
           framework serving stack: one binary plus its PTX kernels.</p>
         <div class="hero-cta">
           <a class="btn btn-primary" href="docs/index.html">Documentation</a>
-          <a class="btn btn-ghost" href="https://github.com/sf-stav/veloGB10" target="_blank" rel="noopener">Repository</a>
+          <a class="btn btn-ghost" href="https://github.com/sf-stav/VeloEngine" target="_blank" rel="noopener">Repository</a>
           <a class="btn btn-ghost" href="https://velobenchmark.com" rel="noopener">Benchmark it with VeloBenchmark</a>
         </div>
         <div class="chips">
@@ -86,7 +86,7 @@
       <span class="eyebrow">Engineering</span>
       <h2>Subordinate to the memory bandwidth</h2>
       <p>The DGX Spark has one scarce resource: ~255 GB/s of sustainable memory bandwidth.
-         Every design decision in veloGB10 is about spending it well — fewer bytes, not
+         Every design decision in VeloEngine is about spending it well — fewer bytes, not
          fewer kernel launches.</p>
     </div>
     <div class="grid-3">
@@ -192,13 +192,13 @@
         notes — no compiling required on a DGX Spark. From source it is
         <code>cargo build --release</code> with the CUDA toolkit present.</p>
       <pre><code># single node, single user (maximum speed)
-./gb10_inference --server --model-dir=/path/to/model \
+./velo_inference --server --model-dir=/path/to/model \
   --port=9000 --max-seq-len=32768 --max-batch=1 \
   --prefix-cache=on --mtp=auto
 
 # two nodes, TP=2 (peer first: zero configuration)
-./gb10_inference --node --port 29500            # second GB10
-./gb10_inference --server --model-dir=... --tp \
+./velo_inference --node --port 29500            # second GB10
+./velo_inference --server --model-dir=... --tp \
   --nodes &lt;peer-ip&gt;:29500 --port=9000           # head</code></pre>
       <p style="margin-top:18px"><a href="docs/setup-qwen27b.html">Full setup guide: single node, TP=2, TP=4 →</a></p>
     </div>
@@ -211,7 +211,7 @@
       <div>
         <a class="brand" href="index.html" style="margin-bottom:14px">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none"><path d="M3 4l9 16 9-16" stroke="#5b8cff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M8.5 4l3.5 6.2L15.5 4" stroke="#8392ff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          veloGB10 <span class="sub">by veloEngine</span>
+          VeloEngine <span class="sub">for GB10</span>
         </a>
         <p>A from-scratch Rust + CUDA inference engine for NVIDIA GB10 systems —
            DGX Spark and compatible OEM boxes. Built in the open, measured on real
@@ -233,14 +233,14 @@
       </div>
       <div>
         <h4>Source</h4>
-        <a href="https://github.com/sf-stav/veloGB10" target="_blank" rel="noopener">veloGB10 (Apache-2.0)</a>
+        <a href="https://github.com/sf-stav/VeloEngine" target="_blank" rel="noopener">VeloEngine (Apache-2.0)</a>
         <a href="https://velobenchmark.com" rel="noopener">VeloBenchmark (AGPL-3.0)</a>
         <a href="mailto:stav@scalarflow.co.uk">stav@scalarflow.co.uk</a>
       </div>
     </div>
     <div class="foot-base">
       <span>© 2026 Stav Katsoulis</span>
-      <span>veloGB10 Apache-2.0 · veloengine.ai</span>
+      <span>VeloEngine Apache-2.0 · veloengine.ai</span>
     </div>
   </div>
 </footer>

@@ -146,14 +146,14 @@ By replacing the pre-attention full-hidden all-gather (`xb`) and post-attention 
 
 ### Worker Nodes (run once per peer box)
 ```bash
-gb10_inference --node --port 29500
+velo_inference --node --port 29500
 ```
 
 ### DeepSeek-V4.1-Flash (EXL3 2.9 bpw + Engram)
 
 **TP3 (3 Sparks — recommended 3-node setup, port 9000):**
 ```bash
-gb10_inference --server --port 9000 \
+velo_inference --server --port 9000 \
   --model-dir /path/to/DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram \
   --tp 3 --nodes <node1>:29500,<node2>:29500 \
   --max-batch 4 --max-tokens 131072 --max-seq-len 1048576 \
@@ -167,7 +167,7 @@ gb10_inference --server --port 9000 \
 
 **TP1 (1 Spark, port 9000):**
 ```bash
-gb10_inference --server --port 9000 \
+velo_inference --server --port 9000 \
   --model-dir /path/to/Inkling-2-Mini \
   --max-batch 8 --max-seq-len 32768 --mtp on \
   --inkling2-expert-act native --prefix-cache on --thermal-guard off
@@ -175,7 +175,7 @@ gb10_inference --server --port 9000 \
 
 **TP2 / TP3 / TP4 / TP6 / TP8 (multi-node, port 9000):**
 ```bash
-gb10_inference --server --port 9000 \
+velo_inference --server --port 9000 \
   --model-dir /path/to/Inkling-2-Mini \
   --tp 6 --nodes <node1>:29500,<node2>:29500,<node3>:29500,<node4>:29500,<node5>:29500 \
   --max-batch 8 --max-seq-len 32768 --mtp on \

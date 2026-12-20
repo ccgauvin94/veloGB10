@@ -27,7 +27,7 @@ This guide walks through bringing up **Inkling-2-Mini** (stock `NVFP4 / MXFP8` l
 
 ### Binary (every machine)
 
-`gb10_inference` is a **single self-contained static binary** with all Blackwell (`sm_121a`) CUDA PTX kernels (`gpu_inkling2`, including all 38 `ink7_*` DWarp kernels) embedded inside — no separate `src/ptx/` folder is required. Copy the exact same binary to the head and every peer node. Head and nodes **must** run the same build.
+`velo_inference` is a **single self-contained static binary** with all Blackwell (`sm_121a`) CUDA PTX kernels (`gpu_inkling2`, including all 38 `ink7_*` DWarp kernels) embedded inside — no separate `src/ptx/` folder is required. Copy the exact same binary to the head and every peer node. Head and nodes **must** run the same build.
 
 ### Model pack & optional `DWarp-v1` drafter (head only)
 
@@ -74,7 +74,7 @@ Inkling-2-Mini-DotH-DWarp-v1/              (~1.1 GB, optional)
 On **each peer machine**, start one worker node process before starting the head:
 
 ```bash
-./gb10_inference --node --port 29500
+./velo_inference --node --port 29500
 ```
 
 Expected output:
@@ -95,7 +95,7 @@ Nodes require **no model path and no other flags**. Replace the example RFC 5737
 #### Single machine (TP=1 + DWarp-v1)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Inkling-2-Mini \
   --spec-source dwarp --draft-dir ./Inkling-2-Mini-DotH-DWarp-v1 \
   --max-batch 8 --max-seq-len 65536 --max-tokens 32768 \
@@ -105,7 +105,7 @@ Nodes require **no model path and no other flags**. Replace the example RFC 5737
 #### TP=2 (1 node + head + DWarp-v1 — ~111 tok/s median, approaches TP=4 Stock!)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Inkling-2-Mini \
   --spec-source dwarp --draft-dir ./Inkling-2-Mini-DotH-DWarp-v1 \
   --max-batch 8 --max-seq-len 65536 --max-tokens 32768 \
@@ -117,7 +117,7 @@ Nodes require **no model path and no other flags**. Replace the example RFC 5737
 #### TP=4 (3 nodes + head + DWarp-v1 — 168 tok/s median, 233 tok/s c=4)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Inkling-2-Mini \
   --spec-source dwarp --draft-dir ./Inkling-2-Mini-DotH-DWarp-v1 \
   --max-batch 8 --max-seq-len 65536 --max-tokens 32768 \
@@ -131,7 +131,7 @@ Nodes require **no model path and no other flags**. Replace the example RFC 5737
 Use the same `--spec-source dwarp --draft-dir ./Inkling-2-Mini-DotH-DWarp-v1` flags with `--tp 3` (2 nodes), `--tp 6` (5 nodes), or `--tp 8` (7 nodes):
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Inkling-2-Mini \
   --spec-source dwarp --draft-dir ./Inkling-2-Mini-DotH-DWarp-v1 \
   --max-batch 8 --max-seq-len 131072 --max-tokens 65536 \
@@ -149,7 +149,7 @@ Omit `--spec-source dwarp --draft-dir ...` (default `--mtp auto` activates the b
 #### Single machine (TP=1)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Inkling-2-Mini \
   --max-batch 8 --max-seq-len 65536 --mtp on \
   --inkling2-expert-act native --prefix-cache on --thermal-guard off
@@ -158,7 +158,7 @@ Omit `--spec-source dwarp --draft-dir ...` (default `--mtp auto` activates the b
 #### TP=2 / TP=3 / TP=4 / TP=6 / TP=8 (example: TP=8)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Inkling-2-Mini \
   --max-batch 8 --max-seq-len 262144 --mtp on \
   --inkling2-expert-act native --prefix-cache on --tp 8 \
@@ -169,7 +169,7 @@ Omit `--spec-source dwarp --draft-dir ...` (default `--mtp auto` activates the b
 #### Multi-user Elastic Pool (`DP2 × TP4` or `DP4 × TP2` on 8 nodes — up to `1,128 tok/s` e2e at `c=32`)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Inkling-2-Mini \
   --spec-source dwarp --draft-dir ./Inkling-2-Mini-DotH-DWarp-v1 \
   --exec-mode elastic-pool --pool-tp 4 \
@@ -182,7 +182,7 @@ Omit `--spec-source dwarp --draft-dir ...` (default `--mtp auto` activates the b
 ### What you should see
 
 ```text
-gb10_inference v0.8.1 (veloGB10) — ...
+velo_inference v0.8.1 (VeloEngine) — ...
 configuration:
   mode           server (OpenAI-compatible HTTP API)
   model          ./Inkling-2-Mini

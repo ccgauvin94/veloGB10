@@ -27,7 +27,7 @@ Exit status: 0 = green, 1 = a gate failed, 2 = the harness could not measure (wh
 """
 import argparse, csv, math, os, random, re, statistics, subprocess, sys, time
 
-BIN = "./target/release/gb10_inference"
+BIN = "./target/release/velo_inference"
 HIST = "scripts/gate_history.csv"
 
 

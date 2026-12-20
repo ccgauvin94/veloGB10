@@ -1,18 +1,21 @@
 #!/bin/sh
-# veloGB10 one-line installer — downloads the latest release of the veloGB10
-# inference engine for NVIDIA GB10 (DGX Spark) and installs the single binary
-# into the user's bin directory (~/.local/bin).
+# VeloEngine one-line installer — downloads the latest release of the VeloEngine
+# inference engine (formerly veloGB10) for NVIDIA GB10 (DGX Spark) and installs
+# the single binary into the user's bin directory (~/.local/bin).
 #
 # Install:
-#   curl -fsSL https://raw.githubusercontent.com/sf-stav/veloGB10/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/sf-stav/VeloEngine/main/install.sh | sh
 #
 # Requirements: an aarch64 (ARM) Linux box with an NVIDIA GB10 GPU (DGX Spark),
 # curl or wget, tar, sha256sum. Nothing is built; no root needed.
 
 set -eu
 
-REPO="sf-stav/veloGB10"
-BIN="gb10_inference"
+REPO="sf-stav/VeloEngine"
+BIN="velo_inference"
+# Older releases (v0.8.6 and earlier) shipped the binary as gb10_inference; keep
+# reading those tarballs so the installer still works on a release that predates the rename.
+LEGACY_BIN="gb10_inference"
 DEST="${HOME}/.local/bin"
 
 # ---------- ANSI colors (disabled when not a TTY) ----------
@@ -27,20 +30,20 @@ err()  { printf "%b\n" "${C_R}error:${C_0} $*" >&2; exit 1; }
 step() { printf "%b\n" "${C_C}::${C_0} $*"; }
 
 say ""
-say "${C_B}veloGB10 installer${C_0} ${C_D}(NVIDIA GB10 / DGX Spark inference engine)${C_0}"
+say "${C_B}VeloEngine installer${C_0} ${C_D}(NVIDIA GB10 / DGX Spark inference engine)${C_0}"
 say ""
 
 # ---------- platform guard ----------
 case "$(uname -m)" in
   aarch64|arm64) ;;
-  *) err "this is an aarch64 (ARM) build. $(uname -m) detected. veloGB10 runs on NVIDIA GB10 (DGX Spark) boxes only." ;;
+  *) err "this is an aarch64 (ARM) build. $(uname -m) detected. VeloEngine runs on NVIDIA GB10 (DGX Spark) boxes only." ;;
 esac
 
 if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1 | grep -qi 'GB10'; then
   GPU_OK=1
 else
   say "${C_Y}note:${C_0} could not confirm an NVIDIA GB10 GPU on this box (nvidia-smi missing or no GB10 found)."
-  say "      veloGB10 runs ${C_B}only${C_0} on GB10 (DGX Spark) hardware."
+  say "      VeloEngine runs ${C_B}only${C_0} on GB10 (DGX Spark) hardware."
   printf "%b" "continue anyway? [y/N] "
   read -r ANSWER
   case "$ANSWER" in y|Y|yes|YES) ;; *) say "aborted (nothing was installed)"; exit 1 ;; esac
@@ -51,12 +54,18 @@ FETCH=""
 if command -v curl >/dev/null 2>&1; then FETCH="curl -fsSL"
 elif command -v wget >/dev/null 2>&1; then FETCH="wget -qO-"
 else err "need curl or wget to download the release."; fi
+# download to stdout / to a file (curl and wget spell the output option differently)
+fetch_stdout() { $FETCH "$1"; }
+fetch_to() {
+  if command -v curl >/dev/null 2>&1; then curl -fsSL -o "$1" "$2"
+  else wget -qO "$1" "$2"; fi
+}
 command -v tar >/dev/null 2>&1 || err "need tar to unpack the release."
 command -v sha256sum >/dev/null 2>&1 || err "need sha256sum to verify the release."
 
 # ---------- latest release ----------
 step "looking up the latest release…"
-TAG=$( $FETCH "https://api.github.com/repos/${REPO}/releases/latest" \
+TAG=$( fetch_stdout "https://api.github.com/repos/${REPO}/releases/latest" \
        | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1 )
 [ -n "$TAG" ] || err "could not determine the latest release (network or GitHub API limit? try again shortly)."
 say "  latest release: ${C_B}${TAG}${C_0}"
@@ -64,13 +73,27 @@ say "  latest release: ${C_B}${TAG}${C_0}"
 # ---------- download + verify ----------
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-TARBALL="velogb10-${TAG}-gb10-sm121.tar.gz"
-URL="https://github.com/${REPO}/releases/download/${TAG}/${TARBALL}"
-
-step "downloading ${TARBALL}…"
-$FETCH -o "$TMP/$TARBALL" "$URL" || err "download failed: $URL"
-$FETCH -o "$TMP/SHA256SUMS" "https://github.com/${REPO}/releases/download/${TAG}/SHA256SUMS" \
-  || say "${C_Y}note:${C_0} no SHA256SUMS asset published; skipping integrity check."
+# Release asset names, newest first. v0.8.7+ publishes
+# veloengine-<TAG>-linux-aarch64-sm121.tar.gz; older releases used
+# velogb10-<TAG>-gb10-sm121.tar.gz (the binary inside was gb10_inference).
+TARBALL=""
+URL=""
+for cand in "veloengine-${TAG}-linux-aarch64-sm121.tar.gz" \
+            "veloengine-${TAG}-linux-aarch64-sm120f.tar.gz" \
+            "velogb10-${TAG}-gb10-sm121.tar.gz"; do
+  step "downloading ${cand}…"
+  if fetch_to "$TMP/$cand" "https://github.com/${REPO}/releases/download/${TAG}/${cand}"; then
+    TARBALL="$cand"
+    URL="https://github.com/${REPO}/releases/download/${TAG}/${cand}"
+    break
+  fi
+done
+[ -n "$TARBALL" ] || err "could not download a release tarball for ${TAG} (tried veloengine-…-linux-aarch64-sm121.tar.gz and the older velogb10-…-gb10-sm121.tar.gz)."
+if ! fetch_to "$TMP/SHA256SUMS" "https://github.com/${REPO}/releases/download/${TAG}/SHA256SUMS"; then
+  if ! fetch_to "$TMP/SHA256SUMS" "https://github.com/${REPO}/releases/download/${TAG}/SHA256SUMS.txt"; then
+    say "${C_Y}note:${C_0} no SHA256SUMS asset published; skipping integrity check."
+  fi
+fi
 
 if [ -s "$TMP/SHA256SUMS" ]; then
   step "verifying sha256…"
@@ -85,8 +108,21 @@ step "installing to ${DEST}…"
 mkdir -p "$DEST"
 tar -xzf "$TMP/$TARBALL" -C "$TMP"
 BINPATH=$( find "$TMP" -type f -name "$BIN" | head -1 )
-[ -n "$BINPATH" ] || err "the tarball does not contain a '${BIN}' binary — please report this."
+LEGACY=0
+if [ -z "$BINPATH" ]; then
+  # pre-rename releases ship the same binary as gb10_inference
+  BINPATH=$( find "$TMP" -type f -name "$LEGACY_BIN" | head -1 )
+  LEGACY=1
+fi
+[ -n "$BINPATH" ] || err "the tarball does not contain a '${BIN}' or '${LEGACY_BIN}' binary — please report this."
+if [ "$LEGACY" = 1 ]; then
+  say "${C_Y}note:${C_0} this release predates the ${BIN} rename; ${DEST}/${BIN} now holds the same binary (${LEGACY_BIN})."
+fi
 install -m 0755 "$BINPATH" "$DEST/$BIN"
+if [ -e "$DEST/$LEGACY_BIN" ]; then
+  say "${C_Y}note:${C_0} an older ${DEST}/${LEGACY_BIN} is still present — it is the pre-rename name and is no longer used."
+  say "      Remove it with: ${C_C}rm ${DEST}/${LEGACY_BIN}${C_0}"
+fi
 
 case ":$PATH:" in
   *":$DEST:"*) PATH_OK=1 ;;
@@ -118,7 +154,7 @@ say "      ${C_C}echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc &&
 say ""
 say "${C_B}Quick start${C_0} ${C_D}(TP=1, the Qwen3.5-0.8B tester model)${C_0}:"
 say ""
-say "  ${C_C}gb10_inference --server --model-dir Qwen/Qwen3.5-0.8B --port 9000${C_0}"
+say "  ${C_C}velo_inference --server --model-dir Qwen/Qwen3.5-0.8B --port 9000${C_0}"
 say ""
 say "  ${C_D}--model-dir takes a local directory or a Hugging Face repo id (a local snapshot${C_0}"
 say "  ${C_D}is resolved from ~/.cache/huggingface/hub; download first: huggingface-cli download <id>).${C_0}"

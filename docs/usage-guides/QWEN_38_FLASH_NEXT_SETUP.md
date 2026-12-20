@@ -26,7 +26,7 @@ This guide walks through bringing up **Qwen3.8-Flash-Next** (and compatible unce
 
 ### Binary (every machine)
 
-`gb10_inference` is a **single self-contained static binary** with all Blackwell (`sm_121a`) CUDA PTX kernels embedded inside — no separate `src/ptx/` folder is required. Copy the exact same binary to the head and every peer node. Head and nodes **must** run the same build.
+`velo_inference` is a **single self-contained static binary** with all Blackwell (`sm_121a`) CUDA PTX kernels embedded inside — no separate `src/ptx/` folder is required. Copy the exact same binary to the head and every peer node. Head and nodes **must** run the same build.
 
 ### The EXL3 pack (head only)
 
@@ -67,7 +67,7 @@ There is no separate drafter to download: **MTP speculative decoding is built in
 On **each peer machine**, start one worker node process before starting the head:
 
 ```bash
-./gb10_inference --node --port 29500
+./velo_inference --node --port 29500
 ```
 
 Expected output:
@@ -86,7 +86,7 @@ Nodes require **no model path and no other flags**. Replace the example RFC 5737
 ### Single machine (TP=1)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen3.8-Flash-Next-EXL3-3.05bpw-DotH-MTP \
   --max-batch 4 --max-seq-len 131072 --max-tokens 65536 \
   --prefix-cache on --thermal-guard off
@@ -97,7 +97,7 @@ Nodes require **no model path and no other flags**. Replace the example RFC 5737
 ### TP=2 (1 node + head)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen3.8-Flash-Next-EXL3-3.05bpw-DotH-MTP \
   --max-batch 4 --max-seq-len 262144 --max-tokens 65536 \
   --prefix-cache on --tp 2 \
@@ -108,7 +108,7 @@ Nodes require **no model path and no other flags**. Replace the example RFC 5737
 ### TP=4 (3 nodes + head — sweet spot for peak decode & concurrency)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen3.8-Flash-Next-EXL3-3.05bpw-DotH-MTP \
   --max-batch 4 --max-seq-len 262144 --max-tokens 65536 \
   --prefix-cache on --tp 4 \
@@ -119,7 +119,7 @@ Nodes require **no model path and no other flags**. Replace the example RFC 5737
 ### TP=6 (5 nodes + head)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen3.8-Flash-Next-EXL3-3.05bpw-DotH-MTP \
   --max-batch 8 --max-seq-len 262144 --max-tokens 65536 \
   --prefix-cache on --tp 6 \
@@ -130,7 +130,7 @@ Nodes require **no model path and no other flags**. Replace the example RFC 5737
 ### TP=8 (7 nodes + head — fastest long-context prefill & highest concurrency headroom)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen3.8-Flash-Next-EXL3-3.05bpw-DotH-MTP \
   --max-batch 8 --max-seq-len 262144 --max-tokens 65536 \
   --prefix-cache on --tp 8 \

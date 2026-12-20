@@ -22,7 +22,7 @@ This guide walks through bringing up **Naive-N0.5-Flash** (309B MoE, EXL3 trelli
 
 ### Binary (every machine)
 
-`gb10_inference` is a **single self-contained static binary** with all Blackwell (`sm_121a`) CUDA PTX kernels (`gpu_naive`, `gpu_naive_draft`) embedded inside — no separate `src/ptx/` folder is required. Copy the exact same binary to the head and every peer node. Head and nodes **must** run the same build.
+`velo_inference` is a **single self-contained static binary** with all Blackwell (`sm_121a`) CUDA PTX kernels (`gpu_naive`, `gpu_naive_draft`) embedded inside — no separate `src/ptx/` folder is required. Copy the exact same binary to the head and every peer node. Head and nodes **must** run the same build.
 
 ### Target pack & FP8 drafter (head only)
 
@@ -45,7 +45,7 @@ hf download NaiveAI/Naive-N0.5-Flash-FP8-Draft \
 On **each peer machine**, start one worker node process before starting the head:
 
 ```bash
-./gb10_inference --node --port 29500
+./velo_inference --node --port 29500
 ```
 
 Expected output:
@@ -64,7 +64,7 @@ Nodes require **no model path and no other flags**. Replace the example RFC 5737
 ### TP=8 (7 nodes + head — fastest decode `80 tok/s` & `135 tok/s` c=4)
 
 ```bash
-./gb10_inference --server --host 0.0.0.0 --port 9000 \
+./velo_inference --server --host 0.0.0.0 --port 9000 \
   --model-dir ./Naive-N0.5-Flash-EXL3-3.5bpw \
   --draft-dir ./Naive-N0.5-Flash-FP8-Draft \
   --tp 8 \
@@ -76,7 +76,7 @@ Nodes require **no model path and no other flags**. Replace the example RFC 5737
 ### TP=6 (5 nodes + head — uneven 128-aligned sharding)
 
 ```bash
-./gb10_inference --server --host 0.0.0.0 --port 9000 \
+./velo_inference --server --host 0.0.0.0 --port 9000 \
   --model-dir ./Naive-N0.5-Flash-EXL3-3.5bpw \
   --draft-dir ./Naive-N0.5-Flash-FP8-Draft \
   --tp 6 \
@@ -88,7 +88,7 @@ Nodes require **no model path and no other flags**. Replace the example RFC 5737
 ### TP=4 (3 nodes + head — 4-node sweet spot)
 
 ```bash
-./gb10_inference --server --host 0.0.0.0 --port 9000 \
+./velo_inference --server --host 0.0.0.0 --port 9000 \
   --model-dir ./Naive-N0.5-Flash-EXL3-3.5bpw \
   --draft-dir ./Naive-N0.5-Flash-FP8-Draft \
   --tp 4 \
@@ -100,7 +100,7 @@ Nodes require **no model path and no other flags**. Replace the example RFC 5737
 ### TP=3 (2 nodes + head)
 
 ```bash
-./gb10_inference --server --host 0.0.0.0 --port 9000 \
+./velo_inference --server --host 0.0.0.0 --port 9000 \
   --model-dir ./Naive-N0.5-Flash-EXL3-3.5bpw \
   --draft-dir ./Naive-N0.5-Flash-FP8-Draft \
   --tp 3 \
@@ -112,7 +112,7 @@ Nodes require **no model path and no other flags**. Replace the example RFC 5737
 ### TP=2 (1 node + head — minimum footprint)
 
 ```bash
-./gb10_inference --server --host 0.0.0.0 --port 9000 \
+./velo_inference --server --host 0.0.0.0 --port 9000 \
   --model-dir ./Naive-N0.5-Flash-EXL3-3.5bpw \
   --draft-dir ./Naive-N0.5-Flash-FP8-Draft \
   --tp 2 \

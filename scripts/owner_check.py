@@ -1828,7 +1828,7 @@ def main():
         print(f"cannot read the counters: {e}", file=sys.stderr)
         return 2
     if not any(k[0].startswith("velogb10_") for k in m):
-        print("no velogb10_* series found: this is not a veloGB10 /metrics page", file=sys.stderr)
+        print("no velogb10_* series found: this is not a VeloEngine /metrics page", file=sys.stderr)
         return 2
     print("\n".join(report(m, where, a.window_seconds)))
     return 0

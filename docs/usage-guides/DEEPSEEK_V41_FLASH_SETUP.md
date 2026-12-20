@@ -24,7 +24,7 @@ This guide walks through bringing up **DeepSeek-V4.1-Flash-1017** — in **both*
 
 ### Binary (every machine)
 
-`gb10_inference` is a **single self-contained static binary** with all Blackwell (`sm_121a`) CUDA PTX kernels (`gpu_dsv41`, native FP8/MXFP4 + EXL3) embedded inside — no separate `src/ptx/` folder is required. Copy the exact same binary to the head and every peer node. Head and nodes **must** run the same build.
+`velo_inference` is a **single self-contained static binary** with all Blackwell (`sm_121a`) CUDA PTX kernels (`gpu_dsv41`, native FP8/MXFP4 + EXL3) embedded inside — no separate `src/ptx/` folder is required. Copy the exact same binary to the head and every peer node. Head and nodes **must** run the same build.
 
 ### Model pack (head only)
 
@@ -55,7 +55,7 @@ There is no separate drafter to download: the **3-stage DSpark speculative draft
 Start one worker node process on **each peer machine** before starting the head:
 
 ```bash
-./gb10_inference --node --port 29500
+./velo_inference --node --port 29500
 ```
 
 Expected output:
@@ -78,7 +78,7 @@ All multi-node topologies automatically enable dual-rail RoCEv2 (when both Conne
 #### TP=8 (7 nodes + head — peak decode `141–149 tok/s` & `6,864 tok/s` prefill)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram \
   --max-batch 8 --max-seq-len 1048576 --max-tokens 131072 \
   --prefix-cache on --tp 8 \
@@ -89,7 +89,7 @@ All multi-node topologies automatically enable dual-rail RoCEv2 (when both Conne
 #### TP=6 (5 nodes + head — exact `[3 × 6]` MoE split)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram \
   --max-batch 8 --max-seq-len 1048576 --max-tokens 131072 \
   --prefix-cache on --tp 6 \
@@ -100,7 +100,7 @@ All multi-node topologies automatically enable dual-rail RoCEv2 (when both Conne
 #### TP=4 (3 nodes + head)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram \
   --max-batch 4 --max-seq-len 1048576 --max-tokens 131072 \
   --prefix-cache on --tp 4 \
@@ -111,7 +111,7 @@ All multi-node topologies automatically enable dual-rail RoCEv2 (when both Conne
 #### TP=3 (2 nodes + head — 3-node sweet spot, exact `[6, 6, 6]` MoE split)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram \
   --max-batch 4 --max-seq-len 524288 --max-tokens 131072 \
   --prefix-cache on --tp 3 \
@@ -122,7 +122,7 @@ All multi-node topologies automatically enable dual-rail RoCEv2 (when both Conne
 #### TP=2 (1 node + head — minimum footprint for EXL3)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram \
   --max-batch 2 --max-seq-len 65536 --max-tokens 32768 \
   --engram-row-cache-mib 256 --prefix-cache on --tp 2 \
@@ -141,7 +141,7 @@ Simply point `--model-dir` at `./DeepSeek-V4.1-Flash-1017` — the engine auto-d
 #### TP=8 / TP=6 / TP=4 (example: TP=8)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./DeepSeek-V4.1-Flash-1017 \
   --max-batch 4 --max-seq-len 262144 --max-tokens 65536 \
   --prefix-cache on --tp 8 \
@@ -154,7 +154,7 @@ Simply point `--model-dir` at `./DeepSeek-V4.1-Flash-1017` — the engine auto-d
 #### TP=3 (2 nodes + head — minimum footprint for Stock Native `510.3 GB`)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./DeepSeek-V4.1-Flash-1017 \
   --max-batch 2 --max-seq-len 65536 --max-tokens 32768 \
   --engram-row-cache-mib 256 --prefix-cache on --tp 3 \
@@ -167,7 +167,7 @@ Simply point `--model-dir` at `./DeepSeek-V4.1-Flash-1017` — the engine auto-d
 ### What you should see
 
 ```text
-gb10_inference v0.8.1 (veloGB10) — ...
+velo_inference v0.8.1 (VeloEngine) — ...
 configuration:
   mode           server (OpenAI-compatible HTTP API)
   model          ./DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram

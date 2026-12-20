@@ -17,7 +17,7 @@ This guide walks through bringing up **Inkling-2-Small** using the **`VeloQ1 2.0
 
 ### Binary (every machine)
 
-`gb10_inference` is a **single self-contained static binary** with all Blackwell (`sm_121a`) CUDA PTX kernels embedded inside — no separate `src/ptx/` folder is required. Copy the exact same binary to the head and every peer node. Head and nodes **must** run the same build.
+`velo_inference` is a **single self-contained static binary** with all Blackwell (`sm_121a`) CUDA PTX kernels embedded inside — no separate `src/ptx/` folder is required. Copy the exact same binary to the head and every peer node. Head and nodes **must** run the same build.
 
 ### Model pack (head only)
 
@@ -52,7 +52,7 @@ There is no separate drafter to download: the **5-layer / 8-tap MTP speculative 
 On **each peer machine**, start one worker node process before starting the head:
 
 ```bash
-./gb10_inference --node --port 29500
+./velo_inference --node --port 29500
 ```
 
 Expected output:
@@ -71,7 +71,7 @@ Nodes require **no model path and no other flags**. Replace the example RFC 5737
 ### TP=8 (7 nodes + head — peak speed, full FP16 KV & 320K–1M context)
 
 ```bash
-./gb10_inference --server --host 0.0.0.0 --port 9000 \
+./velo_inference --server --host 0.0.0.0 --port 9000 \
   --model-dir ./Inkling-2-Small-VeloQ1-2.00bpw \
   --max-batch 8 --max-seq-len 327680 --max-tokens 65536 \
   --mtp auto --prefix-cache on \
@@ -85,7 +85,7 @@ Nodes require **no model path and no other flags**. Replace the example RFC 5737
 ### TP=2 (1 node + head — minimum 2-box footprint / `DP4×TP2`)
 
 ```bash
-./gb10_inference --server --host 0.0.0.0 --port 9000 \
+./velo_inference --server --host 0.0.0.0 --port 9000 \
   --model-dir ./Inkling-2-Small-VeloQ1-2.00bpw \
   --max-batch 4 --max-seq-len 262144 --max-tokens 65536 \
   --mtp auto --prefix-cache on \
@@ -99,7 +99,7 @@ Nodes require **no model path and no other flags**. Replace the example RFC 5737
 ### TP=4 (3 nodes + head — balanced 4-box cluster)
 
 ```bash
-./gb10_inference --server --host 0.0.0.0 --port 9000 \
+./velo_inference --server --host 0.0.0.0 --port 9000 \
   --model-dir ./Inkling-2-Small-VeloQ1-2.00bpw \
   --max-batch 4 --max-seq-len 262144 --max-tokens 65536 \
   --mtp auto --prefix-cache on \
@@ -112,7 +112,7 @@ Nodes require **no model path and no other flags**. Replace the example RFC 5737
 
 ```bash
 # TP=6 (5 peers)
-./gb10_inference --server --host 0.0.0.0 --port 9000 \
+./velo_inference --server --host 0.0.0.0 --port 9000 \
   --model-dir ./Inkling-2-Small-VeloQ1-2.00bpw \
   --max-batch 4 --max-seq-len 262144 --max-tokens 65536 \
   --mtp auto --prefix-cache on \
@@ -121,7 +121,7 @@ Nodes require **no model path and no other flags**. Replace the example RFC 5737
   --thermal-guard off
 
 # TP=3 (2 peers)
-./gb10_inference --server --host 0.0.0.0 --port 9000 \
+./velo_inference --server --host 0.0.0.0 --port 9000 \
   --model-dir ./Inkling-2-Small-VeloQ1-2.00bpw \
   --max-batch 4 --max-seq-len 262144 --max-tokens 65536 \
   --mtp auto --prefix-cache on \
@@ -133,7 +133,7 @@ Nodes require **no model path and no other flags**. Replace the example RFC 5737
 ### What you should see
 
 ```text
-gb10_inference v0.8.2 (veloGB10) — ...
+velo_inference v0.8.2 (VeloEngine) — ...
 configuration:
   mode           server (OpenAI-compatible HTTP API)
   model          ./Inkling-2-Small-VeloQ1-2.00bpw

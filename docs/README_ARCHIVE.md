@@ -7,7 +7,7 @@
 **A GB10-specific inference engine for one, two or four GB10-based systems — NVIDIA DGX Spark and
 compatible OEM machines built around the NVIDIA GB10 chipset.**
 
-VeloEngine (`gb10_inference`) is a from-scratch Rust + CUDA inference engine for a hand-selected
+VeloEngine (`velo_inference`) is a from-scratch Rust + CUDA inference engine for a hand-selected
 set of large language models — currently the Qwen3.5/3.6/3.8 family (including **Qwen3.8-Flash-Next,
 served from EXL3 or NVFP4 packs**) and Tencent Hy3 — with support for hybrid GatedDeltaNet + GQA
 architectures, sparse attention, dense models, and MoE models. Two weight formats are served
@@ -555,7 +555,7 @@ in **[CHANGELOG.md](CHANGELOG.md)**.
 cargo build --release
 ```
 
-This produces `target/release/gb10_inference` plus the PTX kernel artifacts in `src/ptx/` (the build generates all of them; the engine needs the whole set at runtime).
+This produces `target/release/velo_inference` plus the PTX kernel artifacts in `src/ptx/` (the build generates all of them; the engine needs the whole set at runtime).
 **The binary is not self-contained — it loads `src/ptx/*.ptx` relative to its working directory**,
 so run it from a directory that has both (a build-fingerprint handshake refuses to run mismatched
 binary/PTX pairs, so the two never silently drift apart).
@@ -579,14 +579,14 @@ there for a known-good command; the rest of this section is the generic picture.
 **Qwen3.8 27B NVFP4, single node — the recommended starting point:**
 
 ```bash
-./gb10_inference --server --model-dir ~/models/3.8-27b-nvfp4-full-all --kv-cache k8v8 \
+./velo_inference --server --model-dir ~/models/3.8-27b-nvfp4-full-all --kv-cache k8v8 \
   --port 9000 --max-seq-len 262144 --max-batch 1 --max-tokens 65536 --prefix-cache on \
   --default-presence-penalty 0.0 --mtp=auto --fp8-prefill on --reasoning-effort low \
   --df2-block 16 --df2-round-shard on \
   --spec-source dflash2 --draft-dir ~/models/maurienne-ai/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED
 ```
 
-**Qwen3.8 27B NVFP4, TP=2** — start the peer with `./gb10_inference --node --port 29500`, then add
+**Qwen3.8 27B NVFP4, TP=2** — start the peer with `./velo_inference --node --port 29500`, then add
 `--tp 2 --nodes <peer-ip>:29500` to the line above. **TP=4** — run three peers and add
 `--tp 4 --nodes <peer-ip1>:29500,<peer-ip2>:29500,<peer-ip3>:29500`. Both variants are written out
 in full in [BEST_WAYS_TO_RUN.md](BEST_WAYS_TO_RUN.md).
@@ -594,14 +594,14 @@ in full in [BEST_WAYS_TO_RUN.md](BEST_WAYS_TO_RUN.md).
 **Minimum flags for any other model, single node, single user:**
 
 ```bash
-./gb10_inference --server --model-dir=/path/to/model --port=9000 \
+./velo_inference --server --model-dir=/path/to/model --port=9000 \
   --max-seq-len=32768 --max-batch=1 --prefix-cache=on --mtp=auto
 ```
 
 **Single node, ~4 concurrent users (maximum aggregate throughput):**
 
 ```bash
-./gb10_inference --server --model-dir=/path/to/model --port=9000 \
+./velo_inference --server --model-dir=/path/to/model --port=9000 \
   --max-seq-len=32768 --max-batch=4 --mtp-lanes=on --prefix-cache=on
 ```
 
@@ -612,8 +612,8 @@ lane): each request's text is the same as when it runs alone.
 ships weights, settings, and calibration at sync):
 
 ```bash
-./gb10_inference --node --port 29500                                    # on the second GB10
-./gb10_inference --server --model-dir=/path/to/model --tp 2 \
+./velo_inference --node --port 29500                                    # on the second GB10
+./velo_inference --server --model-dir=/path/to/model --tp 2 \
   --nodes <peer-ip>:29500 --port=9000 --max-seq-len=32768 --prefix-cache=on   # on the head
 ```
 
@@ -680,7 +680,7 @@ If your users mostly write in Chinese, Japanese, Korean, Arabic, Hindi, Thai or 
 server with `--draft-vocab off`:
 
 ```bash
-./gb10_inference --server --model-dir=/path/to/model --port=9000 \
+./velo_inference --server --model-dir=/path/to/model --port=9000 \
   --max-seq-len=32768 --max-batch=1 --prefix-cache=on --mtp=auto --draft-vocab off
 ```
 
@@ -728,7 +728,7 @@ Attention hybrid, 512 experts (top-10), a 51B n-gram embedding table, an MTP dra
 **One GB10 (TP=1):**
 
 ```bash
-./gb10_inference --server --model-dir <pack-dir> --port 9000 \
+./velo_inference --server --model-dir <pack-dir> --port 9000 \
   --max-seq-len 262144 --max-batch 1
 ```
 
@@ -736,12 +736,12 @@ Attention hybrid, 512 experts (top-10), a 51B n-gram embedding table, an MTP dra
 everything), then the head:
 
 ```bash
-./gb10_inference --node --port 29500                                    # on the peer
-./gb10_inference --server --model-dir <pack-dir> --tp 2 \
+./velo_inference --node --port 29500                                    # on the peer
+./velo_inference --server --model-dir <pack-dir> --tp 2 \
   --nodes <peer-ip>:29500 --port 9000 --max-seq-len 262144 --max-batch 1   # on the head
 ```
 
-**Four GB10 (TP=4)** — three peers running `./gb10_inference --node --port 29500`, then the head
+**Four GB10 (TP=4)** — three peers running `./velo_inference --node --port 29500`, then the head
 with `--tp 4 --nodes <ip1>:29500,<ip2>:29500,<ip3>:29500`. Measured: ~221 tok/s decode and 3.2K
 tok/s prefill on pure code (see the tables at the top).
 
@@ -956,7 +956,7 @@ large-model + long-context + multi-lane combinations fit.
 
 ## Command-line reference
 
-Complete surface of `gb10_inference` (same content as `--help`). Square brackets show defaults.
+Complete surface of `velo_inference` (same content as `--help`). Square brackets show defaults.
 
 ### Modes
 

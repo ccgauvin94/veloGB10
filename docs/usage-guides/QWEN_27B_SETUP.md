@@ -21,7 +21,7 @@ This guide walks through bringing up **Qwen3.8-27B** (NVFP4, stock FP8, or EXL3)
 
 ### Binary (every machine)
 
-`gb10_inference` is a **single self-contained static binary** with all Blackwell (`sm_121a`) CUDA PTX kernels embedded inside — no separate `src/ptx/` folder is required. Copy the exact same binary to the head and every peer node. Head and nodes **must** run the same build.
+`velo_inference` is a **single self-contained static binary** with all Blackwell (`sm_121a`) CUDA PTX kernels embedded inside — no separate `src/ptx/` folder is required. Copy the exact same binary to the head and every peer node. Head and nodes **must** run the same build.
 
 ### Model pack & DFlash 2 drafter (head only)
 
@@ -63,7 +63,7 @@ hf download doth4580/Qwen3.8-27B-exl3-3.05bpw \
 On **each peer machine**, start one worker node process before starting the head:
 
 ```bash
-./gb10_inference --node --port 29500
+./velo_inference --node --port 29500
 ```
 
 Expected output:
@@ -84,7 +84,7 @@ Nodes require **no model path and no other flags**. Replace the example RFC 5737
 #### Single machine (TP=1)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen3.8-27B-NVFP4-FULL \
   --kv-cache k8v8 --max-seq-len 262144 --max-batch 1 --max-tokens 65536 \
   --prefix-cache on --default-presence-penalty 0.0 \
@@ -96,7 +96,7 @@ Nodes require **no model path and no other flags**. Replace the example RFC 5737
 #### TP=2 (1 node + head)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen3.8-27B-NVFP4-FULL \
   --tp 2 --nodes 192.0.2.12:29500 \
   --kv-cache k8v8 --max-seq-len 262144 --max-batch 1 --max-tokens 65536 \
@@ -109,7 +109,7 @@ Nodes require **no model path and no other flags**. Replace the example RFC 5737
 #### TP=4 (3 nodes + head)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen3.8-27B-NVFP4-FULL \
   --tp 4 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 \
   --kv-cache k8v8 --max-seq-len 262144 --max-batch 1 --max-tokens 65536 \
@@ -124,7 +124,7 @@ Nodes require **no model path and no other flags**. Replace the example RFC 5737
 Raise `--max-batch` to serve multiple concurrent clients simultaneously (`--kv-cache k8v8` works with any batch size; note that on the NVFP4 trunk, when more than 1 request is active simultaneously, active lanes run as a plain batch without per-request DFlash2 speculation):
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen3.8-27B-NVFP4-FULL \
   --tp 4 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 \
   --kv-cache k8v8 --max-seq-len 262144 --max-batch 8 --max-tokens 65536 \
@@ -139,7 +139,7 @@ Raise `--max-batch` to serve multiple concurrent clients simultaneously (`--kv-c
 Identical to Part A, except point `--model-dir` at `./Qwen3.8-27B-FP8` and set **`--df2-round-shard off`**:
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen3.8-27B-FP8 \
   --tp 4 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 \
   --kv-cache k8v8 --max-seq-len 262144 --max-batch 1 --max-tokens 65536 \
@@ -152,7 +152,7 @@ Identical to Part A, except point `--model-dir` at `./Qwen3.8-27B-FP8` and set *
 ### Part D — Qwen3.8-27B EXL3 3.05 bpw
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen3.8-27B-exl3-3.05bpw \
   --max-seq-len 262144 --max-batch 4 --max-tokens 65536 \
   --prefix-cache on

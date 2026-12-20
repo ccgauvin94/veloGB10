@@ -1,6 +1,6 @@
 # MiniCPM5-15B-A2.5B (`Asym-TFQ5-3.00bpw` & Raw `BF16` + `SealKV 512K` + `DotH-DWarp-v1`) — step-by-step setup
 
-This guide walks through bringing up **[openbmb/MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B)** (`15B` total / `2.5B` active MoE, `28` layers: `L00` dense SwiGLU + `27` routed MoE layers with `160` experts top-16 + ungated shared expert, `32Q / 2KV` `hd=128` per-head sigmoid Gated Attention, `130,560` vocab) on **VeloEngine** (`gb10_inference`) across **all 6 single-cluster Velo-Fabric topologies (`TP=1, 2, 3, 4, 6, 8`) AND 8-box Elastic Pools (`DP2×TP4`, `DP4×TP2`, `DP8×TP1`)**.
+This guide walks through bringing up **[openbmb/MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B)** (`15B` total / `2.5B` active MoE, `28` layers: `L00` dense SwiGLU + `27` routed MoE layers with `160` experts top-16 + ungated shared expert, `32Q / 2KV` `hd=128` per-head sigmoid Gated Attention, `130,560` vocab) on **VeloEngine** (`velo_inference`) across **all 6 single-cluster Velo-Fabric topologies (`TP=1, 2, 3, 4, 6, 8`) AND 8-box Elastic Pools (`DP2×TP4`, `DP4×TP2`, `DP8×TP1`)**.
 
 > **Peak Speed & Long-Context Density on GB10 (`sm_121a`):**
 > - **Fastest Single-Lane (`TP=8` `Dyn-EP` + `DotH-DWarp-v1`):** **`682.0 tok/s`** (`math T=0.7`, `AL=10.11`, `TTFT 25.6 ms`), **`621.1 tok/s`** (`math T=1.0`), **`472.9 tok/s`** (`think T=0.7`), **`368.7 tok/s`** (`code T=0.7`) — **`4.27×`** over `TP=8` AR!
@@ -44,7 +44,7 @@ hf download doth4580/MiniCPM5-15B-A2.5B-DotH-DWarp-v1 --local-dir ./MiniCPM5-15B
 On **each peer machine**:
 
 ```bash
-./gb10_inference --node --port 29500
+./velo_inference --node --port 29500
 ```
 
 Replace `192.0.2.x` below with your own peer IPs.
@@ -56,7 +56,7 @@ Replace `192.0.2.x` below with your own peer IPs.
 ### Single machine (TP=1) — Peak Single-Box (`357.2 tok/s` math `T=1.0`, `775.4` `c=32`, up to `512K` SealKV)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw \
   --draft-dir ./MiniCPM5-15B-A2.5B-DotH-DWarp-v1 \
   --minicpm5-dense-dtype fp8 --minicpm5-kv-dtype sealkv-k4v2 \
@@ -69,7 +69,7 @@ Replace `192.0.2.x` below with your own peer IPs.
 ### TP=8 — Fastest Single-Lane Showcase (`682.0 tok/s` math `T=0.7`, `621.1` math `T=1.0`, `472.9` think, `1,365.5` `c=32`)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw \
   --draft-dir ./MiniCPM5-15B-A2.5B-DotH-DWarp-v1 \
   --tp 8 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500,192.0.2.17:29500,192.0.2.18:29500 \
@@ -84,7 +84,7 @@ Replace `192.0.2.x` below with your own peer IPs.
 
 ```bash
 # DP4 x TP2 (4 independent TP=2 sub-clusters behind prefix-affinity streaming router)
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --exec-mode elastic-pool --pool-tp 2 \
   --model-dir ./MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw \
   --draft-dir ./MiniCPM5-15B-A2.5B-DotH-DWarp-v1 \

@@ -44,7 +44,7 @@ GH = ('<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path
       '2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 '
       '2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>')
 
-REPO = "https://github.com/sf-stav/veloGB10"
+REPO = "https://github.com/sf-stav/VeloEngine"
 
 
 def nav(prefix, active="docs"):
@@ -53,7 +53,7 @@ def nav(prefix, active="docs"):
 
     return f"""<nav class="nav">
   <div class="container">
-    <a class="brand" href="{prefix}index.html">{LOGO} veloGB10 <span class="sub">by veloEngine</span></a>
+    <a class="brand" href="{prefix}index.html">{LOGO} VeloEngine <span class="sub">for GB10</span></a>
     <div class="nav-links">
       <a href="{prefix}index.html"{cls("home")}>Overview</a>
       <a href="{prefix}index.html#engineering"{cls("engineering")}>Engineering</a>
@@ -71,7 +71,7 @@ def footer(prefix):
   <div class="container">
     <div class="foot-grid">
       <div>
-        <a class="brand" href="{prefix}index.html" style="margin-bottom:14px">{LOGO} veloGB10 <span class="sub">by veloEngine</span></a>
+        <a class="brand" href="{prefix}index.html" style="margin-bottom:14px">{LOGO} VeloEngine <span class="sub">for GB10</span></a>
         <p>A from-scratch Rust + CUDA inference engine for NVIDIA GB10 systems —
            DGX Spark and compatible OEM boxes. Built in the open, measured on real
            hardware.</p>
@@ -93,21 +93,21 @@ def footer(prefix):
       </div>
       <div>
         <h4>Source</h4>
-        <a href="{REPO}" target="_blank" rel="noopener">veloGB10 (Apache-2.0)</a>
+        <a href="{REPO}" target="_blank" rel="noopener">VeloEngine (Apache-2.0)</a>
         <a href="https://velobenchmark.com" rel="noopener">VeloBenchmark (AGPL-3.0)</a>
         <a href="mailto:stav@scalarflow.co.uk">stav@scalarflow.co.uk</a>
       </div>
     </div>
     <div class="foot-base">
       <span>&copy; 2026 Stav Katsoulis</span>
-      <span>veloGB10 Apache-2.0 &middot; veloengine.ai</span>
+      <span>VeloEngine Apache-2.0 &middot; veloengine.ai</span>
     </div>
   </div>
 </footer>"""
 
 
 def sidebar(current):
-    out = ['<aside class="docs-side">', "<h4>veloGB10</h4>"]
+    out = ['<aside class="docs-side">', "<h4>VeloEngine</h4>"]
     for name, title in MANIFEST:
         act = ' class="active"' if name == current else ""
         out.append(f'<a href="{name}.html"{act}>{title}</a>')
@@ -137,12 +137,12 @@ def render(name, title):
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title} — veloGB10 docs</title>
-<meta name="description" content="{title} — veloGB10 documentation at veloengine.ai: a from-scratch Rust + CUDA inference engine for NVIDIA GB10 systems.">
+<title>{title} — VeloEngine docs</title>
+<meta name="description" content="{title} — VeloEngine documentation at veloengine.ai: a from-scratch Rust + CUDA inference engine for NVIDIA GB10 systems.">
 <link rel="canonical" href="{BASE}/docs/{name}.html">
-<meta property="og:site_name" content="veloGB10 by veloEngine">
+<meta property="og:site_name" content="VeloEngine">
 <meta property="og:type" content="article">
-<meta property="og:title" content="{title} — veloGB10 docs">
+<meta property="og:title" content="{title} — VeloEngine docs">
 <meta property="og:url" content="{BASE}/docs/{name}.html">
 <meta property="og:image" content="{BASE}/assets/img/velogb10/tp4_min_max.png">
 <meta name="twitter:card" content="summary_large_image">

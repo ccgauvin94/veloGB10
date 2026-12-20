@@ -26,7 +26,7 @@ On every machine (nodes included), the directory must look like this:
 
 ```
 .
-├── gb10_inference
+├── velo_inference
 └── src
     └── ptx
         ├── fused_decode.ptx
@@ -60,7 +60,7 @@ is large (~170 GB of shards), so on first sync the node receives ~170 GB of blob
 On the node machine, ensure the directory from §1 is in place (binary + `src/ptx/`), then run:
 
 ```bash
-./gb10_inference --node --port 29500
+./velo_inference --node --port 29500
 ```
 
 Expected output:
@@ -106,8 +106,8 @@ export GB10_MOE_NO_FOLD=1
 
 set -euo pipefail
 SDIR="$(cd "$(dirname "$0")" && pwd)"
-if [ -x "$SDIR/gb10_inference" ]; then cd "$SDIR"; BIN="./gb10_inference"
-else cd "$SDIR/.."; BIN="./target/release/gb10_inference"; fi
+if [ -x "$SDIR/velo_inference" ]; then cd "$SDIR"; BIN="./velo_inference"
+else cd "$SDIR/.."; BIN="./target/release/velo_inference"; fi
 [ -x "$BIN" ] || { echo "ERROR: no binary at $BIN"; exit 1; }
 [ -f "$MODEL_DIR/config.json" ] || { echo "ERROR: no model at $MODEL_DIR"; exit 1; }
 

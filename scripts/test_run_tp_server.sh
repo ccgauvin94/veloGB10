@@ -11,8 +11,8 @@ SRC="$(cd "$(dirname "$0")" && pwd)/run_tp_server.sh"
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 cp "$SRC" "$T/run_tp_server.sh"
-printf '#!/bin/bash\ntouch "%s/EXECUTED"\n' "$T" > "$T/gb10_inference"
-chmod +x "$T/run_tp_server.sh" "$T/gb10_inference"
+printf '#!/bin/bash\ntouch "%s/EXECUTED"\n' "$T" > "$T/velo_inference"
+chmod +x "$T/run_tp_server.sh" "$T/velo_inference"
 mkdir "$T/model" && echo '{}' > "$T/model/config.json"
 L="$T/run_tp_server.sh"
 fail=0

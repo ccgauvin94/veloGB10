@@ -20,10 +20,10 @@ One binary serves a hand-selected set of large language models — dense, MoE, h
 curl -fsSL https://raw.githubusercontent.com/sf-stav/VeloEngine/main/install.sh | sh
 ```
 
-Then serve a model (self-update later with `gb10_inference --update`):
+Then serve a model (self-update later with `velo_inference --update`):
 
 ```sh
-gb10_inference --server --model-dir <model-dir> --port 9000
+velo_inference --server --model-dir <model-dir> --port 9000
 ```
 
 `--model-dir` takes a local directory or a Hugging Face repo id. Full walkthroughs per model family are in the **[usage guides](docs/usage-guides)**.

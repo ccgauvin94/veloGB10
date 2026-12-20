@@ -1,6 +1,6 @@
 # RecursiveSI Flint 1.1 (`Asym-TFQ5-3.0bpw`, `NVFP4`, & Lossless `Bf12`) + `Flint-DFlash2` — step-by-step setup
 
-This guide walks through bringing up **[RecursiveSI/flint-v1.1](https://huggingface.co/RecursiveSI/flint-v1.1)** (`39.8B` total / `2.5B` active MoE coding-agent model, `49` hybrid layers: `35` SWA-513 + `14` NoPE full-attention, `256` routed SwiGLU experts top-6 + ungated shared expert, learned attention sinks, `150,144` vocab) on **VeloEngine** (`gb10_inference`) across **all 6 Velo-Fabric topologies — TP=1, TP=2, TP=3, TP=4, TP=6, and TP=8**.
+This guide walks through bringing up **[RecursiveSI/flint-v1.1](https://huggingface.co/RecursiveSI/flint-v1.1)** (`39.8B` total / `2.5B` active MoE coding-agent model, `49` hybrid layers: `35` SWA-513 + `14` NoPE full-attention, `256` routed SwiGLU experts top-6 + ungated shared expert, learned attention sinks, `150,144` vocab) on **VeloEngine** (`velo_inference`) across **all 6 Velo-Fabric topologies — TP=1, TP=2, TP=3, TP=4, TP=6, and TP=8**.
 
 > **100% Lossless Sampled (`T > 0`) Speculation:** All three checkpoint formats (`Asym-TFQ5-3.0bpw`, official `flint-v1.1-nvfp4`, and lossless stock `flint-v1.1` `Bf12`) run CUDA-graphed **`incoai/Flint-DFlash2`** with **exact Real-Q Leviathan rejection sampling** at `temperature > 0` (`T = 1.0`, `top_p = 0.95`, `top_k = 20`, `min_p`, full OpenAI penalties, and `<think>`-aware `json_schema` FSM masking) plus hybrid `COPYPF` replay — with **zero greedy-only gating**, **63/63 PDL (`griddepcontrol.wait`) SM121a kernels**, **`0` PTX `.local` spills**, and **`26/26` `family_caps`** parity.
 
@@ -25,7 +25,7 @@ This guide walks through bringing up **[RecursiveSI/flint-v1.1](https://huggingf
 
 ### Binary (every machine)
 
-Copy the exact same static `gb10_inference` binary (with embedded `gpu_flint.ptx`) to the head and every peer node.
+Copy the exact same static `velo_inference` binary (with embedded `gpu_flint.ptx`) to the head and every peer node.
 
 ### Target checkpoint (head only)
 
@@ -61,7 +61,7 @@ hf download incoai/Flint-DFlash2 --local-dir ./Flint-DFlash2
 On **each peer machine**, start one zero-config worker node:
 
 ```bash
-./gb10_inference --node --port 29500
+./velo_inference --node --port 29500
 ```
 
 Replace the RFC 5737 `192.0.2.x` example IPs below with your peer node addresses.
@@ -73,7 +73,7 @@ Replace the RFC 5737 `192.0.2.x` example IPs below with your peer node addresses
 ### Single machine (TP=1) — Fastest High-Quality Sweet Spot (`Asym-TFQ5-3.0bpw` + `nvfp4` trunk + `Flint-DFlash2 nvfp4`: `15.95 + 0.33 GB`, `160.8` math / `255.8` `B=4` / `581.2` `COPYPF`)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Flint-v1.1-Asym-TFQ5-3.0bpw \
   --flint-stock-weights nvfp4 \
   --draft-dir ./Flint-DFlash2 \
@@ -85,7 +85,7 @@ Replace the RFC 5737 `192.0.2.x` example IPs below with your peer node addresses
 ### Single machine (TP=1) — Exact `0.399781`-KL `Asym-TFQ5` Spec (0-ULP `Bf12` non-MoE trunk, `17.47 + 0.64 GB`)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Flint-v1.1-Asym-TFQ5-3.0bpw \
   --draft-dir ./Flint-DFlash2 \
   --max-batch 8 --max-seq-len 32768 --max-tokens 16384 \
@@ -95,7 +95,7 @@ Replace the RFC 5737 `192.0.2.x` example IPs below with your peer node addresses
 ### Single machine (TP=1) — Official `RecursiveSI/flint-v1.1-nvfp4` (`22.86 + 0.33 GB`, `165.1` med / `184.9` pk math `T=1.0`, `3.7 s` warm boot)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./flint-v1.1-nvfp4 \
   --draft-dir ./Flint-DFlash2 \
   --flint-df2-weights nvfp4 \
@@ -106,7 +106,7 @@ Replace the RFC 5737 `192.0.2.x` example IPs below with your peer node addresses
 ### Single machine (TP=1) — Lossless Gold `RecursiveSI/flint-v1.1` (`59.99 GB` 0-ULP `Bf12`)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./flint-v1.1 \
   --draft-dir ./Flint-DFlash2 \
   --max-batch 4 --max-seq-len 16384 --stage-cache off \
@@ -119,7 +119,7 @@ Replace the RFC 5737 `192.0.2.x` example IPs below with your peer node addresses
 
 ```bash
 # TP=4 example (head + 3 peers; add 4 more peers and --tp 8 for 8-box TP=8)
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Flint-v1.1-Asym-TFQ5-3.0bpw \
   --flint-stock-weights nvfp4 \
   --draft-dir ./Flint-DFlash2 \

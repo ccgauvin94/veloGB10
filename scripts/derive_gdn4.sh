@@ -11,7 +11,14 @@
 # precision) — so keep the MIXED model as the master and produce gdn4 on demand with this script.
 set -euo pipefail
 SDIR="$(cd "$(dirname "$0")" && pwd)"
-BIN="${BIN:-$SDIR/gb10_inference}"; [ -x "$BIN" ] || BIN="$SDIR/../target/release/gb10_inference"
+BIN="${BIN:-}"
+if [ -z "$BIN" ]; then
+  # velo_inference is the current binary name; gb10_inference is the pre-rename fallback
+  for c in "$SDIR/velo_inference" "$SDIR/gb10_inference" "$SDIR/../target/release/velo_inference" "$SDIR/../target/release/gb10_inference"; do
+    [ -x "$c" ] && { BIN="$c"; break; }
+  done
+fi
+[ -n "$BIN" ] || { echo "ERROR: no binary found (build velo_inference first)" >&2; exit 1; }
 FROM="${1:?usage: derive_gdn4.sh <mixed-dir> <gdn4-out-dir>}"
 OUT="${2:?usage: derive_gdn4.sh <mixed-dir> <gdn4-out-dir>}"
 [ -f "$FROM/model.safetensors" ] || [ -f "$FROM/model.safetensors.index.json" ] || {

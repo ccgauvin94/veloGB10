@@ -18,7 +18,7 @@ This guide walks through bringing up **Tencent Hy3 (295B-A21B MoE)** on **VeloEn
 
 ### Binary (both machines)
 
-`gb10_inference` is a **single self-contained static binary** with all Blackwell (`sm_121a`) CUDA PTX kernels (`gpu_mxfp4`, `gpu_mxfp4_moe`, etc.) embedded inside — no separate `src/ptx/` folder is required. Copy the exact same binary to both machines. Head and node **must** run the same build.
+`velo_inference` is a **single self-contained static binary** with all Blackwell (`sm_121a`) CUDA PTX kernels (`gpu_mxfp4`, `gpu_mxfp4_moe`, etc.) embedded inside — no separate `src/ptx/` folder is required. Copy the exact same binary to both machines. Head and node **must** run the same build.
 
 ### The target model (head only)
 
@@ -36,7 +36,7 @@ hf download doth4580/Tencent-Hy3-295B-A21B-NVFP4 \
 On the **peer machine**, start the worker node process before starting the head:
 
 ```bash
-./gb10_inference --node --port 29500
+./velo_inference --node --port 29500
 ```
 
 Expected output:
@@ -53,7 +53,7 @@ Replace the example RFC 5737 peer IP `192.0.2.12` below with your own node addre
 ## 3. Bring up the server on the head (TP=2)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Tencent-Hy3-295B-A21B-NVFP4 \
   --tp 2 --nodes 192.0.2.12:29500 \
   --max-seq-len 262144 --max-batch 1 --max-tokens 32768 \

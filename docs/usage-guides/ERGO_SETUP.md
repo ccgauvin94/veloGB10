@@ -91,12 +91,12 @@ hf download Amazon-FMR/Ergo-dspark --local-dir ~/models/Amazon-FMR/Ergo-dspark
 
 ### Step 1: Start Peer Nodes (on ranks 1..N-1)
 ```bash
-./gb10_inference --node --port 29500
+./velo_inference --node --port 29500
 ```
 
 ### Step 2A (`Ergo-Asym-TFQ5-3.0bpw`, Primary Recommended): 8-Box `131K`-Context Peak Serving (`TP=8`, `SealKvK4V2`, `Hub-EP m=20`, `35–51 tok/s`, `634–726 pf_tok/s`)
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ~/models/doth4580/Ergo-Asym-TFQ5-3.0bpw \
   --ergo-draft ~/models/Amazon-FMR/Ergo-dspark \
   --ergo-moe-layout ep --ergo-ep-mirror 20 \
@@ -112,7 +112,7 @@ hf download Amazon-FMR/Ergo-dspark --local-dir ~/models/Amazon-FMR/Ergo-dspark
 
 ### Step 2B (`Ergo-Asym-TFQ5-3.0bpw`): 6-Box Serve (`TP=6`, `SealKvK4V2` `64K`, `Hub-EP m=16`, `34–35 tok/s` @ `T=0.7`)
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ~/models/doth4580/Ergo-Asym-TFQ5-3.0bpw \
   --ergo-draft ~/models/Amazon-FMR/Ergo-dspark \
   --ergo-moe-layout ep --ergo-ep-mirror 16 \
@@ -127,7 +127,7 @@ hf download Amazon-FMR/Ergo-dspark --local-dir ~/models/Amazon-FMR/Ergo-dspark
 
 ### Step 2C (`Ergo-Asym-TFQ5-3.0bpw`): 4-Box Serve — Full 1.1T Model on 4× GB10 (`TP=4`, `EP m=0`, `SealKvK4V2` `32K`, `20–27 tok/s` / `399+ pf_tok/s`)
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ~/models/doth4580/Ergo-Asym-TFQ5-3.0bpw \
   --ergo-draft ~/models/Amazon-FMR/Ergo-dspark \
   --ergo-moe-layout ep --ergo-ep-mirror 0 \
@@ -142,7 +142,7 @@ hf download Amazon-FMR/Ergo-dspark --local-dir ~/models/Amazon-FMR/Ergo-dspark
 ### Step 2D (Stock MXFP4): 8-Box & 6-Box Serve (`TP=8` `34–40 tok/s` / `TP=6` `29–33 tok/s`)
 ```bash
 # TP=8
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ~/models/Amazon-FMR/Ergo \
   --ergo-draft ~/models/Amazon-FMR/Ergo-dspark \
   --ergo-moe-layout inner-tp \
@@ -154,7 +154,7 @@ hf download Amazon-FMR/Ergo-dspark --local-dir ~/models/Amazon-FMR/Ergo-dspark
   --thermal-guard on
 
 # TP=6
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ~/models/Amazon-FMR/Ergo \
   --ergo-draft ~/models/Amazon-FMR/Ergo-dspark \
   --ergo-moe-layout inner-tp \

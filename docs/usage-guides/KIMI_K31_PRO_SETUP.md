@@ -1,6 +1,6 @@
 # Kimi-K3.1-Pro (~2.8T `VeloQ1-1.86bpw` + `KDA` + `DSA` + `MoonViT-V2` + `DSpark-CHALICE-NVFP4`) — step-by-step setup
 
-This guide walks through bringing up **[moonshotai/Kimi-K3.1-Pro](https://huggingface.co/moonshotai/Kimi-K3.1-Pro)** (`~2.8T` total / `104B` active params, `93` layers: `69` Kimi Delta Attention `KDA` + `24` Gated NoPE MLA with `DSA` Lightning Indexer, Block AttnRes `block_size=12`, Latent MoE `7168 → 3584 → 896` experts top-16 + `2` shared experts, SiTU-GLU, `163,840` vocab, and 27-block lazy-loaded GPU `MoonViT-V2` Vision encoder up to `65,536` patches) on **VeloEngine** (`gb10_inference`) across an **8-node GB10 cluster (`TP=8`)** using the **`VeloQ1-1.86bpw`** pack and **`DSpark-CHALICE-NVFP4`** speculative drafter.
+This guide walks through bringing up **[moonshotai/Kimi-K3.1-Pro](https://huggingface.co/moonshotai/Kimi-K3.1-Pro)** (`~2.8T` total / `104B` active params, `93` layers: `69` Kimi Delta Attention `KDA` + `24` Gated NoPE MLA with `DSA` Lightning Indexer, Block AttnRes `block_size=12`, Latent MoE `7168 → 3584 → 896` experts top-16 + `2` shared experts, SiTU-GLU, `163,840` vocab, and 27-block lazy-loaded GPU `MoonViT-V2` Vision encoder up to `65,536` patches) on **VeloEngine** (`velo_inference`) across an **8-node GB10 cluster (`TP=8`)** using the **`VeloQ1-1.86bpw`** pack and **`DSpark-CHALICE-NVFP4`** speculative drafter.
 
 > **Production Post-Parity Serving (`180/180` PDL `sm_121a` kernels, `0` `.local` spills, `68/68` GPU parity tests, `0` `compute-sanitizer` memcheck errors):**
 > - **`VeloQ1` Pack ([`doth4580/Kimi-K3.1-Pro-VeloQ1-1.86bpw`](https://huggingface.co/doth4580/Kimi-K3.1-Pro-VeloQ1-1.86bpw)) + [`doth4580/Kimi-K3.1-Pro-DSpark-CHALICE-NVFP4`](https://huggingface.co/doth4580/Kimi-K3.1-Pro-DSpark-CHALICE-NVFP4):** Hybrid `1.86 bpw` variable-rate `L=16` trellis MoE (`RTAQ + CMPQ + JointQ Asym-TFQ5`) + `CHALICE-NVFP4` dense core + Gold `BF16` spine (`bf12` in RAM). Stages to **`82.03 GiB/rank` at `TP=8`** with **`256K` context + `64K` max output + `c=8` concurrent batching**.
@@ -24,7 +24,7 @@ This guide walks through bringing up **[moonshotai/Kimi-K3.1-Pro](https://huggin
 
 ### Binary (every machine)
 
-Copy the exact same static `gb10_inference` binary (with embedded `gpu_kimi31.ptx`) to the head and every peer node.
+Copy the exact same static `velo_inference` binary (with embedded `gpu_kimi31.ptx`) to the head and every peer node.
 
 ### Target pack & drafter (head machine only)
 
@@ -45,7 +45,7 @@ hf download doth4580/Kimi-K3.1-Pro-DSpark-CHALICE-NVFP4 \
 On **each peer machine**, start one zero-config worker node:
 
 ```bash
-./gb10_inference --node --port 29500
+./velo_inference --node --port 29500
 ```
 
 *(Note: if your 665 GiB model lives on a specific box — e.g. node `.16` — run that box as `--head` and point `--nodes` at the other 7 peers.)*
@@ -57,7 +57,7 @@ On **each peer machine**, start one zero-config worker node:
 ### 8-Box TP=8 — Production Launch (`VeloQ1-1.86bpw`, `256K` ctx / `64K` output, `c=8`, `nvfp4-mla`, `DSpark + suffix + history + GaaD + MoonViT-V2`)
 
 ```bash
-./gb10_inference --server --host 0.0.0.0 --port 9000 \
+./velo_inference --server --host 0.0.0.0 --port 9000 \
   --model-dir ./Kimi-K3.1-Pro-VeloQ1-1.86bpw \
   --draft-dir ./Kimi-K3.1-Pro-DSpark-CHALICE-NVFP4 \
   --tp 8 --head \

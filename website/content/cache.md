@@ -11,7 +11,7 @@ model shards. It is a good idea to inspect what is there and to remove shards yo
 > Just run the node and the head again; any missing files will be copied over to the right locations
 > automatically.
 
-`gb10_inference` exposes three command-line arguments for managing these cached files:
+`velo_inference` exposes three command-line arguments for managing these cached files:
 
 | Argument | What it does |
 |---|---|
@@ -22,7 +22,7 @@ model shards. It is a good idea to inspect what is there and to remove shards yo
 ## List the cache
 
 ```bash
-./gb10_inference --cached-models-list
+./velo_inference --cached-models-list
 ```
 
 This may return something like:
@@ -39,7 +39,7 @@ cache ~/.cache/gb10_tp/blobs — 18 blob(s), 18.78 GiB total
 To delete one of those entries, reference it by name (or a unique prefix):
 
 ```bash
-./gb10_inference --cached-models-remove Qwen3.8-27B-DFlash2
+./velo_inference --cached-models-remove Qwen3.8-27B-DFlash2
 ```
 
 This removes only `Qwen3.8-27B-DFlash2` from the cache.
@@ -47,7 +47,7 @@ This removes only `Qwen3.8-27B-DFlash2` from the cache.
 ## Clear the whole cache
 
 ```bash
-./gb10_inference --cached-models-remove-all
+./velo_inference --cached-models-remove-all
 ```
 
 This clears the entire TP model cache.

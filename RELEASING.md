@@ -71,7 +71,7 @@ enter the binary's behaviour). Check on every release binary, and on the built b
 the tree:
 
 ```bash
-strings -a target/release/gb10_inference | grep -c -E "/home/|192\.168\.|<host>|/wt/"   # must print 0
+strings -a target/release/velo_inference | grep -c -E "/home/|192\.168\.|<host>|/wt/"   # must print 0
 ```
 
 (`rust_infer` in `"owned_by":"rust_infer"` of `/v1/models` is an API field and `/tmp/...` names
@@ -83,21 +83,27 @@ and the like) overrides the config key: the remap is then absent, which is cosme
 Prebuilt binaries ship as **Release assets** (the GitHub-native way — git history stays
 source-only). Per release, three files:
 
-- `velogb10-vX.Y.Z-gb10-sm121.tar.gz` — `gb10_inference` + `run_tp_{node,server}.sh`.
+- `veloengine-vX.Y.Z-linux-aarch64-sm121.tar.gz` — `velo_inference` + `run_tp_{node,server}.sh`.
   Kernels are EMBEDDED in the binary (EMB1): nothing at runtime reads PTX from disk
   (strace-verified 2026-10-26: 420 opens on a boot from a binary-only dir, 0 .ptx).
-- `SHA256SUMS.txt` — checksum of the tarball (`sha256sum -c` to verify)
+- `SHA256SUMS` (and a `.txt` copy) — checksum of the tarball (`sha256sum -c` to verify)
 - `PROVENANCE.txt` — build date/toolchain, source stable-build sha, gate status, contents
+
+Asset name grammar: `veloengine-<tag>-linux-<arch>-<sm>.tar.gz` (`aarch64-sm121` for GB10/DGX
+Spark; `x86_64-sm120f` for the x86 fallback). `install.sh` and `--update` also still accept the
+legacy `velogb10-<tag>-gb10-sm121.tar.gz` for releases cut before the binary rename.
 
 Cut from the deployed stable build:
 
 ```bash
-REL=velogb10-releases/vX.Y.Z
-cp /path/to/stable_build/gb10_inference "$REL/velogb10/"
-cp scripts/run_tp_{node,server}.sh "$REL/velogb10/"
-(cd "$REL" && tar czf velogb10-vX.Y.Z-gb10-sm121.tar.gz velogb10 \
-   && sha256sum velogb10-vX.Y.Z-gb10-sm121.tar.gz > SHA256SUMS.txt)
-# write PROVENANCE.txt, then attach all three to the GitHub Release
+REL=veloengine-releases/vX.Y.Z
+mkdir -p "$REL/veloengine"
+cp /path/to/stable_build/velo_inference "$REL/veloengine/"
+cp scripts/run_tp_{node,server}.sh "$REL/veloengine/"
+(cd "$REL" && tar czf veloengine-vX.Y.Z-linux-aarch64-sm121.tar.gz veloengine \
+   && sha256sum veloengine-vX.Y.Z-linux-aarch64-sm121.tar.gz > SHA256SUMS \
+   && cp SHA256SUMS SHA256SUMS.txt)
+# write PROVENANCE.txt, then attach all to the GitHub Release
 ```
 
 Upload via the repo's **Releases → Draft a new release** page (or `gh release create` where the

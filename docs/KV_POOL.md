@@ -89,7 +89,7 @@ One GB10 (ASUS GX10, 128 GB), Qwen3.8-Flash-Next EXL3 3.05: **8 lanes x 1M conte
 
 ```
 mkdir -p ~/velo-spill
-./gb10_inference --server --model-dir <flashnext-exl3-305> --port 18301 \
+./velo_inference --server --model-dir <flashnext-exl3-305> --port 18301 \
   --kv-pool lazy --kv-pool-gb 30 --fit-floor-gb 5 \
   --max-seq-len 1048571 --max-batch 8 \
   --prefix-cache on --prefix-ckpt-mem-gb 2 --ple-ram ssd --lane-order rr \

@@ -22,7 +22,7 @@ This guide walks through bringing up **Ling-3.2-Air** (`inclusionAI` hybrid KDA 
 
 ### Binary (every machine)
 
-`gb10_inference` is a **single self-contained static binary** with all Blackwell (`sm_121a`) CUDA PTX kernels (`gpu_ling32`, `gpu_dsv41`, etc.) embedded inside — no separate `src/ptx/` folder is required. Copy the exact same binary to the head and every peer node. Head and nodes **must** run the same build.
+`velo_inference` is a **single self-contained static binary** with all Blackwell (`sm_121a`) CUDA PTX kernels (`gpu_ling32`, `gpu_dsv41`, etc.) embedded inside — no separate `src/ptx/` folder is required. Copy the exact same binary to the head and every peer node. Head and nodes **must** run the same build.
 
 ### Model pack (head only)
 
@@ -63,7 +63,7 @@ Ling-3.2-Air-NVFP4/
 On **each peer machine**, start one worker node process before starting the head:
 
 ```bash
-./gb10_inference --node --port 29500
+./velo_inference --node --port 29500
 ```
 
 Expected output:
@@ -84,7 +84,7 @@ All commands below work identically with `./Ling-3.2-Air-NVFP4` (TP=1..8) or `./
 ### Single machine (TP=1 — NVFP4 pack only)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Ling-3.2-Air-NVFP4 \
   --max-batch 4 --max-seq-len 65536 --max-tokens 32768 \
   --kv-cache bf12 --prefix-cache on --thermal-guard off
@@ -93,7 +93,7 @@ All commands below work identically with `./Ling-3.2-Air-NVFP4` (TP=1..8) or `./
 ### TP=2 (1 node + head — NVFP4 or Stock FP8)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Ling-3.2-Air-NVFP4 \
   --max-batch 8 --max-seq-len 131072 --max-tokens 65536 \
   --kv-cache bf12 --prefix-cache on --tp 2 \
@@ -104,7 +104,7 @@ All commands below work identically with `./Ling-3.2-Air-NVFP4` (TP=1..8) or `./
 ### TP=3 (2 nodes + head)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Ling-3.2-Air-NVFP4 \
   --max-batch 8 --max-seq-len 262144 --max-tokens 65536 \
   --kv-cache bf12 --prefix-cache on --tp 3 \
@@ -115,7 +115,7 @@ All commands below work identically with `./Ling-3.2-Air-NVFP4` (TP=1..8) or `./
 ### TP=4 (3 nodes + head)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Ling-3.2-Air-NVFP4 \
   --max-batch 8 --max-seq-len 262144 --max-tokens 65536 \
   --kv-cache bf12 --prefix-cache on --tp 4 \
@@ -126,7 +126,7 @@ All commands below work identically with `./Ling-3.2-Air-NVFP4` (TP=1..8) or `./
 ### TP=6 (5 nodes + head)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Ling-3.2-Air-NVFP4 \
   --max-batch 8 --max-seq-len 262144 --max-tokens 65536 \
   --kv-cache bf12 --prefix-cache on --tp 6 \
@@ -137,7 +137,7 @@ All commands below work identically with `./Ling-3.2-Air-NVFP4` (TP=1..8) or `./
 ### TP=8 (7 nodes + head — peak single-user speed & full 256K Helix KV)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Ling-3.2-Air-NVFP4 \
   --max-batch 16 --max-seq-len 262144 --max-tokens 65536 \
   --kv-cache bf12 --prefix-cache on --tp 8 \
@@ -148,7 +148,7 @@ All commands below work identically with `./Ling-3.2-Air-NVFP4` (TP=1..8) or `./
 ### Multi-user Elastic Pool (`DP2 × TP4` on 8 nodes — highest `c8–c32` throughput & 10.5× lower TTFT)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Ling-3.2-Air-NVFP4 \
   --exec-mode elastic-pool --pool-tp 4 \
   --max-batch 16 --max-seq-len 65536 --max-tokens 32768 \
@@ -160,7 +160,7 @@ All commands below work identically with `./Ling-3.2-Air-NVFP4` (TP=1..8) or `./
 ### What you should see
 
 ```text
-gb10_inference v0.8.1 (veloGB10) — ...
+velo_inference v0.8.1 (VeloEngine) — ...
 configuration:
   mode           server (OpenAI-compatible HTTP API)
   model          ./Ling-3.2-Air-NVFP4

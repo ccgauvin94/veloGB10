@@ -10,7 +10,7 @@
 # Drives the release binary on .11. Each case runs detached with the log in /tmp; the poller greps
 # the log for the success/forbidden marker, kills the instant it lands. Exit 0 = all green.
 set -u
-BIN="${GB10_BIN:-$(dirname "$0")/../target/release/gb10_inference}"
+BIN="${VELO_BIN:-${GB10_BIN:-$(dirname "$0")/../target/release/velo_inference}}"
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
 VALID="${GB10_VALID_MODEL_DIR:-}"
 if [[ -z "$VALID" ]]; then
@@ -22,7 +22,7 @@ BASE="/tmp/model_load_fixtures"
 LOGBASE=/tmp/model_load_gate
 mkdir -p "$LOGBASE"
 
-pkill -x gb10_inference 2>/dev/null; sleep 2   # clean GPU first
+pkill -x velo_inference 2>/dev/null; pkill -x gb10_inference 2>/dev/null; sleep 2   # clean GPU first
 
 # ---- build the broken fixtures ----
 python3 - "$BASE" <<'PY'
@@ -76,7 +76,7 @@ run_case() {
     if grep -qE "memory allocation of|Aborted \(core dumped\)|panicked at|SIGABRT|core dumped" "$log" 2>/dev/null; then ok=0; break; fi
     sleep 2
   done
-  pkill -x gb10_inference 2>/dev/null
+  pkill -x velo_inference 2>/dev/null; pkill -x gb10_inference 2>/dev/null
   # Assert the graceful message AND no forbidden crash marker.
   local has_msg=0; grep -qE "$expect" "$log" && has_msg=1
   local forbidden=$(grep -cE "memory allocation of|Aborted \(core dumped\)|panicked at|SIGABRT|core dumped" "$log")

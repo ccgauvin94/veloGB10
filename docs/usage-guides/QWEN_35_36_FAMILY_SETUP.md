@@ -21,7 +21,7 @@ This guide walks through bringing up the **Qwen 3.6** family (including **Qwen3.
 | **VeriLoop-E2 NVFP4-FULL** | [doth4580/VeriLoop-E2-NVFP4-FULL](https://huggingface.co/doth4580/VeriLoop-E2-NVFP4-FULL) | `16.3 GB` | `qwen3_5` (64L dense) | Built-in MTP | TP=1, TP=2, TP=4 |
 
 > **The head ships only the shards each node needs — you do not copy models or drafters to the node machines.**
-> All models above run on the single self-contained static `gb10_inference` binary with zero separate `src/ptx/` folder required.
+> All models above run on the single self-contained static `velo_inference` binary with zero separate `src/ptx/` folder required.
 
 ---
 
@@ -76,7 +76,7 @@ hf download doth4580/Qwen3.5-0.8B-NVFP4-MIXED \
 On **each peer machine**, start the worker node daemon:
 
 ```bash
-./gb10_inference --node --port 29500
+./velo_inference --node --port 29500
 ```
 
 Replace the example RFC 5737 `192.0.2.x` peer addresses below with your own node IPs.
@@ -90,7 +90,7 @@ Replace the example RFC 5737 `192.0.2.x` peer addresses below with your own node
 #### Single machine (TP=1)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen3.6-35B-A3B-NVFP4-FULL \
   --kv-cache k8v8 --fp8-prefill off \
   --max-seq-len 262144 --max-batch 1 --max-tokens 65536 \
@@ -102,7 +102,7 @@ Replace the example RFC 5737 `192.0.2.x` peer addresses below with your own node
 #### TP=2 (1 node + head)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen3.6-35B-A3B-NVFP4-FULL \
   --tp 2 --nodes 192.0.2.12:29500 \
   --kv-cache k8v8 --fp8-prefill off \
@@ -115,7 +115,7 @@ Replace the example RFC 5737 `192.0.2.x` peer addresses below with your own node
 #### TP=4 (3 nodes + head)
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen3.6-35B-A3B-NVFP4-FULL \
   --tp 4 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 \
   --kv-cache k8v8 --fp8-prefill off \
@@ -133,13 +133,13 @@ Fits on a **single 128 GB DGX Spark (TP=1)** or scales across **TP=2 / TP=4**:
 
 ```bash
 # Single machine (TP=1)
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen3.5-122B-A10B-NVFP4-MIXED \
   --kv-cache k8v8 --max-seq-len 131072 --max-batch 4 --max-tokens 32768 \
   --prefix-cache on --mtp auto
 
 # TP=4 (3 nodes + head, full 256K context)
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Qwen3.5-122B-A10B-NVFP4-MIXED \
   --tp 4 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 \
   --kv-cache k8v8 --max-seq-len 262144 --max-batch 8 --max-tokens 65536 \
@@ -153,7 +153,7 @@ Fits on a **single 128 GB DGX Spark (TP=1)** or scales across **TP=2 / TP=4**:
 All run out of the box on a single DGX Spark (TP=1) or TP=2/TP=4:
 
 ```bash
-./gb10_inference --server --port 9000 \
+./velo_inference --server --port 9000 \
   --model-dir ./Kwaipilot-KAT-Coder-V2.5-Dev-NVFP4-MIXED \
   --kv-cache k8v8 --max-seq-len 262144 --max-batch 4 --max-tokens 65536 \
   --prefix-cache on --mtp auto
