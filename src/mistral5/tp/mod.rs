@@ -6,7 +6,7 @@ pub mod ship;
 pub mod xport;
 
 use self::xport::Xport;
-use anyhow::{ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::io::{Read, Write};
@@ -19,13 +19,21 @@ pub enum Op {
     Forward {
         tokens: Vec<u32>,
         want_logits: bool,
-        /// Prefix length the head matched/restored from its prefix cache
-        /// (0 = full prefill). The node resolves the same prefix length from
-        /// its locally synchronized memory-only cache and must agree; this
-        /// keeps TP2 suffix forwards and collectives in lockstep.
+        /// Prefix length the head matched from its memory/disk prefix cache
+        /// (0 = full prefill). When non-zero the node resolves that exact
+        /// length from its own rank-local memory/disk cache, replies with
+        /// `Op::PrefixAck` *before* restoring/forwarding, and both ranks use
+        /// only the acknowledged length. This keeps TP2 suffix forwards and
+        /// collectives in lockstep even when rank-local disk/LRU state
+        /// diverges (a rejection downgrades both ranks to a full prefill).
         #[serde(default)]
         prefix_len: usize,
     },
+    /// Node -> head prefix handshake reply for a non-zero
+    /// `Op::Forward { prefix_len }`: the announced length if the node found
+    /// that exact entry locally (memory or disk), otherwise 0 (the head
+    /// discards its candidate and both ranks forward the full prompt).
+    PrefixAck { prefix_len: usize },
     Verify { tokens: Vec<u32>, pos0: usize },
     Commit { acc: usize, k: usize, pos0: usize },
     /// Draft-step synchronization: head has placed its MTP hidden in `out_a`;
@@ -66,18 +74,67 @@ impl TpRank {
         self.x.all_reduce_f32(stream, ptr, n)
     }
 
+    fn write_op(stream: &mut TcpStream, op: &Op) -> Result<()> {
+        let payload = serde_json::to_vec(op)?;
+        let len = (payload.len() as u32).to_le_bytes();
+        stream.write_all(&len)?;
+        stream.write_all(&payload)?;
+        Ok(())
+    }
+
+    /// Node side: send one op frame (used for `Op::PrefixAck`) on the control
+    /// stream. Same framing as head->node `broadcast_op` / `recv_op`.
+    pub fn send_op(stream: &mut TcpStream, op: &Op) -> Result<()> {
+        Self::write_op(stream, op)
+    }
+
     pub fn broadcast_op(&self, op: &Op) -> Result<()> {
         if !self.is_head {
             return Ok(());
         }
-        let payload = serde_json::to_vec(op)?;
-        let len = (payload.len() as u32).to_le_bytes();
         let mut streams = self.streams.borrow_mut();
         for s in streams.iter_mut() {
-            s.write_all(&len)?;
-            s.write_all(&payload)?;
+            Self::write_op(s, op)?;
         }
         Ok(())
+    }
+
+    /// Head side: broadcast `op` (must be `Op::Forward` with non-zero
+    /// `prefix_len`) and block for one `Op::PrefixAck` from every node. The
+    /// node sends the ack after resolving the announced prefix from its local
+    /// memory/disk cache and before restoring or forwarding, so a missing or
+    /// mismatched entry downgrades both ranks to a full prefill instead of
+    /// desyncing the forward schedule. Returns the common acknowledged length
+    /// (or an error if nodes disagree or reply with a different op).
+    pub fn broadcast_op_await_prefix_ack(&self, op: &Op) -> Result<usize> {
+        if !self.is_head {
+            return Ok(0);
+        }
+        let mut streams = self.streams.borrow_mut();
+        for s in streams.iter_mut() {
+            Self::write_op(s, op)?;
+        }
+        let mut agreed: Option<usize> = None;
+        for (i, s) in streams.iter_mut().enumerate() {
+            match Self::recv_op(s)
+                .with_context(|| format!("node rank {} prefix ack", i + 1))?
+            {
+                Op::PrefixAck { prefix_len } => {
+                    if let Some(prev) = agreed {
+                        ensure!(
+                            prev == prefix_len,
+                            "mistral5 TP nodes disagreed on prefix ack: {prev} vs {prefix_len}"
+                        );
+                    }
+                    agreed = Some(prefix_len);
+                }
+                other => bail!(
+                    "expected Op::PrefixAck from node rank {}, got {other:?}",
+                    i + 1
+                ),
+            }
+        }
+        Ok(agreed.unwrap_or(0))
     }
 
     pub fn recv_op(stream: &mut TcpStream) -> Result<Op> {

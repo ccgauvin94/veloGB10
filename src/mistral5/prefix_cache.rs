@@ -6,16 +6,24 @@
 //! bookkeeping and optional on-disk persistence under
 //! `~/.cache/velogb10/mistral5_prefix/`.
 //!
-//! Enabled by default for TP1 and TP2 (memory-only under TP2). Under TP2 the
-//! head decides the longest matching prefix length and ships it in
-//! `Op::Forward { prefix_len }`; the node resolves the same length from its
-//! locally synchronized in-memory cache (both ranks snapshot every forward in
-//! lockstep). Disk persistence is disabled under TP2 so the two ranks cannot
-//! disagree on disk state.
+//! Enabled by default for TP1 and TP2 (memory + optional disk on both). Each
+//! rank has its own disk store and its model tag includes rank/world, so the
+//! two ranks' disk files never collide; however their LRU contents and file
+//! mtimes may legitimately diverge (restarts, stale directory, per-rank disk
+//! eviction). Under TP2 the head therefore picks a longest matching prefix
+//! from its own memory/disk cache, ships `prefix_len` in `Op::Forward`, and —
+//! when non-zero — waits for the node's `Op::PrefixAck`. The node resolves
+//! the exact announced length from its own memory or disk and replies with
+//! the accepted length (announced) or 0 (missing/corrupt/ineligible). The
+//! head restores only when the node accepted the same length (the node then
+//! restores its local entry and both forward the suffix in lockstep);
+//! otherwise the head discards its candidate and both ranks forward the full
+//! prompt. A disk disagreement can only downgrade to a full prefill, never
+//! hang or produce mismatched state.
 //!
 //! Environment flags:
-//! - `MISTRAL5_PREFIX_CACHE=0`     disable prefix caching entirely (default on; TP1 + TP2 memory)
-//! - `MISTRAL5_PREFIX_DISK=0`      keep entries in host memory only (default on; always off under TP2)
+//! - `MISTRAL5_PREFIX_CACHE=0`     disable prefix caching entirely (default on; TP1 + TP2)
+//! - `MISTRAL5_PREFIX_DISK=0`      keep entries in host memory only (default on; works on TP1 + TP2)
 //! - `MISTRAL5_PREFIX_DIR=...`     override disk directory (default `$HOME/.cache/velogb10/mistral5_prefix`)
 //! - `MISTRAL5_PREFIX_MEM_MB=N`    host-memory LRU budget in MiB (default 512)
 //! - `MISTRAL5_PREFIX_MAX_ENTRIES=N` max entries in memory LRU (default 8)
@@ -183,11 +191,38 @@ fn env_usize(name: &str, default: usize) -> usize {
     std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(default)
 }
 
-/// Resolve (cache enabled, disk enabled) from the requested flags. TP2 keeps
-/// prefix caching enabled but forces disk persistence off so both ranks stay
-/// on identical in-memory state only.
+/// Resolve (cache enabled, disk enabled) from the requested flags. TP2 uses
+/// the same policy as TP1: each rank persists to its own rank-tagged disk
+/// store and the `Op::PrefixAck` handshake (see `agree_on_announced`) keeps
+/// lockstep when the two ranks' memory/disk state diverges.
 pub fn cache_policy(requested: bool, disk_requested: bool, is_tp: bool) -> (bool, bool) {
-    (requested, disk_requested && !is_tp)
+    let _ = is_tp;
+    (requested, disk_requested)
+}
+
+/// Result of matching the TP node's `Op::PrefixAck` reply against the prefix
+/// length the head announced in `Op::Forward`. A node may accept the exact
+/// announced length or reject it (`0`, requesting a full prefill); any other
+/// value is a protocol violation and fails loudly before either rank restores
+/// or forwards.
+pub fn agree_on_announced(planned_len: usize, node_reply: usize) -> Result<usize, String> {
+    if planned_len == 0 {
+        return if node_reply == 0 {
+            Ok(0)
+        } else {
+            Err(format!("TP node acked prefix_len={node_reply} but head announced 0"))
+        };
+    }
+    if node_reply == planned_len {
+        Ok(planned_len)
+    } else if node_reply == 0 {
+        Ok(0)
+    } else {
+        Err(format!(
+            "TP node acked prefix_len={node_reply} for head-announced prefix_len={planned_len} \
+             (expected {planned_len} or 0)"
+        ))
+    }
 }
 
 impl CacheConfig {
@@ -215,10 +250,18 @@ impl CacheConfig {
             None
         };
         if is_tp && requested && log {
-            eprintln!(
-                "[mistral5-prefix] TP mode: memory cache enabled; disk {} (memory-only keeps ranks in lockstep)",
-                if disk_requested { "requested but disabled under TP" } else { "off" }
-            );
+            if disk_enabled {
+                eprintln!(
+                    "[mistral5-prefix] TP mode: memory + rank-local disk cache enabled; \
+                     head-announced prefixes are verified by node disk/memory via Op::PrefixAck \
+                     (disagreement falls back to full prefill)"
+                );
+            } else {
+                eprintln!(
+                    "[mistral5-prefix] TP mode: memory cache enabled; disk off \
+                     (MISTRAL5_PREFIX_DISK=0); head-announced prefixes still verified via Op::PrefixAck"
+                );
+            }
         }
         Self {
             enabled,
@@ -380,6 +423,7 @@ pub fn eligible_for_cache(
 /// Validate the node's local cache lookup against the prefix length announced
 /// by the TP head. Returns an error on any divergence so a desync fails loudly
 /// instead of silently forwarding mismatched state or deadlocking.
+#[allow(dead_code)]
 pub fn verify_announced_hit(
     announced: usize,
     local: Option<&PrefixEntry>,
@@ -1255,10 +1299,106 @@ impl PrefixCache {
     }
 
     /// Node-side resolution for the exact prefix length announced by the TP
-    /// head. The node does not independently choose a longest match: it bumps
-    /// the same single LRU tick the head's lookup performed, fetches exactly
-    /// `announced` (or none for 0), and touches that entry. Missing/mismatched
-    /// entries are returned as a hard error so TP ranks never silently diverge.
+    /// head: looks in memory first, then falls back to this rank's disk store
+    /// for exactly `announced` tokens. Returns `None` (never an error) when
+    /// the entry is missing/corrupt/ineligible so the node can reply
+    /// `Op::PrefixAck { prefix_len: 0 }` and both ranks fall back to a full
+    /// prefill in lockstep. A hit bumps the LRU tick and (for a disk hit) loads
+    /// the entry into memory so the subsequent restore path is identical to a
+    /// memory hit.
+    pub fn resolve_announced(
+        &mut self,
+        tokens: &[u32],
+        tag: u64,
+        announced: usize,
+    ) -> Option<Arc<PrefixEntry>> {
+        if !self.cfg.enabled {
+            return None;
+        }
+        self.tick += 1;
+        let tick = self.tick;
+        if announced == 0 {
+            return None;
+        }
+        if announced > tokens.len() || announced > MAX_PREFIX_LEN_SANITY {
+            if self.cfg.log {
+                eprintln!(
+                    "[mistral5-prefix] node reject announced len={announced} > request len={} (or sanity bound)",
+                    tokens.len()
+                );
+            }
+            return None;
+        }
+        let found_idx = self
+            .entries
+            .iter()
+            .enumerate()
+            .find(|(_, slot)| {
+                slot.tag == tag
+                    && slot.entry.prefix_len == announced
+                    && slot.entry.tokens.as_slice() == &tokens[..announced]
+            })
+            .map(|(i, _)| i);
+        if let Some(i) = found_idx {
+            let entry = self.entries[i].entry.clone();
+            self.entries[i].last_used = tick;
+            if self.cfg.log {
+                let kind = if announced == tokens.len() { "exact" } else { "suffix" };
+                eprintln!(
+                    "[mistral5-prefix] node memory hit ({kind}) len={announced} request={} tokens",
+                    tokens.len()
+                );
+            }
+            return Some(entry);
+        }
+        let disk_entry = if let Some(disk) = &self.disk {
+            if announced >= self.cfg.min_tokens {
+                // Exact length only: max_len=announced, min_len=announced-1.
+                disk_lookup(
+                    disk,
+                    &self.dims,
+                    &self.cfg,
+                    tokens,
+                    tag,
+                    announced,
+                    announced.saturating_sub(1),
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(entry) = disk_entry {
+            if self.cfg.log {
+                let kind = if announced == tokens.len() { "exact" } else { "suffix" };
+                eprintln!(
+                    "[mistral5-prefix] node disk hit ({kind}) len={announced} request={} tokens",
+                    tokens.len()
+                );
+            }
+            self.insert_memory(entry.clone(), tag);
+            return Some(entry);
+        }
+        if self.cfg.log {
+            eprintln!(
+                "[mistral5-prefix] node has no local memory/disk entry for announced len={announced} \
+                 request={} tokens (memory_entries={}, disk={})",
+                tokens.len(),
+                self.entries.len(),
+                self.disk.is_some()
+            );
+        }
+        None
+    }
+
+    /// Strict node-side resolution for the exact prefix length announced by the
+    /// TP head: fetches exactly `announced` (or none for 0) from memory/disk
+    /// and returns a hard error when unavailable. The serving path uses
+    /// [`Self::resolve_announced`] plus `Op::PrefixAck` instead so a missing
+    /// entry downgrades to a full prefill; this strict form remains available
+    /// for callers/tests that want a desync to fail loudly.
+    #[allow(dead_code)]
     pub fn touch_announced(
         &mut self,
         tokens: &[u32],
@@ -1278,37 +1418,60 @@ impl PrefixCache {
                 tokens.len()
             ));
         }
-        self.tick += 1;
-        let tick = self.tick;
-        let found_idx = self
-            .entries
-            .iter()
-            .enumerate()
-            .find(|(_, slot)| {
-                slot.tag == tag
-                    && slot.entry.prefix_len == announced
-                    && slot.entry.tokens.as_slice() == &tokens[..announced]
-            })
-            .map(|(i, _)| i);
-        let Some(i) = found_idx else {
-            return Err(format!(
+        let memory_entries = self.entries.len();
+        let entry = self.resolve_announced(tokens, tag, announced).ok_or_else(|| {
+            format!(
                 "node cache missing announced prefix_len={announced} (request_len={}, memory_entries={})",
                 tokens.len(),
-                self.entries.len()
-            ));
-        };
-        let hit = verify_announced_hit(announced, Some(self.entries[i].entry.as_ref()), tokens.len())?;
+                memory_entries
+            )
+        })?;
+        let hit = verify_announced_hit(announced, Some(entry.as_ref()), tokens.len())?;
         debug_assert!(hit.is_some());
-        let entry = self.entries[i].entry.clone();
-        self.entries[i].last_used = tick;
-        if self.cfg.log {
-            let kind = if announced == tokens.len() { "exact" } else { "suffix" };
-            eprintln!(
-                "[mistral5-prefix] node memory hit ({kind}) len={announced} request={} tokens",
-                tokens.len()
-            );
-        }
         Ok(Some(entry))
+    }
+
+    /// Drop a head-side candidate that the TP node rejected: removes the
+    /// matching in-memory slot and this rank's matching disk file so a
+    /// one-sided/stale snapshot is not proposed again (which could mask a
+    /// shorter prefix present on both ranks). Returns true if either the
+    /// memory slot or disk file was removed.
+    pub fn forget_candidate(&mut self, tag: u64, entry: &PrefixEntry) -> bool {
+        let mut removed = false;
+        if let Some(pos) = self.entries.iter().position(|s| {
+            s.tag == tag
+                && s.entry.prefix_len == entry.prefix_len
+                && s.entry.tokens == entry.tokens
+        }) {
+            let old = self.entries.remove(pos);
+            self.total_bytes = self.total_bytes.saturating_sub(old.entry.byte_len());
+            removed = true;
+        }
+        if let Some(disk) = &self.disk {
+            let path = disk.dir.join(file_name_for(tag, entry));
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    removed = true;
+                    if self.cfg.log {
+                        eprintln!(
+                            "[mistral5-prefix] removed rejected candidate len={} from disk {}",
+                            entry.prefix_len,
+                            path.display()
+                        );
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    if self.cfg.log {
+                        eprintln!(
+                            "[mistral5-prefix] failed to remove rejected candidate {}: {e}",
+                            path.display()
+                        );
+                    }
+                }
+            }
+        }
+        removed
     }
 
     /// Store a snapshot in the memory LRU and optionally on disk.
@@ -1424,6 +1587,93 @@ mod tests {
         PrefixDims::new(n_layers, true, 16, 8)
     }
 
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "m5_prefix_test_{name}_{pid}_{seq}_{nanos}"
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn disk_cfg(dir: &Path, max_entries: usize) -> CacheConfig {
+        CacheConfig {
+            enabled: true,
+            disk_enabled: true,
+            log: false,
+            mem_limit_bytes: 16 * 1024 * 1024,
+            max_entries,
+            disk_limit_bytes: 64 * 1024 * 1024,
+            disk_dir: Some(dir.to_path_buf()),
+            min_tokens: 4,
+            snap_stride: 0,
+        }
+    }
+
+    fn disk_files(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| {
+                        let n = e.file_name();
+                        let n = n.to_string_lossy();
+                        n.starts_with("m5p_") && n.ends_with(".bin")
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Simulate the TP2 head/node prefix handshake against two independent
+    /// PrefixCache stores (rank-local tags and disk directories).
+    /// Returns `(accepted_len, head_forgot_candidate)`.
+    fn tp_handshake(
+        head: &mut PrefixCache,
+        node: &mut PrefixCache,
+        tokens: &[u32],
+        head_tag: u64,
+        node_tag: u64,
+    ) -> (usize, bool) {
+        let planned = head.lookup_longest(tokens, head_tag);
+        let planned_len = planned.as_ref().map(|e| e.prefix_len).unwrap_or(0);
+        if planned_len == 0 {
+            // Head announces 0: no ack round trip, node ignores local state.
+            return (0, false);
+        }
+        let reply = node
+            .resolve_announced(tokens, node_tag, planned_len)
+            .map(|e| e.prefix_len)
+            .unwrap_or(0);
+        let accepted = agree_on_announced(planned_len, reply).unwrap();
+        if accepted == 0 {
+            let removed = planned
+                .map(|e| head.forget_candidate(head_tag, &e))
+                .unwrap_or(false);
+            (0, removed)
+        } else {
+            (accepted, false)
+        }
+    }
+
     #[test]
     fn longest_prefix_match_and_lru_eviction() {
         let dims = small_dims(2);
@@ -1497,11 +1747,22 @@ mod tests {
         assert!(cache.touch_announced(&toks, 99, 0).unwrap().is_none());
         assert!(cache.touch_announced(&toks, 100, 8).is_err());
 
-        // TP2 enables memory caching but always disables disk persistence.
+        // TP2 uses the same policy as TP1: disk persistence is enabled on
+        // both ranks (rank-local tags + Op::PrefixAck handshake keep lockstep).
         assert_eq!(cache_policy(true, true, false), (true, true));
-        assert_eq!(cache_policy(true, true, true), (true, false));
+        assert_eq!(cache_policy(true, true, true), (true, true));
         assert_eq!(cache_policy(true, false, true), (true, false));
         assert_eq!(cache_policy(false, true, false), (false, true));
+        assert_eq!(cache_policy(false, true, true), (false, true));
+
+        // Handshake agreement rule: accept the exact announced len or a 0
+        // rejection (full-prefill fallback); anything else is a protocol error.
+        assert_eq!(agree_on_announced(8, 8).unwrap(), 8);
+        assert_eq!(agree_on_announced(8, 0).unwrap(), 0);
+        assert_eq!(agree_on_announced(0, 0).unwrap(), 0);
+        assert!(agree_on_announced(8, 4).is_err());
+        assert!(agree_on_announced(8, 9).is_err());
+        assert!(agree_on_announced(0, 8).is_err());
     }
 
     #[test]
@@ -1589,5 +1850,178 @@ mod tests {
         let (eh1, eh2) = hash_tokens(&entry.tokens);
         assert_eq!((h1, h2), (eh1, eh2));
         assert!(parse_file_name("junk.bin").is_none());
+    }
+
+    #[test]
+    fn model_tag_includes_rank_and_world() {
+        let dir = TempDir::new("tag");
+        let r0 = model_tag(dir.path(), 0, 2, 100, 200, true);
+        let r1 = model_tag(dir.path(), 1, 2, 100, 200, true);
+        let w1 = model_tag(dir.path(), 0, 1, 100, 200, true);
+        assert_ne!(r0, r1, "TP ranks must have distinct disk tags");
+        assert_ne!(r0, w1, "TP world/topology must change the tag");
+        assert_eq!(r0, model_tag(dir.path(), 0, 2, 100, 200, true));
+    }
+
+    #[test]
+    fn tp2_disk_roundtrip_survives_restart_and_respects_disk_off() {
+        let dims = small_dims(2);
+        let head_dir = TempDir::new("tp2_head");
+        let node_dir = TempDir::new("tp2_node");
+        let head_tag = model_tag(head_dir.path(), 0, 2, 100, 200, true);
+        let node_tag = model_tag(node_dir.path(), 1, 2, 100, 200, true);
+        assert_ne!(head_tag, node_tag);
+        let tokens: Vec<u32> = (10..22).collect();
+        let entry = Arc::new(make_entry(12, &tokens, &dims));
+
+        {
+            let mut head = PrefixCache::new(disk_cfg(head_dir.path(), 4), dims);
+            let mut node = PrefixCache::new(disk_cfg(node_dir.path(), 4), dims);
+            head.insert(entry.clone(), head_tag);
+            node.insert(entry.clone(), node_tag);
+            assert_eq!(disk_files(head_dir.path()), 1);
+            assert_eq!(disk_files(node_dir.path()), 1);
+            // Rank tags isolate files: head's cache never sees node's file.
+            assert!(head.lookup_longest(&tokens, node_tag).is_none());
+        }
+
+        // Simulated restart: fresh caches (memory empty) still restore from
+        // each rank's own disk and agree through the handshake.
+        let mut head = PrefixCache::new(disk_cfg(head_dir.path(), 4), dims);
+        let mut node = PrefixCache::new(disk_cfg(node_dir.path(), 4), dims);
+        let (accepted, forgot) = tp_handshake(&mut head, &mut node, &tokens, head_tag, node_tag);
+        assert_eq!(accepted, 12);
+        assert!(!forgot);
+        assert_eq!(head.memory_entries(), 1);
+        assert_eq!(node.memory_entries(), 1);
+        // Both ranks resolved the same content.
+        let h = head.lookup_longest(&tokens, head_tag).unwrap();
+        let n = node.touch_announced(&tokens, node_tag, 12).unwrap().unwrap();
+        assert_eq!(h.tokens, n.tokens);
+        assert_eq!(h.layers[0].kc, n.layers[0].kc);
+        assert_eq!(h.last_hidden, n.last_hidden);
+
+        // MISTRAL5_PREFIX_DISK=0 semantics: memory-only caches ignore files.
+        let mut head_mem = PrefixCache::new(CacheConfig::memory_only(4, 1 << 20, 4), dims);
+        let mut node_mem = PrefixCache::new(CacheConfig::memory_only(4, 1 << 20, 4), dims);
+        assert!(head_mem.lookup_longest(&tokens, head_tag).is_none());
+        assert!(node_mem.resolve_announced(&tokens, node_tag, 12).is_none());
+        assert!(node_mem.touch_announced(&tokens, node_tag, 12).is_err());
+    }
+
+    #[test]
+    fn tp2_desync_node_missing_disk_entry_falls_back_not_hangs() {
+        let dims = small_dims(1);
+        let head_dir = TempDir::new("desync_head");
+        let node_dir = TempDir::new("desync_node");
+        let head_tag = 0x1001u64;
+        let node_tag = 0x1002u64;
+        let tokens: Vec<u32> = (0..16).collect();
+        let entry = Arc::new(make_entry(16, &tokens, &dims));
+
+        // Head has the entry on disk; node's disk directory is empty (e.g.
+        // stale/missing dir, or node evicted by its own mtime/budget LRU).
+        {
+            let mut head = PrefixCache::new(disk_cfg(head_dir.path(), 4), dims);
+            head.insert(entry.clone(), head_tag);
+        }
+        assert_eq!(disk_files(head_dir.path()), 1);
+        assert_eq!(disk_files(node_dir.path()), 0);
+
+        let mut head = PrefixCache::new(disk_cfg(head_dir.path(), 4), dims);
+        let mut node = PrefixCache::new(disk_cfg(node_dir.path(), 4), dims);
+        let (accepted, forgot) = tp_handshake(&mut head, &mut node, &tokens, head_tag, node_tag);
+        // Node rejects; head discards memory+disk candidate and both ranks
+        // proceed with prefix_len=0 (full prefill) instead of erroring.
+        assert_eq!(accepted, 0);
+        assert!(forgot);
+        assert_eq!(head.memory_entries(), 0);
+        assert_eq!(node.memory_entries(), 0);
+        assert_eq!(disk_files(head_dir.path()), 0, "rejected candidate removed from head disk");
+        // A subsequent request no longer proposes the stale candidate.
+        assert!(head.lookup_longest(&tokens, head_tag).is_none());
+
+        // Reverse direction: node has a disk entry the head does not. Head
+        // announces 0 and never probes; node's local reward cannot desync.
+        let head2_dir = TempDir::new("rev_head");
+        let node2_dir = TempDir::new("rev_node");
+        {
+            let mut node = PrefixCache::new(disk_cfg(node2_dir.path(), 4), dims);
+            node.insert(entry.clone(), node_tag);
+        }
+        let mut head = PrefixCache::new(disk_cfg(head2_dir.path(), 4), dims);
+        let mut node = PrefixCache::new(disk_cfg(node2_dir.path(), 4), dims);
+        let (accepted, forgot) = tp_handshake(&mut head, &mut node, &tokens, head_tag, node_tag);
+        assert_eq!(accepted, 0);
+        assert!(!forgot);
+        assert_eq!(head.memory_entries(), 0);
+        assert_eq!(disk_files(head2_dir.path()), 0);
+
+        // Corrupt node file is treated as a miss/removal (never restored).
+        let head3_dir = TempDir::new("corrupt_head");
+        let node3_dir = TempDir::new("corrupt_node");
+        {
+            let mut head = PrefixCache::new(disk_cfg(head3_dir.path(), 4), dims);
+            let mut node = PrefixCache::new(disk_cfg(node3_dir.path(), 4), dims);
+            head.insert(entry.clone(), head_tag);
+            node.insert(entry.clone(), node_tag);
+        }
+        for ent in std::fs::read_dir(node3_dir.path()).unwrap().flatten() {
+            let path = ent.path();
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes[HEADER_LEN + 3] ^= 0xff;
+            std::fs::write(&path, bytes).unwrap();
+        }
+        let mut head = PrefixCache::new(disk_cfg(head3_dir.path(), 4), dims);
+        let mut node = PrefixCache::new(disk_cfg(node3_dir.path(), 4), dims);
+        let (accepted, forgot) = tp_handshake(&mut head, &mut node, &tokens, head_tag, node_tag);
+        assert_eq!(accepted, 0);
+        assert!(forgot);
+        assert_eq!(disk_files(node3_dir.path()), 0, "corrupt node entry removed");
+        assert_eq!(disk_files(head3_dir.path()), 0);
+    }
+
+    #[test]
+    fn tp2_rejected_longer_candidate_unblocks_shorter_shared_prefix() {
+        let dims = small_dims(1);
+        let head_dir = TempDir::new("short_head");
+        let node_dir = TempDir::new("short_node");
+        let head_tag = 0x2001u64;
+        let node_tag = 0x2002u64;
+        let tokens: Vec<u32> = (0..16).collect();
+        let long = Arc::new(make_entry(16, &tokens, &dims));
+        let short = Arc::new(make_entry(8, &tokens[..8], &dims));
+
+        // Head has stale long + valid short; node only has short.
+        {
+            let mut head = PrefixCache::new(disk_cfg(head_dir.path(), 8), dims);
+            let mut node = PrefixCache::new(disk_cfg(node_dir.path(), 8), dims);
+            head.insert(long.clone(), head_tag);
+            head.insert(short.clone(), head_tag);
+            node.insert(short.clone(), node_tag);
+        }
+
+        let mut head = PrefixCache::new(disk_cfg(head_dir.path(), 8), dims);
+        let mut node = PrefixCache::new(disk_cfg(node_dir.path(), 8), dims);
+        // First request proposes len=16; node rejects and head forgets it.
+        let (accepted, forgot) = tp_handshake(&mut head, &mut node, &tokens, head_tag, node_tag);
+        assert_eq!(accepted, 0);
+        assert!(forgot);
+        // Second request proposes the shared shorter len=8 and succeeds.
+        let (accepted, forgot) = tp_handshake(&mut head, &mut node, &tokens, head_tag, node_tag);
+        assert_eq!(accepted, 8);
+        assert!(!forgot);
+        assert_eq!(head.memory_entries(), 1);
+        assert_eq!(node.memory_entries(), 1);
+    }
+
+    #[test]
+    fn tp2_disagreeing_ack_is_protocol_error() {
+        // A node may only echo the announced length or reply 0. Any other
+        // value fails loudly before either rank restores or forwards.
+        assert!(agree_on_announced(16, 8).is_err());
+        assert!(agree_on_announced(16, 17).is_err());
+        assert_eq!(agree_on_announced(16, 16).unwrap(), 16);
+        assert_eq!(agree_on_announced(16, 0).unwrap(), 0);
     }
 }

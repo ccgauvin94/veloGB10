@@ -5,12 +5,16 @@
 //! `min(max_seq, MISTRAL5_INIT_SEQ or 2048)` tokens and grow geometrically on
 //! demand up to `max_seq` via `ensure_seq_capacity`. A token-prefix cache
 //! (`prefix_cache.rs`) snapshots the post-prefill sequence state in host
-//! memory (and optionally on disk on TP1) and restores the longest matching
-//! prefix before forwarding only the suffix. An exact-length prompt hit
-//! restores KV/GDP/hidden state and last-row hidden, recomputes only lm_head
-//! on the head, and skips all prefill compute. Under TP2 the head announces
-//! `prefix_len` in `Op::Forward` and both ranks restore/forward in lockstep
-//! from synchronized memory-only caches.
+//! memory (and optionally on disk, on TP1 and both TP2 ranks) and restores the
+//! longest matching prefix before forwarding only the suffix. An exact-length
+//! prompt hit restores KV/GDP/hidden state and last-row hidden, recomputes only
+//! lm_head on the head, and skips all prefill compute. Under TP2 the head
+//! announces `prefix_len` in `Op::Forward`; when non-zero the node resolves
+//! that exact length from its own memory/disk cache and replies
+//! `Op::PrefixAck { prefix_len: announced | 0 }` before either rank restores
+//! or forwards. The head restores/announces only the length the node accepted,
+//! so a rank-local disk/LRU disagreement downgrades to a full prefill on both
+//! ranks instead of hanging or diverging.
 
 use super::config::*;
 use super::tp::shard::TpGeom;
@@ -534,8 +538,9 @@ impl Mistral5Model {
     /// Copy a snapshot back into device buffers before the suffix forward (or
     /// before lm_head on an exact hit). Validates all shapes first; on failure
     /// TP1 callers fall back to a full prefill from `cur_pos = 0` (and zero the
-    /// GDP state again), while TP ranks must fail because the prefix length was
-    /// already announced to the node.
+    /// GDP state again), while TP ranks must fail because both ranks already
+    /// committed to the node-acked prefix length via `Op::Forward` /
+    /// `Op::PrefixAck`.
     fn try_restore_prefix(&mut self, entry: &prefix_cache::PrefixEntry) -> Result<bool> {
         let n = entry.prefix_len;
         let rec_bytes = GDP_LAYERS * self.geom.gdp_state_floats() * 4;
@@ -599,9 +604,10 @@ impl Mistral5Model {
     }
 
     fn try_maybe_snapshot_prefix(&mut self, tokens: &[u32], prefix_len: usize) -> Result<()> {
-        // TP2 ranks snapshot in lockstep too: the head's Op::Forward carries
-        // only the matched prefix length and the node must have the same
-        // in-memory entry to restore. Disk is disabled under TP2.
+        // TP2 ranks snapshot in lockstep too (both persist to their own
+        // rank-tagged disk store when disk is enabled). They always run the
+        // same forward schedule because the head only restores a prefix the
+        // node acknowledged via Op::PrefixAck, so both capture/write alike.
         if !self.prefix_cache.enabled() {
             return Ok(());
         }
@@ -1524,19 +1530,42 @@ impl Mistral5Model {
     /// `prefix_len` to the TP node, then restores/forwards identically on both
     /// ranks.
     pub fn process_tokens(&mut self, tokens: &[u32], want_last_logits: bool) -> Result<()> {
-        self.process_tokens_inner(tokens, want_last_logits, None)
+        self.process_tokens_inner(tokens, want_last_logits, None, None)
     }
 
-    /// Node-side entry point for `Op::Forward { prefix_len }`: validates its
-    /// local memory prefix cache matches the head's announced prefix length,
+    /// Node-side entry point for `Op::Forward { prefix_len }`: resolves the
+    /// head's announced prefix length from its local memory/disk cache,
     /// restores the same state, and forwards the same suffix in lockstep.
+    /// Without an ack callback, a missing entry is a hard error; the serving
+    /// loop uses [`Self::process_tokens_tp_node_acked`] so it can reply
+    /// `Op::PrefixAck { prefix_len: 0 }` and fall back to a full prefill.
     pub fn process_tokens_tp_node(
         &mut self,
         tokens: &[u32],
         want_last_logits: bool,
         announced_prefix_len: usize,
     ) -> Result<()> {
-        self.process_tokens_inner(tokens, want_last_logits, Some(announced_prefix_len))
+        self.process_tokens_inner(tokens, want_last_logits, Some(announced_prefix_len), None)
+    }
+
+    /// Node-side entry point used by the TP serving loop: resolves the
+    /// announced prefix (memory or disk), invokes `prefix_ack(accepted_len)`
+    /// when `announced_prefix_len > 0` (accepted is the announced length or
+    /// 0 to request a head-side full-prefill fallback), then restores and
+    /// forwards in lockstep using only the accepted length.
+    pub fn process_tokens_tp_node_acked(
+        &mut self,
+        tokens: &[u32],
+        want_last_logits: bool,
+        announced_prefix_len: usize,
+        prefix_ack: &mut dyn FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
+        self.process_tokens_inner(
+            tokens,
+            want_last_logits,
+            Some(announced_prefix_len),
+            Some(prefix_ack),
+        )
     }
 
     fn process_tokens_inner(
@@ -1544,6 +1573,7 @@ impl Mistral5Model {
         tokens: &[u32],
         want_last_logits: bool,
         announced_prefix: Option<usize>,
+        mut prefix_ack: Option<&mut dyn FnMut(usize) -> Result<()>>,
     ) -> Result<()> {
         ensure!(!tokens.is_empty(), "tokens must not be empty");
         let is_node = self.tp.as_ref().map(|t| !t.is_head).unwrap_or(false);
@@ -1581,34 +1611,75 @@ impl Mistral5Model {
                     planned_entry = Some(entry);
                 }
             }
-            if let Some(tp) = &self.tp {
-                if tp.is_head {
-                    tp.broadcast_op(&super::tp::Op::Forward {
-                        tokens: tokens.to_vec(),
-                        want_logits: want_last_logits,
-                        prefix_len: planned_len,
-                    })?;
+            let is_tp_head = self.tp.as_ref().map(|t| t.is_head).unwrap_or(false);
+            if is_tp_head {
+                let op = super::tp::Op::Forward {
+                    tokens: tokens.to_vec(),
+                    want_logits: want_last_logits,
+                    prefix_len: planned_len,
+                };
+                if planned_len > 0 {
+                    // TP2 prefix handshake: the node resolves the exact
+                    // announced length from its own memory/disk cache and
+                    // replies with the accepted length (announced or 0)
+                    // before either rank restores/forwards.
+                    let node_reply = self
+                        .tp
+                        .as_ref()
+                        .expect("is_tp_head")
+                        .broadcast_op_await_prefix_ack(&op)?;
+                    let accepted = prefix_cache::agree_on_announced(planned_len, node_reply)
+                        .map_err(|e| anyhow!("mistral5 TP prefix handshake: {e}"))?;
+                    if accepted != planned_len {
+                        let rejected_len = planned_len;
+                        if let Some(entry) = planned_entry.take() {
+                            let removed =
+                                self.prefix_cache.forget_candidate(self.prefix_tag, &entry);
+                            if self.prefix_cache.log_enabled() {
+                                eprintln!(
+                                    "[mistral5-prefix] TP node rejected announced prefix_len={rejected_len} \
+                                     (request_len={}); head discarded local candidate \
+                                     (removed={removed}) and both ranks fall back to full prefill",
+                                    tokens.len()
+                                );
+                            }
+                        }
+                        planned_len = 0;
+                    }
+                } else {
+                    self.tp
+                        .as_ref()
+                        .expect("is_tp_head")
+                        .broadcast_op(&op)?;
                 }
             }
         } else {
             let announced = announced_prefix.expect("checked above");
-            if cache_ok {
-                let tag = self.prefix_tag;
-                let local = self.prefix_cache.touch_announced(tokens, tag, announced)
-                    .map_err(|e| anyhow!("mistral5 TP node prefix cache desync: {e}"))?;
-                if let Some(entry) = local {
-                    planned_entry = Some(entry);
-                    planned_len = announced;
+            let mut accepted = 0usize;
+            if announced > 0 {
+                if cache_ok {
+                    let tag = self.prefix_tag;
+                    if let Some(entry) = self.prefix_cache.resolve_announced(tokens, tag, announced) {
+                        planned_entry = Some(entry);
+                        planned_len = announced;
+                        accepted = announced;
+                    }
+                } else if self.prefix_cache.log_enabled() {
+                    eprintln!(
+                        "[mistral5-prefix] TP node: head announced prefix_len={announced} for an \
+                         ineligible or locally-disabled request (fresh={fresh}, media={has_media}, \
+                         cache_enabled={}, len={}, min_tokens={}); replying 0",
+                        self.prefix_cache.enabled(),
+                        tokens.len(),
+                        self.prefix_cache.min_tokens()
+                    );
                 }
-            } else {
-                ensure!(
-                    announced == 0,
-                    "mistral5 TP node: head announced prefix_len={announced} for ineligible request \
-                     (fresh={fresh}, media={has_media}, cache_enabled={}, len={}, min_tokens={})",
-                    self.prefix_cache.enabled(),
-                    tokens.len(),
-                    self.prefix_cache.min_tokens()
-                );
+                if let Some(ack) = prefix_ack.as_mut() {
+                    ack(accepted)?;
+                }
+            } else if cache_ok {
+                let tag = self.prefix_tag;
+                let _ = self.prefix_cache.resolve_announced(tokens, tag, 0);
             }
         }
         let mut start = 0usize;

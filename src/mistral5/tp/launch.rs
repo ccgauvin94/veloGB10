@@ -149,7 +149,19 @@ pub fn run_node(
                 }
             }
             Ok(Op::Forward { tokens, want_logits, prefix_len }) => {
-                if let Err(e) = model.process_tokens_tp_node(&tokens, want_logits, prefix_len) {
+                // For a non-zero head-announced prefix the model resolves the
+                // exact length from this rank's memory/disk cache and invokes
+                // this callback with the accepted length (announced or 0)
+                // *before* restoring/forwarding. The head waits for this ack
+                // and falls back to a full prefill on 0, so rank-local disk
+                // divergence can never desync the forward schedule.
+                let res = model.process_tokens_tp_node_acked(
+                    &tokens,
+                    want_logits,
+                    prefix_len,
+                    &mut |accepted| TpRank::send_op(&mut stream, &Op::PrefixAck { prefix_len: accepted }),
+                );
+                if let Err(e) = res {
                     return Err(fail(&mut stream, e));
                 }
             }
@@ -167,6 +179,12 @@ pub fn run_node(
                 if let Err(e) = model.tp_node_draft() {
                     return Err(fail(&mut stream, e));
                 }
+            }
+            Ok(Op::PrefixAck { .. }) => {
+                return Err(fail(
+                    &mut stream,
+                    anyhow::anyhow!("mistral5 node received unexpected Op::PrefixAck from head"),
+                ));
             }
             Ok(Op::Shutdown) => return Ok(()),
             Err(e) => return Err(fail(&mut stream, e)),
