@@ -2525,6 +2525,38 @@ fn mtp_depth() -> usize {
         .clamp(1, 3)
 }
 
+fn env_flag_enabled(name: &str) -> bool {
+    match std::env::var(name) {
+        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+        Err(_) => true,
+    }
+}
+
+/// Greedy MTP verification is exact argmax, so adaptive draft depth does not
+/// change outputs. Single-stream latency prefers depth 3; with multiple MTP
+/// slots the extra verify rows cost bandwidth, so drop to depth 1 (default).
+/// Stochastic requests keep a fixed depth to preserve seeded RNG-sequence parity.
+fn greedy_mtp_depth_for_slots(mtp_slots: usize) -> usize {
+    let base = mtp_depth();
+    if !env_flag_enabled("MISTRAL5_MTP_ADAPTIVE") || base <= 1 {
+        return base;
+    }
+    let threshold = std::env::var("MISTRAL5_MTP_GREEDY_CONC_SLOTS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(2)
+        .max(1);
+    if mtp_slots >= threshold {
+        std::env::var("MISTRAL5_MTP_GREEDY_CONC_DEPTH")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, base)
+    } else {
+        base
+    }
+}
+
 /// Draft temperature scale applied to stochastic MTP drafts
 /// (`MISTRAL5_DRAFT_TEMP_FACTOR`, default 0.7).
 fn draft_temp_factor() -> f32 {
@@ -3093,6 +3125,7 @@ fn run_batched_jobs(
                 drop(guard);
                 continue;
             }
+            let greedy_slots_hint = active.len() + 1;
             let prefill_res: Result<(GenState, Option<SlotMtpState>, usize), String> = (|| {
                 let mut m = model
                     .lock()
@@ -3109,12 +3142,16 @@ fn run_batched_jobs(
                     .map_err(|e| format!("batch sampling: {e}"))?;
                 let mut mtp_state = None;
                 if !choice.done && spec_mtp_eligible(&spec, m.mtp_available()) {
-                    let depth = mtp_depth();
                     let first_id = *choice
                         .generated
                         .last()
                         .ok_or_else(|| "batch mtp: sampled token missing".to_string())?;
                     let stochastic = spec.sampling.temperature > 0.0;
+                    let depth = if stochastic {
+                        mtp_depth()
+                    } else {
+                        greedy_mtp_depth_for_slots(greedy_slots_hint)
+                    };
                     m.slot_warm_prompt(slot, &spec.prompt_ids)
                         .map_err(|e| format!("batch slot_warm_prompt: {e:#}"))?;
                     let base = m
@@ -3515,15 +3552,24 @@ fn run_batched_jobs(
                     .lock()
                     .map_err(|_| "model mutex poisoned".to_string())?;
                 let draft_temp_factor = draft_temp_factor();
+                let mtp_slots = next_active.iter().filter(|j| j.mtp.is_some()).count();
                 let mut jobs: Vec<SlotMtpDraftJob> = Vec::with_capacity(pending_drafts.len());
                 let mut job_indices: Vec<usize> = Vec::with_capacity(pending_drafts.len());
                 for (job_idx, old_base, licensed) in pending_drafts.iter() {
+                    let (stochastic, depth) = {
+                        let st = next_active[*job_idx]
+                            .mtp
+                            .as_ref()
+                            .ok_or_else(|| "batch draft: missing mtp state".to_string())?;
+                        let s = st.stochastic;
+                        let d = if s { st.depth } else { greedy_mtp_depth_for_slots(mtp_slots) };
+                        (s, d)
+                    };
+                    if let Some(st) = next_active[*job_idx].mtp.as_mut() {
+                        st.depth = depth;
+                    }
                     let job = &next_active[*job_idx];
-                    let st = job
-                        .mtp
-                        .as_ref()
-                        .ok_or_else(|| "batch draft: missing mtp state".to_string())?;
-                    let (inv_temp, min_p) = if st.stochastic {
+                    let (inv_temp, min_p) = if stochastic {
                         let draft_inv_temp =
                             1.0f32 / (job.spec.sampling.temperature * draft_temp_factor);
                         (draft_inv_temp, job.spec.sampling.min_p)
@@ -3534,8 +3580,8 @@ fn run_batched_jobs(
                         slot: job.slot,
                         mtp_start_pos: *old_base,
                         commit_toks: licensed.as_slice(),
-                        depth: st.depth,
-                        stochastic: st.stochastic,
+                        depth,
+                        stochastic,
                         inv_temp,
                         min_p,
                     });
