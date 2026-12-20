@@ -32,8 +32,12 @@ pub const FNS: &[&str] = &[
     "m5_dsa_indexer_prepare",
     "m5_dsa_indexer_prepare_rows",
     "m5_dsa_indexer_score",
+    "m5_dsa_indexer_score_range",
+    "m5_dsa_indexer_score_rows",
     "m5_dsa_indexer_select",
     "m5_dsa_indexer_select_rows",
+    "m5_dsa_indexer_select_from_scores",
+    "m5_dsa_indexer_select_rows_from_scores",
     "m5_dsa_attention",
     "m5_dsa_attention_rows",
     "m5_moe_up_nv4",
@@ -943,6 +947,124 @@ impl Gpu {
             .v(layer as i32).v(t as i32);
         self.launch(
             "m5_dsa_indexer_select_rows",
+            (t as u32, 1, 1),
+            (512, 1, 1),
+            0,
+            &mut a,
+        )
+    }
+
+    /// Long-context contiguous indexer score cache: computes ordered scores for
+    /// rows [0, T) at positions pos0+t over keys [0, pos0+t] into
+    /// `scores[t * stride + s]`, grid=(key blocks of 8, T). Dense rows
+    /// (pos < 2048) are skipped.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_indexer_score_range(
+        &self,
+        qfp8: u64,
+        weff: u64,
+        kcache: u64,
+        kscache: u64,
+        scores: u64,
+        pos0: usize,
+        t: usize,
+        stride: usize,
+    ) -> Result<()> {
+        if t == 0 {
+            return Ok(());
+        }
+        let gx = (pos0 + t).div_ceil(8).max(1) as u32;
+        let mut a = KArgs::new();
+        a.v(qfp8).v(weff).v(kcache).v(kscache).v(scores)
+            .v(pos0 as i32).v(t as i32).v(stride as i32);
+        self.launch(
+            "m5_dsa_indexer_score_range",
+            (gx, t as u32, 1),
+            (256, 1, 1),
+            0,
+            &mut a,
+        )
+    }
+
+    /// Long-context packed-row indexer score cache: per-row positions and
+    /// per-layer idx_k/idx_ks pointers from the descriptor, grid=(key blocks
+    /// of 8 covering max_n_keys, T). Dense rows return untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_indexer_score_rows(
+        &self,
+        desc: u64,
+        qfp8: u64,
+        weff: u64,
+        scores: u64,
+        layer: usize,
+        t: usize,
+        stride: usize,
+        max_n_keys: usize,
+    ) -> Result<()> {
+        if t == 0 || max_n_keys == 0 {
+            return Ok(());
+        }
+        let gx = max_n_keys.div_ceil(8).max(1) as u32;
+        let mut a = KArgs::new();
+        a.v(desc).v(qfp8).v(weff).v(scores)
+            .v(layer as i32).v(t as i32).v(stride as i32);
+        self.launch(
+            "m5_dsa_indexer_score_rows",
+            (gx, t as u32, 1),
+            (256, 1, 1),
+            0,
+            &mut a,
+        )
+    }
+
+    /// Top-2048 selection from cached ordered scores (`scores[t*stride + s]`),
+    /// contiguous query rows; identical outputs to [`Self::dsa_indexer_select`]
+    /// (dense rows zeroed with counts[t] = 0).
+    pub fn dsa_indexer_select_from_scores(
+        &self,
+        scores: u64,
+        selected: u64,
+        counts: u64,
+        pos0: usize,
+        t: usize,
+        stride: usize,
+    ) -> Result<()> {
+        if t == 0 {
+            return Ok(());
+        }
+        let mut a = KArgs::new();
+        a.v(scores).v(selected).v(counts)
+            .v(pos0 as i32).v(t as i32).v(stride as i32);
+        self.launch(
+            "m5_dsa_indexer_select_from_scores",
+            (t as u32, 1, 1),
+            (512, 1, 1),
+            0,
+            &mut a,
+        )
+    }
+
+    /// Top-2048 selection for packed descriptor rows from cached ordered scores
+    /// (`scores[t*stride + s]`); dense rows return untouched, matching
+    /// [`Self::dsa_indexer_select_rows`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_indexer_select_rows_from_scores(
+        &self,
+        desc: u64,
+        scores: u64,
+        selected: u64,
+        counts: u64,
+        t: usize,
+        stride: usize,
+    ) -> Result<()> {
+        if t == 0 {
+            return Ok(());
+        }
+        let mut a = KArgs::new();
+        a.v(desc).v(scores).v(selected).v(counts)
+            .v(t as i32).v(stride as i32);
+        self.launch(
+            "m5_dsa_indexer_select_rows_from_scores",
             (t as u32, 1, 1),
             (512, 1, 1),
             0,

@@ -102,6 +102,12 @@ pub const MAX_BATCH_DECODE: usize = 8;
 pub const MAX_MTP_GROUP_ROWS: usize = 4;
 /// Maximum packed rows in one slot-engine forward (all slots verifying at width 4).
 pub const MAX_SLOT_ROWS: usize = MAX_BATCH_SLOTS * MAX_MTP_GROUP_ROWS; // 32
+/// Legacy fused DSA indexer select caches ordered scores in shared memory up
+/// to this many keys; sparse rows above it use the global score workspace.
+const DSA_SEL_SCORE_CACHE: usize = 4096;
+/// Query rows per prefill tile for the long-context cached DSA indexer score
+/// workspace (<= MAX_SLOT_ROWS so `ws.dsa_scores` holds a whole tile).
+const DSA_SCORE_TILE_ROWS: usize = 32;
 /// Maximum rows held by the per-slot stochastic draft-probability workspace.
 pub const MAX_DRAFT_ROWS: usize = MAX_BATCH_SLOTS * MAX_MTP_GROUP_ROWS; // 32
 
@@ -576,6 +582,7 @@ struct Ws {
     idx_q: DevBuf,            // bf16 [MAX_CHUNK][512]
     idx_q_fp8: DevBuf,        // u8 [MAX_CHUNK][512]
     idx_weff: DevBuf,         // f32 [MAX_CHUNK][4]
+    dsa_scores: DevBuf,       // u32 [MAX_SLOT_ROWS][max_seq] ordered indexer scores
     dsa_attn_out: DevBuf,     // bf16 [MAX_CHUNK][4096]
     router_logits: DevBuf,    // f32 [MAX_CHUNK][512]
     h_lat: DevBuf,            // bf16 [MAX_CHUNK][768]
@@ -947,6 +954,7 @@ impl Mistral5Model {
             idx_q: gpu.alloc_named(mt * 512 * 2, "idx_q")?,
             idx_q_fp8: gpu.alloc_named(mt * 512, "idx_q_fp8")?,
             idx_weff: gpu.alloc_named(mt * 4 * 4, "idx_weff")?,
+            dsa_scores: gpu.alloc_named(MAX_SLOT_ROWS * max_seq * 4, "dsa_scores")?,
             dsa_attn_out: gpu.alloc_named(mt * 4096 * 2, "dsa_attn_out")?,
             router_logits: gpu.alloc_named(mt * 512 * 4, "router_logits")?,
             h_lat: gpu.alloc_named(mt * 768 * 2, "h_lat")?,
@@ -2701,6 +2709,35 @@ impl Mistral5Model {
         Ok(RowBatch { desc: self.ws.row_batch_desc.ptr, n_groups })
     }
 
+    /// Upload a minimal row-batch descriptor for MTP draft rows: only per-row
+    /// position and idx_k/idx_ks pointers are consumed by the long-context DSA
+    /// indexer score/select kernels.
+    fn upload_dsa_mtp_row_batch(&self, rows: &[(KvPtrs, usize)]) -> Result<u64> {
+        ensure!(
+            !rows.is_empty() && rows.len() <= MAX_SLOT_ROWS,
+            "dsa mtp row batch size {} outside 1..={MAX_SLOT_ROWS}",
+            rows.len()
+        );
+        let mut desc = RowBatchDesc::default();
+        desc.n_rows = rows.len() as u32;
+        for (i, (kv, pos)) in rows.iter().enumerate() {
+            let r = &mut desc.rows[i];
+            r.pos = *pos as u32;
+            for l in 0..8 {
+                r.idx_k[l] = kv.idx_k;
+                r.idx_ks[l] = kv.idx_ks;
+            }
+        }
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                &desc as *const RowBatchDesc as *const u8,
+                std::mem::size_of::<RowBatchDesc>(),
+            )
+        };
+        self.gpu.htod(self.ws.row_batch_desc.ptr, bytes)?;
+        Ok(self.ws.row_batch_desc.ptr)
+    }
+
     /// Batched GDP mixer for independent rows (per-slot state; packed slot/MTP
     /// verify rounds use up to `MAX_SLOT_ROWS` rows).
     /// Dense projections / gating / output-norm / wo run packed across all T
@@ -2825,19 +2862,57 @@ impl Mistral5Model {
                 ws.idx_q_fp8.ptr,
                 ws.idx_weff.ptr,
             )?;
-            // Fused score + top-2048 selection for every token in one launch.
-            // For tokens with pos0 + local_t < 2048 the kernel zeroes the row
-            // and stores count 0, matching dense attention's skip behavior.
-            self.gpu.dsa_indexer_select(
-                ws.idx_q_fp8.ptr,
-                ws.idx_weff.ptr,
-                kv.idx_k,
-                kv.idx_ks,
-                ws.selected.ptr,
-                ws.counts.ptr,
-                pos0,
-                t,
-            )?;
+            if pos0 + t > DSA_SEL_SCORE_CACHE {
+                // Long context: score query rows in tiles into the global
+                // ordered-score workspace once, then select from those cached
+                // scores (no per-pass rescoring). 32 rows/tile fits
+                // ws.dsa_scores [MAX_SLOT_ROWS][max_seq].
+                let stride = self.max_seq;
+                let mut row = 0usize;
+                while row < t {
+                    let tile_t = (t - row).min(DSA_SCORE_TILE_ROWS);
+                    let tile_pos0 = pos0 + row;
+                    let tile_max_pos = tile_pos0 + tile_t - 1;
+                    let qfp8 = ws.idx_q_fp8.ptr + (row * INDEXER_Q_ROWS) as u64;
+                    let weff = ws.idx_weff.ptr + (row * 4 * 4) as u64;
+                    let selected = ws.selected.ptr + (row * INDEXER_TOPK * 4) as u64;
+                    let counts = ws.counts.ptr + (row * 4) as u64;
+                    if tile_max_pos >= INDEXER_TOPK {
+                        self.gpu.dsa_indexer_score_range(
+                            qfp8,
+                            weff,
+                            kv.idx_k,
+                            kv.idx_ks,
+                            ws.dsa_scores.ptr,
+                            tile_pos0,
+                            tile_t,
+                            stride,
+                        )?;
+                    }
+                    self.gpu.dsa_indexer_select_from_scores(
+                        ws.dsa_scores.ptr,
+                        selected,
+                        counts,
+                        tile_pos0,
+                        tile_t,
+                        stride,
+                    )?;
+                    row += tile_t;
+                }
+            } else {
+                // Short context (n_keys <= 4096): one fused score+select launch
+                // caching ordered scores in shared memory.
+                self.gpu.dsa_indexer_select(
+                    ws.idx_q_fp8.ptr,
+                    ws.idx_weff.ptr,
+                    kv.idx_k,
+                    kv.idx_ks,
+                    ws.selected.ptr,
+                    ws.counts.ptr,
+                    pos0,
+                    t,
+                )?;
+            }
         } else {
             self.gpu.dsa_indexer_prepare(
                 0,
@@ -2972,15 +3047,43 @@ impl Mistral5Model {
             t,
         )?;
         if any_sparse {
-            self.gpu.dsa_indexer_select_rows(
-                batch.desc,
-                ws.idx_q_fp8.ptr,
-                ws.idx_weff.ptr,
-                ws.selected.ptr,
-                ws.counts.ptr,
-                di,
-                t,
-            )?;
+            let max_pos = rows.iter().map(|r| r.pos).max().unwrap_or(0);
+            if max_pos + 1 > DSA_SEL_SCORE_CACHE {
+                // Long context: score all sparse rows once into the global
+                // workspace, then select each row from the cached scores.
+                let stride = self.max_seq;
+                let max_n_keys = max_pos + 1;
+                self.gpu.dsa_indexer_score_rows(
+                    batch.desc,
+                    ws.idx_q_fp8.ptr,
+                    ws.idx_weff.ptr,
+                    ws.dsa_scores.ptr,
+                    di,
+                    t,
+                    stride,
+                    max_n_keys,
+                )?;
+                self.gpu.dsa_indexer_select_rows_from_scores(
+                    batch.desc,
+                    ws.dsa_scores.ptr,
+                    ws.selected.ptr,
+                    ws.counts.ptr,
+                    t,
+                    stride,
+                )?;
+            } else {
+                // short context (all sparse rows n_keys <= 4096): fused
+                // shared-memory score + select path.
+                self.gpu.dsa_indexer_select_rows(
+                    batch.desc,
+                    ws.idx_q_fp8.ptr,
+                    ws.idx_weff.ptr,
+                    ws.selected.ptr,
+                    ws.counts.ptr,
+                    di,
+                    t,
+                )?;
+            }
         }
         self.gpu.dsa_attention_rows(
             batch.desc,
@@ -4076,6 +4179,8 @@ impl Mistral5Model {
             )?;
             self.linear(&w.idx_wq_b, ws.idx_q_in.ptr, t, ws.idx_q.ptr, 0)?;
         }
+        let max_pos = rows.iter().map(|(_, pos)| *pos).max().unwrap_or(0);
+        let use_score_cache = any_sparse && max_pos + 1 > DSA_SEL_SCORE_CACHE;
         for (i, (kv, pos)) in rows.iter().enumerate() {
             let kw_row = ws.idx_kw.ptr + (i * INDEXER_KW_ROWS * 2) as u64;
             if *pos >= INDEXER_TOPK {
@@ -4094,16 +4199,18 @@ impl Mistral5Model {
                     qfp8_row,
                     weff_row,
                 )?;
-                self.gpu.dsa_indexer_select(
-                    qfp8_row,
-                    weff_row,
-                    kv.idx_k,
-                    kv.idx_ks,
-                    ws.selected.ptr + (i * INDEXER_TOPK * 4) as u64,
-                    ws.counts.ptr + (i * 4) as u64,
-                    *pos,
-                    1,
-                )?;
+                if !use_score_cache {
+                    self.gpu.dsa_indexer_select(
+                        qfp8_row,
+                        weff_row,
+                        kv.idx_k,
+                        kv.idx_ks,
+                        ws.selected.ptr + (i * INDEXER_TOPK * 4) as u64,
+                        ws.counts.ptr + (i * 4) as u64,
+                        *pos,
+                        1,
+                    )?;
+                }
             } else {
                 self.gpu.dsa_indexer_prepare(
                     0,
@@ -4118,6 +4225,28 @@ impl Mistral5Model {
                     0,
                 )?;
             }
+        }
+        if use_score_cache {
+            let desc = self.upload_dsa_mtp_row_batch(rows)?;
+            let stride = self.max_seq;
+            self.gpu.dsa_indexer_score_rows(
+                desc,
+                ws.idx_q_fp8.ptr,
+                ws.idx_weff.ptr,
+                ws.dsa_scores.ptr,
+                0,
+                t,
+                stride,
+                max_pos + 1,
+            )?;
+            self.gpu.dsa_indexer_select_rows_from_scores(
+                desc,
+                ws.dsa_scores.ptr,
+                ws.selected.ptr,
+                ws.counts.ptr,
+                t,
+                stride,
+            )?;
         }
         for (i, (kv, pos)) in rows.iter().enumerate() {
             self.gpu.dsa_attention(
@@ -5079,5 +5208,250 @@ mod tests {
         // The second image starting before the first image's span ends is rejected.
         let overlap = ImageMeta::new(off + 1, 4, 6);
         assert!(Mistral5Model::validate_image_prompt(&two, &[m1, overlap, m2]).is_err());
+    }
+
+    fn test_bytes<T: Copy>(v: &[T]) -> &[u8] {
+        unsafe {
+            std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v))
+        }
+    }
+
+    fn test_lcg_bytes(seed: u64, len: usize) -> Vec<u8> {
+        let mut x = seed.wrapping_add(0x9e3779b97f4a7c15);
+        let mut v = Vec::with_capacity(len);
+        for _ in 0..len {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let mut b = ((x >> 33) & 0xFF) as u8;
+            if (b & 0x7F) == 0x7F {
+                b &= 0xBF; // avoid e4m3 NaN encodings
+            }
+            v.push(b);
+        }
+        v
+    }
+
+    fn test_lcg_f32(seed: u64, len: usize) -> Vec<f32> {
+        let mut x = seed.wrapping_add(0x123456789abcdef);
+        (0..len)
+            .map(|_| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = ((x >> 40) & 0xFFFFFF) as f32 / 16777216.0;
+                u * 4.0 - 2.0
+            })
+            .collect()
+    }
+
+    fn test_alloc_u8(gpu: &Gpu, data: &[u8], name: &str) -> DevBuf {
+        let b = gpu.alloc_named(data.len().max(1), name).unwrap();
+        gpu.htod(b.ptr, data).unwrap();
+        gpu.sync().unwrap();
+        b
+    }
+
+    fn test_alloc_f32(gpu: &Gpu, data: &[f32], name: &str) -> DevBuf {
+        test_alloc_u8(gpu, test_bytes(data), name)
+    }
+
+    fn test_contiguous_parity(gpu: &Gpu, pos0: usize, t: usize, equal: bool, seed: u64) {
+        let max_keys = (pos0 + t).max(1);
+        let stride = max_keys;
+        let (q_data, k_data, ks_data, w_data) = if equal {
+            (
+                vec![0x38u8; t * 512],
+                vec![0x38u8; max_keys * 128],
+                vec![1.0f32; max_keys],
+                vec![1.0f32; t * 4],
+            )
+        } else {
+            let q = test_lcg_bytes(seed, t * 512);
+            let k = test_lcg_bytes(seed ^ 0x55aa55aa, max_keys * 128);
+            let ks: Vec<f32> = test_lcg_f32(seed ^ 0x11112222, max_keys)
+                .into_iter()
+                .map(|x| x.abs() + 0.1)
+                .collect();
+            let w = test_lcg_f32(seed ^ 0x33334444, t * 4);
+            (q, k, ks, w)
+        };
+        let q = test_alloc_u8(gpu, &q_data, "t_q");
+        let k = test_alloc_u8(gpu, &k_data, "t_k");
+        let ks = test_alloc_f32(gpu, &ks_data, "t_ks");
+        let w = test_alloc_f32(gpu, &w_data, "t_w");
+        let sel_a = gpu.alloc_named(t * INDEXER_TOPK * 4, "t_sel_a").unwrap();
+        let sel_b = gpu.alloc_named(t * INDEXER_TOPK * 4, "t_sel_b").unwrap();
+        let cnt_a = gpu.alloc_named(t * 4, "t_cnt_a").unwrap();
+        let cnt_b = gpu.alloc_named(t * 4, "t_cnt_b").unwrap();
+        let ws = gpu
+            .alloc_named(DSA_SCORE_TILE_ROWS * stride * 4, "t_ws")
+            .unwrap();
+
+        gpu.dsa_indexer_select(
+            q.ptr, w.ptr, k.ptr, ks.ptr, sel_a.ptr, cnt_a.ptr, pos0, t,
+        )
+        .unwrap();
+        let mut row = 0usize;
+        while row < t {
+            let tile_t = (t - row).min(DSA_SCORE_TILE_ROWS);
+            let tile_pos0 = pos0 + row;
+            let tile_max_pos = tile_pos0 + tile_t - 1;
+            if tile_max_pos >= INDEXER_TOPK {
+                gpu.dsa_indexer_score_range(
+                    q.ptr + (row * INDEXER_Q_ROWS) as u64,
+                    w.ptr + (row * 4 * 4) as u64,
+                    k.ptr,
+                    ks.ptr,
+                    ws.ptr,
+                    tile_pos0,
+                    tile_t,
+                    stride,
+                )
+                .unwrap();
+            }
+            gpu.dsa_indexer_select_from_scores(
+                ws.ptr,
+                sel_b.ptr + (row * INDEXER_TOPK * 4) as u64,
+                cnt_b.ptr + (row * 4) as u64,
+                tile_pos0,
+                tile_t,
+                stride,
+            )
+            .unwrap();
+            row += tile_t;
+        }
+        gpu.sync().unwrap();
+        let mut a = vec![0i32; t * INDEXER_TOPK];
+        let mut b = vec![0i32; t * INDEXER_TOPK];
+        gpu.dtoh_at::<i32>(sel_a.ptr, &mut a).unwrap();
+        gpu.dtoh_at::<i32>(sel_b.ptr, &mut b).unwrap();
+        assert_eq!(
+            a, b,
+            "contiguous select mismatch pos0={pos0} t={t} equal={equal}"
+        );
+        let mut ca = vec![0i32; t];
+        let mut cb = vec![0i32; t];
+        gpu.dtoh_at::<i32>(cnt_a.ptr, &mut ca).unwrap();
+        gpu.dtoh_at::<i32>(cnt_b.ptr, &mut cb).unwrap();
+        assert_eq!(
+            ca, cb,
+            "contiguous counts mismatch pos0={pos0} t={t} equal={equal}"
+        );
+    }
+
+    fn test_rows_parity(gpu: &Gpu, positions: &[usize], equal: bool, seed: u64) {
+        let t = positions.len();
+        let max_pos = *positions.iter().max().unwrap();
+        let stride = max_pos + 1;
+        let (q_data, w_data) = if equal {
+            (vec![0x38u8; t * 512], vec![1.0f32; t * 4])
+        } else {
+            (
+                test_lcg_bytes(seed, t * 512),
+                test_lcg_f32(seed ^ 0x77778888, t * 4),
+            )
+        };
+        let q = test_alloc_u8(gpu, &q_data, "tr_q");
+        let w = test_alloc_f32(gpu, &w_data, "tr_w");
+        let mut kbufs = Vec::with_capacity(t);
+        for (i, &pos) in positions.iter().enumerate() {
+            let n_keys = (pos + 1).max(1);
+            let (kd, ksd): (Vec<u8>, Vec<f32>) = if equal {
+                (vec![0x38u8; n_keys * 128], vec![1.0f32; n_keys])
+            } else {
+                (
+                    test_lcg_bytes(seed ^ ((i as u64 + 1) * 0x9e3779b9), n_keys * 128),
+                    test_lcg_f32(seed ^ ((i as u64 + 1) * 0x85ebca6b), n_keys)
+                        .into_iter()
+                        .map(|x| x.abs() + 0.1)
+                        .collect(),
+                )
+            };
+            let kb = test_alloc_u8(gpu, &kd, "tr_k");
+            let ksb = test_alloc_f32(gpu, &ksd, "tr_ks");
+            kbufs.push((kb, ksb));
+        }
+        let mut desc = RowBatchDesc::default();
+        desc.n_rows = t as u32;
+        for (i, &pos) in positions.iter().enumerate() {
+            let r = &mut desc.rows[i];
+            r.pos = pos as u32;
+            r.idx_k[0] = kbufs[i].0.ptr;
+            r.idx_ks[0] = kbufs[i].1.ptr;
+        }
+        let desc_buf = test_alloc_u8(gpu, test_bytes(&[desc]), "tr_desc");
+        let sel_a = gpu.alloc_named(t * INDEXER_TOPK * 4, "tr_sel_a").unwrap();
+        let sel_b = gpu.alloc_named(t * INDEXER_TOPK * 4, "tr_sel_b").unwrap();
+        let cnt_a = gpu.alloc_named(t * 4, "tr_cnt_a").unwrap();
+        let cnt_b = gpu.alloc_named(t * 4, "tr_cnt_b").unwrap();
+        let sentinel = vec![0x5A5A5A5Ai32; t * INDEXER_TOPK];
+        let csent = vec![7i32; t];
+        for b in [&sel_a, &sel_b] {
+            gpu.htod(b.ptr, test_bytes(&sentinel)).unwrap();
+        }
+        for b in [&cnt_a, &cnt_b] {
+            gpu.htod(b.ptr, test_bytes(&csent)).unwrap();
+        }
+        let ws = gpu
+            .alloc_named(t.max(1) * stride * 4, "tr_ws")
+            .unwrap();
+        gpu.sync().unwrap();
+
+        gpu.dsa_indexer_select_rows(
+            desc_buf.ptr, q.ptr, w.ptr, sel_a.ptr, cnt_a.ptr, 0, t,
+        )
+        .unwrap();
+        gpu.dsa_indexer_score_rows(
+            desc_buf.ptr, q.ptr, w.ptr, ws.ptr, 0, t, stride, max_pos + 1,
+        )
+        .unwrap();
+        gpu.dsa_indexer_select_rows_from_scores(
+            desc_buf.ptr, ws.ptr, sel_b.ptr, cnt_b.ptr, t, stride,
+        )
+        .unwrap();
+        gpu.sync().unwrap();
+        let mut a = vec![0i32; t * INDEXER_TOPK];
+        let mut b = vec![0i32; t * INDEXER_TOPK];
+        gpu.dtoh_at::<i32>(sel_a.ptr, &mut a).unwrap();
+        gpu.dtoh_at::<i32>(sel_b.ptr, &mut b).unwrap();
+        assert_eq!(a, b, "rows select mismatch positions={positions:?} equal={equal}");
+        let mut ca = vec![0i32; t];
+        let mut cb = vec![0i32; t];
+        gpu.dtoh_at::<i32>(cnt_a.ptr, &mut ca).unwrap();
+        gpu.dtoh_at::<i32>(cnt_b.ptr, &mut cb).unwrap();
+        assert_eq!(ca, cb, "rows counts mismatch positions={positions:?} equal={equal}");
+    }
+
+    // GPU-only kernel parity test: compares the new cached-workspace score/select
+    // path against the legacy m5_dsa_indexer_select/_rows kernels bit-for-bit.
+    // Run on a GPU box:
+    //   cargo test --release --lib mistral5 -- --ignored dsa_indexer_workspace_parity_gpu
+    #[test]
+    #[ignore] // requires a GPU; run explicitly on a GPU box
+    fn dsa_indexer_workspace_parity_gpu() {
+        let gpu = Gpu::new().expect("gpu init");
+        // Contiguous prefill path: dense / sparse boundary and >4096 boundaries.
+        for &(pos0, t) in &[
+            (0usize, 4usize),
+            (2047, 1), // dense n_keys=2048
+            (2040, 16), // dense + sparse mixed
+            (4095, 1), // n_keys=4096 cached boundary
+            (4096, 1), // n_keys=4097 first workspace case
+            (4000, 80), // multiple 32-row tiles below 4096
+            (4090, 80), // multiple tiles crossing 4096
+            (7999, 1),  // n_keys=8000
+            (31999, 1), // n_keys=32000
+        ] {
+            test_contiguous_parity(&gpu, pos0, t, false, 0x1234 + pos0 as u64);
+        }
+        // All-tied scores (lower key index wins) for long-context paths.
+        for &(pos0, t) in &[(4095usize, 1usize), (4096, 1), (4090, 80), (31999, 1)] {
+            test_contiguous_parity(&gpu, pos0, t, true, 0);
+        }
+        // Packed slot/MTP rows: dense, sparse <=4096, >4096, varied pointers.
+        let positions = [100usize, 2047, 2048, 3000, 4095, 4096, 8000, 32000];
+        test_rows_parity(&gpu, &positions, false, 0xabcdef);
+        test_rows_parity(&gpu, &positions, true, 0);
     }
 }

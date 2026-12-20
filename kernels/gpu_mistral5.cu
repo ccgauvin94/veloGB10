@@ -1328,8 +1328,9 @@ extern "C" __global__ __launch_bounds__(256) void m5_dsa_indexer_score(
 //   * Four 8-bit radix passes (MSB -> LSB) find the k-th largest ordered score
 //     (thr) and G = #scores strictly above it; r = k - G tie slots remain.
 //     Scores are cached in shared memory for n_keys <= 4096 (one scoring pass).
-//     Larger contexts recompute scores per pass (O(n_keys * 512) per pass,
-//     5 passes total, no global scratch buffer).
+//     Larger contexts use m5_dsa_indexer_score_range/_rows once into a global
+//     ordered-score workspace and m5_dsa_indexer_select_from_scores/_rows read
+//     those cached scores (the unscored path here remains for legacy callers).
 //   * A tile scan in increasing key-index order keeps every score > thr and the
 //     first r scores == thr (block-wide prefix scan), matching the packed-key
 //     tie-break ((ord << 32) | (0xFFFFFFFF - idx)).
@@ -1379,6 +1380,148 @@ __device__ __forceinline__ float dsa_score_one(
         if (lane == 0 && dot > 0.0f) score = fmaf(qp.w[h], dot, score);
     }
     return score * kscache[s];
+}
+
+// Selection core over cached ordered scores (global workspace): four 8-bit
+// radix passes find the k-th largest score (thr), G = #scores strictly above
+// it, r = k - G tie slots; a tile scan in increasing key-index order keeps
+// every score > thr plus the first r ties; the k packed 64-bit keys are sorted
+// descending with a shared-memory bitonic sort. Bit-for-bit the same algorithm,
+// tie-break, and output layout as m5_dsa_indexer_select / _rows.
+__device__ __forceinline__ void dsa_select_from_scores(
+    const uint32_t* __restrict__ scores_row, int n_keys,
+    unsigned long long* s_keys, unsigned int* s_hist,
+    unsigned int* s_warp_tie, uint32_t* s_prefix_val,
+    uint32_t* s_prefix_mask, int* s_above, int* s_need,
+    unsigned int* s_high_count, unsigned int* s_tie_taken,
+    int* out_row, int* counts_out) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int k = kDsaSelTopK;
+
+    if (tid == 0) {
+        *s_prefix_val = 0u;
+        *s_prefix_mask = 0u;
+        *s_above = 0;
+        *s_need = k;
+        *s_high_count = 0u;
+        *s_tie_taken = 0u;
+    }
+    __syncthreads();
+
+    // Radix-select the k-th largest ordered score; G keys strictly above, r ties.
+    for (int b = 3; b >= 0; --b) {
+        for (int i = tid; i < 256; i += kDsaSelThreads) s_hist[i] = 0u;
+        __syncthreads();
+        const uint32_t pmask = *s_prefix_mask;
+        const uint32_t pval = *s_prefix_val & pmask;
+        const int shift = b * 8;
+        for (int s = tid; s < n_keys; s += kDsaSelThreads) {
+            const uint32_t ord = scores_row[s];
+            if ((ord & pmask) == pval)
+                atomicAdd(&s_hist[(ord >> shift) & 0xFFu], 1u);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            const unsigned int need = static_cast<unsigned int>(*s_need);
+            unsigned int acc = 0u;
+            int chosen = 0;
+            for (int bin = 255; bin >= 0; --bin) {
+                const unsigned int c = s_hist[bin];
+                if (acc + c >= need) {
+                    chosen = bin;
+                    break;
+                }
+                acc += c;
+            }
+            *s_above += static_cast<int>(acc);
+            *s_need -= static_cast<int>(acc);
+            *s_prefix_val |= (static_cast<uint32_t>(chosen) << shift);
+            *s_prefix_mask |= (0xFFu << shift);
+        }
+        __syncthreads();
+    }
+
+    const uint32_t thr = *s_prefix_val;
+    const int G = *s_above;
+    const int r = *s_need;
+
+    for (int i = tid; i < kDsaSelTopK; i += kDsaSelThreads) s_keys[i] = 0ULL;
+    if (tid == 0) {
+        *s_high_count = 0u;
+        *s_tie_taken = 0u;
+    }
+    __syncthreads();
+
+    // Gather: all scores > thr plus the first r ties in key-index order.
+    for (int base = 0; base < n_keys; base += kDsaSelThreads) {
+        const int idx = base + tid;
+        const bool valid = (idx < n_keys);
+        uint32_t ord = 0u;
+        if (valid) ord = scores_row[idx];
+        const bool is_high = valid && (ord > thr);
+        const bool is_tie = valid && (ord == thr);
+        const unsigned long long packed =
+            (static_cast<unsigned long long>(ord) << 32) |
+            static_cast<unsigned long long>(0xFFFFFFFFu - static_cast<unsigned int>(idx));
+        if (is_high) {
+            const unsigned int slot = atomicAdd(s_high_count, 1u);
+            if (slot < static_cast<unsigned int>(k)) s_keys[slot] = packed;
+        }
+        const unsigned int mask = __ballot_sync(0xFFFFFFFFu, is_tie);
+        const unsigned int rank_in_warp = __popc(mask & (0xFFFFFFFFu >> (31 - lane)));
+        if (lane == 0) s_warp_tie[warp] = __popc(mask);
+        __syncthreads();
+        unsigned int warp_off = 0u;
+        unsigned int tile_total = 0u;
+#pragma unroll
+        for (int w = 0; w < kDsaSelWarps; ++w) {
+            const unsigned int c = s_warp_tie[w];
+            if (w < warp) warp_off += c;
+            tile_total += c;
+        }
+        const unsigned int prev = *s_tie_taken;
+        if (is_tie) {
+            const unsigned int rank = prev + warp_off + rank_in_warp;
+            if (rank <= static_cast<unsigned int>(r)) {
+                const unsigned int slot = static_cast<unsigned int>(G) + rank - 1u;
+                if (slot < static_cast<unsigned int>(k)) s_keys[slot] = packed;
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            unsigned int nt = prev + tile_total;
+            if (nt > static_cast<unsigned int>(r)) nt = static_cast<unsigned int>(r);
+            *s_tie_taken = nt;
+        }
+        __syncthreads();
+    }
+
+    // Bitonic sort s_keys[0..2048) descending (unsigned packed keys).
+    for (int size = 2; size <= kDsaSelTopK; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int i = tid; i < kDsaSelTopK; i += kDsaSelThreads) {
+                if ((i & stride) == 0) {
+                    const int p = i | stride;
+                    const unsigned long long a = s_keys[i];
+                    const unsigned long long b = s_keys[p];
+                    const bool desc = ((i & size) == 0);
+                    if (desc ? (a < b) : (a > b)) {
+                        s_keys[i] = b;
+                        s_keys[p] = a;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    for (int i = tid; i < k; i += kDsaSelThreads) {
+        const unsigned int low = static_cast<unsigned int>(s_keys[i] & 0xFFFFFFFFull);
+        out_row[i] = static_cast<int>(0xFFFFFFFFu - low);
+    }
+    if (tid == 0) *counts_out = k;
 }
 
 }  // namespace
@@ -1782,6 +1925,137 @@ extern "C" __global__ __launch_bounds__(512) void m5_dsa_indexer_select_rows(
         out_row[i] = static_cast<int>(0xFFFFFFFFu - low);
     }
     if (tid == 0) counts[t] = k;
+}
+
+// -----------------------------------------------------------------------------
+// Long-context DSA indexer score caching: compute ordered scores once into a
+// global workspace (uint32 [row][stride]) so the 4 radix passes and gather pass
+// of top-2048 selection never rescore keys. Grid=(key blocks, rows), 8 keys per
+// block (one key per warp, 256 threads), exact dsa_score_one arithmetic.
+// -----------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(256) void m5_dsa_indexer_score_range(
+    const uint8_t* __restrict__ qfp8, const float* __restrict__ weff,
+    const uint8_t* __restrict__ kcache, const float* __restrict__ kscache,
+    uint32_t* __restrict__ scores, int pos0, int T, int stride) {
+    const int t = static_cast<int>(blockIdx.y);
+    if (t >= T) return;
+    const int pos = pos0 + t;
+    if (pos < kDsaSelTopK) return;  // dense row: select zeroes the row
+    const int n_keys = pos + 1;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int s = static_cast<int>(blockIdx.x) * 8 + warp;
+    if (s >= n_keys) return;
+    DsaQPack qp;
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        const uint8_t* qrow = qfp8 + static_cast<long long>(t) * 512 + h * 128 + lane * 4;
+        qp.q[h * 4 + 0] = e4m3_to_f32(qrow[0]);
+        qp.q[h * 4 + 1] = e4m3_to_f32(qrow[1]);
+        qp.q[h * 4 + 2] = e4m3_to_f32(qrow[2]);
+        qp.q[h * 4 + 3] = e4m3_to_f32(qrow[3]);
+        qp.w[h] = weff[static_cast<long long>(t) * 4 + h];
+    }
+    const float sc = dsa_score_one(kcache, kscache, s, lane, qp);
+    if (lane == 0) {
+        scores[static_cast<long long>(t) * stride + s] = dsa_order_f32(sc);
+    }
+}
+
+// Row-batched score kernel for packed slot/MTP rows: grid=(key blocks, T),
+// per-row idx_k/idx_ks cache pointers and position from M5RowBatchDesc.
+extern "C" __global__ __launch_bounds__(256) void m5_dsa_indexer_score_rows(
+    const M5RowBatchDesc* __restrict__ batch,
+    const uint8_t* __restrict__ qfp8_base, const float* __restrict__ weff_base,
+    uint32_t* __restrict__ scores, int layer, int T, int stride) {
+    const int t = static_cast<int>(blockIdx.y);
+    if (t >= T) return;
+    const M5RowDesc* rd = &batch->rows[t];
+    const int pos = static_cast<int>(rd->pos);
+    if (pos < kDsaSelTopK) return;  // dense row: select leaves it untouched
+    const int n_keys = pos + 1;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int s = static_cast<int>(blockIdx.x) * 8 + warp;
+    if (s >= n_keys) return;
+    const uint8_t* qfp8 = qfp8_base + static_cast<long long>(t) * 512;
+    const float* weff = weff_base + static_cast<long long>(t) * 4;
+    const uint8_t* kcache = reinterpret_cast<const uint8_t*>(rd->idx_k[layer]);
+    const float* kscache = reinterpret_cast<const float*>(rd->idx_ks[layer]);
+    DsaQPack qp;
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        const uint8_t* qrow = qfp8 + h * 128 + lane * 4;
+        qp.q[h * 4 + 0] = e4m3_to_f32(qrow[0]);
+        qp.q[h * 4 + 1] = e4m3_to_f32(qrow[1]);
+        qp.q[h * 4 + 2] = e4m3_to_f32(qrow[2]);
+        qp.q[h * 4 + 3] = e4m3_to_f32(qrow[3]);
+        qp.w[h] = weff[h];
+    }
+    const float sc = dsa_score_one(kcache, kscache, s, lane, qp);
+    if (lane == 0) {
+        scores[static_cast<long long>(t) * stride + s] = dsa_order_f32(sc);
+    }
+}
+
+// Sparse top-2048 selection from ordered scores cached once in the global
+// workspace (m5_dsa_indexer_score_range). Identical radix/gather/bitonic-sort
+// algorithm and output layout as m5_dsa_indexer_select; dense rows (pos < 2048)
+// are zeroed with counts[t] = 0 exactly like that kernel.
+extern "C" __global__ __launch_bounds__(512) void m5_dsa_indexer_select_from_scores(
+    const uint32_t* __restrict__ scores, int* __restrict__ selected,
+    int* __restrict__ counts, int pos0, int T, int stride) {
+    const int t = static_cast<int>(blockIdx.x);
+    if (t >= T) return;
+    const int pos = pos0 + t;
+    const int tid = static_cast<int>(threadIdx.x);
+    int* row = selected + static_cast<long long>(t) * kDsaSelTopK;
+    if (pos < kDsaSelTopK) {
+        for (int i = tid; i < kDsaSelTopK; i += kDsaSelThreads) row[i] = 0;
+        if (tid == 0) counts[t] = 0;
+        return;
+    }
+    __shared__ unsigned long long s_keys[kDsaSelTopK];
+    __shared__ unsigned int s_hist[256];
+    __shared__ unsigned int s_warp_tie[kDsaSelWarps];
+    __shared__ uint32_t s_prefix_val;
+    __shared__ uint32_t s_prefix_mask;
+    __shared__ int s_above;
+    __shared__ int s_need;
+    __shared__ unsigned int s_high_count;
+    __shared__ unsigned int s_tie_taken;
+    dsa_select_from_scores(
+        scores + static_cast<long long>(t) * stride, pos + 1,
+        s_keys, s_hist, s_warp_tie, &s_prefix_val, &s_prefix_mask,
+        &s_above, &s_need, &s_high_count, &s_tie_taken, row, counts + t);
+}
+
+// Row-batched selection from cached global ordered scores
+// (m5_dsa_indexer_score_rows). Dense rows (pos < 2048) return untouched,
+// matching m5_dsa_indexer_select_rows.
+extern "C" __global__ __launch_bounds__(512) void m5_dsa_indexer_select_rows_from_scores(
+    const M5RowBatchDesc* __restrict__ batch,
+    const uint32_t* __restrict__ scores, int* __restrict__ selected,
+    int* __restrict__ counts, int T, int stride) {
+    const int t = static_cast<int>(blockIdx.x);
+    if (t >= T) return;
+    const M5RowDesc* rd = &batch->rows[t];
+    const int pos = static_cast<int>(rd->pos);
+    if (pos < kDsaSelTopK) return;
+    int* row = selected + static_cast<long long>(t) * kDsaSelTopK;
+    __shared__ unsigned long long s_keys[kDsaSelTopK];
+    __shared__ unsigned int s_hist[256];
+    __shared__ unsigned int s_warp_tie[kDsaSelWarps];
+    __shared__ uint32_t s_prefix_val;
+    __shared__ uint32_t s_prefix_mask;
+    __shared__ int s_above;
+    __shared__ int s_need;
+    __shared__ unsigned int s_high_count;
+    __shared__ unsigned int s_tie_taken;
+    dsa_select_from_scores(
+        scores + static_cast<long long>(t) * stride, pos + 1,
+        s_keys, s_hist, s_warp_tie, &s_prefix_val, &s_prefix_mask,
+        &s_above, &s_need, &s_high_count, &s_tie_taken, row, counts + t);
 }
 
 // -----------------------------------------------------------------------------
