@@ -57,6 +57,22 @@ pub const EXPERT_LATENT: usize = 768;
 pub const EXPERT_INTER: usize = 4096;
 pub const SHARED_INTER: usize = 4096;
 pub const ROUTED_SCALE: f32 = 3.16;
+/// Routed MoE layers in `BLOCK_SPECS` (ordinals 0..MOE_LAYERS).
+pub const MOE_LAYERS: usize = 28;
+/// Adaptive routed top-k: keep the shortest prefix of the sorted top-10 whose
+/// sigmoid mass covers 90% of the top-10 total, but never fewer than 6.
+pub const ADAPTIVE_TOPK_MIN_K: usize = 6;
+pub const ADAPTIVE_TOPK_WEIGHT_COVERAGE: f32 = 0.9;
+/// MoE layer ordinals that always keep all 10 experts under adaptive top-k
+/// (first two and last routed MoE layers, matching the sojufx NVFP4 reference).
+/// The MTP draft MoE layer also always keeps all 10.
+pub const ADAPTIVE_TOPK_FULL_MOE_LAYERS: [usize; 3] = [0, 1, 27];
+
+/// True if this MoE layer ordinal (0..MOE_LAYERS) must keep the full top-10
+/// even when adaptive top-k is enabled.
+pub fn moe_layer_keeps_full(ordinal: usize) -> bool {
+    ADAPTIVE_TOPK_FULL_MOE_LAYERS.contains(&ordinal)
+}
 
 // MTP
 pub const MTP_LAYERS: usize = 1;

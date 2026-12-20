@@ -1051,11 +1051,13 @@ impl Gpu {
         self.launch("m5_dsa_attention_tc_sparse", (t_sparse as u32, 1, 1), (32, 1, 1), 0, &mut a)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn moe_up(
         &self,
         mx4: bool,
         h_lat: u64,
         idx: u64,
+        wts: u64,
         w1: u64,
         w1_scale: u64,
         w1_s2: u64,
@@ -1066,10 +1068,10 @@ impl Gpu {
         let mut a = KArgs::new();
         let gx = inter_local.div_ceil(8) as u32;
         if mx4 {
-            a.v(h_lat).v(idx).v(w1).v(w1_scale).v(act).v(pairs as i32).v(inter_local as i32);
+            a.v(h_lat).v(idx).v(wts).v(w1).v(w1_scale).v(act).v(pairs as i32).v(inter_local as i32);
             self.launch("m5_moe_up_mx4", (gx, pairs as u32, 1), (256, 1, 1), 0, &mut a)
         } else {
-            a.v(h_lat).v(idx).v(w1).v(w1_scale).v(w1_s2).v(act).v(pairs as i32).v(inter_local as i32);
+            a.v(h_lat).v(idx).v(wts).v(w1).v(w1_scale).v(w1_s2).v(act).v(pairs as i32).v(inter_local as i32);
             self.launch("m5_moe_up_nv4f", (gx, pairs as u32, 1), (256, 1, 1), 0, &mut a)
         }
     }
@@ -1098,9 +1100,20 @@ impl Gpu {
         }
     }
 
-    pub fn route_top10(&self, logits: u64, biases: u64, idx: u64, wts: u64, t: usize) -> Result<()> {
+    /// `keep_full`: keep all 10 experts even if adaptive top-k is enabled
+    /// (layers 0, 1, 27 and the MTP draft MoE layer). The model applies the
+    /// `MISTRAL5_TOPK_ADAPTIVE` env opt-out before calling.
+    pub fn route_top10(
+        &self,
+        logits: u64,
+        biases: u64,
+        idx: u64,
+        wts: u64,
+        t: usize,
+        keep_full: bool,
+    ) -> Result<()> {
         let mut a = KArgs::new();
-        a.v(logits).v(biases).v(idx).v(wts).v(t as i32);
+        a.v(logits).v(biases).v(idx).v(wts).v(t as i32).v(keep_full as i32);
         self.launch("m5_route_top10", (t as u32, 1, 1), (256, 1, 1), 0, &mut a)
     }
 

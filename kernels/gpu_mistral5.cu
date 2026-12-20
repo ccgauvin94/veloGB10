@@ -2036,13 +2036,23 @@ extern "C" __global__ __launch_bounds__(256) void m5_moe_up_nv4(
 
 extern "C" __global__ __launch_bounds__(256) void m5_moe_up_mx4(
     const __nv_bfloat16* __restrict__ h_lat, const int* __restrict__ idx,
-    const uint8_t* __restrict__ w1, const uint8_t* __restrict__ w1_scale,
-    __nv_bfloat16* __restrict__ act, int pairs, int inter_local) {
+    const float* __restrict__ wts, const uint8_t* __restrict__ w1,
+    const uint8_t* __restrict__ w1_scale, __nv_bfloat16* __restrict__ act,
+    int pairs, int inter_local) {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int row = static_cast<int>(blockIdx.x) * 8 + warp;
     const int pair = static_cast<int>(blockIdx.y);
     if (row >= inter_local || pair >= pairs) return;
+    if (wts[pair] == 0.0f) {
+        // Dropped adaptive-topk slot: contribute nothing and skip all weight
+        // reads for this pair. Down skips weight-0 pairs too and writes zero.
+        if (lane == 0) {
+            act[static_cast<long long>(pair) * inter_local + row] =
+                __float2bfloat16_rn(0.0f);
+        }
+        return;
+    }
     const int e = idx[pair];
     const int t = pair / 10;
     const uint8_t* wrow = w1 + (static_cast<long long>(e) * inter_local + row) * 384;
@@ -2124,6 +2134,13 @@ extern "C" __global__ __launch_bounds__(256) void m5_moe_down_mx4(
     const int row = static_cast<int>(blockIdx.x) * 8 + warp;
     const int pair = static_cast<int>(blockIdx.y);
     if (row >= 768 || pair >= pairs) return;
+    const float wt = wts[pair];
+    if (wt == 0.0f) {
+        // Dropped adaptive-topk slot: skip weight/act reads, but still write
+        // zero so m5_moe_combine sums exactly 10 finite pair outputs.
+        if (lane == 0) ytmp[static_cast<long long>(pair) * 768 + row] = 0.0f;
+        return;
+    }
     const int e = idx[pair];
     const uint8_t* wrow = w2 + (static_cast<long long>(e) * 768 + row) * (k_local / 2);
     const uint8_t* srow = w2_scale + (static_cast<long long>(e) * 768 + row) * (k_local / 32);
@@ -2154,7 +2171,7 @@ extern "C" __global__ __launch_bounds__(256) void m5_moe_down_mx4(
     }
     acc = warp_sum(acc);
     if (lane == 0) {
-        ytmp[static_cast<long long>(pair) * 768 + row] = acc * wts[pair];
+        ytmp[static_cast<long long>(pair) * 768 + row] = acc * wt;
     }
 }
 
@@ -2689,13 +2706,23 @@ extern "C" __global__ __launch_bounds__(128) void m5_bf16_gemv_r2(
 // Faster NVFP4 up/down using native cvt.e2m1x2 (bitwise-equivalent dequant)
 extern "C" __global__ __launch_bounds__(256) void m5_moe_up_nv4f(
     const __nv_bfloat16* __restrict__ h_lat, const int* __restrict__ idx,
-    const uint8_t* __restrict__ w1, const uint8_t* __restrict__ w1_scale,
-    const float* __restrict__ w1_s2, __nv_bfloat16* __restrict__ act, int pairs, int inter_local) {
+    const float* __restrict__ wts, const uint8_t* __restrict__ w1,
+    const uint8_t* __restrict__ w1_scale, const float* __restrict__ w1_s2,
+    __nv_bfloat16* __restrict__ act, int pairs, int inter_local) {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int row = static_cast<int>(blockIdx.x) * 8 + warp;
     const int pair = static_cast<int>(blockIdx.y);
     if (row >= inter_local || pair >= pairs) return;
+    if (wts[pair] == 0.0f) {
+        // Dropped adaptive-topk slot: contribute nothing and skip all weight
+        // reads for this pair. Down skips weight-0 pairs too and writes zero.
+        if (lane == 0) {
+            act[static_cast<long long>(pair) * inter_local + row] =
+                __float2bfloat16_rn(0.0f);
+        }
+        return;
+    }
     const int e = idx[pair];
     const int t = pair / 10;
     const uint8_t* wrow = w1 + (static_cast<long long>(e) * inter_local + row) * 384;
@@ -2738,6 +2765,13 @@ extern "C" __global__ __launch_bounds__(256) void m5_moe_down_nv4f(
     const int row = static_cast<int>(blockIdx.x) * 8 + warp;
     const int pair = static_cast<int>(blockIdx.y);
     if (row >= 768 || pair >= pairs) return;
+    const float wt = wts[pair];
+    if (wt == 0.0f) {
+        // Dropped adaptive-topk slot: skip weight/act reads, but still write
+        // zero so m5_moe_combine sums exactly 10 finite pair outputs.
+        if (lane == 0) ytmp[static_cast<long long>(pair) * 768 + row] = 0.0f;
+        return;
+    }
     const int e = idx[pair];
     const uint8_t* wrow = w2 + (static_cast<long long>(e) * 768 + row) * (k_local / 2);
     const uint8_t* srow = w2_scale + (static_cast<long long>(e) * 768 + row) * (k_local / 16);
@@ -2763,18 +2797,28 @@ extern "C" __global__ __launch_bounds__(256) void m5_moe_down_nv4f(
     }
     acc = warp_sum(acc);
     if (lane == 0) {
-        ytmp[static_cast<long long>(pair) * 768 + row] = acc * w2_s2[e] * wts[pair];
+        ytmp[static_cast<long long>(pair) * 768 + row] = acc * w2_s2[e] * wt;
     }
 }
 
 // -----------------------------------------------------------------------------
-// MoE router: top-10 over sigmoid(logits) + bias (ties lower expert id), weights
-// normalized to sum = ROUTED_SCALE (3.16).  One 256-thread block per token;
-// each thread owns 2 of the 512 experts.  Writes idx[T][10] and wts[T][10].
+// MoE router: top-10 over sigmoid(logits) + bias (ties lower expert id),
+// weights normalized to sum = ROUTED_SCALE (3.16) over all ten selected
+// experts.  One 256-thread block per token; each thread owns 2 of the 512
+// experts.  Writes idx[T][10] and wts[T][10].
+//
+// Adaptive top-k (`keep_full == 0`): keep the shortest prefix of the sorted
+// top-10 whose sigmoid sum covers >= 90% of the top-10 total, but never fewer
+// than 6 experts.  Retained weights are NOT renormalized (identical to the
+// full top-10 values); dropped slots point at the token's top expert with
+// weight 0 so grouped paths dedup the expert and ungrouped kernels skip the
+// weight reads while adding exactly zero.  Layers 0, 1, 27 and the MTP draft
+// layer pass `keep_full = 1` to keep all 10.
 // -----------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(256) void m5_route_top10(
     const float* __restrict__ logits, const float* __restrict__ biases,
-    int* __restrict__ out_idx, float* __restrict__ out_wts, int T) {
+    int* __restrict__ out_idx, float* __restrict__ out_wts, int T,
+    int keep_full) {
     const int t = static_cast<int>(blockIdx.x);
     if (t >= T) return;
     const int tid = static_cast<int>(threadIdx.x);
@@ -2843,10 +2887,28 @@ extern "C" __global__ __launch_bounds__(256) void m5_route_top10(
 #pragma unroll
         for (int k = 0; k < 10; ++k) sum += s_sig[s_ids[k]];
         const float inv = (sum > 0.0f) ? (3.16f / sum) : 0.0f;
+        int n_keep = 10;
+        if (!keep_full && sum > 0.0f) {
+            const float target = 0.9f * sum;
+            float cum = 0.0f;
+            for (int k = 0; k < 10; ++k) {
+                cum += s_sig[s_ids[k]];
+                if (k >= 5 && cum >= target) {
+                    n_keep = k + 1;
+                    break;
+                }
+            }
+        }
+        const int top_id = s_ids[0];
 #pragma unroll
         for (int k = 0; k < 10; ++k) {
-            out_idx[t * 10 + k] = s_ids[k];
-            out_wts[t * 10 + k] = s_sig[s_ids[k]] * inv;
+            if (k < n_keep) {
+                out_idx[t * 10 + k] = s_ids[k];
+                out_wts[t * 10 + k] = s_sig[s_ids[k]] * inv;
+            } else {
+                out_idx[t * 10 + k] = top_id;
+                out_wts[t * 10 + k] = 0.0f;
+            }
         }
     }
 }

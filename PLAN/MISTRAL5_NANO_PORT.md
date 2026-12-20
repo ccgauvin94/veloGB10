@@ -249,3 +249,20 @@ Kernel priorities:
   - Note: pyrois chonkengine `mistral5-nano.service` is stopped while the TP2 node runs.
 - Next TP2 optimizations: vocab-sharded lm_head (trunk + MTP draft), node skipping
   redundant lm_head/MTP loads, fused/shared collectives, sequence-parallel prefill.
+
+### Adaptive routed top-k (2026-12-20)
+
+- `m5_route_top10` takes `keep_full`; with adaptive enabled it keeps the fewest
+  experts covering >= 90% of the top-10 sigmoid routing weight (min 6, max 10),
+  keeping MoE ordinals 0, 1, 27 and the MTP draft MoE at full top-10. Retained
+  weights are unchanged (normalization still uses the full top-10 sum); dropped
+  slots point at the token's top expert with weight 0.
+- Ungrouped `T<=8` up/down kernels skip expert weight reads and write zero for
+  weight-0 pairs; grouped/TC `T>8` paths dedup the top expert in the active list
+  and multiply the duplicate pair's down output by weight 0 (bit-exact for
+  retained experts).
+- `MISTRAL5_TOPK_ADAPTIVE` defaults ON; set `0` (or false/no/off) to restore
+  full top-10 on every layer. Under TP2 set it identically on head and node.
+  Default adaptive output intentionally differs slightly from full top-10
+  because dropped experts contribute zero; use the env opt-out as the exact
+  parity/quality escape hatch.
