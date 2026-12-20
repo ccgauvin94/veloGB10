@@ -136,6 +136,50 @@ PASS. Cancellation now classifies as
 `server_stopped_aborted_generation_or_freed_quickly` (probe latency ~0.15 s).
 TP1 (`max_batch=4`): 38.3 -> 60.1 -> 80.5 tok/s at c=1/2/4, parity PASS.
 
+### Cross-config parity checker (`scripts/mistral5_parity_check.py`)
+
+`scripts/mistral5_parity_check.py` is a reusable, read-only, stdlib-only
+deterministic cross-config parity checker. It captures a fixed suite of
+requests against one running server and compares canonical outputs exactly
+against a saved reference from another configuration (for example a
+`max_batch=1` reference vs `max_batch=8`). Cases cover greedy short
+non-stream/stream, long >2K-token sparse-DSA prompt non-stream/stream,
+repeated long prompt (prefix-cache hit on the single path), tools auto
+non-stream/stream, JSON schema, content logprobs (+ `top_logprobs`)
+non-stream/stream, `n=2`, temp=1 with `top_k` (plain sampling), and seeded
+temp=1 repeated twice.
+
+```bash
+# Capture reference on config A (e.g. max_batch=1)
+python3 scripts/mistral5_parity_check.py --base-url http://127.0.0.1:9100 \
+  --suite full --save /tmp/mistral5_ref.json
+
+# Compare config B (e.g. max_batch=8) against the reference
+python3 scripts/mistral5_parity_check.py --base-url http://127.0.0.1:9100 \
+  --suite full --compare /tmp/mistral5_ref.json
+
+# Quick smoke (use --suite quick on both save and compare)
+python3 scripts/mistral5_parity_check.py --suite quick --save /tmp/mistral5_q.json
+python3 scripts/mistral5_parity_check.py --suite quick --compare /tmp/mistral5_q.json
+```
+
+Canonical comparison ignores volatile `id`, `created`, and tool-call ids,
+while comparing status, finish reason, content, `reasoning_content`,
+`tool_calls`, prompt/completion token counts, and requested logprob entries
+(token/logprob/top_logprobs). Streaming cases also verify SSE integrity
+(`[DONE]` exactly once, no data after `[DONE]`, no parse errors, usage
+present). Outputs are checked exactly, with per-case `PASS`/`DIFF` and a
+summary; exit status is 0 only when all compared cases match.
+
+The stochastic-MTP caveat applies: by default the single-sequence path uses
+stochastic MTP sampling while the slot engine uses plain sampling, so a
+seeded temp=1 request can differ across configs. Set
+`MISTRAL5_STOCHASTIC_MTP=0` on a `max_batch=1` reference to force plain
+sampling for exact temp>0 comparison, or pass
+`--ignore-temp1-mtp-difference` to report only the `temp1_seeded_twice` case
+as `IGNORED` instead of failing (repeat determinism and all other cases are
+still checked strictly).
+
 ### Baseline before batching (for comparison)
 
 Previously the server guarded model execution with a single global
