@@ -36,7 +36,9 @@ pub const FNS: &[&str] = &[
     "m5_quant_mxfp8_qscale",
     "m5_quant_mxfp8_auto",
     "m5_mxfp8_gemv",
+    "m5_mxfp8_gemv32",
     "m5_bf16_gemv",
+    "m5_bf16_gemv32",
     "m5_softmax_minp",
     "m5_sample_dense",
     "m5_sample_residual",
@@ -56,6 +58,7 @@ pub const FNS: &[&str] = &[
     "m5_argmax_rows",
     "m5_quant_nvfp4",
     "m5_nvfp4_gemv",
+    "m5_nvfp4_gemv32",
     "m5_moe_up_mx4g",
     "m5_moe_down_mx4g",
     "m5_moe_up_nv4g",
@@ -961,7 +964,8 @@ impl Gpu {
         let mut a = KArgs::new();
         a.v(w).v(ws).v(x).v(y).v(n as i32).v(k as i32).v(t as i32)
             .v(out_stride as i32).v(out_off as i32).v(ybf).v(mode);
-        self.launch("m5_mxfp8_gemv", grid, (256, 1, 1), 0, &mut a)
+        let kern = if t <= 8 { "m5_mxfp8_gemv" } else { "m5_mxfp8_gemv32" };
+        self.launch(kern, grid, (256, 1, 1), 0, &mut a)
     }
 
     pub fn softmax_minp(
@@ -1090,8 +1094,9 @@ impl Gpu {
         let nwarps = k8.div_ceil(32).clamp(1, 16);
         let mut a = KArgs::new();
         a.v(w).v(x).v(y).v(n as i32).v(k as i32).v(t as i32).v(ybf).v(mode);
+        let kern = if t <= 8 { "m5_bf16_gemv" } else { "m5_bf16_gemv32" };
         self.launch(
-            "m5_bf16_gemv",
+            kern,
             (n as u32, 1, 1),
             ((nwarps * 32) as u32, 1, 1),
             0,
@@ -1164,7 +1169,8 @@ impl Gpu {
         let mut a = KArgs::new();
         a.v(w).v(ws).v(s2).v(x).v(y).v(n as i32).v(k as i32).v(t as i32)
             .v(out_stride as i32).v(out_off as i32).v(ybf).v(mode);
-        self.launch("m5_nvfp4_gemv", grid, (256, 1, 1), 0, &mut a)
+        let kern = if t <= 8 { "m5_nvfp4_gemv" } else { "m5_nvfp4_gemv32" };
+        self.launch(kern, grid, (256, 1, 1), 0, &mut a)
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -60,12 +60,18 @@ fn bf16_cublas_mask() -> u32 {
 pub const MAX_CHUNK: usize = 4096;
 
 /// Maximum number of independent per-sequence state slots for batched decode.
-/// Row-major decode kernels (`m5_*_gemv`, `m5_dsa_attention` dense/sparse
-/// paths, `lm_head_forward` vocab-sharded TP2 all-reduce) support T <= 8 rows,
-/// and `ws.logits_all` holds `MAX_BATCH_DECODE` vocab rows.
+/// Small-T linear/MoE kernels support T <= 8 rows per launch; MTP verify packs
+/// up to 4 rows per slot (anchor + 3 drafts), so batched verify extends the
+/// small-T kernels and `ws.logits_all` to `MAX_SLOT_ROWS`.
 pub const MAX_BATCH_SLOTS: usize = 8;
-/// Maximum number of active sequences packed into one batched decode forward.
+/// Maximum number of active sequences packed into one plain batched decode forward.
 pub const MAX_BATCH_DECODE: usize = 8;
+/// Maximum rows in one MTP verify group (anchor + up to 3 drafts).
+pub const MAX_MTP_GROUP_ROWS: usize = 4;
+/// Maximum packed rows in one slot-engine forward (all slots verifying at width 4).
+pub const MAX_SLOT_ROWS: usize = MAX_BATCH_SLOTS * MAX_MTP_GROUP_ROWS; // 32
+/// Maximum rows held by the per-slot stochastic draft-probability workspace.
+pub const MAX_DRAFT_ROWS: usize = MAX_BATCH_SLOTS * MAX_MTP_GROUP_ROWS; // 32
 
 /// One packed decode work item for [`Mistral5Model::decode_batch`] /
 /// `Op::BatchDecode`: advance `slot` by one `token`, returning that slot's
@@ -89,6 +95,44 @@ impl BatchStep {
     }
 }
 
+/// One MTP verify group for a slot: process `anchor` at `pos0` plus the draft
+/// guesses at `pos0+1..`, zeroing/using that slot's per-slot hidden history and
+/// GDP checkpoints. Broadcast by the TP2 head via `Op::SlotVerify`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SlotMtpVerify {
+    pub slot: u32,
+    pub anchor: u32,
+    pub drafts: Vec<u32>,
+    pub pos0: usize,
+}
+
+impl SlotMtpVerify {
+    pub fn rows(&self) -> usize {
+        1 + self.drafts.len()
+    }
+}
+
+/// One MTP verify commit decision: keep `acc` drafts out of `k`, rolling the
+/// slot's GDP state back to checkpoint `acc` and advancing `cur_pos` to
+/// `pos0 + 1 + acc`. Broadcast by the TP2 head via `Op::SlotCommit`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SlotCommit {
+    pub slot: u32,
+    pub acc: usize,
+    pub k: usize,
+    pub pos0: usize,
+}
+
+/// Row layout returned by [`Mistral5Model::slot_verify_round`]: `plain_rows[i]`
+/// is the logits row for `plain[i]`; `mtp_rows[i]` is `(start, len)` for
+/// `mtp[i]` (anchor + drafts, len `1 + k`).
+#[derive(Clone, Debug, Default)]
+pub struct SlotRoundLayout {
+    pub plain_rows: Vec<usize>,
+    pub mtp_rows: Vec<(usize, usize)>,
+    pub total_rows: usize,
+}
+
 /// Device pointers of one per-DSA-layer KV/indexer cache buffer set.
 #[derive(Clone, Copy, Debug, Default)]
 struct KvPtrs {
@@ -110,6 +154,30 @@ struct RowState {
     gdp_rec: u64,
     gdp_conv: u64,
     kv: [KvPtrs; 8],
+    /// Optional per-row GDP checkpoint destinations for a verify group
+    /// (`ckpt_rec`/`ckpt_conv` are layer-0 buffers laid out `[GDP_LAYERS][4]`
+    /// state bytes; `ckpt_idx` is this row's verify-row index, 0..=3).
+    ckpt_rec: u64,
+    ckpt_conv: u64,
+    ckpt_idx: usize,
+    /// Optional destination for this row's final hidden vector (slot MTP
+    /// hidden history update), 0 = none.
+    hidden_dst: u64,
+}
+
+impl RowState {
+    fn base(pos: usize, gdp_rec: u64, gdp_conv: u64, kv: [KvPtrs; 8]) -> Self {
+        Self {
+            pos,
+            gdp_rec,
+            gdp_conv,
+            kv,
+            ckpt_rec: 0,
+            ckpt_conv: 0,
+            ckpt_idx: 0,
+            hidden_dst: 0,
+        }
+    }
 }
 
 /// State layout for a packed forward pass.
@@ -117,8 +185,31 @@ enum FwdState {
     /// One contiguous sequence `pos0..pos0+t` sharing a single state slot
     /// (the existing single-sequence path and slot prefill).
     Contig(RowState),
-    /// Independent per-row slots/positions (batched decode, one token/slot).
+    /// Independent per-row slots/positions (batched decode, one token/slot,
+    /// or a packed verify round with slot groups).
     Rows(Vec<RowState>),
+}
+
+struct PlannedPlainRow {
+    slot: usize,
+    base: usize,
+    reset: bool,
+    token: u32,
+}
+
+struct PlannedMtpGroup {
+    slot: usize,
+    pos0: usize,
+    anchor: u32,
+    drafts: Vec<u32>,
+    ckpt_rec: u64,
+    ckpt_conv: u64,
+}
+
+struct SlotRoundPlan {
+    plain: Vec<PlannedPlainRow>,
+    mtp: Vec<PlannedMtpGroup>,
+    layout: SlotRoundLayout,
 }
 
 /// Default initial sequence capacity when `MISTRAL5_INIT_SEQ` is unset.
@@ -236,6 +327,18 @@ pub struct SeqSlot {
     kv: Vec<KvLayer>,
     gdp_rec: DevBuf,  // f32 [GDP_LAYERS][gdp_state_floats]
     gdp_conv: DevBuf, // bf16 [GDP_LAYERS][gdp_conv_elems]
+    /// Per-slot MTP layer KV cache (single MTP layer, grown with slot cap).
+    mtp_kv: KvLayer,
+    /// Per-slot trunk hidden history [cap][HIDDEN] bf16 (MTP draft input and
+    /// pair cache warm). Grown with slot capacity; copied during slot prefill
+    /// and verify rounds.
+    hidden_hist: DevBuf,
+    /// Per-slot GDP verify checkpoints ([GDP_LAYERS][4] states), allocated
+    /// lazily on the first MTP verify/warm for this slot on both TP ranks.
+    mtp_rec_ckpt: Option<DevBuf>,
+    mtp_conv_ckpt: Option<DevBuf>,
+    /// Set once the MTP prompt KV cache has been warmed for the current sequence.
+    mtp_warmed: bool,
 }
 
 impl SeqSlot {
@@ -251,6 +354,11 @@ impl SeqSlot {
             kv,
             gdp_rec: DevBuf::empty(),
             gdp_conv: DevBuf::empty(),
+            mtp_kv: KvLayer::empty(),
+            hidden_hist: DevBuf::empty(),
+            mtp_rec_ckpt: None,
+            mtp_conv_ckpt: None,
+            mtp_warmed: false,
         }
     }
     fn is_allocated(&self) -> bool {
@@ -264,12 +372,7 @@ impl SeqSlot {
         out
     }
     fn state_ptr(&self, pos: usize) -> RowState {
-        RowState {
-            pos,
-            gdp_rec: self.gdp_rec.ptr,
-            gdp_conv: self.gdp_conv.ptr,
-            kv: self.kv_ptrs(),
-        }
+        RowState::base(pos, self.gdp_rec.ptr, self.gdp_conv.ptr, self.kv_ptrs())
     }
 }
 
@@ -435,6 +538,10 @@ pub struct Mistral5Model {
     snapshot_stage: Vec<u8>,
     /// Smoothed measured prefill ms/token, used only for hit/saved-ms logging.
     prefill_ms_per_tok: f64,
+    /// True while `forward_core` runs a packed per-slot row batch (`FwdState::Rows`),
+    /// allowing linear layers to use the 32-row small-GEMM kernels for packed verify.
+    /// The contiguous single-sequence/prefill path keeps its original T<=8 gate.
+    row_batch_ext: std::sync::atomic::AtomicBool,
 }
 
 impl Mistral5Model {
@@ -550,13 +657,13 @@ impl Mistral5Model {
             logits: gpu.alloc_named(VOCAB * 4, "logits")?,
             mtp_in: gpu.alloc_named(mt * 2 * HIDDEN * 2, "mtp_in")?,
             mtp_res: gpu.alloc_named(mt * HIDDEN * 2, "mtp_res")?,
-            logits_all: gpu.alloc_named(MAX_BATCH_DECODE * VOCAB * 4, "logits_all")?,
-            argmax_ids: gpu.alloc_named(16 * 4, "argmax_ids")?,
+            logits_all: gpu.alloc_named(MAX_SLOT_ROWS * VOCAB * 4, "logits_all")?,
+            argmax_ids: gpu.alloc_named(MAX_SLOT_ROWS * 4, "argmax_ids")?,
             moe_active_e: gpu.alloc_named(EXPERTS * 4, "moe_active_e")?,
             moe_active_start: gpu.alloc_named(EXPERTS * 4, "moe_active_start")?,
             moe_active_cnt: gpu.alloc_named(EXPERTS * 4, "moe_active_cnt")?,
             moe_flat_pairs: gpu.alloc_named(MAX_CHUNK * TOP_K * 4, "moe_flat_pairs")?,
-            draft_probs: gpu.alloc_named(4 * VOCAB * 4, "draft_probs")?,
+            draft_probs: gpu.alloc_named(MAX_DRAFT_ROWS * VOCAB * 4, "draft_probs")?,
             moe_q: gpu.alloc_named(MAX_CHUNK * TOP_K * expert_inter, "moe_q")?,
             moe_qs: gpu.alloc_named(MAX_CHUNK * TOP_K * (expert_inter / 32), "moe_qs")?,
             moe_hq: gpu.alloc_named(MAX_CHUNK * 768, "moe_hq")?,
@@ -607,6 +714,7 @@ impl Mistral5Model {
             pending_snapshot_len: None,
             snapshot_stage: Vec::new(),
             prefill_ms_per_tok: 0.0,
+            row_batch_ext: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -660,8 +768,10 @@ impl Mistral5Model {
     // their lifecycle so single-sequence resets cannot clobber active batches.
     //
     // Prefix cache is not used for slots (prefill_slot always runs the full
-    // prompt and captures nothing). MTP is disabled for slots (no hidden_hist
-    // or draft KV). Pixtral vision is not supported in slots (text-only).
+    // prompt and captures nothing). Text slots carry per-sequence MTP state
+    // (MTP KV cache, hidden history, lazy GDP verify checkpoints) for the
+    // speculative decode path. Pixtral vision is not supported in slots
+    // (text-only).
 
     /// Allocate the lowest-numbered free slot id (buffers are allocated
     /// lazily on first use). Occupancy is tracked by the model; `free_slot`
@@ -742,6 +852,7 @@ impl Mistral5Model {
                 gpu.memset_zero(&s.gdp_conv)?;
             }
             s.cur_pos = 0;
+            s.mtp_warmed = false;
         }
         Ok(())
     }
@@ -777,6 +888,7 @@ impl Mistral5Model {
         let new_cap = new_cap.min(self.max_seq).max(need);
         let rec_bytes = GDP_LAYERS * self.geom.gdp_state_floats() * 4;
         let conv_bytes = GDP_LAYERS * self.geom.gdp_conv_elems() * 2;
+        let mtp_avail = self.mtp_available();
         let gpu = &self.gpu;
         let s = self.slots[slot].as_mut().expect("slot created above");
         for layer in s.kv.iter_mut() {
@@ -788,7 +900,44 @@ impl Mistral5Model {
         if s.gdp_conv.is_empty() {
             s.gdp_conv = gpu.alloc_zeroed(conv_bytes, &format!("slot{slot}_gdp_conv"))?;
         }
+        if mtp_avail {
+            grow_kv_layer(gpu, &mut s.mtp_kv, new_cap, &format!("slot{slot}_mtp"))?;
+            let hidden_bytes = checked_seq_bytes(new_cap, HIDDEN * 2, "slot_hidden_hist")?;
+            grow_buf(
+                gpu,
+                &mut s.hidden_hist,
+                hidden_bytes,
+                &format!("slot{slot}_hidden_hist"),
+            )?;
+        }
         s.cap = new_cap;
+        Ok(())
+    }
+
+    /// Lazily allocate the per-slot GDP verify checkpoints (`[GDP_LAYERS][4]`
+    /// state slices, matching the single-sequence ckpt layout). Called on both
+    /// TP ranks when a slot enters the MTP verify path; deterministic and
+    /// idempotent.
+    fn ensure_slot_mtp_ckpt(&mut self, slot: usize) -> Result<()> {
+        ensure!(
+            slot < MAX_BATCH_SLOTS,
+            "slot {slot} out of range 0..{MAX_BATCH_SLOTS}"
+        );
+        let rec_layer = self.geom.gdp_state_floats() * 4;
+        let conv_layer = self.geom.gdp_conv_elems() * 2;
+        let rec_bytes = GDP_LAYERS * 4 * rec_layer;
+        let conv_bytes = GDP_LAYERS * 4 * conv_layer;
+        let s = self
+            .slots
+            .get_mut(slot)
+            .and_then(|x| x.as_mut())
+            .ok_or_else(|| anyhow!("slot {slot} is not allocated"))?;
+        if s.mtp_rec_ckpt.is_none() {
+            s.mtp_rec_ckpt = Some(self.gpu.alloc_named(rec_bytes, &format!("slot{slot}_mtp_rec_ckpt"))?);
+        }
+        if s.mtp_conv_ckpt.is_none() {
+            s.mtp_conv_ckpt = Some(self.gpu.alloc_named(conv_bytes, &format!("slot{slot}_mtp_conv_ckpt"))?);
+        }
         Ok(())
     }
 
@@ -798,7 +947,14 @@ impl Mistral5Model {
             .get(slot)
             .and_then(|x| x.as_ref())
             .ok_or_else(|| anyhow!("slot {slot} is not allocated"))?;
-        Ok(s.state_ptr(pos0))
+        let mut st = s.state_ptr(pos0);
+        if !s.hidden_hist.is_empty() {
+            st.hidden_dst = s.hidden_hist.ptr
+                + (pos0 as u64)
+                    .checked_mul((HIDDEN * 2) as u64)
+                    .ok_or_else(|| anyhow!("slot hidden_hist offset overflow pos={pos0}"))?;
+        }
+        Ok(st)
     }
 
     fn validate_slot_prefill(&self, slot: usize, tokens: &[u32]) -> Result<()> {
@@ -926,6 +1082,364 @@ impl Mistral5Model {
             }
         }
         Ok(())
+    }
+
+    fn plan_slot_round(
+        &mut self,
+        plain: &[BatchStep],
+        mtp: &[SlotMtpVerify],
+    ) -> Result<SlotRoundPlan> {
+        let mut seen = [false; MAX_BATCH_SLOTS];
+        let positions = self.slot_positions_snapshot();
+        let batch_plan = if plain.is_empty() {
+            Vec::new()
+        } else {
+            plan_batch_steps(plain, &positions, self.max_seq)?
+        };
+        let mut plain_rows = Vec::with_capacity(batch_plan.len());
+        for (i, &(slot, base, reset)) in batch_plan.iter().enumerate() {
+            ensure!(!seen[slot], "slot round: duplicate slot {slot} across plain/mtp");
+            seen[slot] = true;
+            ensure!(
+                (plain[i].token as usize) < VOCAB,
+                "slot round: token {} out of vocab {VOCAB}",
+                plain[i].token
+            );
+            self.ensure_slot_capacity(slot, base + 1)?;
+            if !reset {
+                let s = self.slots[slot]
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("slot {slot} is not allocated"))?;
+                ensure!(
+                    s.cur_pos == base,
+                    "slot {slot} position changed during slot round prep ({} != {base})",
+                    s.cur_pos
+                );
+            }
+            plain_rows.push(PlannedPlainRow {
+                slot,
+                base,
+                reset,
+                token: plain[i].token,
+            });
+        }
+        let mut mtp_groups = Vec::with_capacity(mtp.len());
+        let mut mtp_row_layout = Vec::with_capacity(mtp.len());
+        let mut total_rows = plain_rows.len();
+        for (gi, g) in mtp.iter().enumerate() {
+            let slot = g.slot as usize;
+            ensure!(
+                slot < MAX_BATCH_SLOTS,
+                "slot round mtp[{gi}]: slot {slot} out of range 0..{MAX_BATCH_SLOTS}"
+            );
+            ensure!(
+                !seen[slot],
+                "slot round mtp[{gi}]: duplicate slot {slot} across plain/mtp"
+            );
+            seen[slot] = true;
+            let k = g.drafts.len();
+            ensure!(
+                1 + k <= MAX_MTP_GROUP_ROWS,
+                "slot round mtp[{gi}]: verify width {} exceeds {MAX_MTP_GROUP_ROWS}",
+                1 + k
+            );
+            ensure!(
+                (g.anchor as usize) < VOCAB && g.drafts.iter().all(|&t| (t as usize) < VOCAB),
+                "slot round mtp[{gi}]: token id out of vocab {VOCAB}"
+            );
+            ensure!(
+                g.pos0 < self.max_seq,
+                "slot round mtp[{gi}]: pos0 {} >= max_seq {}",
+                g.pos0,
+                self.max_seq
+            );
+            let end = g
+                .pos0
+                .checked_add(1 + k)
+                .ok_or_else(|| anyhow!("slot round mtp[{gi}]: position overflow"))?;
+            ensure!(
+                end <= self.max_seq,
+                "slot round mtp[{gi}]: verify end {end} exceeds max_seq {}",
+                self.max_seq
+            );
+            self.ensure_slot_capacity(slot, end)?;
+            self.ensure_slot_mtp_ckpt(slot)?;
+            let (ckpt_rec, ckpt_conv, cur_pos) = {
+                let s = self.slots[slot]
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("slot {slot} is not allocated"))?;
+                ensure!(
+                    !s.hidden_hist.is_empty(),
+                    "slot {slot} hidden_hist missing for MTP verify"
+                );
+                ensure!(
+                    s.cur_pos == g.pos0,
+                    "slot round mtp[{gi}]: slot {slot} cur_pos {} != verify pos0 {}",
+                    s.cur_pos,
+                    g.pos0
+                );
+                (
+                    s.mtp_rec_ckpt
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("slot {slot} mtp_rec_ckpt missing"))?
+                        .ptr,
+                    s.mtp_conv_ckpt
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("slot {slot} mtp_conv_ckpt missing"))?
+                        .ptr,
+                    s.cur_pos,
+                )
+            };
+            let _ = cur_pos;
+            let len = 1 + k;
+            ensure!(
+                total_rows + len <= MAX_SLOT_ROWS,
+                "slot round rows {} exceeds max {MAX_SLOT_ROWS}",
+                total_rows + len
+            );
+            mtp_row_layout.push((total_rows, len));
+            total_rows += len;
+            mtp_groups.push(PlannedMtpGroup {
+                slot,
+                pos0: g.pos0,
+                anchor: g.anchor,
+                drafts: g.drafts.clone(),
+                ckpt_rec,
+                ckpt_conv,
+            });
+        }
+        ensure!(
+            total_rows > 0,
+            "slot round requires at least one plain step or MTP verify group"
+        );
+        let layout = SlotRoundLayout {
+            plain_rows: (0..plain_rows.len()).collect(),
+            mtp_rows: mtp_row_layout,
+            total_rows,
+        };
+        Ok(SlotRoundPlan {
+            plain: plain_rows,
+            mtp: mtp_groups,
+            layout,
+        })
+    }
+
+    fn execute_slot_round(&mut self, plan: SlotRoundPlan) -> Result<SlotRoundLayout> {
+        for p in &plan.plain {
+            if p.reset {
+                self.slot_reset_local(p.slot)?;
+            }
+        }
+        let mut rows = Vec::with_capacity(plan.layout.total_rows);
+        let mut tokens = Vec::with_capacity(plan.layout.total_rows);
+        for p in &plan.plain {
+            let s = self
+                .slots
+                .get(p.slot)
+                .and_then(|x| x.as_ref())
+                .ok_or_else(|| anyhow!("slot {} is not allocated", p.slot))?;
+            ensure!(
+                s.cur_pos == p.base,
+                "slot {} position changed during slot round ({} != {})",
+                p.slot,
+                s.cur_pos,
+                p.base
+            );
+            rows.push(s.state_ptr(p.base));
+            tokens.push(p.token);
+        }
+        for g in &plan.mtp {
+            let s = self
+                .slots
+                .get(g.slot)
+                .and_then(|x| x.as_ref())
+                .ok_or_else(|| anyhow!("slot {} is not allocated", g.slot))?;
+            ensure!(
+                !s.hidden_hist.is_empty(),
+                "slot {} hidden_hist missing",
+                g.slot
+            );
+            let len = 1 + g.drafts.len();
+            for i in 0..len {
+                let tok = if i == 0 { g.anchor } else { g.drafts[i - 1] };
+                let pos = g.pos0 + i;
+                let mut st = s.state_ptr(pos);
+                st.ckpt_rec = g.ckpt_rec;
+                st.ckpt_conv = g.ckpt_conv;
+                st.ckpt_idx = i;
+                st.hidden_dst = s.hidden_hist.ptr
+                    + (pos as u64)
+                        .checked_mul((HIDDEN * 2) as u64)
+                        .ok_or_else(|| anyhow!("slot hidden_hist offset overflow pos={pos}"))?;
+                rows.push(st);
+                tokens.push(tok);
+            }
+        }
+        ensure!(
+            rows.len() == plan.layout.total_rows && !rows.is_empty(),
+            "slot round row layout mismatch"
+        );
+        self.forward_core(
+            &tokens,
+            3,
+            false,
+            None,
+            &FwdState::Rows(rows),
+            None,
+        )?;
+        for p in &plan.plain {
+            if let Some(s) = self.slots[p.slot].as_mut() {
+                ensure!(
+                    s.cur_pos == p.base,
+                    "slot {} position changed before advance",
+                    p.slot
+                );
+                s.cur_pos = p.base + 1;
+            }
+        }
+        Ok(plan.layout)
+    }
+
+    /// One packed slot-engine round: plain decode steps (one token per slot)
+    /// and/or MTP verify groups (anchor + 0..=3 drafts per slot), sharing all
+    /// linear/MoE/wide-residual work across every row. Under TP2 the head
+    /// broadcasts `Op::SlotVerify` and both ranks execute the identical row
+    /// schedule; MTP slots are committed separately with [`Self::slot_commit`].
+    pub fn slot_verify_round(
+        &mut self,
+        plain: &[BatchStep],
+        mtp: &[SlotMtpVerify],
+    ) -> Result<SlotRoundLayout> {
+        let plan = self.plan_slot_round(plain, mtp)?;
+        if let Some(tp) = &self.tp {
+            if tp.is_head {
+                tp.broadcast_op(&super::tp::Op::SlotVerify {
+                    plain: plain.to_vec(),
+                    mtp: mtp.to_vec(),
+                })?;
+            }
+        }
+        self.execute_slot_round(plan)
+    }
+
+    /// Node-side handler for `Op::SlotVerify`: runs the identical packed slot
+    /// round (including lm_head all-reduce chunks) without broadcasting.
+    pub fn tp_node_slot_verify(
+        &mut self,
+        plain: &[BatchStep],
+        mtp: &[SlotMtpVerify],
+    ) -> Result<()> {
+        let plan = self.plan_slot_round(plain, mtp)?;
+        self.execute_slot_round(plan)?;
+        Ok(())
+    }
+
+    fn slot_restore_gdp_ckpt(&self, slot: usize, acc: usize) -> Result<()> {
+        ensure!(acc < 4, "slot GDP checkpoint index {acc} out of range 0..4");
+        let s = self
+            .slots
+            .get(slot)
+            .and_then(|x| x.as_ref())
+            .ok_or_else(|| anyhow!("slot {slot} is not allocated"))?;
+        let rc = s
+            .mtp_rec_ckpt
+            .as_ref()
+            .ok_or_else(|| anyhow!("slot {slot} GDP rollback requested without mtp_rec_ckpt"))?;
+        let cc = s
+            .mtp_conv_ckpt
+            .as_ref()
+            .ok_or_else(|| anyhow!("slot {slot} GDP rollback requested without mtp_conv_ckpt"))?;
+        let rec_elems = self.geom.gdp_state_floats();
+        let conv_elems = self.geom.gdp_conv_elems();
+        for layer in 0..GDP_LAYERS {
+            let rec_dst = s.gdp_rec.ptr + (layer * rec_elems * 4) as u64;
+            let rec_src = rc.ptr + ((layer * 4 + acc) * rec_elems * 4) as u64;
+            self.gpu.d2d_copy(rec_dst, rec_src, rec_elems * 4)?;
+            let conv_dst = s.gdp_conv.ptr + (layer * conv_elems * 2) as u64;
+            let conv_src = cc.ptr + ((layer * 4 + acc) * conv_elems * 2) as u64;
+            self.gpu.d2d_copy(conv_dst, conv_src, conv_elems * 2)?;
+        }
+        Ok(())
+    }
+
+    fn slot_commit_local(&mut self, commits: &[SlotCommit]) -> Result<()> {
+        let mut seen = [false; MAX_BATCH_SLOTS];
+        for (i, c) in commits.iter().enumerate() {
+            let slot = c.slot as usize;
+            ensure!(
+                slot < MAX_BATCH_SLOTS,
+                "slot commit[{i}]: slot {slot} out of range 0..{MAX_BATCH_SLOTS}"
+            );
+            ensure!(
+                !seen[slot],
+                "slot commit[{i}]: duplicate slot {slot} in one commit"
+            );
+            seen[slot] = true;
+            ensure!(c.k < 4, "slot commit[{i}]: k={} exceeds 3 drafts", c.k);
+            ensure!(
+                c.acc <= c.k,
+                "slot commit[{i}]: acc {} > k {}",
+                c.acc,
+                c.k
+            );
+            ensure!(
+                c.pos0 < self.max_seq,
+                "slot commit[{i}]: pos0 {} >= max_seq {}",
+                c.pos0,
+                self.max_seq
+            );
+            let end = c.pos0 + 1 + c.acc;
+            ensure!(
+                end <= self.max_seq,
+                "slot commit[{i}]: end {end} exceeds max_seq {}",
+                self.max_seq
+            );
+            let s = self.slots[slot]
+                .as_ref()
+                .ok_or_else(|| anyhow!("slot commit[{i}]: slot {slot} is not allocated"))?;
+            ensure!(
+                s.cur_pos == c.pos0,
+                "slot commit[{i}]: slot {slot} cur_pos {} != pos0 {}",
+                s.cur_pos,
+                c.pos0
+            );
+            if c.acc < c.k {
+                ensure!(
+                    s.mtp_rec_ckpt.is_some() && s.mtp_conv_ckpt.is_some(),
+                    "slot commit[{i}]: slot {slot} rollback requested without GDP checkpoints"
+                );
+            }
+        }
+        for c in commits {
+            let slot = c.slot as usize;
+            if c.acc < c.k {
+                self.slot_restore_gdp_ckpt(slot, c.acc)?;
+            }
+            if let Some(s) = self.slots[slot].as_mut() {
+                s.cur_pos = c.pos0 + 1 + c.acc;
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply per-slot MTP verify accept decisions (rollback GDP checkpoint
+    /// `acc`, set `cur_pos = pos0 + 1 + acc`). The head applies locally then
+    /// broadcasts `Op::SlotCommit` so the node performs the identical commits.
+    pub fn slot_commit(&mut self, commits: &[SlotCommit]) -> Result<()> {
+        self.slot_commit_local(commits)?;
+        if let Some(tp) = &self.tp {
+            if tp.is_head {
+                tp.broadcast_op(&super::tp::Op::SlotCommit {
+                    commits: commits.to_vec(),
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Node-side handler for `Op::SlotCommit`.
+    pub fn tp_node_slot_commit(&mut self, commits: &[SlotCommit]) -> Result<()> {
+        self.slot_commit_local(commits)
     }
 
     /// Batched decode leaving the per-step logits rows in `ws.logits_all`
@@ -1296,8 +1810,19 @@ impl Mistral5Model {
         Ok(())
     }
 
+    fn small_gemm_limit(&self) -> usize {
+        if self
+            .row_batch_ext
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            MAX_SLOT_ROWS
+        } else {
+            MAX_BATCH_DECODE
+        }
+    }
+
     fn matmul_f32(&self, w: &MatW, x: u64, t: usize, out_f32: u64) -> Result<()> {
-        if t <= 8 {
+        if t <= self.small_gemm_limit() {
             if let Some(q) = &w.nv4 {
                 return self.gpu.nvfp4_gemv(
                     q.codes_ptr(),
@@ -1331,6 +1856,24 @@ impl Mistral5Model {
             }
         }
         self.gpu.gemm_f32(w.ptr(), w.bf16.n, w.bf16.k, x, t, out_f32)
+    }
+
+    /// lm_head over up to `MAX_SLOT_ROWS` rows, chunked into `<= 8`-row calls so
+    /// every rank uses the exact small-T GEMV path and TP2 all-reduces run on
+    /// identical chunks in lockstep.
+    fn lm_head_chunked(&self, x: u64, t: usize, out: u64, row_stride: usize) -> Result<()> {
+        let mut off = 0usize;
+        while off < t {
+            let n = (t - off).min(8);
+            self.lm_head_forward(
+                x + (off * HIDDEN * 2) as u64,
+                n,
+                out + (off * row_stride * 4) as u64,
+                row_stride,
+            )?;
+            off += n;
+        }
+        Ok(())
     }
 
     /// Trunk lm_head. Under TP2 the vocabulary rows are split across ranks: each rank
@@ -1385,7 +1928,8 @@ impl Mistral5Model {
     }
 
     fn linear(&self, w: &MatW, x: u64, t: usize, out: u64, mode: i32) -> Result<()> {
-        if t > 8 && t >= prefill_tc_min() {
+        let small_t = self.small_gemm_limit();
+        if t > small_t && t >= prefill_tc_min() {
             if let Some(q) = &w.mx8 {
                 if q.n % 128 == 0 && q.k % 128 == 0 {
                     self.gpu.act_quant_mxf8(
@@ -1410,7 +1954,7 @@ impl Mistral5Model {
                 }
             }
         }
-        if t <= 8 {
+        if t <= small_t {
             if let Some(q) = &w.nv4 {
                 return self.gpu.nvfp4_gemv(
                     q.codes_ptr(),
@@ -1453,10 +1997,11 @@ impl Mistral5Model {
 
     fn bf16_matmul_out_bit(&self, w: &MatBf16, x: u64, t: usize, out: u64, bit: u32) -> Result<()> {
         let mask = bf16_cublas_mask();
-        if t <= 8 && w.k % 8 == 0 && (mask & bit) == 0 {
+        let small_t = self.small_gemm_limit();
+        if t <= small_t && w.k % 8 == 0 && (mask & bit) == 0 {
             return self.gpu.bf16_gemv(w.ptr(), x, out, w.n, w.k, t, 0, -1);
         }
-        if t > 8 && t >= prefill_tc_min() && w.k % 64 == 0 && (mask & bit) == 0 {
+        if t > small_t && t >= prefill_tc_min() && w.k % 64 == 0 && (mask & bit) == 0 {
             return self.gpu.bf16_gemm_tc(x, w.ptr(), out, t, w.n, w.k, w.n, 3);
         }
         self.gpu.gemm_f32(w.ptr(), w.n, w.k, x, t, out)
@@ -1468,10 +2013,11 @@ impl Mistral5Model {
 
     fn linear_bf16(&self, w: &MatBf16, x: u64, t: usize, out: u64, mode: i32) -> Result<()> {
         let mask = bf16_cublas_mask();
-        if t <= 8 && w.k % 8 == 0 && (mask & 4) == 0 {
+        let small_t = self.small_gemm_limit();
+        if t <= small_t && w.k % 8 == 0 && (mask & 4) == 0 {
             return self.gpu.bf16_gemv(w.ptr(), x, out, w.n, w.k, t, out, mode);
         }
-        if t > 8 && t >= prefill_tc_min() && w.k % 64 == 0 && (mask & 4) == 0 {
+        if t > small_t && t >= prefill_tc_min() && w.k % 64 == 0 && (mask & 4) == 0 {
             return self.gpu.bf16_gemm_tc(x, w.ptr(), out, t, w.n, w.k, w.n, mode);
         }
         self.gpu.gemm_f32(w.ptr(), w.n, w.k, x, t, self.ws.lin_f32.ptr)?;
@@ -1652,7 +2198,8 @@ impl Mistral5Model {
         Ok(())
     }
 
-    /// Batched GDP mixer for T <= 8 independent rows (per-slot state).
+    /// Batched GDP mixer for independent rows (per-slot state; packed slot/MTP
+    /// verify rounds use up to `MAX_SLOT_ROWS` rows).
     /// Dense projections / gating / output-norm / wo run packed across all T
     /// rows; only the stateful causal conv and recurrent update are launched
     /// per row (`t = 1`) against each row's slot pointers and position.
@@ -1684,13 +2231,27 @@ impl Mistral5Model {
             let g_row = ws.gdp_g.ptr + (i * h_local * 4) as u64;
             let beta_row = ws.gdp_beta.ptr + (i * 3 * h_local * 4) as u64;
             let core_row = ws.gdp_core.ptr + (i * h_local * 64 * 2) as u64;
+            let rec_ckpt = if row.ckpt_rec != 0 {
+                row.ckpt_rec
+                    + (gi * 4 * rec_state_bytes) as u64
+                    + (row.ckpt_idx * rec_state_bytes) as u64
+            } else {
+                0
+            };
+            let conv_ckpt = if row.ckpt_conv != 0 {
+                row.ckpt_conv
+                    + (gi * 4 * conv_state_bytes) as u64
+                    + (row.ckpt_idx * conv_state_bytes) as u64
+            } else {
+                0
+            };
             self.gpu.gdp_conv(
                 qkv_row,
                 w.conv.ptr(),
                 conv_layer,
                 conv_row,
                 1,
-                0,
+                conv_ckpt,
                 c_local,
                 ld_local,
             )?;
@@ -1701,7 +2262,7 @@ impl Mistral5Model {
                 rec_layer,
                 core_row,
                 1,
-                0,
+                rec_ckpt,
                 h_local,
                 c_local,
             )?;
@@ -1875,13 +2436,13 @@ impl Mistral5Model {
         Ok(())
     }
 
-    /// Batched DSA mixer for T <= 8 independent rows (per-slot KV/indexer
-    /// caches). Dense projections run packed across all T rows; the stateful
-    /// per-token KV append, indexer prepare/select, and attention launch once
-    /// per row (`t = 1`) against that row's slot cache pointers and position.
-    /// Attention always uses the scalar kernel (matching the existing t <= 8
-    /// decode path; dense rows ignore selected/counts, sparse rows are
-    /// selected per row).
+    /// Batched DSA mixer for independent rows (per-slot KV/indexer caches,
+    /// up to `MAX_SLOT_ROWS` rows in packed verify rounds). Dense projections
+    /// run packed across all T rows; the stateful per-token KV append, indexer
+    /// prepare/select, and attention launch once per row (`t = 1`) against
+    /// that row's slot cache pointers and position. Attention always uses the
+    /// scalar kernel (matching the existing small-T decode path; dense rows
+    /// ignore selected/counts, sparse rows are selected per row).
     fn run_dsa_batch(&self, di: usize, w: &DsaW, rows: &[RowState]) -> Result<()> {
         let g = self.geom;
         let ws = &self.ws;
@@ -2042,6 +2603,7 @@ impl Mistral5Model {
             self.gpu.htod_i32(ws.moe_active_cnt.ptr, &act_c)?;
             self.gpu.htod_i32(ws.moe_flat_pairs.ptr, &flat)?;
             let use_tc = mx4
+                && t > self.small_gemm_limit()
                 && t >= prefill_tc_min()
                 && inter_local % 128 == 0
                 && k_local % 128 == 0
@@ -2188,12 +2750,7 @@ impl Mistral5Model {
         for (i, l) in self.kv.iter().take(8).enumerate() {
             kv[i] = l.ptrs();
         }
-        RowState {
-            pos: pos0,
-            gdp_rec: self.gdp_rec.ptr,
-            gdp_conv: self.gdp_conv.ptr,
-            kv,
-        }
+        RowState::base(pos0, self.gdp_rec.ptr, self.gdp_conv.ptr, kv)
     }
 
     /// Packed forward core shared by the single-sequence path, per-slot
@@ -2212,12 +2769,16 @@ impl Mistral5Model {
         state: &FwdState,
         aux_pos0: Option<usize>,
     ) -> Result<()> {
+        let prev_ext = self
+            .row_batch_ext
+            .swap(matches!(state, FwdState::Rows(_)), std::sync::atomic::Ordering::Relaxed);
+        let res = (|| -> Result<()> {
         let t = tokens.len();
         ensure!(t > 0 && t <= MAX_CHUNK, "chunk size {t} outside 1..={MAX_CHUNK}");
         if logits_rows >= 2 {
             ensure!(
-                t <= MAX_BATCH_DECODE,
-                "packed logits rows t={t} exceeds max {MAX_BATCH_DECODE}"
+                t <= MAX_SLOT_ROWS,
+                "packed logits rows t={t} exceeds max {MAX_SLOT_ROWS}"
             );
         }
         let ws = &self.ws;
@@ -2359,6 +2920,22 @@ impl Mistral5Model {
             )?;
         }
 
+        match state {
+            FwdState::Contig(cs) => {
+                if cs.hidden_dst != 0 && t > 0 {
+                    self.gpu
+                        .d2d_copy(cs.hidden_dst, ws.hidden.ptr, t * HIDDEN * 2)?;
+                }
+            }
+            FwdState::Rows(rows) => {
+                for (i, row) in rows.iter().enumerate() {
+                    if row.hidden_dst != 0 {
+                        let src = ws.hidden.ptr + (i * HIDDEN * 2) as u64;
+                        self.gpu.d2d_copy(row.hidden_dst, src, HIDDEN * 2)?;
+                    }
+                }
+            }
+        }
         if let Some(pos0) = aux_pos0 {
             if t > 0 {
                 let last_row = ws.hidden.ptr + ((t - 1) * HIDDEN * 2) as u64;
@@ -2377,12 +2954,16 @@ impl Mistral5Model {
             let last_row = ws.hidden.ptr + ((t - 1) * HIDDEN * 2) as u64;
             self.lm_head_forward(last_row, 1, ws.logits.ptr, VOCAB)?;
         } else if logits_rows == 2 {
-            self.lm_head_forward(ws.hidden.ptr, t, ws.logits_all.ptr, VOCAB)?;
+            self.lm_head_chunked(ws.hidden.ptr, t, ws.logits_all.ptr, VOCAB)?;
             self.gpu.argmax_rows(ws.logits_all.ptr, ws.argmax_ids.ptr, t)?;
         } else if logits_rows == 3 {
-            self.lm_head_forward(ws.hidden.ptr, t, ws.logits_all.ptr, VOCAB)?;
+            self.lm_head_chunked(ws.hidden.ptr, t, ws.logits_all.ptr, VOCAB)?;
         }
         Ok(())
+        })();
+        self.row_batch_ext
+            .store(prev_ext, std::sync::atomic::Ordering::Relaxed);
+        res
     }
 
     /// Process tokens from the current position (chunked) and optionally compute last-row logits.
@@ -2890,33 +3471,105 @@ impl Mistral5Model {
 
     pub fn read_logits_all(&self, rows: usize) -> Result<Vec<f32>> {
         ensure!(
-            rows > 0 && rows <= MAX_BATCH_DECODE,
-            "logits rows {rows} out of range 1..={MAX_BATCH_DECODE}"
+            rows > 0 && rows <= MAX_SLOT_ROWS,
+            "logits rows {rows} out of range 1..={MAX_SLOT_ROWS}"
         );
         let mut out = vec![0f32; rows * VOCAB];
         self.gpu.dtoh_at::<f32>(self.ws.logits_all.ptr, &mut out)?;
         Ok(out)
     }
 
+    /// Read one slot-round logits row (raw f32 logits) from `ws.logits_all`.
+    pub fn read_logits_row(&self, row: usize) -> Result<Vec<f32>> {
+        ensure!(
+            row < MAX_SLOT_ROWS,
+            "logits row {row} out of range 0..{MAX_SLOT_ROWS}"
+        );
+        let mut out = vec![0f32; VOCAB];
+        self.gpu.dtoh_at::<f32>(
+            self.ws.logits_all.ptr + (row * VOCAB * 4) as u64,
+            &mut out,
+        )?;
+        Ok(out)
+    }
+
     /// In-place softmax (temperature + min_p) of `rows` verify/batch logits rows in one launch.
     pub fn logits_softmax_rows(&self, rows: usize, inv_temp: f32, min_p: f32) -> Result<()> {
+        self.logits_softmax_rows_at(0, rows, inv_temp, min_p)
+    }
+
+    /// In-place softmax of `rows` rows starting at `row_start` in `ws.logits_all`.
+    pub fn logits_softmax_rows_at(
+        &self,
+        row_start: usize,
+        rows: usize,
+        inv_temp: f32,
+        min_p: f32,
+    ) -> Result<()> {
         ensure!(
-            rows > 0 && rows <= MAX_BATCH_DECODE,
-            "logits rows {rows} out of range 1..={MAX_BATCH_DECODE}"
+            rows > 0 && row_start + rows <= MAX_SLOT_ROWS,
+            "logits rows {row_start}..{} out of range 1..={MAX_SLOT_ROWS}",
+            row_start + rows
         );
-        self.gpu
-            .softmax_minp(self.ws.logits_all.ptr, self.ws.logits_all.ptr, rows, VOCAB, inv_temp, min_p)
+        let p = self.ws.logits_all.ptr + (row_start * VOCAB * 4) as u64;
+        self.gpu.softmax_minp(p, p, rows, VOCAB, inv_temp, min_p)
+    }
+
+    /// Gather the argmax token for `t` rows starting at `row_start` into
+    /// `argmax_ids[out_start..out_start+t]`.
+    pub fn argmax_rows_at(&self, row_start: usize, t: usize, out_start: usize) -> Result<()> {
+        ensure!(
+            t > 0 && row_start + t <= MAX_SLOT_ROWS && out_start + t <= MAX_SLOT_ROWS,
+            "argmax rows {row_start}+{t} / out {out_start} out of range"
+        );
+        self.gpu.argmax_rows(
+            self.ws.logits_all.ptr + (row_start * VOCAB * 4) as u64,
+            self.ws.argmax_ids.ptr + (out_start * 4) as u64,
+            t,
+        )
+    }
+
+    /// Read `n` argmax ids previously written by [`Self::argmax_rows_at`] (or
+    /// the single-token batch argmax at offset 0).
+    pub fn read_argmax_at(&self, out_start: usize, n: usize) -> Result<Vec<u32>> {
+        ensure!(
+            n > 0 && out_start + n <= MAX_SLOT_ROWS,
+            "argmax read {out_start}+{n} out of range"
+        );
+        let mut out = vec![0i32; n];
+        self.gpu.dtoh_at::<i32>(
+            self.ws.argmax_ids.ptr + (out_start * 4) as u64,
+            &mut out,
+        )?;
+        Ok(out.into_iter().map(|v| v as u32).collect())
     }
 
     /// Gather p_i[draft_i] (target row probabilities) and q_i[draft_i] (draft row
     /// probabilities) for i in 0..k with one kernel + one D2H sync.
     pub fn gather_pq(&self, k: usize, drafts: &[u32]) -> Result<Vec<f32>> {
+        self.gather_pq_rows(0, 0, k, drafts)
+    }
+
+    /// Offset version of [`Self::gather_pq`]: target probability rows start at
+    /// `p_row_start` in `ws.logits_all`, draft probability rows at `q_row_start`
+    /// in `ws.draft_probs`.
+    pub fn gather_pq_rows(
+        &self,
+        p_row_start: usize,
+        q_row_start: usize,
+        k: usize,
+        drafts: &[u32],
+    ) -> Result<Vec<f32>> {
         ensure!(k > 0 && k <= 3 && drafts.len() >= k, "gather_pq k={k}");
+        ensure!(
+            p_row_start + k <= MAX_SLOT_ROWS && q_row_start + k <= MAX_DRAFT_ROWS,
+            "gather_pq rows out of range p={p_row_start} q={q_row_start} k={k}"
+        );
         let toks: Vec<i32> = drafts[..k].iter().map(|&t| t as i32).collect();
         self.gpu.htod_i32(self.ws.moe_idx.ptr, &toks)?;
         self.gpu.gather_pq(
-            self.ws.logits_all.ptr,
-            self.ws.draft_probs.ptr,
+            self.ws.logits_all.ptr + (p_row_start * VOCAB * 4) as u64,
+            self.ws.draft_probs.ptr + (q_row_start * VOCAB * 4) as u64,
             self.ws.moe_idx.ptr,
             k,
             VOCAB,
@@ -2929,7 +3582,7 @@ impl Mistral5Model {
 
     pub fn logits_row_prob(&self, row: usize, tok: u32) -> Result<f32> {
         ensure!(
-            row < MAX_BATCH_DECODE && (tok as usize) < VOCAB,
+            row < MAX_SLOT_ROWS && (tok as usize) < VOCAB,
             "logits_row_prob out of range"
         );
         let p = self.ws.logits_all.ptr + (row * VOCAB * 4 + tok as usize * 4) as u64;
@@ -2961,13 +3614,16 @@ impl Mistral5Model {
     }
 
     pub fn logits_row_sample(&self, row: usize, u: f32) -> Result<u32> {
-        ensure!(row < MAX_BATCH_DECODE, "logits row {row} out of range");
+        ensure!(row < MAX_SLOT_ROWS, "logits row {row} out of range");
         let p = self.ws.logits_all.ptr + (row * VOCAB * 4) as u64;
         self.sample_prob_vec(p, 0, false, u)
     }
 
     pub fn residual_sample_rows(&self, p_row: usize, q_row: usize, u: f32) -> Result<u32> {
-        ensure!(p_row < MAX_BATCH_DECODE && q_row < 4, "residual rows out of range");
+        ensure!(
+            p_row < MAX_SLOT_ROWS && q_row < MAX_DRAFT_ROWS,
+            "residual rows out of range"
+        );
         let p = self.ws.logits_all.ptr + (p_row * VOCAB * 4) as u64;
         let q = self.ws.draft_probs.ptr + (q_row * VOCAB * 4) as u64;
         self.sample_prob_vec(p, q, true, u)
@@ -2981,8 +3637,24 @@ impl Mistral5Model {
         u: f32,
     ) -> Result<u32> {
         ensure!(step < 4, "draft step {step} out of range");
+        self.draft_softmax_and_sample_row(step, inv_temp, min_p, u)
+    }
+
+    /// Draft-step softmax + GPU sample into an explicit `ws.draft_probs` row.
+    /// Single-sequence path uses rows 0..3; slot engine uses `slot * 4 + step`.
+    pub fn draft_softmax_and_sample_row(
+        &self,
+        q_row: usize,
+        inv_temp: f32,
+        min_p: f32,
+        u: f32,
+    ) -> Result<u32> {
+        ensure!(
+            q_row < MAX_DRAFT_ROWS,
+            "draft probability row {q_row} out of range 0..{MAX_DRAFT_ROWS}"
+        );
         let logits = self.ws.logits_all.ptr;
-        let probs = self.ws.draft_probs.ptr + (step * VOCAB * 4) as u64;
+        let probs = self.ws.draft_probs.ptr + (q_row * VOCAB * 4) as u64;
         self.gpu.softmax_minp(logits, probs, 1, VOCAB, inv_temp, min_p)?;
         self.sample_prob_vec(probs, 0, false, u)
     }
@@ -3026,6 +3698,356 @@ impl Mistral5Model {
 
     pub fn mtp_available(&self) -> bool {
         self.weights.mtp.is_some() && self.mtp_kv.is_some()
+    }
+
+    /// True once the per-slot MTP prompt KV cache has been warmed for the
+    /// slot's current sequence.
+    pub fn slot_mtp_warmed(&self, slot: usize) -> bool {
+        self.slots
+            .get(slot)
+            .and_then(|s| s.as_ref())
+            .map(|s| s.mtp_warmed)
+            .unwrap_or(false)
+    }
+
+    fn slot_hidden_hist_ptr(&self, slot: usize, tok_off: usize, t: usize) -> Result<u64> {
+        let s = self
+            .slots
+            .get(slot)
+            .and_then(|x| x.as_ref())
+            .ok_or_else(|| anyhow!("slot {slot} is not allocated"))?;
+        ensure!(
+            !s.hidden_hist.is_empty(),
+            "slot {slot} hidden_hist missing with MTP enabled"
+        );
+        let rows_end = tok_off
+            .checked_add(t)
+            .ok_or_else(|| anyhow!("slot {slot} hidden_hist range overflow off={tok_off} t={t}"))?;
+        ensure!(
+            rows_end <= s.cap,
+            "slot {slot} hidden_hist range {tok_off}..{rows_end} exceeds cap {}",
+            s.cap
+        );
+        let off = tok_off
+            .checked_mul(HIDDEN * 2)
+            .ok_or_else(|| anyhow!("slot {slot} hidden_hist byte offset overflow off={tok_off}"))?;
+        Ok(s.hidden_hist.ptr + off as u64)
+    }
+
+    fn slot_mtp_cache_only(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        hidden_hist_off: usize,
+        pos0: usize,
+    ) -> Result<()> {
+        let t = tokens.len();
+        ensure!(t > 0 && t <= MAX_CHUNK, "slot mtp cache_only chunk {t}");
+        let end = pos0
+            .checked_add(t)
+            .ok_or_else(|| anyhow!("slot mtp position overflow pos0={pos0} t={t}"))?;
+        ensure!(
+            end <= self.max_seq,
+            "slot mtp pos {end} exceeds max_seq {}",
+            self.max_seq
+        );
+        let hid_end = hidden_hist_off
+            .checked_add(t)
+            .ok_or_else(|| anyhow!("slot mtp hidden range overflow off={hidden_hist_off} t={t}"))?;
+        ensure!(
+            hid_end <= self.max_seq,
+            "slot mtp hidden end {hid_end} exceeds max_seq {}",
+            self.max_seq
+        );
+        self.ensure_slot_capacity(slot, end.max(hid_end))?;
+        let hidden_ptr = self.slot_hidden_hist_ptr(slot, hidden_hist_off, t)?;
+        let mtp = self.weights.mtp.as_ref().ok_or_else(|| anyhow!("mtp weights missing"))?;
+        let kv_ptrs = self.slots[slot]
+            .as_ref()
+            .ok_or_else(|| anyhow!("slot {slot} is not allocated"))?
+            .mtp_kv
+            .ptrs();
+        let tok_i32: Vec<i32> = tokens.iter().map(|&x| x as i32).collect();
+        self.gpu.htod_i32(self.ws.tokens.ptr, &tok_i32)?;
+        self.gpu.mtp_prepare_batch(
+            self.weights.embed.ptr(),
+            self.ws.tokens.ptr,
+            hidden_ptr,
+            mtp.norm_e.ptr(),
+            mtp.norm_h.ptr(),
+            self.ws.mtp_in.ptr,
+            t,
+        )?;
+        self.linear(&mtp.mtp_linear, self.ws.mtp_in.ptr, t, self.ws.mtp_res.ptr, 0)?;
+        self.gpu.mtp_rms_norm(self.ws.mtp_res.ptr, mtp.attn_norm.ptr(), self.ws.norm_a.ptr, t)?;
+        self.linear(&mtp.dsa.qkv, self.ws.norm_a.ptr, t, self.ws.dsa_qkv.ptr, 0)?;
+        self.gpu.dsa_kv_append(
+            self.ws.dsa_qkv.ptr,
+            kv_ptrs.kc,
+            kv_ptrs.vc,
+            kv_ptrs.ks,
+            kv_ptrs.vs,
+            pos0,
+            t,
+            DSA_ATTN_OUT,
+        )?;
+        self.linear_bf16(&mtp.dsa.idx_kw, self.ws.norm_a.ptr, t, self.ws.idx_kw.ptr, 0)?;
+        self.gpu.dsa_indexer_prepare(
+            0,
+            self.ws.idx_kw.ptr,
+            mtp.dsa.idx_k_norm_w.ptr(),
+            mtp.dsa.idx_k_norm_b.ptr(),
+            pos0,
+            t,
+            kv_ptrs.idx_k,
+            kv_ptrs.idx_ks,
+            0,
+            0,
+        )?;
+        Ok(())
+    }
+
+    fn slot_mtp_full_step_prep(
+        &mut self,
+        slot: usize,
+        token: u32,
+        hidden: MtpHiddenRef,
+        pos: usize,
+    ) -> Result<()> {
+        ensure!(pos < self.max_seq, "slot mtp pos {pos} >= max_seq {}", self.max_seq);
+        self.ensure_slot_capacity(slot, pos + 1)?;
+        let hidden_ptr = match hidden {
+            MtpHiddenRef::Hist(tok_off) => self.slot_hidden_hist_ptr(slot, tok_off, 1)?,
+            MtpHiddenRef::WsHidden => self.ws.hidden.ptr,
+        };
+        let mtp = self.weights.mtp.as_ref().ok_or_else(|| anyhow!("mtp weights missing"))?;
+        let kv_ptrs = self.slots[slot]
+            .as_ref()
+            .ok_or_else(|| anyhow!("slot {slot} is not allocated"))?
+            .mtp_kv
+            .ptrs();
+        let ws = &self.ws;
+        self.gpu.mtp_prepare_one(
+            self.weights.embed.ptr(),
+            token as i32,
+            hidden_ptr,
+            mtp.norm_e.ptr(),
+            mtp.norm_h.ptr(),
+            ws.mtp_in.ptr,
+        )?;
+        self.linear(&mtp.mtp_linear, ws.mtp_in.ptr, 1, ws.mtp_res.ptr, 0)?;
+        self.gpu.mtp_rms_norm(ws.mtp_res.ptr, mtp.attn_norm.ptr(), ws.norm_a.ptr, 1)?;
+        self.gpu.mtp_rms_norm(
+            ws.mtp_res.ptr,
+            mtp.moe.shortcut_norm.ptr(),
+            ws.norm_b.ptr,
+            1,
+        )?;
+        self.run_dsa_kv(
+            &kv_ptrs,
+            &mtp.dsa,
+            pos,
+            1,
+            DSA_HEADS,
+            DSA_ATTN_OUT,
+            DSA_ATTN_OUT + 2 * DSA_KV_DIM,
+            DSA_ATTN_OUT,
+            false,
+        )?;
+        self.run_moe_routed_partial(&mtp.moe, 1, EXPERT_INTER, EXPERT_INTER, false)?;
+        self.gpu.mtp_add_rms_norm(
+            ws.mtp_res.ptr,
+            ws.out_a.ptr,
+            mtp.ffn_norm.ptr(),
+            ws.norm_a.ptr,
+            1,
+        )?;
+        self.linear(&mtp.moe.shared_w1, ws.norm_a.ptr, 1, ws.ffn_h.ptr, 1)?;
+        self.linear(&mtp.moe.shared_w2, ws.ffn_h.ptr, 1, ws.out_a.ptr, 0)?;
+        self.gpu.latent_rmsnorm(ws.y_lat.ptr, mtp.moe.latent_norm.ptr(), ws.y_lat_norm.ptr, 1)?;
+        self.linear_bf16(&mtp.moe.up_proj, ws.y_lat_norm.ptr, 1, ws.out_a.ptr, 2)?;
+        self.gpu.mtp_add_rms_norm(
+            ws.mtp_res.ptr,
+            ws.out_a.ptr,
+            mtp.final_norm.ptr(),
+            ws.hidden.ptr,
+            1,
+        )?;
+        Ok(())
+    }
+
+    fn slot_mtp_full_step(
+        &mut self,
+        slot: usize,
+        token: u32,
+        hidden: MtpHiddenRef,
+        pos: usize,
+    ) -> Result<u32> {
+        self.slot_mtp_full_step_prep(slot, token, hidden, pos)?;
+        self.draft_lm_head_head(0)?;
+        let ws = &self.ws;
+        self.gpu.argmax_rows(ws.logits_all.ptr, ws.argmax_ids.ptr, 1)?;
+        let mut id = [0i32; 1];
+        self.gpu.dtoh_at::<i32>(ws.argmax_ids.ptr, &mut id)?;
+        Ok(id[0] as u32)
+    }
+
+    /// Per-slot [`Self::spec_warm_prompt`]: warm this slot's MTP KV cache for
+    /// prompt pairs p = 0 .. L-2 using the slot's own hidden history. Under
+    /// TP2 the head broadcasts `Op::SlotWarm` so both ranks warm identically.
+    pub fn slot_warm_prompt(&mut self, slot: usize, prompt: &[u32]) -> Result<()> {
+        ensure!(
+            slot < MAX_BATCH_SLOTS,
+            "slot {slot} out of range 0..{MAX_BATCH_SLOTS}"
+        );
+        if !self.mtp_available() {
+            return Ok(());
+        }
+        let l = prompt.len();
+        if l <= 1 {
+            return Ok(());
+        }
+        ensure!(
+            l <= self.max_seq,
+            "slot_warm_prompt len {l} exceeds max_seq {}",
+            self.max_seq
+        );
+        self.ensure_slot_capacity(slot, l)?;
+        if let Some(tp) = &self.tp {
+            if tp.is_head {
+                tp.broadcast_op(&super::tp::Op::SlotWarm {
+                    slot: slot as u32,
+                    tokens: prompt.to_vec(),
+                })?;
+            }
+        }
+        self.slot_warm_prompt_local(slot, prompt)
+    }
+
+    fn slot_warm_prompt_local(&mut self, slot: usize, prompt: &[u32]) -> Result<()> {
+        if !self.mtp_available() {
+            return Ok(());
+        }
+        ensure!(
+            slot < MAX_BATCH_SLOTS,
+            "slot {slot} out of range 0..{MAX_BATCH_SLOTS}"
+        );
+        let l = prompt.len();
+        if l <= 1 {
+            return Ok(());
+        }
+        ensure!(
+            l <= self.max_seq,
+            "slot_warm_prompt len {l} exceeds max_seq {}",
+            self.max_seq
+        );
+        self.ensure_slot_capacity(slot, l)?;
+        let total = l - 1;
+        let mut p0 = 0usize;
+        while p0 < total {
+            let n = (total - p0).min(MAX_CHUNK);
+            self.slot_mtp_cache_only(slot, &prompt[p0 + 1..p0 + 1 + n], p0, p0)?;
+            p0 += n;
+        }
+        if let Some(s) = self.slots[slot].as_mut() {
+            s.mtp_warmed = true;
+        }
+        Ok(())
+    }
+
+    /// Per-slot greedy MTP commit + draft (mirrors [`Self::mtp_commit_and_draft`]).
+    pub fn slot_mtp_commit_and_draft(
+        &mut self,
+        slot: usize,
+        mtp_start_pos: usize,
+        commit_toks: &[u32],
+        depth: usize,
+    ) -> Result<Vec<u32>> {
+        ensure!(
+            slot < MAX_BATCH_SLOTS,
+            "slot {slot} out of range 0..{MAX_BATCH_SLOTS}"
+        );
+        if !self.mtp_available() || depth == 0 {
+            return Ok(Vec::new());
+        }
+        let cnt = commit_toks.len();
+        ensure!(cnt >= 1, "empty commit_toks");
+        let p = mtp_start_pos
+            .checked_add(cnt - 1)
+            .ok_or_else(|| anyhow!("slot mtp position overflow start={mtp_start_pos} cnt={cnt}"))?;
+        ensure!(p < self.max_seq, "slot mtp pos {p} >= max_seq {}", self.max_seq);
+        let need = p.saturating_add(depth).min(self.max_seq).max(1);
+        self.ensure_slot_capacity(slot, need)?;
+        if cnt > 1 {
+            self.slot_mtp_cache_only(slot, &commit_toks[..cnt - 1], mtp_start_pos, mtp_start_pos)?;
+        }
+        let d0 = self.slot_mtp_full_step(slot, commit_toks[cnt - 1], MtpHiddenRef::Hist(p), p)?;
+        let mut drafts = vec![d0];
+        for d in 1..depth {
+            let Some(pos) = p.checked_add(d) else { break };
+            if pos >= self.max_seq {
+                break;
+            }
+            let out = self.slot_mtp_full_step(slot, drafts[d - 1], MtpHiddenRef::WsHidden, pos)?;
+            drafts.push(out);
+        }
+        Ok(drafts)
+    }
+
+    /// Per-slot stochastic MTP commit + draft (mirrors
+    /// [`Self::mtp_commit_and_draft_sampled_gpu`]). Draft distributions for
+    /// slot `slot` are stored in `ws.draft_probs` rows `slot*4 + step`.
+    pub fn slot_mtp_commit_and_draft_sampled_gpu(
+        &mut self,
+        slot: usize,
+        mtp_start_pos: usize,
+        commit_toks: &[u32],
+        depth: usize,
+        inv_temp: f32,
+        min_p: f32,
+        rng: &mut Rng,
+    ) -> Result<Vec<u32>> {
+        ensure!(
+            slot < MAX_BATCH_SLOTS,
+            "slot {slot} out of range 0..{MAX_BATCH_SLOTS}"
+        );
+        if !self.mtp_available() || depth == 0 {
+            return Ok(Vec::new());
+        }
+        ensure!(
+            depth <= MAX_MTP_GROUP_ROWS,
+            "slot mtp depth {depth} exceeds {MAX_MTP_GROUP_ROWS}"
+        );
+        let cnt = commit_toks.len();
+        ensure!(cnt >= 1, "empty commit_toks");
+        let p = mtp_start_pos
+            .checked_add(cnt - 1)
+            .ok_or_else(|| anyhow!("slot mtp position overflow start={mtp_start_pos} cnt={cnt}"))?;
+        ensure!(p < self.max_seq, "slot mtp pos {p} >= max_seq {}", self.max_seq);
+        let need = p.saturating_add(depth).min(self.max_seq).max(1);
+        self.ensure_slot_capacity(slot, need)?;
+        if cnt > 1 {
+            self.slot_mtp_cache_only(slot, &commit_toks[..cnt - 1], mtp_start_pos, mtp_start_pos)?;
+        }
+        let q_row_base = slot * MAX_MTP_GROUP_ROWS;
+        let mut drafts = Vec::with_capacity(depth);
+        for d in 0..depth {
+            if d == 0 {
+                self.slot_mtp_full_step_prep(slot, commit_toks[cnt - 1], MtpHiddenRef::Hist(p), p)?;
+            } else {
+                let Some(pos) = p.checked_add(d) else { break };
+                if pos >= self.max_seq {
+                    break;
+                }
+                let prev = *drafts.last().unwrap();
+                self.slot_mtp_full_step_prep(slot, prev, MtpHiddenRef::WsHidden, pos)?;
+            }
+            self.draft_lm_head_head(d)?;
+            let u = rng.next_f32();
+            let tok = self.draft_softmax_and_sample_row(q_row_base + d, inv_temp, min_p, u)?;
+            drafts.push(tok);
+        }
+        Ok(drafts)
     }
 
     fn hidden_hist_ptr(&self, tok_off: usize, t: usize) -> Result<u64> {

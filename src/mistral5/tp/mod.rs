@@ -59,6 +59,26 @@ pub enum Op {
     BatchDecode {
         steps: Vec<crate::mistral5::model::BatchStep>,
     },
+    /// Warm one slot's per-sequence MTP KV cache for prompt pairs. Both ranks
+    /// use their own slot hidden history/MTP cache to stay state-identical.
+    SlotWarm {
+        slot: u32,
+        tokens: Vec<u32>,
+    },
+    /// Packed slot-engine decode round: plain single-token steps plus MTP
+    /// verify groups (anchor + drafts at the slot's pos0). Both ranks execute
+    /// the identical packed forward (shared GEMM/MoE/wide-residual rows and
+    /// layer collectives); plain slots advance by one token, MTP slots await
+    /// `Op::SlotCommit`.
+    SlotVerify {
+        plain: Vec<crate::mistral5::model::BatchStep>,
+        mtp: Vec<crate::mistral5::model::SlotMtpVerify>,
+    },
+    /// Apply MTP verify accept decisions on both ranks (GDP rollback to the
+    /// accepted checkpoint + `cur_pos = pos0 + 1 + acc`).
+    SlotCommit {
+        commits: Vec<crate::mistral5::model::SlotCommit>,
+    },
     /// Draft-step synchronization: head has placed its MTP hidden in `out_a`;
     /// both ranks run the vocab-sharded draft lm_head and FP32 logits all-reduce.
     Draft { step: usize },
@@ -174,7 +194,7 @@ impl TpRank {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mistral5::model::BatchStep;
+    use crate::mistral5::model::{BatchStep, SlotCommit, SlotMtpVerify};
 
     #[test]
     fn batch_ops_serde_roundtrip() {
@@ -184,6 +204,14 @@ mod tests {
             Op::FreeSlot { slot: 2 },
             Op::BatchDecode {
                 steps: vec![BatchStep::new(0, 11), BatchStep::reset(3, 22)],
+            },
+            Op::SlotWarm { slot: 1, tokens: vec![4, 5, 6] },
+            Op::SlotVerify {
+                plain: vec![BatchStep::new(0, 7)],
+                mtp: vec![SlotMtpVerify { slot: 1, anchor: 8, drafts: vec![9, 10], pos0: 12 }],
+            },
+            Op::SlotCommit {
+                commits: vec![SlotCommit { slot: 1, acc: 1, k: 2, pos0: 12 }],
             },
         ];
         for op in ops {
@@ -200,6 +228,18 @@ mod tests {
                 }
                 (Op::SlotReset { slot: a }, Op::SlotReset { slot: b }) => assert_eq!(a, b),
                 (Op::FreeSlot { slot: a }, Op::FreeSlot { slot: b }) => assert_eq!(a, b),
+                (Op::SlotWarm { slot: a, tokens: ta }, Op::SlotWarm { slot: b, tokens: tb }) => {
+                    assert_eq!((a, ta), (b, tb));
+                }
+                (
+                    Op::SlotVerify { plain: pa, mtp: ma },
+                    Op::SlotVerify { plain: pb, mtp: mb },
+                ) => {
+                    assert_eq!((pa, ma), (pb, mb));
+                }
+                (Op::SlotCommit { commits: a }, Op::SlotCommit { commits: b }) => {
+                    assert_eq!(a, b);
+                }
                 _ => panic!("op roundtrip variant mismatch"),
             }
         }
