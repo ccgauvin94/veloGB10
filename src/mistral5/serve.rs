@@ -33,8 +33,8 @@
 
 use super::chat::{self, ChatMessage, ContentPart, ResponseFormat, ToolCall};
 use super::config::*;
-use super::model::{Mistral5Model, Rng, SamplingParams};
-use super::sched::{CancelReason, CancelToken, Scheduler, SchedulerConfig, SubmitError};
+use super::model::{BatchStep, Mistral5Model, Rng, SamplingParams, MAX_BATCH_SLOTS};
+use super::sched::{ActiveJob, CancelReason, CancelToken, Scheduler, SchedulerConfig, SubmitError};
 use super::tok::TekkenTokenizer;
 use super::vision::ImageInput;
 use super::tool_calls::{
@@ -62,18 +62,30 @@ const DEFAULT_COMPLETION_MAX_TOKENS: usize = 256;
 /// legacy completions through `parse_sampling`).
 const DEFAULT_MIN_P: f32 = 0.005;
 
-/// One unit of scheduled generation work. The scheduler worker supplies the model lock
-/// handle, tokenizer and the job's cancellation token (with the generation deadline already
-/// armed when configured). The task closure is responsible for sending its own result /
-/// stream events back to the HTTP handler.
-type GenerationTask =
-    Box<dyn FnOnce(&Arc<Mutex<Mistral5Model>>, &TekkenTokenizer, &CancelToken) + Send>;
+/// One unit of scheduled generation work. The scheduler worker owns the model and drives
+/// the job: a single active job runs the single-sequence generator, while multiple active
+/// jobs run the continuous-batching slot engine.
+struct GenerationTask {
+    spec: GenSpec,
+    kind: TaskKind,
+}
+
+/// Where a scheduled task sends its lifecycle messages: either a non-streaming oneshot pair
+/// or a streaming worker-message channel.
+enum TaskKind {
+    Single {
+        started: Option<tokio::sync::oneshot::Sender<()>>,
+        done: Option<tokio::sync::oneshot::Sender<Result<GenSummary, GenFailure>>>,
+    },
+    Stream {
+        tx: std::sync::mpsc::SyncSender<WorkerMsg>,
+    },
+}
 
 #[derive(Clone)]
 struct App {
-    /// FIFO request scheduler. The scheduler worker owns the model mutex and executes one
-    /// scheduled `GenerationTask` at a time (single-sequence backend today; see
-    /// `scheduler_worker_loop` for the batched-decode hook).
+    /// FIFO request scheduler. The scheduler worker owns the model and runs either the
+    /// single-sequence generator (max_batch=1) or the batched slot engine (max_batch>1).
     sched: Arc<Scheduler<GenerationTask>>,
     tok: Arc<TekkenTokenizer>,
     model_name: Arc<String>,
@@ -124,7 +136,7 @@ fn arg_or_env(args: &[String], flag: &str, env: &str) -> Option<String> {
 }
 
 /// Parse scheduler/admission settings. CLI flags win over env vars:
-///   --max-batch N / MISTRAL5_MAX_BATCH               active job limit (default 1, 1..=64)
+///   --max-batch N / MISTRAL5_MAX_BATCH               active job limit (default 1, 1..=MAX_BATCH_SLOTS)
 ///   --max-queue N / MISTRAL5_MAX_QUEUE               waiting queue cap (default 16, 1..=4096)
 ///   --queue-timeout-ms MS / MISTRAL5_QUEUE_TIMEOUT_MS    0 = disabled (default 120000)
 ///   --generation-timeout-ms MS / MISTRAL5_GENERATION_TIMEOUT_MS  0 = disabled (default 0)
@@ -147,7 +159,7 @@ fn parse_scheduler_config(args: &[String]) -> Result<SchedulerConfig> {
             }
         }
     };
-    let max_batch = parse_num("--max-batch", "MISTRAL5_MAX_BATCH", 1, 1, 64)?;
+    let max_batch = parse_num("--max-batch", "MISTRAL5_MAX_BATCH", 1, 1, MAX_BATCH_SLOTS)?;
     let max_queue = parse_num("--max-queue", "MISTRAL5_MAX_QUEUE", 16, 1, 4096)?;
     let queue_timeout_ms = parse_num(
         "--queue-timeout-ms",
@@ -243,8 +255,13 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     );
     let sched = Scheduler::new(sched_cfg.clone());
     eprintln!(
-        "[mistral5] scheduler: max_batch={} (active job limit; single-sequence backend runs 1 at a time) max_queue={} queue_timeout={} generation_timeout={}",
+        "[mistral5] scheduler: max_batch={} ({}) max_queue={} queue_timeout={} generation_timeout={}",
         sched_cfg.max_batch,
+        if sched_cfg.max_batch <= 1 {
+            "single-sequence path: MTP + prefix cache + vision"
+        } else {
+            "continuous-batching slot engine: plain decode for text; vision falls back to the single path"
+        },
         sched_cfg.max_queue,
         sched_cfg
             .queue_timeout
@@ -339,7 +356,23 @@ fn check_auth(a: &App, headers: &HeaderMap) -> Option<Response> {
 }
 
 async fn health(State(a): State<Arc<App>>) -> Response {
-    json_ok(json!({"status": "ok", "model": *a.model_name}))
+    let (active, queued) = a.sched.counts();
+    let stats = a.sched.stats();
+    json_ok(json!({
+        "status": "ok",
+        "model": *a.model_name,
+        "scheduler": {
+            "max_batch": a.sched.config().max_batch,
+            "max_queue": a.sched.config().max_queue,
+            "active": active,
+            "queued": queued,
+            "submitted": stats.submitted,
+            "admitted": stats.admitted,
+            "rejected_queue_full": stats.rejected_queue_full,
+            "dropped_cancelled": stats.dropped_cancelled,
+            "dropped_queue_timeout": stats.dropped_queue_timeout,
+        }
+    }))
 }
 
 fn model_card(a: &App) -> Value {
@@ -3194,51 +3227,135 @@ fn generate(
 // Scheduler worker + request submission helpers
 // ---------------------------------------------------------------------------
 
-/// Scheduler worker: the single owner of model execution for the current single-sequence
-/// backend.
-///
-/// BATCH HOOK (next step for true batched concurrency): replace the `next_jobs(1)` pop and
-/// the `payload(...)` call below with `next_jobs(sched.config().max_batch)` plus a batched
-/// decode stepper that advances every admitted job's sequence in lockstep. Everything else
-/// stays: the scheduler already enforces the active limit (`--max-batch`), FIFO admission,
-/// queue cap / queue timeout, and per-job cancellation (`ActiveJob::cancel`, checked by the
-/// generation loop at every decode round / choice boundary). A batched stepper must keep
-/// checking each job's cancel token between rounds and must finish any in-flight model
-/// (Verify/Commit, Draft) collective before dropping that job so TP ranks stay in lockstep.
+impl TaskKind {
+    fn send_started(&mut self, cancel: &CancelToken) {
+        match self {
+            TaskKind::Single { started, .. } => {
+                if let Some(s) = started.take() {
+                    let _ = s.send(());
+                }
+            }
+            TaskKind::Stream { tx } => {
+                if tx.send(WorkerMsg::Started).is_err() {
+                    cancel.cancel();
+                }
+            }
+        }
+    }
+
+    fn emit(&mut self, ev: GenEvent, cancel: &CancelToken) {
+        if let TaskKind::Stream { tx } = self {
+            if cancel.is_cancelled() {
+                return;
+            }
+            if tx.send(WorkerMsg::Event(ev)).is_err() {
+                cancel.cancel();
+            }
+        }
+    }
+
+    fn complete(self, res: Result<GenSummary, GenFailure>, _cancel: &CancelToken) {
+        match self {
+            TaskKind::Single { done, .. } => {
+                if let Some(d) = done {
+                    let _ = d.send(res);
+                }
+            }
+            TaskKind::Stream { tx } => {
+                let _ = tx.send(WorkerMsg::Done(res));
+            }
+        }
+    }
+}
+
+/// Scheduler worker: the single owner of model execution. With `max_batch == 1` it runs the
+/// existing single-sequence generator (MTP speculative decode, prefix cache, vision). With
+/// `max_batch > 1` it runs the continuous-batching slot engine (plain decode, no MTP/prefix/
+/// vision; vision requests fall back to the single-sequence path after the batch drains).
 fn scheduler_worker_loop(
     sched: Arc<Scheduler<GenerationTask>>,
     model: Arc<Mutex<Mistral5Model>>,
     tok: Arc<TekkenTokenizer>,
 ) {
+    let cfg = sched.config().clone();
+    let max_batch = cfg.max_batch.max(1);
+    let batch_window = if max_batch > 1 {
+        let ms = std::env::var("MISTRAL5_BATCH_WINDOW_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(2)
+            .min(50);
+        Duration::from_millis(ms)
+    } else {
+        Duration::ZERO
+    };
     loop {
-        let mut jobs = sched.next_jobs(1);
+        let mut jobs = sched.next_jobs(max_batch);
         if jobs.is_empty() {
             break; // scheduler closed
         }
-        let mut job = jobs.pop().expect("non-empty batch");
-        let cancel = job.cancel.clone();
-        if let Some(d) = sched.config().generation_timeout {
-            cancel.set_deadline_in(d);
-        }
-        let payload = job.take_payload();
-        if !cancel.is_cancelled() {
-            let model_ref = &model;
-            let tok_ref = &tok;
-            let cancel_ref = &cancel;
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                payload(model_ref, tok_ref, cancel_ref)
-            }));
-            if let Err(p) = res {
-                let msg = p
-                    .downcast_ref::<&str>()
-                    .map(|s| s.to_string())
-                    .or_else(|| p.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "unknown panic".to_string());
-                eprintln!("[mistral5] scheduler worker: generation task panicked: {msg}");
+        if max_batch > 1 && jobs.len() < max_batch && !batch_window.is_zero() {
+            let deadline = Instant::now() + batch_window;
+            while jobs.len() < max_batch {
+                let more = sched.try_next_jobs(max_batch - jobs.len());
+                if !more.is_empty() {
+                    jobs.extend(more);
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
-        drop(job);
+        if let Some(d) = cfg.generation_timeout {
+            for j in jobs.iter() {
+                j.cancel.set_deadline_in(d);
+            }
+        }
+        if max_batch == 1 {
+            let job = jobs.pop().expect("non-empty batch");
+            run_single_job(&model, &tok, job);
+        } else {
+            run_batched_jobs(&sched, &model, &tok, jobs);
+        }
     }
+}
+
+fn run_single_job(
+    model: &Arc<Mutex<Mistral5Model>>,
+    tok: &Arc<TekkenTokenizer>,
+    mut job: ActiveJob<GenerationTask>,
+) {
+    let cancel = job.cancel.clone();
+    let task = job.take_payload();
+    let GenerationTask { spec, mut kind } = task;
+    kind.send_started(&cancel);
+    if cancel.is_cancelled() {
+        kind.complete(Err(GenFailure::Cancelled), &cancel);
+        drop(job);
+        return;
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        generate(model, tok, &spec, &cancel, &mut |ev| kind.emit(ev, &cancel))
+    }));
+    match res {
+        Ok(Ok(sum)) => kind.complete(Ok(sum), &cancel),
+        Ok(Err(e)) => kind.complete(Err(classify_gen_error(e)), &cancel),
+        Err(p) => {
+            let msg = p
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| p.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            eprintln!("[mistral5] scheduler worker: generation task panicked: {msg}");
+            kind.complete(
+                Err(GenFailure::Error(format!("generation panicked: {msg}"))),
+                &cancel,
+            );
+        }
+    }
+    drop(job);
 }
 
 /// Cancels the request token when dropped: an aborted streaming body / dropped handler
@@ -3289,12 +3406,13 @@ fn make_single_task(
     started: tokio::sync::oneshot::Sender<()>,
     done: tokio::sync::oneshot::Sender<Result<GenSummary, GenFailure>>,
 ) -> GenerationTask {
-    Box::new(move |model, tok, cancel| {
-        let _ = started.send(());
-        let mut noop = |_e: GenEvent| {};
-        let res = generate(model, tok, &spec, cancel, &mut noop).map_err(classify_gen_error);
-        let _ = done.send(res);
-    })
+    GenerationTask {
+        spec,
+        kind: TaskKind::Single {
+            started: Some(started),
+            done: Some(done),
+        },
+    }
 }
 
 /// Messages from a streaming generation task to its per-request coordinator thread.
@@ -3311,25 +3429,539 @@ struct StreamChoice {
 }
 
 fn make_stream_task(spec: GenSpec, tx: std::sync::mpsc::SyncSender<WorkerMsg>) -> GenerationTask {
-    Box::new(move |model, tok, cancel| {
-        if tx.send(WorkerMsg::Started).is_err() {
-            return;
+    GenerationTask {
+        spec,
+        kind: TaskKind::Stream { tx },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Continuous-batching slot engine (max_batch > 1)
+// ---------------------------------------------------------------------------
+
+/// Output/channel/schema state for one generation sequence, mirroring the plain single
+/// generation loop. Used by the batched engine so greedy, sampling, stops, JSON schema and
+/// logprobs behave the same as the serial path.
+struct BatchChoice {
+    rng: Rng,
+    schema_guard: Option<SchemaGuard>,
+    generated: Vec<u32>,
+    in_think: bool,
+    reasoning: String,
+    reason_buf: Vec<u8>,
+    content: String,
+    content_buf: Vec<u8>,
+    emitted: usize,
+    finish: String,
+    holdback: usize,
+    stopped: bool,
+    stopped_by_string: bool,
+    logprobs_enabled: bool,
+    lp_records: Vec<LpRecord>,
+    lp_cursor: usize,
+    done: bool,
+}
+
+impl BatchChoice {
+    fn new(spec: &GenSpec) -> Self {
+        let seed = spec.sampling.seed.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(42)
+        });
+        Self {
+            rng: Rng::new(seed),
+            schema_guard: spec.schema.clone().map(SchemaGuard::new),
+            generated: Vec::new(),
+            in_think: false,
+            reasoning: String::new(),
+            reason_buf: Vec::new(),
+            content: String::new(),
+            content_buf: Vec::new(),
+            emitted: 0,
+            finish: "length".to_string(),
+            holdback: spec.stops.iter().map(|s| s.len()).max().unwrap_or(0),
+            stopped: false,
+            stopped_by_string: false,
+            logprobs_enabled: spec.logprobs.is_some(),
+            lp_records: Vec::new(),
+            lp_cursor: 0,
+            done: false,
         }
-        {
-            let mut emit = |ev: GenEvent| {
-                if cancel.is_cancelled() {
-                    return;
+    }
+
+    fn sample_and_process(
+        &mut self,
+        logits: &[f32],
+        spec: &GenSpec,
+        tok: &TekkenTokenizer,
+        emit: &mut dyn FnMut(GenEvent),
+    ) -> Result<(), String> {
+        let (id, token_lp) = sample_token_ext(
+            logits,
+            &spec.sampling,
+            &spec.extra,
+            &spec.prompt_ids,
+            &self.generated,
+            self.schema_guard.as_ref(),
+            spec.logprobs,
+            &mut self.rng,
+        )?;
+        if spec.stop_ids.contains(&id) {
+            self.finish = "stop".to_string();
+            self.done = true;
+            return Ok(());
+        }
+        let mut schema_step: Option<SchemaStep> = None;
+        if let Some(g) = self.schema_guard.as_mut() {
+            let step = g.step(id);
+            if step == SchemaStep::Invalid {
+                eprintln!("[mistral5] json_schema dead-end on token {id}; stopping the reply");
+                self.finish = "stop".to_string();
+                self.stopped = true;
+                self.done = true;
+                return Ok(());
+            }
+            schema_step = Some(step);
+        }
+        self.generated.push(id);
+        let mut hit_content_stop = false;
+        if spec.parse_channels && id == TOK_BEGIN_THINK {
+            self.in_think = true;
+        } else if spec.parse_channels && id == TOK_END_THINK {
+            self.in_think = false;
+            let s = utf8_take(&mut self.reason_buf);
+            if !s.is_empty() {
+                self.reasoning.push_str(&s);
+                emit(GenEvent::Reasoning(s));
+            }
+        } else if tok.is_special(id) && tok.is_control(id) && !matches!(id, 9 | 32 | 33) {
+            // hidden control token
+        } else {
+            let bytes = tok.decode_bytes(&[id], false);
+            if spec.parse_channels && self.in_think {
+                self.reason_buf.extend_from_slice(&bytes);
+                let s = utf8_take(&mut self.reason_buf);
+                if !s.is_empty() {
+                    self.reasoning.push_str(&s);
+                    emit(GenEvent::Reasoning(s));
                 }
-                if tx.send(WorkerMsg::Event(ev)).is_err() {
-                    // Coordinator / client is gone: stop at the next decode boundary.
-                    cancel.cancel();
+            } else {
+                let before = self.content.len();
+                self.content_buf.extend_from_slice(&bytes);
+                let s = utf8_take(&mut self.content_buf);
+                self.content.push_str(&s);
+                if self.logprobs_enabled && !bytes.is_empty() {
+                    if let Some(lp) = &token_lp {
+                        self.lp_records.push(LpRecord {
+                            start: before,
+                            end: self.content.len(),
+                            token: id,
+                            bytes: bytes.clone(),
+                            lp: lp.clone(),
+                        });
+                    }
                 }
+                if let Some(pos) = find_stop(&self.content, &spec.stops) {
+                    let mpos = pos;
+                    clip_lp_records(&mut self.lp_records, mpos);
+                    emit_content_to(
+                        &self.content,
+                        &mut self.emitted,
+                        mpos,
+                        &self.lp_records,
+                        &mut self.lp_cursor,
+                        emit,
+                    );
+                    self.content.truncate(mpos);
+                    self.finish = "stop".to_string();
+                    self.stopped = true;
+                    self.stopped_by_string = true;
+                    hit_content_stop = true;
+                }
+                if !hit_content_stop {
+                    if !spec.stops.is_empty() && self.content.len() > self.emitted {
+                        let target = self.content.len().saturating_sub(self.holdback).max(self.emitted);
+                        emit_content_to(
+                            &self.content,
+                            &mut self.emitted,
+                            target,
+                            &self.lp_records,
+                            &mut self.lp_cursor,
+                            emit,
+                        );
+                    } else if self.content.len() > self.emitted {
+                        let target = self.content.len();
+                        emit_content_to(
+                            &self.content,
+                            &mut self.emitted,
+                            target,
+                            &self.lp_records,
+                            &mut self.lp_cursor,
+                            emit,
+                        );
+                    }
+                }
+            }
+        }
+        if hit_content_stop {
+            self.done = true;
+            return Ok(());
+        }
+        if matches!(schema_step, Some(SchemaStep::Complete)) {
+            self.finish = "stop".to_string();
+            self.stopped = true;
+            self.done = true;
+            return Ok(());
+        }
+        if self.generated.len() >= spec.max_tokens {
+            self.finish = "length".to_string();
+            self.done = true;
+        }
+        Ok(())
+    }
+
+    fn finish_summary(
+        &mut self,
+        spec: &GenSpec,
+        emit: &mut dyn FnMut(GenEvent),
+    ) -> GenSummary {
+        let s = utf8_take(&mut self.reason_buf);
+        if !s.is_empty() {
+            self.reasoning.push_str(&s);
+            emit(GenEvent::Reasoning(s));
+        }
+        if !self.stopped {
+            let s = utf8_take(&mut self.content_buf);
+            if !s.is_empty() {
+                self.content.push_str(&s);
+            }
+            if let Some(pos) = find_stop(&self.content, &spec.stops) {
+                clip_lp_records(&mut self.lp_records, pos);
+                emit_content_to(
+                    &self.content,
+                    &mut self.emitted,
+                    pos,
+                    &self.lp_records,
+                    &mut self.lp_cursor,
+                    emit,
+                );
+                self.content.truncate(pos);
+                self.finish = "stop".to_string();
+                self.stopped_by_string = true;
+            }
+        } else {
+            self.content_buf.clear();
+        }
+        if self.emitted < self.content.len() {
+            let target = self.content.len();
+            emit_content_to(
+                &self.content,
+                &mut self.emitted,
+                target,
+                &self.lp_records,
+                &mut self.lp_cursor,
+                emit,
+            );
+        }
+        let content_logprobs: Vec<LogprobEntry> = self
+            .lp_records
+            .iter()
+            .take(self.lp_cursor)
+            .map(|r| LogprobEntry {
+                token_id: r.token,
+                bytes: r.bytes.clone(),
+                logprob: r.lp.logprob,
+                top: r.lp.top.clone(),
+                start_byte: r.start,
+            })
+            .collect();
+        GenSummary {
+            content: self.content.clone(),
+            reasoning: self.reasoning.clone(),
+            finish: self.finish.clone(),
+            completion_tokens: self.generated.len(),
+            content_logprobs,
+            generated: self.generated.clone(),
+            stopped_by_string: self.stopped_by_string,
+        }
+    }
+}
+
+fn empty_summary() -> GenSummary {
+    GenSummary {
+        content: String::new(),
+        reasoning: String::new(),
+        finish: "length".to_string(),
+        completion_tokens: 0,
+        content_logprobs: Vec::new(),
+        generated: Vec::new(),
+        stopped_by_string: false,
+    }
+}
+
+struct BatchJob {
+    guard: ActiveJob<GenerationTask>,
+    cancel: CancelToken,
+    spec: GenSpec,
+    kind: TaskKind,
+    slot: usize,
+    choice: BatchChoice,
+    pending_token: u32,
+}
+
+type DeferredSingle = (ActiveJob<GenerationTask>, CancelToken, GenSpec, TaskKind);
+
+fn finish_batch_job(
+    model: &Arc<Mutex<Mistral5Model>>,
+    job: BatchJob,
+    res: Result<GenSummary, GenFailure>,
+) {
+    let BatchJob {
+        guard,
+        cancel,
+        kind,
+        slot,
+        ..
+    } = job;
+    if let Ok(mut m) = model.lock() {
+        if let Err(e) = m.free_slot(slot) {
+            eprintln!("[mistral5] batch free_slot({slot}) failed: {e:#}");
+        }
+    }
+    kind.complete(res, &cancel);
+    drop(guard);
+}
+
+fn reason_to_failure(r: CancelReason) -> GenFailure {
+    match r {
+        CancelReason::Cancelled => GenFailure::Cancelled,
+        CancelReason::Timeout => GenFailure::Timeout,
+    }
+}
+
+fn run_batched_jobs(
+    sched: &Arc<Scheduler<GenerationTask>>,
+    model: &Arc<Mutex<Mistral5Model>>,
+    tok: &Arc<TekkenTokenizer>,
+    mut incoming: Vec<ActiveJob<GenerationTask>>,
+) {
+    let cfg = sched.config().clone();
+    let mut active: Vec<BatchJob> = Vec::new();
+    let mut pending_prefill: Vec<(ActiveJob<GenerationTask>, CancelToken, GenSpec, TaskKind, usize)> = Vec::new();
+    let mut deferred_single: Vec<DeferredSingle> = Vec::new();
+
+    loop {
+        // Pull newly queued requests into free active slots (non-blocking).
+        incoming.extend(sched.try_next_jobs(cfg.max_batch));
+
+        let newly = std::mem::take(&mut incoming);
+        for mut guard in newly {
+            let cancel = guard.cancel.clone();
+            if let Some(d) = cfg.generation_timeout {
+                cancel.set_deadline_in(d);
+            }
+            let task = guard.take_payload();
+            let GenerationTask { spec, mut kind } = task;
+            kind.send_started(&cancel);
+            if cancel.is_cancelled() {
+                kind.complete(Err(GenFailure::Cancelled), &cancel);
+                drop(guard);
+                continue;
+            }
+            if spec.max_tokens == 0 {
+                kind.complete(Ok(empty_summary()), &cancel);
+                drop(guard);
+                continue;
+            }
+            if !spec.images.is_empty() {
+                deferred_single.push((guard, cancel, spec, kind));
+                continue;
+            }
+            if spec.prompt_ids.is_empty() {
+                kind.complete(Err(GenFailure::Error("prompt must not be empty".to_string())), &cancel);
+                drop(guard);
+                continue;
+            }
+            // Allocate a slot on both ranks deterministically: the head picks the lowest free
+            // slot id and announces it via SlotForward; the node creates it lazily in
+            // prefill_slot.
+            let slot_res = model.lock().map_err(|_| anyhow!("model mutex poisoned")).and_then(|mut m| m.alloc_slot());
+            match slot_res {
+                Ok(slot) => pending_prefill.push((guard, cancel, spec, kind, slot)),
+                Err(e) => {
+                    kind.complete(Err(GenFailure::Error(format!("batch alloc_slot: {e:#}"))), &cancel);
+                    drop(guard);
+                }
+            }
+        }
+
+        // Prefill newly admitted text jobs sequentially, then enqueue them for decode.
+        let prefill = std::mem::take(&mut pending_prefill);
+        for (guard, cancel, spec, mut kind, slot) in prefill {
+            if let Err(reason) = cancel.check() {
+                kind.complete(Err(reason_to_failure(reason)), &cancel);
+                if let Ok(mut m) = model.lock() {
+                    let _ = m.free_slot(slot);
+                }
+                drop(guard);
+                continue;
+            }
+            let prefill_res: Result<(Vec<f32>, BatchChoice), String> = (|| {
+                let mut m = model
+                    .lock()
+                    .map_err(|_| "model mutex poisoned".to_string())?;
+                if let Err(e) = m.prefill_slot(slot, &spec.prompt_ids, true) {
+                    return Err(format!("batch prefill_slot: {e:#}"));
+                }
+                let logits = m
+                    .read_logits()
+                    .map_err(|e| format!("batch read_logits: {e:#}"))?;
+                drop(m);
+                let mut choice = BatchChoice::new(&spec);
+                let res = choice.sample_and_process(&logits, &spec, tok, &mut |ev| {
+                    kind.emit(ev, &cancel)
+                });
+                match res {
+                    Ok(()) => Ok((logits, choice)),
+                    Err(e) => Err(format!("batch sampling: {e}")),
+                }
+            })();
+            if let Err(reason) = cancel.check() {
+                if let Ok(mut m) = model.lock() {
+                    let _ = m.free_slot(slot);
+                }
+                kind.complete(Err(reason_to_failure(reason)), &cancel);
+                drop(guard);
+                continue;
+            }
+            match prefill_res {
+                Ok((_logits, mut choice)) if choice.done => {
+                    let summary = choice.finish_summary(&spec, &mut |ev| kind.emit(ev, &cancel));
+                    if let Ok(mut m) = model.lock() {
+                        if let Err(e) = m.free_slot(slot) {
+                            eprintln!("[mistral5] batch free_slot({slot}) failed: {e:#}");
+                        }
+                    }
+                    kind.complete(Ok(summary), &cancel);
+                    drop(guard);
+                }
+                Ok((_logits, choice)) => {
+                    let pending_token = *choice.generated.last().expect("non-done choice has a token");
+                    active.push(BatchJob {
+                        guard,
+                        cancel,
+                        spec,
+                        kind,
+                        slot,
+                        choice,
+                        pending_token,
+                    });
+                }
+                Err(msg) => {
+                    if let Ok(mut m) = model.lock() {
+                        let _ = m.free_slot(slot);
+                    }
+                    kind.complete(Err(GenFailure::Error(msg)), &cancel);
+                    drop(guard);
+                }
+            }
+        }
+
+        // Drop cancelled/timed-out active jobs at decode boundaries (never mid-collective).
+        let mut idx = 0usize;
+        while idx < active.len() {
+            if let Err(reason) = active[idx].cancel.check() {
+                let job = active.remove(idx);
+                finish_batch_job(model, job, Err(reason_to_failure(reason)));
+            } else {
+                idx += 1;
+            }
+        }
+
+        if active.is_empty() {
+            break;
+        }
+
+        // One packed decode round across every active slot.
+        let steps: Vec<BatchStep> = active
+            .iter()
+            .map(|j| BatchStep::new(j.slot, j.pending_token))
+            .collect();
+        let logits_res: Result<Vec<f32>, String> = (|| {
+            let mut m = model
+                .lock()
+                .map_err(|_| "model mutex poisoned".to_string())?;
+            m.decode_batch_logits(&steps)
+                .map_err(|e| format!("batch decode_batch_logits: {e:#}"))?;
+            m.read_logits_all(steps.len())
+                .map_err(|e| format!("batch read_logits_all: {e:#}"))
+        })();
+        let all = match logits_res {
+            Ok(v) => v,
+            Err(msg) => {
+                for job in active.drain(..) {
+                    finish_batch_job(model, job, Err(GenFailure::Error(msg.clone())));
+                }
+                break;
+            }
+        };
+        let mut next_active = Vec::with_capacity(active.len());
+        for (i, mut job) in active.drain(..).enumerate() {
+            let row = &all[i * VOCAB..(i + 1) * VOCAB];
+            let step_res = {
+                let BatchJob {
+                    cancel,
+                    spec,
+                    kind,
+                    choice,
+                    ..
+                } = &mut job;
+                choice.sample_and_process(row, spec, tok, &mut |ev| kind.emit(ev, &cancel))
             };
-            let res = generate(model, tok, &spec, cancel, &mut emit).map_err(classify_gen_error);
-            drop(emit);
-            let _ = tx.send(WorkerMsg::Done(res));
+            match step_res {
+                Ok(()) if job.choice.done => {
+                    let summary = {
+                        let BatchJob {
+                            cancel,
+                            spec,
+                            kind,
+                            choice,
+                            ..
+                        } = &mut job;
+                        choice.finish_summary(spec, &mut |ev| kind.emit(ev, &cancel))
+                    };
+                    finish_batch_job(model, job, Ok(summary));
+                }
+                Ok(()) => {
+                    job.pending_token = *job
+                        .choice
+                        .generated
+                        .last()
+                        .expect("non-done choice has a token");
+                    next_active.push(job);
+                }
+                Err(msg) => {
+                    finish_batch_job(model, job, Err(GenFailure::Error(format!("batch sampling: {msg}"))));
+                }
+            }
         }
-    })
+        active = next_active;
+    }
+
+    // Vision requests cannot use slots; run them on the single-sequence path once the batch
+    // has drained. They were already started (so queue timeout does not apply).
+    for (guard, cancel, spec, mut kind) in deferred_single {
+        if let Err(reason) = cancel.check() {
+            kind.complete(Err(reason_to_failure(reason)), &cancel);
+            drop(guard);
+            continue;
+        }
+        let res = generate(model, tok, &spec, &cancel, &mut |ev| kind.emit(ev, &cancel));
+        kind.complete(res.map_err(classify_gen_error), &cancel);
+        drop(guard);
+    }
 }
 
 fn submit_stream_choice(

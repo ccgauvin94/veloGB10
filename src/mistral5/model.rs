@@ -2281,7 +2281,7 @@ impl Mistral5Model {
                     && m.experts.mx4
                     && ein % 128 == 0;
                 if overlap {
-                    self.gpu.set_alt_stream(true);
+                    self.gpu.begin_alt_from_main()?;
                 }
                 let res = self.run_moe_routed_partial(m, t, ein, ein, false);
                 moe_job = Some((overlap, res));

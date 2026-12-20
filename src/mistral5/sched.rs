@@ -454,6 +454,51 @@ impl<T: Send + 'static> Scheduler<T> {
         }
     }
 
+    /// Non-blocking admission: take up to `want` jobs if the queue is non-empty and
+    /// active capacity is free, otherwise return an empty vec immediately. Used by the
+    /// batching worker to pull new requests into an already-running batch without
+    /// blocking decode rounds.
+    pub fn try_next_jobs(self: &Arc<Self>, want: usize) -> Vec<ActiveJob<T>> {
+        let want = want.max(1).min(self.cfg.max_batch.max(1));
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        loop {
+            if st.closed {
+                return Vec::new();
+            }
+            let dropped = purge_locked(&mut st, &self.cfg);
+            if !dropped.is_empty() {
+                drop(st);
+                drop(dropped);
+                st = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            let free = self.cfg.max_batch.saturating_sub(st.active);
+            if free == 0 || st.queue.is_empty() {
+                return Vec::new();
+            }
+            let n = want.min(free).min(st.queue.len());
+            let mut jobs = Vec::with_capacity(n);
+            for _ in 0..n {
+                let q = st.queue.pop_front().expect("queue non-empty");
+                st.active += 1;
+                st.stats.admitted += 1;
+                jobs.push(ActiveJob {
+                    sched: Arc::clone(self),
+                    id: q.id,
+                    payload: Some(q.payload),
+                    cancel: q.cancel,
+                });
+            }
+            return jobs;
+        }
+    }
+
     /// Convenience wrapper for the single-sequence worker.
     pub fn next_job(self: &Arc<Self>) -> Option<ActiveJob<T>> {
         self.next_jobs(1).into_iter().next()
@@ -702,5 +747,28 @@ mod tests {
         s.submit(8u32, CancelToken::new()).unwrap();
         let mut j2 = s.next_job().unwrap();
         assert_eq!(j2.take_payload(), 8);
+    }
+
+    #[test]
+    fn try_next_jobs_is_nonblocking_and_respects_limits() {
+        let s = Scheduler::new(cfg(2, 4));
+        // Empty queue: returns immediately with nothing.
+        assert!(s.try_next_jobs(2).is_empty());
+        s.submit(1u32, CancelToken::new()).unwrap();
+        s.submit(2u32, CancelToken::new()).unwrap();
+        s.submit(3u32, CancelToken::new()).unwrap();
+        let mut got = s.try_next_jobs(8);
+        assert_eq!(got.len(), 2, "capped by max_batch");
+        let vals: Vec<u32> = got.iter_mut().map(|j| j.take_payload()).collect();
+        assert_eq!(vals, vec![1, 2]);
+        // While both active slots are held, try returns empty even with a waiter.
+        assert!(s.try_next_jobs(2).is_empty());
+        // Dropping one active job frees a slot and the waiter can be pulled.
+        drop(got.remove(0));
+        let mut rest = s.try_next_jobs(2);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].take_payload(), 3);
+        drop(rest);
+        drop(got);
     }
 }

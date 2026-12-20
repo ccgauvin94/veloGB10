@@ -76,12 +76,50 @@ Useful flags: `--nonstream` (default), `--timeout`, `--requests-per-level`
      --log-path /tmp/velo-slice.log --log-start-offset 0
    ```
 
-## What to expect once batching / a scheduler lands
+## Current status (2026-12-19): scheduler + continuous batching
 
-Today the server guards model execution with a single global
-`Arc<Mutex<Mistral5Model>>`. All concurrency tests should still pass
-correctness-wise (parity, mixed, vision, stress), but throughput shows pure
-queueing:
+The server now has a FIFO request scheduler and a continuous-batching slot
+engine. Enable it with `--max-batch N` or `MISTRAL5_MAX_BATCH=N` (default 1;
+maximum 8). `MISTRAL5_BATCH_WINDOW_MS` (default 2 ms under `max_batch > 1`)
+lingers after the first admitted request to collect near-simultaneous arrivals
+so a burst batches instead of running the first request alone.
+
+- `max_batch=1`: existing single-sequence path, including MTP speculative
+  decode, prefix cache and Pixtral vision.
+- `max_batch>1`: text requests use independent per-sequence slots and one
+  packed decode forward per round. Plain decode only (no MTP, no prefix cache
+  on slots); Pixtral vision requests fall back to the single-sequence path
+  after the batch drains. FIFO queue cap: 16 by default
+  (`--max-queue`/`MISTRAL5_MAX_QUEUE`), returning HTTP 429 with a JSON error
+  when full. Queue timeout default 120 s
+  (`--queue-timeout-ms`/`MISTRAL5_QUEUE_TIMEOUT_MS`); optional per-generation
+  deadline `--generation-timeout-ms`/`MISTRAL5_GENERATION_TIMEOUT_MS`
+  (default off). Client disconnect cancels queued or active work at the next
+  decode boundary, never mid-collective on TP2.
+- `/health` reports `scheduler.max_batch`, active/queued counts and the
+  submitted/admitted/rejected/dropped counters.
+
+Measured on TP2 (official MXFP4 pack, `max_tokens=64`, streaming, fresh
+prompts, 8 requests/level):
+
+| concurrency | aggregate tok/s | effective parallelism | mean TTFT |
+|---|---|---|---|
+| 1 | 56.3 | 1.00 | 0.14 s |
+| 2 | 86.9 | 1.55 | 0.21 s |
+| 4 | 127.1 | 2.26 | 0.37 s |
+| 8 | 158.6 | 2.82 | 0.76 s |
+
+The 116-check verification matrix was also re-run with `max_batch=1`: 116
+PASS / 0 FAIL. Concurrency harness `parity,mixed,cancel,stress,vision`: all
+PASS. Cancellation now classifies as
+`server_stopped_aborted_generation_or_freed_quickly` (probe latency ~0.15 s).
+TP1 (`max_batch=4`): 38.3 -> 60.1 -> 80.5 tok/s at c=1/2/4, parity PASS.
+
+### Baseline before batching (for comparison)
+
+Previously the server guarded model execution with a single global
+`Arc<Mutex<Mistral5Model>>`. All concurrency tests passed correctness-wise
+(parity, mixed, vision, stress), but throughput showed pure queueing:
 
 - wall time is ~constant at `N * single_request_latency` for every
   concurrency level;
