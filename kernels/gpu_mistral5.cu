@@ -3402,6 +3402,116 @@ extern "C" __global__ __launch_bounds__(256) void m5_nvfp4_gemv_r2(
 }
 
 // -----------------------------------------------------------------------------
+// GPU-side MoE routing bucketing (T > 8). One 512-thread block replaces the old
+// per-layer host readback + CPU count/prefix/bucketing/tile-list construction:
+//   meta[0] = active expert count, meta[1] = TC tile count (when make_tiles).
+// Writes exactly the arrays the host path produced: active_e/active_start/
+// active_cnt in ascending expert order, flat_pairs in ascending pair order per
+// expert, and TC tiles (chunks of up to 64 pairs) in ascending expert order.
+// -----------------------------------------------------------------------------
+__device__ __forceinline__ int m5_block_scan512(int x, int* s_warp, int* total) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    int y = x;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int v = __shfl_up_sync(0xffffffffu, y, off);
+        if (lane >= off) y += v;
+    }
+    if (lane == 31) s_warp[warp] = y;
+    __syncthreads();
+    if (warp == 0) {
+        int v = (lane < 16) ? s_warp[lane] : 0;
+#pragma unroll
+        for (int off = 1; off < 16; off <<= 1) {
+            const int t = __shfl_up_sync(0xffffffffu, v, off);
+            if (lane >= off) v += t;
+        }
+        __syncwarp();
+        if (lane < 16) s_warp[lane] = v;
+    }
+    __syncthreads();
+    const int warp_off = (warp == 0) ? 0 : s_warp[warp - 1];
+    *total = s_warp[15];
+    const int inc = warp_off + y;
+    __syncthreads();
+    return inc;
+}
+
+extern "C" __global__ __launch_bounds__(512) void m5_moe_bucket(
+    const int* __restrict__ idx, int pairs,
+    int* __restrict__ active_e, int* __restrict__ active_start,
+    int* __restrict__ active_cnt, int* __restrict__ flat_pairs,
+    int* __restrict__ meta, int make_tiles,
+    int* __restrict__ tile_e, int* __restrict__ tile_start,
+    int* __restrict__ tile_cnt) {
+    constexpr int E = 512;
+    const int tid = static_cast<int>(threadIdx.x);
+    __shared__ int s_cnt[E];
+    __shared__ int s_ae[E];
+    __shared__ int s_as[E];
+    __shared__ int s_ac[E];
+    __shared__ int s_warp[16];
+    s_cnt[tid] = 0;
+    __syncthreads();
+    for (int p = tid; p < pairs; p += E) {
+        const int e = idx[p];
+        if (e >= 0 && e < E) atomicAdd(&s_cnt[e], 1);
+    }
+    __syncthreads();
+    const int c = s_cnt[tid];
+    int total_pairs = 0;
+    const int inc = m5_block_scan512(c, s_warp, &total_pairs);
+    (void)total_pairs;
+    const int start = inc - c;
+    int total_active = 0;
+    const int ainc = m5_block_scan512(c > 0 ? 1 : 0, s_warp, &total_active);
+    const int apos = ainc - (c > 0 ? 1 : 0);
+    if (c > 0) {
+        s_ae[apos] = tid;
+        s_as[apos] = start;
+        s_ac[apos] = c;
+        active_e[apos] = tid;
+        active_start[apos] = start;
+        active_cnt[apos] = c;
+    }
+    __syncthreads();
+    // Deterministic flat-pair permutation matching the old host loop: every
+    // thread walks pair ids in ascending order and appends matches for its own
+    // expert id into that expert's [start, start + count) range.
+    int cursor = start;
+    for (int p = 0; p < pairs; ++p) {
+        if (idx[p] == tid) flat_pairs[cursor++] = p;
+    }
+    if (make_tiles) {
+        int tcnt = 0;
+        if (tid < total_active) {
+            const int cc = s_ac[tid];
+            tcnt = (cc + 63) >> 6;
+        }
+        int total_tiles = 0;
+        const int tinc = m5_block_scan512(tcnt, s_warp, &total_tiles);
+        const int tpos = tinc - tcnt;
+        if (tid < total_active) {
+            const int cc = s_ac[tid];
+            int q = 0;
+            int j = tpos;
+            while (q < cc) {
+                const int n = (cc - q < 64) ? (cc - q) : 64;
+                tile_e[j] = s_ae[tid];
+                tile_start[j] = s_as[tid] + q;
+                tile_cnt[j] = n;
+                q += n;
+                ++j;
+            }
+        }
+        if (tid == 0) meta[1] = total_tiles;
+    }
+    if (tid == 0) meta[0] = total_active;
+}
+
+// -----------------------------------------------------------------------------
 // Grouped MoE expert prefill/verify kernels (T > 8): tokens are grouped by
 // expert so each expert's weights are loaded once per tile of up to 8 pairs.
 // Pair index p maps to up input h_lat[p / 10] and down input act[p] / wts[p].
@@ -3410,18 +3520,21 @@ extern "C" __global__ __launch_bounds__(256) void m5_moe_up_mx4g(
     const __nv_bfloat16* __restrict__ h_lat, const uint8_t* __restrict__ w1,
     const uint8_t* __restrict__ w1_scale, __nv_bfloat16* __restrict__ act,
     const int* __restrict__ active_e, const int* __restrict__ starts,
-    const int* __restrict__ counts, const int* __restrict__ flat_pairs, int num_active, int inter_local) {
+    const int* __restrict__ counts, const int* __restrict__ flat_pairs,
+    const int* __restrict__ meta, int inter_local) {
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int row_base = static_cast<int>(blockIdx.x) * 8;
     const int g = static_cast<int>(blockIdx.y);
+    const int num_active = __ldg(meta);
     if (row_base >= inter_local || g >= num_active) return;
     const int row = row_base + warp;
     const bool valid = row < inter_local;
     const int e = active_e[g];
     const int start = starts[g];
     const int cnt = counts[g];
+    if (cnt <= 0) return;
     const uint8_t* wrow = w1 + (static_cast<long long>(e) * inter_local + row) * 384;
     const uint8_t* srow = w1_scale + (static_cast<long long>(e) * inter_local + row) * 24;
     extern __shared__ __nv_bfloat16 sx[];
@@ -3498,17 +3611,19 @@ extern "C" __global__ __launch_bounds__(256) void m5_moe_down_mx4g(
     const uint8_t* __restrict__ w2, const uint8_t* __restrict__ w2_scale,
     float* __restrict__ ytmp, const int* __restrict__ active_e,
     const int* __restrict__ starts, const int* __restrict__ counts,
-    const int* __restrict__ flat_pairs, int num_active, int k_local) {
+    const int* __restrict__ flat_pairs, const int* __restrict__ meta, int k_local) {
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int row_base = static_cast<int>(blockIdx.x) * 8;
     const int g = static_cast<int>(blockIdx.y);
+    const int num_active = __ldg(meta);
     if (row_base >= 768 || g >= num_active) return;
     const int row = row_base + warp;
     const int e = active_e[g];
     const int start = starts[g];
     const int cnt = counts[g];
+    if (cnt <= 0) return;
     const uint8_t* wrow = w2 + (static_cast<long long>(e) * 768 + row) * (k_local / 2);
     const uint8_t* srow = w2_scale + (static_cast<long long>(e) * 768 + row) * (k_local / 32);
     const int nblk = k_local / 32;
@@ -3588,15 +3703,17 @@ extern "C" __global__ __launch_bounds__(256) void m5_moe_up_nv4g(
     const uint8_t* __restrict__ w1_scale, const float* __restrict__ w1_s2,
     __nv_bfloat16* __restrict__ act, const int* __restrict__ active_e,
     const int* __restrict__ starts, const int* __restrict__ counts,
-    const int* __restrict__ flat_pairs, int num_active, int inter_local) {
+    const int* __restrict__ flat_pairs, const int* __restrict__ meta, int inter_local) {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int row = static_cast<int>(blockIdx.x) * 8 + warp;
     const int g = static_cast<int>(blockIdx.y);
+    const int num_active = __ldg(meta);
     if (row >= inter_local || g >= num_active) return;
     const int e = active_e[g];
     const int start = starts[g];
     const int cnt = counts[g];
+    if (cnt <= 0) return;
     const float s2v = w1_s2[e];
     const uint8_t* wrow = w1 + (static_cast<long long>(e) * inter_local + row) * 384;
     const uint8_t* srow = w1_scale + (static_cast<long long>(e) * inter_local + row) * 48;
@@ -3658,15 +3775,18 @@ extern "C" __global__ __launch_bounds__(256) void m5_moe_down_nv4g(
     const uint8_t* __restrict__ w2, const uint8_t* __restrict__ w2_scale,
     const float* __restrict__ w2_s2, float* __restrict__ ytmp,
     const int* __restrict__ active_e, const int* __restrict__ starts,
-    const int* __restrict__ counts, const int* __restrict__ flat_pairs, int num_active, int k_local) {
+    const int* __restrict__ counts, const int* __restrict__ flat_pairs,
+    const int* __restrict__ meta, int k_local) {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int row = static_cast<int>(blockIdx.x) * 8 + warp;
     const int g = static_cast<int>(blockIdx.y);
+    const int num_active = __ldg(meta);
     if (row >= 768 || g >= num_active) return;
     const int e = active_e[g];
     const int start = starts[g];
     const int cnt = counts[g];
+    if (cnt <= 0) return;
     const float s2v = w2_s2[e];
     const uint8_t* wrow = w2 + (static_cast<long long>(e) * 768 + row) * (k_local / 2);
     const uint8_t* srow = w2_scale + (static_cast<long long>(e) * 768 + row) * (k_local / 16);
@@ -4487,13 +4607,14 @@ extern "C" __global__ __launch_bounds__(256) void m5_moe_up_mx4_tc_q(
     uint8_t* __restrict__ aq, uint8_t* __restrict__ as,
     const int* __restrict__ flat_pairs, const int* __restrict__ tile_e,
     const int* __restrict__ tile_start, const int* __restrict__ tile_cnt,
-    int n_tiles, int inter_local) {
+    const int* __restrict__ meta, int inter_local) {
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int g = lane >> 2;
     const int t = lane & 3;
     const int tile = static_cast<int>(blockIdx.y);
+    const int n_tiles = __ldg(meta + 1);
     if (tile >= n_tiles) return;
     const int e = tile_e[tile];
     const int start = tile_start[tile];
@@ -4632,13 +4753,14 @@ extern "C" __global__ __launch_bounds__(256) void m5_moe_down_mx4_tc(
     const float* __restrict__ wts, float* __restrict__ ytmp,
     const int* __restrict__ flat_pairs, const int* __restrict__ tile_e,
     const int* __restrict__ tile_start, const int* __restrict__ tile_cnt,
-    int n_tiles, int k_local) {
+    const int* __restrict__ meta, int k_local) {
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int g = lane >> 2;
     const int t = lane & 3;
     const int tile = static_cast<int>(blockIdx.y);
+    const int n_tiles = __ldg(meta + 1);
     if (tile >= n_tiles) return;
     const int e = tile_e[tile];
     const int start = tile_start[tile];
