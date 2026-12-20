@@ -1592,9 +1592,12 @@ __device__ __forceinline__ void m5_out_store(
 }
 
 // -----------------------------------------------------------------------------
-// MXFP8 W8A16 GEMV/GEMM for small T (1..8): Y[T][N] f32 = X[T][K] bf16 @ W^T.
+// MXFP8 W8A16 GEMV/GEMM for small T (1..32): Y[T][N] f32 = X[T][K] bf16 @ W^T.
 // One warp per output row; each lane handles 16-element half-blocks (K % 512 == 0).
+// The 32-row bound covers a packed continuous-batching verify round (8 slots x 4
+// rows) while keeping the exact per-row fp32 accumulation order of the T<=8 path.
 // -----------------------------------------------------------------------------
+constexpr int kSmallGemmMaxT = 32;
 extern "C" __global__ __launch_bounds__(256) void m5_mxfp8_gemv(
     const uint8_t* __restrict__ w, const uint8_t* __restrict__ ws,
     const __nv_bfloat16* __restrict__ x, float* __restrict__ y,
@@ -1666,7 +1669,86 @@ extern "C" __global__ __launch_bounds__(256) void m5_mxfp8_gemv(
     }
 }
 
-// Small-T BF16 GEMM/GEMV: Y[T][N] f32 = X[T][K] bf16 @ W[N][K]^T, T <= 8.
+extern "C" __global__ __launch_bounds__(256) void m5_mxfp8_gemv32(
+    const uint8_t* __restrict__ w, const uint8_t* __restrict__ ws,
+    const __nv_bfloat16* __restrict__ x, float* __restrict__ y,
+    int N, int K, int T, int out_stride, int out_off,
+    __nv_bfloat16* __restrict__ ybf, int mode) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row = static_cast<int>(blockIdx.x) * 8 + warp;
+    if (row >= N) return;
+    const uint8_t* wrow = w + static_cast<long long>(row) * K;
+    const uint8_t* srow = ws + static_cast<long long>(row) * (K >> 5);
+    float acc[kSmallGemmMaxT];
+#pragma unroll
+    for (int t = 0; t < kSmallGemmMaxT; ++t) acc[t] = 0.0f;
+    for (int pos = lane * 16; pos < K; pos += 512) {
+        const uint4 wraw = *reinterpret_cast<const uint4*>(wrow + pos);
+        const uint16_t* wp = reinterpret_cast<const uint16_t*>(&wraw);
+        float wv[16];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float2 f = e4m3x2_to_f32x2(wp[i]);
+            wv[2 * i] = f.x;
+            wv[2 * i + 1] = f.y;
+        }
+        const float sc = ue8m0_to_f32(srow[pos >> 5]);
+        if (T == 1) {
+            const uint4 xa = *reinterpret_cast<const uint4*>(x + pos);
+            const uint4 xb = *reinterpret_cast<const uint4*>(x + pos + 8);
+            const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&xa);
+            const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&xb);
+            float s = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 f0 = __bfloat1622float2(p0[i]);
+                const float2 f1 = __bfloat1622float2(p1[i]);
+                s = fmaf(wv[2 * i], f0.x, s);
+                s = fmaf(wv[2 * i + 1], f0.y, s);
+                s = fmaf(wv[8 + 2 * i], f1.x, s);
+                s = fmaf(wv[8 + 2 * i + 1], f1.y, s);
+            }
+            acc[0] = fmaf(s, sc, acc[0]);
+        } else {
+#pragma unroll
+            for (int t = 0; t < kSmallGemmMaxT; ++t) {
+                if (t < T) {
+                    const __nv_bfloat16* xp = x + static_cast<long long>(t) * K + pos;
+                    const uint4 xa = *reinterpret_cast<const uint4*>(xp);
+                    const uint4 xb = *reinterpret_cast<const uint4*>(xp + 8);
+                    const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&xa);
+                    const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&xb);
+                    float s = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const float2 f0 = __bfloat1622float2(p0[i]);
+                        const float2 f1 = __bfloat1622float2(p1[i]);
+                        s = fmaf(wv[2 * i], f0.x, s);
+                        s = fmaf(wv[2 * i + 1], f0.y, s);
+                        s = fmaf(wv[8 + 2 * i], f1.x, s);
+                        s = fmaf(wv[8 + 2 * i + 1], f1.y, s);
+                    }
+                    acc[t] = fmaf(s, sc, acc[t]);
+                }
+            }
+        }
+    }
+    if (T == 1) {
+        const float s = warp_sum(acc[0]);
+        if (lane == 0) m5_out_store(s, static_cast<long long>(out_off) + row, y, ybf, mode);
+        return;
+    }
+#pragma unroll
+    for (int t = 0; t < kSmallGemmMaxT; ++t) {
+        if (t < T) {
+            const float s = warp_sum(acc[t]);
+            if (lane == 0) m5_out_store(s, static_cast<long long>(t) * out_stride + out_off + row, y, ybf, mode);
+        }
+    }
+}
+
+// Small-T BF16 GEMM/GEMV: Y[T][N] f32 = X[T][K] bf16 @ W[N][K]^T, T <= 32.
 // One CTA per output row; 4 warps split K (coalesced 16 B = 8 bf16 per lane) and
 // reduce their partial sums in shared memory. Replaces 124 tiny cuBLAS calls per
 // verify round (gate/down_proj/up_proj/decay/indexer matrices).
@@ -1727,6 +1809,77 @@ extern "C" __global__ __launch_bounds__(512) void m5_bf16_gemv(
     __shared__ float sm[16][8];
 #pragma unroll
     for (int t = 0; t < 8; ++t) {
+        if (t < T) {
+            const float s = warp_sum(acc[t]);
+            if (lane == 0) sm[warp][t] = s;
+        }
+    }
+    __syncthreads();
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < T) {
+        float s = 0.0f;
+        for (int w = 0; w < nwarps; ++w) s += sm[w][tid];
+        m5_out_store(s, static_cast<long long>(tid) * N + row, y, ybf, mode);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(512) void m5_bf16_gemv32(
+    const __nv_bfloat16* __restrict__ w, const __nv_bfloat16* __restrict__ x,
+    float* __restrict__ y, int N, int K, int T,
+    __nv_bfloat16* __restrict__ ybf, int mode) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= N) return;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int nwarps = static_cast<int>(blockDim.x) >> 5;
+    const int k8 = K >> 3;
+    const __nv_bfloat16* wrow = w + static_cast<long long>(row) * K;
+    float acc[kSmallGemmMaxT];
+#pragma unroll
+    for (int t = 0; t < kSmallGemmMaxT; ++t) acc[t] = 0.0f;
+    for (int g = warp * 32 + lane; g < k8; g += nwarps * 32) {
+        const uint4 wr = *reinterpret_cast<const uint4*>(wrow + g * 8);
+        const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wr);
+        float wv[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 f = __bfloat1622float2(wp[i]);
+            wv[2 * i] = f.x;
+            wv[2 * i + 1] = f.y;
+        }
+        if (T == 1) {
+            const uint4 xr = *reinterpret_cast<const uint4*>(x + g * 8);
+            const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xr);
+            float s = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 f = __bfloat1622float2(xp[i]);
+                s = fmaf(wv[2 * i], f.x, s);
+                s = fmaf(wv[2 * i + 1], f.y, s);
+            }
+            acc[0] += s;
+        } else {
+#pragma unroll
+            for (int t = 0; t < kSmallGemmMaxT; ++t) {
+                if (t < T) {
+                    const uint4 xr = *reinterpret_cast<const uint4*>(
+                        x + static_cast<long long>(t) * K + g * 8);
+                    const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xr);
+                    float s = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const float2 f = __bfloat1622float2(xp[i]);
+                        s = fmaf(wv[2 * i], f.x, s);
+                        s = fmaf(wv[2 * i + 1], f.y, s);
+                    }
+                    acc[t] += s;
+                }
+            }
+        }
+    }
+    __shared__ float sm[16][kSmallGemmMaxT];
+#pragma unroll
+    for (int t = 0; t < kSmallGemmMaxT; ++t) {
         if (t < T) {
             const float s = warp_sum(acc[t]);
             if (lane == 0) sm[warp][t] = s;
@@ -2360,6 +2513,88 @@ extern "C" __global__ __launch_bounds__(256) void m5_nvfp4_gemv(
     for (int t = 0; t < T; ++t) {
         const float s = warp_sum(acc[t]);
         if (lane == 0) m5_out_store(s, static_cast<long long>(t) * out_stride + out_off + row, y, ybf, mode);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256) void m5_nvfp4_gemv32(
+    const uint8_t* __restrict__ w, const uint8_t* __restrict__ ws,
+    const float* __restrict__ s2, const __nv_bfloat16* __restrict__ x,
+    float* __restrict__ y, int N, int K, int T, int out_stride, int out_off,
+    __nv_bfloat16* __restrict__ ybf, int mode) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row = static_cast<int>(blockIdx.x) * 8 + warp;
+    if (row >= N) return;
+    const int nb = K >> 4;
+    const uint8_t* wrow = w + static_cast<long long>(row) * (K >> 1);
+    const uint8_t* srow = ws + static_cast<long long>(row) * nb;
+    const float s2v = s2[row];
+    float acc[kSmallGemmMaxT];
+#pragma unroll
+    for (int t = 0; t < kSmallGemmMaxT; ++t) acc[t] = 0.0f;
+    for (int b = lane; b < nb; b += 32) {
+        const uint2 raw = *reinterpret_cast<const uint2*>(wrow + static_cast<long long>(b) * 8);
+        const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&raw);
+        float wv[16];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float2 f = e2m1x2_native(bytes[j]);
+            wv[2 * j] = f.x;
+            wv[2 * j + 1] = f.y;
+        }
+        const float sc = s2v * e4m3_scale_native(srow[b]);
+        const int xoff = b * 16;
+        if (T == 1) {
+            const uint4 xa = *reinterpret_cast<const uint4*>(x + xoff);
+            const uint4 xb = *reinterpret_cast<const uint4*>(x + xoff + 8);
+            const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&xa);
+            const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&xb);
+            float s = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 f0 = __bfloat1622float2(p0[i]);
+                const float2 f1 = __bfloat1622float2(p1[i]);
+                s = fmaf(wv[2 * i], f0.x, s);
+                s = fmaf(wv[2 * i + 1], f0.y, s);
+                s = fmaf(wv[8 + 2 * i], f1.x, s);
+                s = fmaf(wv[8 + 2 * i + 1], f1.y, s);
+            }
+            acc[0] = fmaf(s, sc, acc[0]);
+        } else {
+#pragma unroll
+            for (int t = 0; t < kSmallGemmMaxT; ++t) {
+                if (t < T) {
+                    const __nv_bfloat16* xp = x + static_cast<long long>(t) * K + xoff;
+                    const uint4 xa = *reinterpret_cast<const uint4*>(xp);
+                    const uint4 xb = *reinterpret_cast<const uint4*>(xp + 8);
+                    const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&xa);
+                    const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&xb);
+                    float s = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const float2 f0 = __bfloat1622float2(p0[i]);
+                        const float2 f1 = __bfloat1622float2(p1[i]);
+                        s = fmaf(wv[2 * i], f0.x, s);
+                        s = fmaf(wv[2 * i + 1], f0.y, s);
+                        s = fmaf(wv[8 + 2 * i], f1.x, s);
+                        s = fmaf(wv[8 + 2 * i + 1], f1.y, s);
+                    }
+                    acc[t] = fmaf(s, sc, acc[t]);
+                }
+            }
+        }
+    }
+    if (T == 1) {
+        const float s = warp_sum(acc[0]);
+        if (lane == 0) m5_out_store(s, static_cast<long long>(out_off) + row, y, ybf, mode);
+        return;
+    }
+#pragma unroll
+    for (int t = 0; t < kSmallGemmMaxT; ++t) {
+        if (t < T) {
+            const float s = warp_sum(acc[t]);
+            if (lane == 0) m5_out_store(s, static_cast<long long>(t) * out_stride + out_off + row, y, ybf, mode);
+        }
     }
 }
 

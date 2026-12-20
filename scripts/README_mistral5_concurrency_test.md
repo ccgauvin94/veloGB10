@@ -87,8 +87,11 @@ so a burst batches instead of running the first request alone.
 - `max_batch=1`: existing single-sequence path, including MTP speculative
   decode, prefix cache and Pixtral vision.
 - `max_batch>1`: text requests use independent per-sequence slots and one
-  packed decode forward per round. Plain decode only (no MTP, no prefix cache
-  on slots); Pixtral vision requests fall back to the single-sequence path
+  packed decode forward per round. Eligible requests (same rules as
+  `can_spec_greedy`) use per-slot MTP speculative decode (prompt warm, greedy
+  or stochastic draft, batched verify across slots, per-slot GDP rollback);
+  other requests share the same packed round as plain decode. No prefix cache
+  on slots; Pixtral vision requests fall back to the single-sequence path
   after the batch drains. FIFO queue cap: 16 by default
   (`--max-queue`/`MISTRAL5_MAX_QUEUE`), returning HTTP 429 with a JSON error
   when full. Queue timeout default 120 s
@@ -123,12 +126,9 @@ counts):
 - temp=1 with logprobs, `top_k`, or penalties (paths where the single-sequence
   side uses plain sampling).
 
-The one expected difference is default seeded `temperature=1` without logprobs
-or truncation: the single-sequence path uses stochastic MTP speculative
-sampling, while the slot engine uses the plain sampler, so the seeded token
-sequence differs even though both sample from the same logits. Set
-`MISTRAL5_STOCHASTIC_MTP=0` on a `max_batch=1` server to force plain sampling
-for exact cross-config temp>0 parity.
+Slot MTP runs the same greedy and stochastic speculative algorithm (and RNG
+order) as the single-sequence path; `MISTRAL5_STOCHASTIC_MTP=0` still forces
+both paths to the plain sampler for exact cross-config temp>0 parity.
 
 The 116-check verification matrix was also re-run with `max_batch=1`: 116
 PASS / 0 FAIL. Concurrency harness `parity,mixed,cancel,stress,vision`: all

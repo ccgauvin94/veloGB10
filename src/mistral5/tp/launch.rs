@@ -202,6 +202,21 @@ pub fn run_node(
                     return Err(fail(&mut stream, e));
                 }
             }
+            Ok(Op::SlotWarm { slot, tokens }) => {
+                if let Err(e) = model.slot_warm_prompt(slot as usize, &tokens) {
+                    return Err(fail(&mut stream, e));
+                }
+            }
+            Ok(Op::SlotVerify { plain, mtp }) => {
+                if let Err(e) = model.tp_node_slot_verify(&plain, &mtp) {
+                    return Err(fail(&mut stream, e));
+                }
+            }
+            Ok(Op::SlotCommit { commits }) => {
+                if let Err(e) = model.tp_node_slot_commit(&commits) {
+                    return Err(fail(&mut stream, e));
+                }
+            }
             Ok(Op::PrefixAck { .. }) => {
                 return Err(fail(
                     &mut stream,

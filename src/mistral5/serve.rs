@@ -33,7 +33,9 @@
 
 use super::chat::{self, ChatMessage, ContentPart, ResponseFormat, ToolCall};
 use super::config::*;
-use super::model::{BatchStep, Mistral5Model, Rng, SamplingParams, MAX_BATCH_SLOTS};
+use super::model::{
+    BatchStep, Mistral5Model, Rng, SamplingParams, SlotCommit, SlotMtpVerify, MAX_BATCH_SLOTS,
+};
 use super::sched::{ActiveJob, CancelReason, CancelToken, Scheduler, SchedulerConfig, SubmitError};
 use super::tok::TekkenTokenizer;
 use super::vision::ImageInput;
@@ -260,7 +262,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
         if sched_cfg.max_batch <= 1 {
             "single-sequence path: MTP + prefix cache + vision"
         } else {
-            "continuous-batching slot engine: plain decode for text; vision falls back to the single path"
+            "continuous-batching slot engine: slot decode (MTP when eligible); vision uses single path"
         },
         sched_cfg.max_queue,
         sched_cfg
@@ -2591,13 +2593,16 @@ fn check_cancel(cancel: &CancelToken) -> Result<()> {
     cancel.check().map_err(anyhow::Error::new)
 }
 
-fn can_spec_greedy(model: &Arc<Mutex<Mistral5Model>>, spec: &GenSpec) -> bool {
+/// Eligibility for the MTP speculative path, shared by the single-sequence
+/// generator (`max_batch=1`) and the per-slot engine (`max_batch>1`) so both
+/// choose MTP for exactly the same requests.
+fn spec_mtp_eligible(spec: &GenSpec, mtp_available: bool) -> bool {
     let base = spec.sampling.presence_penalty == 0.0
         && spec.sampling.frequency_penalty == 0.0
         && spec.extra.is_default()
         && spec.schema.is_none()
         && spec.logprobs.is_none()
-        && model.lock().map(|m| m.mtp_available()).unwrap_or(false);
+        && mtp_available;
     if !base {
         return false;
     }
@@ -2616,6 +2621,22 @@ fn can_spec_greedy(model: &Arc<Mutex<Mistral5Model>>, spec: &GenSpec) -> bool {
             && spec.sampling.top_k <= 0
             && !(spec.sampling.top_p > 0.0 && spec.sampling.top_p < 1.0)
     }
+}
+
+fn can_spec_greedy(model: &Arc<Mutex<Mistral5Model>>, spec: &GenSpec) -> bool {
+    let mtp_available = model
+        .lock()
+        .map(|m| m.mtp_available())
+        .unwrap_or(false);
+    spec_mtp_eligible(spec, mtp_available)
+}
+
+fn mtp_depth() -> usize {
+    std::env::var("MISTRAL5_MTP_DEPTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3)
+        .clamp(1, 3)
 }
 
 fn generate_spec_greedy(
@@ -3009,11 +3030,7 @@ fn generate(
         });
     }
     if can_spec_greedy(model, spec) {
-        let depth: usize = std::env::var("MISTRAL5_MTP_DEPTH")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(3)
-            .clamp(1, 3);
+        let depth: usize = mtp_depth();
         let stochastic = spec.sampling.temperature > 0.0;
         return generate_spec_greedy(model, tok, spec, cancel, emit, depth, stochastic);
     }
@@ -3277,8 +3294,9 @@ impl TaskKind {
 
 /// Scheduler worker: the single owner of model execution. With `max_batch == 1` it runs the
 /// existing single-sequence generator (MTP speculative decode, prefix cache, vision). With
-/// `max_batch > 1` it runs the continuous-batching slot engine (plain decode, no MTP/prefix/
-/// vision; vision requests fall back to the single-sequence path after the batch drains).
+/// `max_batch > 1` it runs the continuous-batching slot engine (per-slot MTP speculative
+/// decode for eligible requests packed together with plain decode for the rest; no prefix
+/// cache on slots; vision requests fall back to the single-sequence path after the batch drains).
 fn scheduler_worker_loop(
     sched: Arc<Scheduler<GenerationTask>>,
     model: Arc<Mutex<Mistral5Model>>,
@@ -3471,12 +3489,18 @@ struct BatchChoice {
 
 impl BatchChoice {
     fn new(spec: &GenSpec) -> Self {
-        let seed = spec.sampling.seed.unwrap_or_else(|| {
+        // Same seed derivation as the single-sequence paths: explicit seed wins,
+        // otherwise wall-clock nanos for sampling and 42 for greedy (whose RNG is
+        // unused by the deterministic samplers, matching generate_spec_greedy).
+        let default_seed = if spec.sampling.temperature > 0.0 {
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos() as u64)
                 .unwrap_or(42)
-        });
+        } else {
+            42
+        };
+        let seed = spec.sampling.seed.unwrap_or(default_seed);
         Self {
             rng: Rng::new(seed),
             schema_guard: spec.schema.clone().map(SchemaGuard::new),
@@ -3515,6 +3539,19 @@ impl BatchChoice {
             spec.logprobs,
             &mut self.rng,
         )?;
+        self.process_sampled_token(id, token_lp, spec, tok, emit)
+    }
+
+    /// Process one already-sampled token (used by both plain sampling and the
+    /// MTP verify path, which produces a batch of licensed tokens per round).
+    fn process_sampled_token(
+        &mut self,
+        id: u32,
+        token_lp: Option<TokenLogprob>,
+        spec: &GenSpec,
+        tok: &TekkenTokenizer,
+        emit: &mut dyn FnMut(GenEvent),
+    ) -> Result<(), String> {
         if spec.stop_ids.contains(&id) {
             self.finish = "stop".to_string();
             self.done = true;
@@ -3708,6 +3745,15 @@ fn empty_summary() -> GenSummary {
     }
 }
 
+struct SlotMtpState {
+    anchor: u32,
+    drafts: Vec<u32>,
+    depth: usize,
+    stochastic: bool,
+    /// Current verify base position (next unprocessed token = slot cur_pos).
+    base: usize,
+}
+
 struct BatchJob {
     guard: ActiveJob<GenerationTask>,
     cancel: CancelToken,
@@ -3716,6 +3762,8 @@ struct BatchJob {
     slot: usize,
     choice: BatchChoice,
     pending_token: u32,
+    mtp: Option<SlotMtpState>,
+    max_seq: usize,
 }
 
 type DeferredSingle = (ActiveJob<GenerationTask>, CancelToken, GenSpec, TaskKind);
@@ -3759,7 +3807,7 @@ fn run_batched_jobs(
     let mut pending_prefill: Vec<(ActiveJob<GenerationTask>, CancelToken, GenSpec, TaskKind, usize)> = Vec::new();
     let mut deferred_single: Vec<DeferredSingle> = Vec::new();
 
-    loop {
+    'batch: loop {
         // Pull newly queued requests into free active slots (non-blocking).
         incoming.extend(sched.try_next_jobs(cfg.max_batch));
 
@@ -3815,25 +3863,69 @@ fn run_batched_jobs(
                 drop(guard);
                 continue;
             }
-            let prefill_res: Result<(Vec<f32>, BatchChoice), String> = (|| {
+            let prefill_res: Result<(BatchChoice, Option<SlotMtpState>, usize), String> = (|| {
                 let mut m = model
                     .lock()
                     .map_err(|_| "model mutex poisoned".to_string())?;
-                if let Err(e) = m.prefill_slot(slot, &spec.prompt_ids, true) {
-                    return Err(format!("batch prefill_slot: {e:#}"));
-                }
+                m.prefill_slot(slot, &spec.prompt_ids, true)
+                    .map_err(|e| format!("batch prefill_slot: {e:#}"))?;
                 let logits = m
                     .read_logits()
                     .map_err(|e| format!("batch read_logits: {e:#}"))?;
-                drop(m);
+                let max_seq = m.max_seq;
                 let mut choice = BatchChoice::new(&spec);
-                let res = choice.sample_and_process(&logits, &spec, tok, &mut |ev| {
-                    kind.emit(ev, &cancel)
-                });
-                match res {
-                    Ok(()) => Ok((logits, choice)),
-                    Err(e) => Err(format!("batch sampling: {e}")),
+                choice
+                    .sample_and_process(&logits, &spec, tok, &mut |ev| kind.emit(ev, &cancel))
+                    .map_err(|e| format!("batch sampling: {e}"))?;
+                let mut mtp_state = None;
+                if !choice.done && spec_mtp_eligible(&spec, m.mtp_available()) {
+                    let depth = mtp_depth();
+                    let first_id = *choice
+                        .generated
+                        .last()
+                        .ok_or_else(|| "batch mtp: sampled token missing".to_string())?;
+                    let stochastic = spec.sampling.temperature > 0.0;
+                    m.slot_warm_prompt(slot, &spec.prompt_ids)
+                        .map_err(|e| format!("batch slot_warm_prompt: {e:#}"))?;
+                    let base = m
+                        .slot_pos(slot)
+                        .map_err(|e| format!("batch slot_pos: {e:#}"))?;
+                    let drafts = if stochastic {
+                        let draft_temp_factor: f32 = std::env::var("MISTRAL5_DRAFT_TEMP_FACTOR")
+                            .ok()
+                            .and_then(|s| s.parse::<f32>().ok())
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .unwrap_or(0.7);
+                        let draft_inv_temp = 1.0f32 / (spec.sampling.temperature * draft_temp_factor);
+                        let min_p = spec.sampling.min_p;
+                        m.slot_mtp_commit_and_draft_sampled_gpu(
+                            slot,
+                            base.saturating_sub(1),
+                            &[first_id],
+                            depth,
+                            draft_inv_temp,
+                            min_p,
+                            &mut choice.rng,
+                        )
+                        .map_err(|e| format!("batch slot mtp draft: {e:#}"))?
+                    } else {
+                        m.slot_mtp_commit_and_draft(
+                            slot,
+                            base.saturating_sub(1),
+                            &[first_id],
+                            depth,
+                        )
+                        .map_err(|e| format!("batch slot mtp draft: {e:#}"))?
+                    };
+                    mtp_state = Some(SlotMtpState {
+                        anchor: first_id,
+                        drafts,
+                        depth,
+                        stochastic,
+                        base,
+                    });
                 }
+                Ok((choice, mtp_state, max_seq))
             })();
             if let Err(reason) = cancel.check() {
                 if let Ok(mut m) = model.lock() {
@@ -3844,7 +3936,7 @@ fn run_batched_jobs(
                 continue;
             }
             match prefill_res {
-                Ok((_logits, mut choice)) if choice.done => {
+                Ok((mut choice, _mtp, _max_seq)) if choice.done => {
                     let summary = choice.finish_summary(&spec, &mut |ev| kind.emit(ev, &cancel));
                     if let Ok(mut m) = model.lock() {
                         if let Err(e) = m.free_slot(slot) {
@@ -3854,7 +3946,7 @@ fn run_batched_jobs(
                     kind.complete(Ok(summary), &cancel);
                     drop(guard);
                 }
-                Ok((_logits, choice)) => {
+                Ok((choice, mtp, max_seq)) => {
                     let pending_token = *choice.generated.last().expect("non-done choice has a token");
                     active.push(BatchJob {
                         guard,
@@ -3864,6 +3956,8 @@ fn run_batched_jobs(
                         slot,
                         choice,
                         pending_token,
+                        mtp,
+                        max_seq,
                     });
                 }
                 Err(msg) => {
@@ -3891,67 +3985,286 @@ fn run_batched_jobs(
             break;
         }
 
-        // One packed decode round across every active slot.
-        let steps: Vec<BatchStep> = active
-            .iter()
-            .map(|j| BatchStep::new(j.slot, j.pending_token))
-            .collect();
-        let logits_res: Result<Vec<f32>, String> = (|| {
+        // Build one packed round: plain steps for non-MTP slots and verify groups
+        // (anchor + drafts) for MTP slots; both can coexist in the same forward.
+        let mut plain_steps: Vec<BatchStep> = Vec::new();
+        let mut plain_job_idx: Vec<usize> = Vec::new();
+        let mut mtp_groups: Vec<SlotMtpVerify> = Vec::new();
+        let mut mtp_job_idx: Vec<usize> = Vec::new();
+        for (i, job) in active.iter_mut().enumerate() {
+            if let Some(st) = job.mtp.as_mut() {
+                let cap = job.max_seq.saturating_sub(st.base).saturating_sub(1);
+                if st.drafts.len() > cap {
+                    st.drafts.truncate(cap);
+                }
+                if st.drafts.is_empty() {
+                    job.choice.finish = "length".to_string();
+                    job.choice.done = true;
+                    continue;
+                }
+                mtp_groups.push(SlotMtpVerify {
+                    slot: job.slot as u32,
+                    anchor: st.anchor,
+                    drafts: st.drafts.clone(),
+                    pos0: st.base,
+                });
+                mtp_job_idx.push(i);
+            } else {
+                plain_steps.push(BatchStep::new(job.slot, job.pending_token));
+                plain_job_idx.push(i);
+            }
+        }
+
+        let mut plain_logits: Vec<Option<Vec<f32>>> = (0..active.len()).map(|_| None).collect();
+        // (accepted drafts count, licensed tokens) for each MTP slot in this round.
+        let mut mtp_decisions: Vec<Option<(usize, Vec<u32>)>> = (0..active.len()).map(|_| None).collect();
+        let do_forward = !plain_steps.is_empty() || !mtp_groups.is_empty();
+        let forward_res: Result<(), String> = (|| {
+            if !do_forward {
+                return Ok(());
+            }
             let mut m = model
                 .lock()
                 .map_err(|_| "model mutex poisoned".to_string())?;
-            m.decode_batch_logits(&steps)
-                .map_err(|e| format!("batch decode_batch_logits: {e:#}"))?;
-            m.read_logits_all(steps.len())
-                .map_err(|e| format!("batch read_logits_all: {e:#}"))
-        })();
-        let all = match logits_res {
-            Ok(v) => v,
-            Err(msg) => {
-                for job in active.drain(..) {
-                    finish_batch_job(model, job, Err(GenFailure::Error(msg.clone())));
-                }
-                break;
+            let layout = m
+                .slot_verify_round(&plain_steps, &mtp_groups)
+                .map_err(|e| format!("batch slot_verify_round: {e:#}"))?;
+            for (pi, &job_idx) in plain_job_idx.iter().enumerate() {
+                let row = layout.plain_rows[pi];
+                plain_logits[job_idx] = Some(
+                    m.read_logits_row(row)
+                        .map_err(|e| format!("batch read_logits_row: {e:#}"))?,
+                );
             }
-        };
-        let mut next_active = Vec::with_capacity(active.len());
+            let mut commits: Vec<SlotCommit> = Vec::with_capacity(mtp_job_idx.len());
+            for (mi, &job_idx) in mtp_job_idx.iter().enumerate() {
+                let (row_start, _len) = layout.mtp_rows[mi];
+                let job = &mut active[job_idx];
+                let (slot, stochastic, drafts, base) = {
+                    let st = job
+                        .mtp
+                        .as_ref()
+                        .ok_or_else(|| "batch round: missing mtp state".to_string())?;
+                    (job.slot, st.stochastic, st.drafts.clone(), st.base)
+                };
+                let k = drafts.len();
+                let (acc, licensed) = if stochastic {
+                    let inv_temp = 1.0f32 / job.spec.sampling.temperature;
+                    let min_p = job.spec.sampling.min_p;
+                    m.logits_softmax_rows_at(row_start, k + 1, inv_temp, min_p)
+                        .map_err(|e| format!("batch verify softmax: {e:#}"))?;
+                    let q_row_base = slot * 4;
+                    let pq = m
+                        .gather_pq_rows(row_start, q_row_base, k, &drafts)
+                        .map_err(|e| format!("batch verify gather_pq: {e:#}"))?;
+                    let mut acc = 0usize;
+                    let mut licensed: Vec<u32> = Vec::with_capacity(k + 1);
+                    let mut rejected = false;
+                    for i in 0..k {
+                        let d = drafts[i];
+                        let pd = pq[2 * i] as f64;
+                        let qd = pq[2 * i + 1] as f64;
+                        let accept_prob = if qd > 0.0 { (pd / qd).min(1.0) } else { 0.0 };
+                        if (job.choice.rng.next_f32() as f64) < accept_prob {
+                            licensed.push(d);
+                            acc += 1;
+                        } else {
+                            let u = job.choice.rng.next_f32();
+                            let tok_r = m
+                                .residual_sample_rows(row_start + i, q_row_base + i, u)
+                                .map_err(|e| format!("batch verify residual sample: {e:#}"))?;
+                            licensed.push(tok_r);
+                            rejected = true;
+                            break;
+                        }
+                    }
+                    if !rejected {
+                        let u = job.choice.rng.next_f32();
+                        let tok = m
+                            .logits_row_sample(row_start + k, u)
+                            .map_err(|e| format!("batch verify bonus sample: {e:#}"))?;
+                        licensed.push(tok);
+                    }
+                    (acc, licensed)
+                } else {
+                    m.argmax_rows_at(row_start, k + 1, 0)
+                        .map_err(|e| format!("batch verify argmax: {e:#}"))?;
+                    let preds = m
+                        .read_argmax_at(0, k + 1)
+                        .map_err(|e| format!("batch verify read argmax: {e:#}"))?;
+                    let mut acc = 0usize;
+                    while acc < k && preds[acc] == drafts[acc] {
+                        acc += 1;
+                    }
+                    let mut licensed: Vec<u32> = Vec::with_capacity(acc + 1);
+                    licensed.extend_from_slice(&drafts[..acc]);
+                    licensed.push(preds[acc]);
+                    (acc, licensed)
+                };
+                commits.push(SlotCommit {
+                    slot: slot as u32,
+                    acc,
+                    k,
+                    pos0: base,
+                });
+                mtp_decisions[job_idx] = Some((acc, licensed));
+            }
+            if !commits.is_empty() {
+                m.slot_commit(&commits)
+                    .map_err(|e| format!("batch slot_commit: {e:#}"))?;
+            }
+            Ok(())
+        })();
+        if let Err(msg) = forward_res {
+            for job in active.drain(..) {
+                finish_batch_job(model, job, Err(GenFailure::Error(msg.clone())));
+            }
+            break;
+        }
+
+        let mut next_active: Vec<BatchJob> = Vec::with_capacity(active.len());
+        // (index into next_active, verify pos0 before commit, licensed tokens)
+        let mut pending_drafts: Vec<(usize, usize, Vec<u32>)> = Vec::new();
         for (i, mut job) in active.drain(..).enumerate() {
-            let row = &all[i * VOCAB..(i + 1) * VOCAB];
-            let step_res = {
-                let BatchJob {
-                    cancel,
-                    spec,
-                    kind,
-                    choice,
-                    ..
-                } = &mut job;
-                choice.sample_and_process(row, spec, tok, &mut |ev| kind.emit(ev, &cancel))
-            };
-            match step_res {
-                Ok(()) if job.choice.done => {
+            if job.mtp.is_some() {
+                let Some((acc, licensed)) = mtp_decisions[i].take() else {
                     let summary = {
-                        let BatchJob {
-                            cancel,
-                            spec,
-                            kind,
-                            choice,
-                            ..
-                        } = &mut job;
-                        choice.finish_summary(spec, &mut |ev| kind.emit(ev, &cancel))
+                        let BatchJob { cancel, spec, kind, choice, .. } = &mut job;
+                        choice.finish_summary(spec, &mut |ev| kind.emit(ev, cancel))
                     };
                     finish_batch_job(model, job, Ok(summary));
+                    continue;
+                };
+                let old_base = job.mtp.as_ref().map(|st| st.base).unwrap_or(0);
+                let mut sample_err: Option<String> = None;
+                for &tid in &licensed {
+                    let res = {
+                        let BatchJob { cancel, spec, kind, choice, .. } = &mut job;
+                        choice.process_sampled_token(
+                            tid,
+                            None,
+                            spec,
+                            tok,
+                            &mut |ev| kind.emit(ev, cancel),
+                        )
+                    };
+                    if let Err(msg) = res {
+                        sample_err = Some(format!("batch sampling: {msg}"));
+                        break;
+                    }
+                    if job.choice.done {
+                        break;
+                    }
                 }
-                Ok(()) => {
-                    job.pending_token = *job
-                        .choice
-                        .generated
-                        .last()
-                        .expect("non-done choice has a token");
-                    next_active.push(job);
+                if let Some(msg) = sample_err {
+                    finish_batch_job(model, job, Err(GenFailure::Error(msg)));
+                    continue;
                 }
-                Err(msg) => {
-                    finish_batch_job(model, job, Err(GenFailure::Error(format!("batch sampling: {msg}"))));
+                if job.choice.done {
+                    let summary = {
+                        let BatchJob { cancel, spec, kind, choice, .. } = &mut job;
+                        choice.finish_summary(spec, &mut |ev| kind.emit(ev, cancel))
+                    };
+                    finish_batch_job(model, job, Ok(summary));
+                    continue;
                 }
+                if let Some(st) = job.mtp.as_mut() {
+                    st.anchor = *licensed.last().expect("licensed tokens non-empty");
+                    st.base = old_base + 1 + acc;
+                    st.drafts.clear();
+                }
+                let next_idx = next_active.len();
+                pending_drafts.push((next_idx, old_base, licensed));
+                next_active.push(job);
+            } else {
+                let Some(logits) = plain_logits[i].take() else {
+                    let msg = "batch round: missing plain logits row".to_string();
+                    finish_batch_job(model, job, Err(GenFailure::Error(msg)));
+                    continue;
+                };
+                let step_res = {
+                    let BatchJob { cancel, spec, kind, choice, .. } = &mut job;
+                    choice.sample_and_process(&logits, spec, tok, &mut |ev| kind.emit(ev, cancel))
+                };
+                match step_res {
+                    Ok(()) if job.choice.done => {
+                        let summary = {
+                            let BatchJob { cancel, spec, kind, choice, .. } = &mut job;
+                            choice.finish_summary(spec, &mut |ev| kind.emit(ev, cancel))
+                        };
+                        finish_batch_job(model, job, Ok(summary));
+                    }
+                    Ok(()) => {
+                        job.pending_token = *job
+                            .choice
+                            .generated
+                            .last()
+                            .expect("non-done choice has a token");
+                        next_active.push(job);
+                    }
+                    Err(msg) => {
+                        finish_batch_job(
+                            model,
+                            job,
+                            Err(GenFailure::Error(format!("batch sampling: {msg}"))),
+                        );
+                    }
+                }
+            }
+        }
+
+        if !pending_drafts.is_empty() {
+            let draft_res: Result<(), String> = (|| {
+                let mut m = model
+                    .lock()
+                    .map_err(|_| "model mutex poisoned".to_string())?;
+                for (job_idx, old_base, licensed) in pending_drafts.iter() {
+                    let job = &mut next_active[*job_idx];
+                    let (slot, depth, stochastic) = {
+                        let st = job
+                            .mtp
+                            .as_ref()
+                            .ok_or_else(|| "batch draft: missing mtp state".to_string())?;
+                        (job.slot, st.depth, st.stochastic)
+                    };
+                    let drafts = if stochastic {
+                        let draft_temp_factor: f32 = std::env::var("MISTRAL5_DRAFT_TEMP_FACTOR")
+                            .ok()
+                            .and_then(|s| s.parse::<f32>().ok())
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .unwrap_or(0.7);
+                        let draft_inv_temp = 1.0f32 / (job.spec.sampling.temperature * draft_temp_factor);
+                        let min_p = job.spec.sampling.min_p;
+                        m.slot_mtp_commit_and_draft_sampled_gpu(
+                            slot,
+                            *old_base,
+                            licensed.as_slice(),
+                            depth,
+                            draft_inv_temp,
+                            min_p,
+                            &mut job.choice.rng,
+                        )
+                        .map_err(|e| format!("batch slot mtp draft: {e:#}"))?
+                    } else {
+                        m.slot_mtp_commit_and_draft(
+                            slot,
+                            *old_base,
+                            licensed.as_slice(),
+                            depth,
+                        )
+                        .map_err(|e| format!("batch slot mtp draft: {e:#}"))?
+                    };
+                    if let Some(st) = job.mtp.as_mut() {
+                        st.drafts = drafts;
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(msg) = draft_res {
+                for job in next_active.drain(..) {
+                    finish_batch_job(model, job, Err(GenFailure::Error(msg.clone())));
+                }
+                break 'batch;
             }
         }
         active = next_active;
