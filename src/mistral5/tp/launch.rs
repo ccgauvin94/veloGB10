@@ -182,8 +182,20 @@ pub fn run_node(
                     return Err(fail(&mut stream, e));
                 }
             }
-            Ok(Op::SlotForward { slot, tokens, want_logits }) => {
-                if let Err(e) = model.prefill_slot(slot as usize, &tokens, want_logits) {
+            Ok(Op::SlotForward { slot, tokens, want_logits, prefix_len }) => {
+                // Same TP2 prefix handshake as Op::Forward: for a non-zero
+                // head-announced prefix the model resolves that exact length
+                // from this rank's memory/disk cache and sends Op::PrefixAck
+                // (announced or 0) *before* restoring/forwarding, so the head
+                // can fall back to a full prefill in lockstep on mismatch.
+                let res = model.slot_prefill_tp_node_acked(
+                    slot as usize,
+                    &tokens,
+                    want_logits,
+                    prefix_len,
+                    &mut |accepted| TpRank::send_op(&mut stream, &Op::PrefixAck { prefix_len: accepted }),
+                );
+                if let Err(e) = res {
                     return Err(fail(&mut stream, e));
                 }
             }

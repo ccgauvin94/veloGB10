@@ -68,6 +68,12 @@
 //! length is validated against metadata and the filename length before any
 //! payload allocation, header fields must agree with the live model dims, and
 //! corrupt/oversized files are removed and skipped.
+//!
+//! Both the single-sequence path and the continuous-batching `SeqSlot` engine
+//! share this cache, tag and entry format. Snapshots restored into/from slots
+//! use the slot's own buffers, but the serialized state is the same
+//! deterministic contiguous-forward state, so entries are interchangeable
+//! between the two engines and avoid duplicate disk files.
 
 use crate::mistral5::config::{DSA_KV_DIM, HIDDEN, INDEXER_HEAD_DIM, MAX_POS};
 use std::fs::{File, OpenOptions};

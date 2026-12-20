@@ -262,7 +262,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
         if sched_cfg.max_batch <= 1 {
             "single-sequence path: MTP + prefix cache + vision"
         } else {
-            "continuous-batching slot engine: slot decode (MTP when eligible); vision uses single path"
+            "continuous-batching slot engine: slot decode + prefix cache (MTP when eligible); vision uses single path"
         },
         sched_cfg.max_queue,
         sched_cfg
@@ -3294,9 +3294,9 @@ impl TaskKind {
 
 /// Scheduler worker: the single owner of model execution. With `max_batch == 1` it runs the
 /// existing single-sequence generator (MTP speculative decode, prefix cache, vision). With
-/// `max_batch > 1` it runs the continuous-batching slot engine (per-slot MTP speculative
-/// decode for eligible requests packed together with plain decode for the rest; no prefix
-/// cache on slots; vision requests fall back to the single-sequence path after the batch drains).
+/// `max_batch > 1` it runs the continuous-batching slot engine (per-slot prefix cache,
+/// per-slot MTP speculative decode for eligible requests packed together with plain decode for
+/// the rest; vision requests fall back to the single-sequence path after the batch drains).
 fn scheduler_worker_loop(
     sched: Arc<Scheduler<GenerationTask>>,
     model: Arc<Mutex<Mistral5Model>>,
@@ -3840,8 +3840,8 @@ fn run_batched_jobs(
                 continue;
             }
             // Allocate a slot on both ranks deterministically: the head picks the lowest free
-            // slot id and announces it via SlotForward; the node creates it lazily in
-            // prefill_slot.
+            // slot id and announces it via SlotForward; the node creates it lazily during
+            // SlotForward prefill.
             let slot_res = model.lock().map_err(|_| anyhow!("model mutex poisoned")).and_then(|mut m| m.alloc_slot());
             match slot_res {
                 Ok(slot) => pending_prefill.push((guard, cancel, spec, kind, slot)),

@@ -15,6 +15,15 @@
 //! or forwards. The head restores/announces only the length the node accepted,
 //! so a rank-local disk/LRU disagreement downgrades to a full prefill on both
 //! ranks instead of hanging or diverging.
+//!
+//! The continuous-batching slot engine shares the same cache and entry format
+//! (`Op::SlotForward { prefix_len }` + `Op::PrefixAck` handshake): a slot's
+//! prefill restores/captures its own KV, GDP, `hidden_hist`, `last_hidden` and
+//! `cur_pos`, and post-hit MTP warm/draft recomputes MTP KV from the restored
+//! `hidden_hist` exactly like the single-sequence path. Slot and single-path
+//! entries are interchangeable under the same model tag because both use the
+//! same deterministic contiguous forward state layout. Pixtral vision remains
+//! single-sequence-only and is never prefix-cached.
 
 use super::config::*;
 use super::tp::shard::TpGeom;
@@ -317,9 +326,11 @@ impl KvLayer {
 /// use (prefill/decode) at the same initial capacity as the main sequence
 /// buffers and grow geometrically up to `max_seq`.
 ///
-/// A slot owns the 8 DSA KV/indexer caches, GDP recurrent/conv state, and its
-/// own `cur_pos`. MTP state, `hidden_hist`, prefix-cache snapshots and Pixtral
-/// vision embeds are single-sequence-only and are not maintained for slots.
+/// A slot owns the 8 DSA KV/indexer caches, GDP recurrent/conv state, its
+/// own `cur_pos`, per-slot MTP state (`mtp_kv`, `hidden_hist`, lazy GDP verify
+/// checkpoints) and its own `last_hidden` row. Prefix-cache capture/restore
+/// works on these slot buffers via the shared [`PrefixCache`]; Pixtral
+/// vision embeds remain single-sequence-only and not maintained for slots.
 pub struct SeqSlot {
     pub id: usize,
     pub cur_pos: usize,
@@ -327,6 +338,10 @@ pub struct SeqSlot {
     kv: Vec<KvLayer>,
     gdp_rec: DevBuf,  // f32 [GDP_LAYERS][gdp_state_floats]
     gdp_conv: DevBuf, // bf16 [GDP_LAYERS][gdp_conv_elems]
+    /// Final hidden row (bf16 [HIDDEN]) of the slot's last processed token,
+    /// updated during slot prefill and restored from prefix snapshots so an
+    /// exact-length prefix hit can run lm_head without forwarding.
+    last_hidden: DevBuf,
     /// Per-slot MTP layer KV cache (single MTP layer, grown with slot cap).
     mtp_kv: KvLayer,
     /// Per-slot trunk hidden history [cap][HIDDEN] bf16 (MTP draft input and
@@ -354,6 +369,7 @@ impl SeqSlot {
             kv,
             gdp_rec: DevBuf::empty(),
             gdp_conv: DevBuf::empty(),
+            last_hidden: DevBuf::empty(),
             mtp_kv: KvLayer::empty(),
             hidden_hist: DevBuf::empty(),
             mtp_rec_ckpt: None,
@@ -542,6 +558,208 @@ pub struct Mistral5Model {
     /// allowing linear layers to use the 32-row small-GEMM kernels for packed verify.
     /// The contiguous single-sequence/prefill path keeps its original T<=8 gate.
     row_batch_ext: std::sync::atomic::AtomicBool,
+}
+
+/// Source pointers for one sequence state snapshot (single-sequence buffers or
+/// a [`SeqSlot`]'s per-slot buffers; both share the same [`PrefixEntry`] layout).
+struct PrefixSnapshotSrc<'a> {
+    kv: &'a [KvLayer],
+    hidden_hist: &'a DevBuf,
+    last_hidden: &'a DevBuf,
+    gdp_rec: &'a DevBuf,
+    gdp_conv: &'a DevBuf,
+    cap: usize,
+    has_hidden: bool,
+}
+
+/// Capture all sequence-dependent state after `prefix_len` tokens. Caller must
+/// ensure GPU work is synchronized and `prefix_len <= src.cap`. All device
+/// buffers are copied asynchronously into one pre-touched staging buffer (one
+/// sync), then split into owned Vectors with CPU memcpy; this avoids ~100 ms of
+/// page-fault overhead from issuing dozens of synchronous D2H copies into
+/// freshly allocated host memory.
+fn capture_prefix_snapshot(
+    gpu: &Gpu,
+    geom: &TpGeom,
+    src: &PrefixSnapshotSrc,
+    tokens: &[u32],
+    prefix_len: usize,
+    stage: &mut Vec<u8>,
+) -> Result<prefix_cache::PrefixEntry> {
+    ensure!(
+        prefix_len > 0 && prefix_len <= tokens.len() && prefix_len <= src.cap,
+        "capture prefix len {prefix_len} outside capacity {} / tokens {}",
+        src.cap,
+        tokens.len()
+    );
+    let rec_bytes = GDP_LAYERS * geom.gdp_state_floats() * 4;
+    let conv_bytes = GDP_LAYERS * geom.gdp_conv_elems() * 2;
+    let layer_lens = [
+        checked_seq_bytes(prefix_len, prefix_cache::KC_PER_TOK, "kc")?,
+        checked_seq_bytes(prefix_len, prefix_cache::VC_PER_TOK, "vc")?,
+        checked_seq_bytes(prefix_len, prefix_cache::KS_PER_TOK, "ks")?,
+        checked_seq_bytes(prefix_len, prefix_cache::VS_PER_TOK, "vs")?,
+        checked_seq_bytes(prefix_len, prefix_cache::IDX_K_PER_TOK, "idx_k")?,
+        checked_seq_bytes(prefix_len, prefix_cache::IDX_KS_PER_TOK, "idx_ks")?,
+    ];
+    let layer_bytes: usize = layer_lens.iter().sum();
+    let hidden_bytes = if src.has_hidden {
+        ensure!(!src.hidden_hist.is_empty(), "hidden_hist missing with MTP enabled");
+        checked_seq_bytes(prefix_len, HIDDEN * 2, "hidden_hist")?
+    } else {
+        0
+    };
+    let last_bytes = HIDDEN * 2;
+    ensure!(!src.last_hidden.is_empty(), "last_hidden missing for snapshot capture");
+    let total = src
+        .kv
+        .len()
+        .checked_mul(layer_bytes)
+        .and_then(|x| x.checked_add(hidden_bytes))
+        .and_then(|x| x.checked_add(last_bytes))
+        .and_then(|x| x.checked_add(rec_bytes))
+        .and_then(|x| x.checked_add(conv_bytes))
+        .ok_or_else(|| anyhow!("prefix snapshot staging size overflow"))?;
+    if stage.len() < total {
+        stage.resize(total, 0);
+    }
+    // Queue every device->host copy into disjoint staging slices.
+    let mut specs: Vec<(u64, usize, usize)> = Vec::with_capacity(src.kv.len() * 6 + 4);
+    let mut off = 0usize;
+    for layer in src.kv {
+        specs.push((layer.kc.ptr, off, layer_lens[0])); off += layer_lens[0];
+        specs.push((layer.vc.ptr, off, layer_lens[1])); off += layer_lens[1];
+        specs.push((layer.ks.ptr, off, layer_lens[2])); off += layer_lens[2];
+        specs.push((layer.vs.ptr, off, layer_lens[3])); off += layer_lens[3];
+        specs.push((layer.idx_k.ptr, off, layer_lens[4])); off += layer_lens[4];
+        specs.push((layer.idx_ks.ptr, off, layer_lens[5])); off += layer_lens[5];
+    }
+    if hidden_bytes > 0 {
+        specs.push((src.hidden_hist.ptr, off, hidden_bytes)); off += hidden_bytes;
+    }
+    specs.push((src.last_hidden.ptr, off, last_bytes)); off += last_bytes;
+    specs.push((src.gdp_rec.ptr, off, rec_bytes)); off += rec_bytes;
+    specs.push((src.gdp_conv.ptr, off, conv_bytes)); off += conv_bytes;
+    ensure!(off == total, "prefix snapshot layout mismatch {off} != {total}");
+    for (ptr, off, len) in &specs {
+        gpu.dtoh_async_at(*ptr, &mut stage[*off..*off + *len])?;
+    }
+    gpu.sync()?;
+    let mut pos = 0usize;
+    let take = |pos: &mut usize, len: usize| -> Vec<u8> {
+        let v = stage[*pos..*pos + len].to_vec();
+        *pos += len;
+        v
+    };
+    let mut layers = Vec::with_capacity(src.kv.len());
+    for _ in 0..src.kv.len() {
+        let kc = take(&mut pos, layer_lens[0]);
+        let vc = take(&mut pos, layer_lens[1]);
+        let ks = take(&mut pos, layer_lens[2]);
+        let vs = take(&mut pos, layer_lens[3]);
+        let idx_k = take(&mut pos, layer_lens[4]);
+        let idx_ks = take(&mut pos, layer_lens[5]);
+        layers.push(prefix_cache::LayerData { kc, vc, ks, vs, idx_k, idx_ks });
+    }
+    let hidden_hist = take(&mut pos, hidden_bytes);
+    let last_hidden = take(&mut pos, last_bytes);
+    let gdp_rec = take(&mut pos, rec_bytes);
+    let gdp_conv = take(&mut pos, conv_bytes);
+    ensure!(pos == total, "prefix snapshot staging split mismatch {pos} != {total}");
+    let src_tokens = tokens
+        .get(..prefix_len)
+        .ok_or_else(|| anyhow!("prefix_len {prefix_len} exceeds token slice {}", tokens.len()))?;
+    let mut toks = Vec::new();
+    toks.try_reserve_exact(prefix_len)
+        .map_err(|e| anyhow!("prefix snapshot token alloc failed: {e}"))?;
+    toks.extend_from_slice(src_tokens);
+    Ok(prefix_cache::PrefixEntry {
+        prefix_len,
+        tokens: toks,
+        layers,
+        hidden_hist,
+        last_hidden,
+        gdp_rec,
+        gdp_conv,
+    })
+}
+
+/// Validate and restore a prefix snapshot into one set of sequence buffers
+/// (single-sequence or a [`SeqSlot`]). Returns `Ok(false)` without copying
+/// anything when the entry shape/length is not valid for these buffers.
+/// Restores KV slices, hidden_hist (when MTP is on), last_hidden (dedicated
+/// buffer + `ws.hidden` row 0 for exact-hit lm_head) and GDP rec/conv state;
+/// callers set `cur_pos = entry.prefix_len` and sync after completion.
+#[allow(clippy::too_many_arguments)]
+fn restore_prefix_snapshot(
+    gpu: &Gpu,
+    dims: &prefix_cache::PrefixDims,
+    max_seq: usize,
+    cap: usize,
+    entry: &prefix_cache::PrefixEntry,
+    kv: &[KvLayer],
+    hidden_hist: &DevBuf,
+    has_hidden: bool,
+    last_hidden: &DevBuf,
+    ws_hidden_ptr: u64,
+    gdp_rec: &DevBuf,
+    gdp_conv: &DevBuf,
+    log_enabled: bool,
+) -> Result<bool> {
+    let n = entry.prefix_len;
+    if !entry.is_valid_for(dims) || n > max_seq || n > cap || entry.layers.len() != kv.len() {
+        if log_enabled {
+            eprintln!(
+                "[mistral5-prefix] snapshot shape mismatch len={} (max_seq={}, cap={}); falling back",
+                n, max_seq, cap
+            );
+        }
+        return Ok(false);
+    }
+    if has_hidden && hidden_hist.is_empty() {
+        if log_enabled {
+            eprintln!(
+                "[mistral5-prefix] snapshot restore len={} needs hidden_hist but buffer is empty; falling back",
+                n
+            );
+        }
+        return Ok(false);
+    }
+    if last_hidden.is_empty() {
+        if log_enabled {
+            eprintln!(
+                "[mistral5-prefix] snapshot restore len={} missing last_hidden buffer; falling back",
+                n
+            );
+        }
+        return Ok(false);
+    }
+    for (i, layer) in kv.iter().enumerate() {
+        let s = entry
+            .layers
+            .get(i)
+            .ok_or_else(|| anyhow!("restored snapshot missing layer {i}"))?;
+        gpu.htod(layer.kc.ptr, &s.kc)?;
+        gpu.htod(layer.vc.ptr, &s.vc)?;
+        gpu.htod(layer.ks.ptr, &s.ks)?;
+        gpu.htod(layer.vs.ptr, &s.vs)?;
+        gpu.htod(layer.idx_k.ptr, &s.idx_k)?;
+        gpu.htod(layer.idx_ks.ptr, &s.idx_ks)?;
+    }
+    if has_hidden {
+        gpu.htod(hidden_hist.ptr, &entry.hidden_hist)?;
+    }
+    // Restore the prefix's final hidden row into its dedicated buffer and into
+    // ws.hidden row 0 (exact-hit lm_head input; suffix forward overwrites
+    // ws.hidden when it runs).
+    gpu.htod(last_hidden.ptr, &entry.last_hidden)?;
+    gpu.htod(ws_hidden_ptr, &entry.last_hidden)?;
+    gpu.htod(gdp_rec.ptr, &entry.gdp_rec)?;
+    gpu.htod(gdp_conv.ptr, &entry.gdp_conv)?;
+    // Complete the H2D restores before returning (also makes restore_ms and
+    // subsequent default-stream ops such as reset safe).
+    gpu.sync()?;
+    Ok(true)
 }
 
 impl Mistral5Model {
@@ -767,11 +985,12 @@ impl Mistral5Model {
     // owner (`alloc_slot`/`free_slot`/`reset_slot`/`prefill_slot`) manages
     // their lifecycle so single-sequence resets cannot clobber active batches.
     //
-    // Prefix cache is not used for slots (prefill_slot always runs the full
-    // prompt and captures nothing). Text slots carry per-sequence MTP state
-    // (MTP KV cache, hidden history, lazy GDP verify checkpoints) for the
-    // speculative decode path. Pixtral vision is not supported in slots
-    // (text-only).
+    // Prefix cache snapshots/restores slot state through the shared cache
+    // (same entry format/tag as the single-sequence path because both run the
+    // same deterministic contiguous forward). Text slots carry per-sequence
+    // MTP state (MTP KV cache, hidden history, lazy GDP verify checkpoints)
+    // for the speculative decode path. Pixtral vision is not supported in
+    // slots (text-only).
 
     /// Allocate the lowest-numbered free slot id (buffers are allocated
     /// lazily on first use). Occupancy is tracked by the model; `free_slot`
@@ -900,6 +1119,10 @@ impl Mistral5Model {
         if s.gdp_conv.is_empty() {
             s.gdp_conv = gpu.alloc_zeroed(conv_bytes, &format!("slot{slot}_gdp_conv"))?;
         }
+        if s.last_hidden.is_empty() {
+            s.last_hidden =
+                gpu.alloc_named(HIDDEN * 2, &format!("slot{slot}_last_hidden"))?;
+        }
         if mtp_avail {
             grow_kv_layer(gpu, &mut s.mtp_kv, new_cap, &format!("slot{slot}_mtp"))?;
             let hidden_bytes = checked_seq_bytes(new_cap, HIDDEN * 2, "slot_hidden_hist")?;
@@ -982,31 +1205,228 @@ impl Mistral5Model {
 
     /// Prefill a prompt into `slot` (resets the slot first) and optionally
     /// compute last-token logits into `ws.logits` (read via `read_logits`).
-    /// Serialized per prompt; no prefix cache, MTP, or vision. Under TP2 the
-    /// head broadcasts `Op::SlotForward` so both ranks run the same prompt
-    /// chunks in lockstep and join identical collectives.
+    /// Serialized per prompt. Head/TP1 consults the shared prefix cache
+    /// (longest eligible memory/disk prefix), restores it, forwards only the
+    /// suffix and captures a full-prompt snapshot afterwards; an exact-length
+    /// hit restores state/last hidden and runs only lm_head (like the single
+    /// path). Under TP2 the head broadcasts `Op::SlotForward { prefix_len }`;
+    /// when non-zero it waits for the node's `Op::PrefixAck` (announced | 0)
+    /// before either rank restores/forwards, falling back to a full prefill in
+    /// lockstep on rejection. MTP KV is not snapshotted: subsequent
+    /// `slot_warm_prompt` recomputes it from the restored per-slot
+    /// `hidden_hist`. Snapshots are captured synchronously after prefill
+    /// (correctness first; same as the non-deferred single path).
     pub fn prefill_slot(&mut self, slot: usize, tokens: &[u32], want_logits: bool) -> Result<()> {
         self.validate_slot_prefill(slot, tokens)?;
         // Allocate/grow on the head before broadcasting so a local allocation
         // failure never leaves the node waiting for a forward.
         self.ensure_slot_capacity(slot, tokens.len())?;
         if let Some(tp) = &self.tp {
-            if tp.is_head {
-                tp.broadcast_op(&super::tp::Op::SlotForward {
-                    slot: slot as u32,
-                    tokens: tokens.to_vec(),
-                    want_logits,
-                })?;
+            ensure!(
+                tp.is_head,
+                "mistral5 TP node prefill_slot requires Op::SlotForward handling"
+            );
+        }
+        let is_tp_head = self.tp.as_ref().map(|t| t.is_head).unwrap_or(false);
+        let has_media = has_image_tokens(tokens);
+        let cache_ok = prefix_cache::eligible_for_cache(
+            true,
+            has_media,
+            self.prefix_cache.enabled(),
+            tokens.len(),
+            self.prefix_cache.min_tokens(),
+        );
+        let mut planned_entry: Option<Arc<prefix_cache::PrefixEntry>> = None;
+        let mut planned_len = 0usize;
+        if cache_ok {
+            let tag = self.prefix_tag;
+            if let Some(entry) = self.prefix_cache.lookup_longest(tokens, tag) {
+                planned_len = entry.prefix_len;
+                planned_entry = Some(entry);
             }
         }
-        self.slot_prefill_local(slot, tokens, want_logits)
+        if is_tp_head {
+            let op = super::tp::Op::SlotForward {
+                slot: slot as u32,
+                tokens: tokens.to_vec(),
+                want_logits,
+                prefix_len: planned_len,
+            };
+            if planned_len > 0 {
+                // TP2 prefix handshake: the node resolves the exact announced
+                // length from its own memory/disk cache and replies with the
+                // accepted length (announced or 0) before either rank
+                // restores/forwards.
+                let node_reply = self
+                    .tp
+                    .as_ref()
+                    .expect("is_tp_head")
+                    .broadcast_op_await_prefix_ack(&op)?;
+                let accepted = prefix_cache::agree_on_announced(planned_len, node_reply)
+                    .map_err(|e| anyhow!("mistral5 TP slot prefix handshake: {e}"))?;
+                if accepted != planned_len {
+                    let rejected_len = planned_len;
+                    if let Some(entry) = planned_entry.take() {
+                        let removed =
+                            self.prefix_cache.forget_candidate(self.prefix_tag, &entry);
+                        if self.prefix_cache.log_enabled() {
+                            eprintln!(
+                                "[mistral5-prefix] TP node rejected announced slot prefix_len={rejected_len} \
+                                 (slot={slot}, request_len={}); head discarded local candidate \
+                                 (removed={removed}) and both ranks fall back to full prefill",
+                                tokens.len()
+                            );
+                        }
+                    }
+                }
+            } else {
+                self.tp
+                    .as_ref()
+                    .expect("is_tp_head")
+                    .broadcast_op(&op)?;
+            }
+        }
+        self.slot_prefill_exec(slot, tokens, want_logits, planned_entry)
     }
 
-    fn slot_prefill_local(&mut self, slot: usize, tokens: &[u32], want_logits: bool) -> Result<()> {
+    /// Node-side entry point used by the TP serving loop for
+    /// `Op::SlotForward { prefix_len }`: resolves the announced prefix length
+    /// from this rank's memory/disk cache, invokes `prefix_ack(accepted)` when
+    /// the head announced a non-zero prefix (before restoring/forwarding), and
+    /// then restores/forwards using only the accepted length. Missing, corrupt
+    /// or ineligible entries ack 0 so both ranks fall back to a full prefill in
+    /// lockstep.
+    pub fn slot_prefill_tp_node_acked(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        want_logits: bool,
+        announced_prefix_len: usize,
+        prefix_ack: &mut dyn FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
+        self.validate_slot_prefill(slot, tokens)?;
+        self.ensure_slot_capacity(slot, tokens.len())?;
+        let has_media = has_image_tokens(tokens);
+        let cache_ok = prefix_cache::eligible_for_cache(
+            true,
+            has_media,
+            self.prefix_cache.enabled(),
+            tokens.len(),
+            self.prefix_cache.min_tokens(),
+        );
+        let mut planned_entry: Option<Arc<prefix_cache::PrefixEntry>> = None;
+        let mut accepted = 0usize;
+        if announced_prefix_len > 0 {
+            if cache_ok {
+                let tag = self.prefix_tag;
+                if let Some(entry) = self.prefix_cache.resolve_announced(
+                    tokens,
+                    tag,
+                    announced_prefix_len,
+                ) {
+                    let dims = self.prefix_cache.dims();
+                    if entry.prefix_len == announced_prefix_len
+                        && entry.is_valid_for(&dims)
+                        && announced_prefix_len <= self.max_seq
+                    {
+                        planned_entry = Some(entry);
+                        accepted = announced_prefix_len;
+                    }
+                }
+            } else if self.prefix_cache.log_enabled() {
+                eprintln!(
+                    "[mistral5-prefix] TP node: head announced slot prefix_len={announced_prefix_len} \
+                     for an ineligible or locally-disabled request (slot={slot}, media={has_media}, \
+                     cache_enabled={}, len={}, min_tokens={}); replying 0",
+                    self.prefix_cache.enabled(),
+                    tokens.len(),
+                    self.prefix_cache.min_tokens()
+                );
+            }
+            prefix_ack(accepted)?;
+        } else if cache_ok {
+            let tag = self.prefix_tag;
+            let _ = self.prefix_cache.resolve_announced(tokens, tag, 0);
+        }
+        self.slot_prefill_exec(slot, tokens, want_logits, planned_entry)
+    }
+
+    /// Shared head/node/TP1 slot prefill executor. `planned` is the prefix
+    /// entry both ranks agreed on (None = full prefill). Always resets the
+    /// slot first so a fallback never leaks prior request state.
+    fn slot_prefill_exec(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        want_logits: bool,
+        planned: Option<Arc<prefix_cache::PrefixEntry>>,
+    ) -> Result<()> {
         self.validate_slot_prefill(slot, tokens)?;
         self.ensure_slot_capacity(slot, tokens.len())?;
         self.slot_reset_local(slot)?;
-        let mut off = 0usize;
+        let mut start = 0usize;
+        let mut exact_hit = false;
+        if let Some(entry) = planned {
+            let planned_len = entry.prefix_len;
+            let hit = prefix_cache::classify_hit(tokens.len(), planned_len).ok_or_else(|| {
+                anyhow!(
+                    "invalid cached slot prefix len={planned_len} for request len={}",
+                    tokens.len()
+                )
+            })?;
+            let t0 = std::time::Instant::now();
+            let restored = self.try_restore_slot_prefix(slot, &entry)?;
+            if !restored {
+                if self.geom.is_tp() {
+                    bail!(
+                        "mistral5 TP slot prefix restore rejected cached entry len={planned_len} \
+                         (slot={slot}, request_len={}, max_seq={})",
+                        tokens.len(),
+                        self.max_seq
+                    );
+                }
+                self.slot_reset_local(slot)?;
+                start = 0;
+            } else {
+                match hit.kind {
+                    prefix_cache::PrefixHitKind::Exact => {
+                        start = tokens.len();
+                        exact_hit = true;
+                    }
+                    prefix_cache::PrefixHitKind::Suffix => {
+                        start = hit.prefix_len;
+                    }
+                }
+                if self.prefix_cache.log_enabled() {
+                    let restore_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let saved_ms = hit.prefix_len as f64 * self.prefill_ms_per_tok;
+                    let kind = if exact_hit { "exact" } else { "suffix" };
+                    eprintln!(
+                        "[mistral5-prefix] slot hit ({kind}) slot={slot} prefix_len={} request_len={} suffix_len={} restore_ms={:.1} saved_ms_est={:.1}",
+                        hit.prefix_len,
+                        tokens.len(),
+                        tokens.len() - hit.prefix_len,
+                        restore_ms,
+                        saved_ms
+                    );
+                }
+            }
+        }
+        if exact_hit {
+            // restore placed the cached last hidden row into ws.hidden and set
+            // slot.cur_pos == tokens.len(). Under TP2 BOTH ranks must join the
+            // lm_head collective (the node ignores its logits copy).
+            if want_logits {
+                self.lm_head_forward(self.ws.hidden.ptr, 1, self.ws.logits.ptr, VOCAB)?;
+                self.gpu.sync()?;
+            }
+            return Ok(());
+        }
+        let min_tokens = self.prefix_cache.min_tokens();
+        let snap_stride = self.prefix_cache.snap_stride();
+        let has_media = has_image_tokens(tokens);
+        let forward_started = std::time::Instant::now();
+        let mut off = start;
         while off < tokens.len() {
             let n = (tokens.len() - off).min(MAX_CHUNK);
             let last = off + n == tokens.len();
@@ -1020,11 +1440,47 @@ impl Mistral5Model {
                 &state,
                 None,
             )?;
-            self.gpu.sync()?;
-            if let Some(s) = self.slots[slot].as_mut() {
+            // Persist the chunk's final hidden row for the slot for prefix
+            // capture and exact-hit parity with single-path `last_hidden`.
+            let last_row = self.ws.hidden.ptr + ((n - 1) * HIDDEN * 2) as u64;
+            {
+                let gpu = &self.gpu;
+                let s = self
+                    .slots
+                    .get_mut(slot)
+                    .and_then(|x| x.as_mut())
+                    .ok_or_else(|| anyhow!("slot {slot} disappeared during prefill"))?;
+                gpu.d2d_copy(s.last_hidden.ptr, last_row, HIDDEN * 2)?;
                 s.cur_pos = pos0 + n;
             }
+            self.gpu.sync()?;
             off += n;
+            if !has_media
+                && !last
+                && self.prefix_cache.enabled()
+                && snap_stride > 0
+                && off % snap_stride == 0
+                && off >= min_tokens
+            {
+                self.maybe_snapshot_slot_prefix(slot, tokens, off);
+            }
+        }
+        let forwarded = tokens.len().saturating_sub(start);
+        if forwarded > 0 {
+            let ms_per_tok =
+                forward_started.elapsed().as_secs_f64() * 1000.0 / forwarded as f64;
+            if self.prefill_ms_per_tok <= 0.0 {
+                self.prefill_ms_per_tok = ms_per_tok;
+            } else {
+                self.prefill_ms_per_tok = 0.7 * self.prefill_ms_per_tok + 0.3 * ms_per_tok;
+            }
+        }
+        if !exact_hit
+            && !has_media
+            && self.prefix_cache.enabled()
+            && tokens.len() >= min_tokens
+        {
+            self.maybe_snapshot_slot_prefix(slot, tokens, tokens.len());
         }
         Ok(())
     }
@@ -1531,107 +1987,25 @@ impl Mistral5Model {
         self.seq_cap
     }
 
-    /// Capture all sequence-dependent state after `prefix_len` tokens.
-    /// Caller must ensure GPU work is synchronized and `prefix_len <= seq_cap`.
-    /// All device buffers are copied asynchronously into one pre-touched
-    /// staging buffer (one sync), then split into owned Vectors with CPU
-    /// memcpy; this avoids ~100 ms of page-fault overhead from issuing dozens
-    /// of synchronous D2H copies into freshly allocated host memory.
     fn capture_prefix_entry(&mut self, tokens: &[u32], prefix_len: usize) -> Result<prefix_cache::PrefixEntry> {
-        ensure!(
-            prefix_len > 0 && prefix_len <= tokens.len() && prefix_len <= self.seq_cap,
-            "capture prefix len {prefix_len} outside capacity {} / tokens {}",
-            self.seq_cap,
-            tokens.len()
-        );
-        let rec_bytes = GDP_LAYERS * self.geom.gdp_state_floats() * 4;
-        let conv_bytes = GDP_LAYERS * self.geom.gdp_conv_elems() * 2;
-        let layer_lens = [
-            checked_seq_bytes(prefix_len, prefix_cache::KC_PER_TOK, "kc")?,
-            checked_seq_bytes(prefix_len, prefix_cache::VC_PER_TOK, "vc")?,
-            checked_seq_bytes(prefix_len, prefix_cache::KS_PER_TOK, "ks")?,
-            checked_seq_bytes(prefix_len, prefix_cache::VS_PER_TOK, "vs")?,
-            checked_seq_bytes(prefix_len, prefix_cache::IDX_K_PER_TOK, "idx_k")?,
-            checked_seq_bytes(prefix_len, prefix_cache::IDX_KS_PER_TOK, "idx_ks")?,
-        ];
-        let layer_bytes: usize = layer_lens.iter().sum();
-        let hidden_bytes = if self.mtp_kv.is_some() {
-            ensure!(!self.hidden_hist.is_empty(), "hidden_hist missing with MTP enabled");
-            checked_seq_bytes(prefix_len, HIDDEN * 2, "hidden_hist")?
-        } else {
-            0
+        let has_hidden = self.mtp_kv.is_some();
+        let src = PrefixSnapshotSrc {
+            kv: &self.kv,
+            hidden_hist: &self.hidden_hist,
+            last_hidden: &self.last_hidden,
+            gdp_rec: &self.gdp_rec,
+            gdp_conv: &self.gdp_conv,
+            cap: self.seq_cap,
+            has_hidden,
         };
-        let last_bytes = HIDDEN * 2;
-        let total = self.kv.len()
-            .checked_mul(layer_bytes)
-            .and_then(|x| x.checked_add(hidden_bytes))
-            .and_then(|x| x.checked_add(last_bytes))
-            .and_then(|x| x.checked_add(rec_bytes))
-            .and_then(|x| x.checked_add(conv_bytes))
-            .ok_or_else(|| anyhow!("prefix snapshot staging size overflow"))?;
-        if self.snapshot_stage.len() < total {
-            self.snapshot_stage.resize(total, 0);
-        }
-        // Queue every device->host copy into disjoint staging slices.
-        let mut specs: Vec<(u64, usize, usize)> = Vec::with_capacity(self.kv.len() * 6 + 4);
-        let mut off = 0usize;
-        for layer in &self.kv {
-            specs.push((layer.kc.ptr, off, layer_lens[0])); off += layer_lens[0];
-            specs.push((layer.vc.ptr, off, layer_lens[1])); off += layer_lens[1];
-            specs.push((layer.ks.ptr, off, layer_lens[2])); off += layer_lens[2];
-            specs.push((layer.vs.ptr, off, layer_lens[3])); off += layer_lens[3];
-            specs.push((layer.idx_k.ptr, off, layer_lens[4])); off += layer_lens[4];
-            specs.push((layer.idx_ks.ptr, off, layer_lens[5])); off += layer_lens[5];
-        }
-        if hidden_bytes > 0 {
-            specs.push((self.hidden_hist.ptr, off, hidden_bytes)); off += hidden_bytes;
-        }
-        specs.push((self.last_hidden.ptr, off, last_bytes)); off += last_bytes;
-        specs.push((self.gdp_rec.ptr, off, rec_bytes)); off += rec_bytes;
-        specs.push((self.gdp_conv.ptr, off, conv_bytes)); off += conv_bytes;
-        ensure!(off == total, "prefix snapshot layout mismatch {off} != {total}");
-        for (ptr, off, len) in &specs {
-            self.gpu.dtoh_async_at(*ptr, &mut self.snapshot_stage[*off..*off + *len])?;
-        }
-        self.gpu.sync()?;
-        let stage = &self.snapshot_stage;
-        let mut pos = 0usize;
-        let take = |pos: &mut usize, len: usize| -> Vec<u8> {
-            let v = stage[*pos..*pos + len].to_vec();
-            *pos += len;
-            v
-        };
-        let mut layers = Vec::with_capacity(self.kv.len());
-        for _ in 0..self.kv.len() {
-            let kc = take(&mut pos, layer_lens[0]);
-            let vc = take(&mut pos, layer_lens[1]);
-            let ks = take(&mut pos, layer_lens[2]);
-            let vs = take(&mut pos, layer_lens[3]);
-            let idx_k = take(&mut pos, layer_lens[4]);
-            let idx_ks = take(&mut pos, layer_lens[5]);
-            layers.push(prefix_cache::LayerData { kc, vc, ks, vs, idx_k, idx_ks });
-        }
-        let hidden_hist = take(&mut pos, hidden_bytes);
-        let last_hidden = take(&mut pos, last_bytes);
-        let gdp_rec = take(&mut pos, rec_bytes);
-        let gdp_conv = take(&mut pos, conv_bytes);
-        ensure!(pos == total, "prefix snapshot staging split mismatch {pos} != {total}");
-        let src_tokens = tokens
-            .get(..prefix_len)
-            .ok_or_else(|| anyhow!("prefix_len {prefix_len} exceeds token slice {}", tokens.len()))?;
-        let mut toks = Vec::new();
-        toks.try_reserve_exact(prefix_len)
-            .map_err(|e| anyhow!("prefix snapshot token alloc failed: {e}"))?;
-        toks.extend_from_slice(src_tokens);
-        Ok(prefix_cache::PrefixEntry {
+        capture_prefix_snapshot(
+            &self.gpu,
+            &self.geom,
+            &src,
+            tokens,
             prefix_len,
-            tokens: toks,
-            layers,
-            hidden_hist,
-            last_hidden,
-            gdp_rec,
-            gdp_conv,
-        })
+            &mut self.snapshot_stage,
+        )
     }
 
     fn try_restore_prefix(&mut self, entry: &prefix_cache::PrefixEntry) -> Result<bool> {
@@ -1651,36 +2025,118 @@ impl Mistral5Model {
         }
         // Ensure all sequence buffers can hold the restored prefix before any copy.
         self.ensure_seq_capacity(n)?;
-        if n > self.seq_cap {
+        let log_enabled = self.prefix_cache.log_enabled();
+        let gpu = &self.gpu;
+        let ok = restore_prefix_snapshot(
+            gpu,
+            &dims,
+            self.max_seq,
+            self.seq_cap,
+            entry,
+            &self.kv,
+            &self.hidden_hist,
+            has_hidden,
+            &self.last_hidden,
+            self.ws.hidden.ptr,
+            &self.gdp_rec,
+            &self.gdp_conv,
+            log_enabled,
+        )?;
+        if ok {
+            self.cur_pos = n;
+        }
+        Ok(ok)
+    }
+
+    /// Per-slot [`Self::capture_prefix_entry`]: snapshots the slot's own KV
+    /// layers, GDP state, `hidden_hist` and `last_hidden` rather than the
+    /// single-sequence buffers (slot `cur_pos` is implicit in the caller).
+    fn capture_slot_prefix_entry(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        prefix_len: usize,
+    ) -> Result<prefix_cache::PrefixEntry> {
+        self.ensure_slot_capacity(slot, prefix_len)?;
+        let has_hidden = self.mtp_available();
+        let gpu = &self.gpu;
+        let geom = &self.geom;
+        let s = self
+            .slots
+            .get(slot)
+            .and_then(|x| x.as_ref())
+            .ok_or_else(|| anyhow!("slot {slot} is not allocated"))?;
+        let src = PrefixSnapshotSrc {
+            kv: &s.kv,
+            hidden_hist: &s.hidden_hist,
+            last_hidden: &s.last_hidden,
+            gdp_rec: &s.gdp_rec,
+            gdp_conv: &s.gdp_conv,
+            cap: s.cap,
+            has_hidden,
+        };
+        capture_prefix_snapshot(
+            gpu,
+            geom,
+            &src,
+            tokens,
+            prefix_len,
+            &mut self.snapshot_stage,
+        )
+    }
+
+    /// Per-slot [`Self::try_restore_prefix`]: restores into the slot's own
+    /// buffers and sets `slot.cur_pos = entry.prefix_len`. Returns false (no
+    /// copies) when the entry shape/length does not fit the slot.
+    fn try_restore_slot_prefix(
+        &mut self,
+        slot: usize,
+        entry: &prefix_cache::PrefixEntry,
+    ) -> Result<bool> {
+        let n = entry.prefix_len;
+        let rec_bytes = GDP_LAYERS * self.geom.gdp_state_floats() * 4;
+        let conv_bytes = GDP_LAYERS * self.geom.gdp_conv_elems() * 2;
+        let has_hidden = self.mtp_available();
+        let dims = prefix_cache::PrefixDims::new(self.kv.len(), has_hidden, rec_bytes, conv_bytes);
+        let max_seq = self.max_seq;
+        let log_enabled = self.prefix_cache.log_enabled();
+        if !entry.is_valid_for(&dims) || n > max_seq {
+            if log_enabled {
+                eprintln!(
+                    "[mistral5-prefix] slot {slot} snapshot shape mismatch len={} (max_seq={}); falling back",
+                    n, max_seq
+                );
+            }
             return Ok(false);
         }
-        for (i, layer) in self.kv.iter().enumerate() {
-            let s = entry
-                .layers
-                .get(i)
-                .ok_or_else(|| anyhow!("restored snapshot missing layer {i}"))?;
-            self.gpu.htod(layer.kc.ptr, &s.kc)?;
-            self.gpu.htod(layer.vc.ptr, &s.vc)?;
-            self.gpu.htod(layer.ks.ptr, &s.ks)?;
-            self.gpu.htod(layer.vs.ptr, &s.vs)?;
-            self.gpu.htod(layer.idx_k.ptr, &s.idx_k)?;
-            self.gpu.htod(layer.idx_ks.ptr, &s.idx_ks)?;
+        self.ensure_slot_capacity(slot, n)?;
+        let ws_hidden = self.ws.hidden.ptr;
+        let gpu = &self.gpu;
+        let s = self
+            .slots
+            .get_mut(slot)
+            .and_then(|x| x.as_mut())
+            .ok_or_else(|| anyhow!("slot {slot} is not allocated"))?;
+        let ok = restore_prefix_snapshot(
+            gpu,
+            &dims,
+            max_seq,
+            s.cap,
+            entry,
+            &s.kv,
+            &s.hidden_hist,
+            has_hidden,
+            &s.last_hidden,
+            ws_hidden,
+            &s.gdp_rec,
+            &s.gdp_conv,
+            log_enabled,
+        )?;
+        if ok {
+            s.cur_pos = n;
+            s.mtp_warmed = false;
         }
-        if has_hidden {
-            self.gpu.htod(self.hidden_hist.ptr, &entry.hidden_hist)?;
-        }
-        // Restore the prefix's final hidden row into its dedicated buffer and
-        // into ws.hidden row 0 (exact-hit lm_head input; suffix forward
-        // overwrites ws.hidden when it runs).
-        self.gpu.htod(self.last_hidden.ptr, &entry.last_hidden)?;
-        self.gpu.htod(self.ws.hidden.ptr, &entry.last_hidden)?;
-        self.gpu.htod(self.gdp_rec.ptr, &entry.gdp_rec)?;
-        self.gpu.htod(self.gdp_conv.ptr, &entry.gdp_conv)?;
-        self.cur_pos = n;
-        // Complete the H2D restores before returning (also makes restore_ms
-        // and subsequent default-stream ops such as reset safe).
-        self.gpu.sync()?;
-        Ok(true)
+        Ok(ok)
     }
 
     /// Best-effort snapshot: any capture/write error is logged (when enabled)
@@ -1766,6 +2222,111 @@ impl Mistral5Model {
         if self.prefix_cache.log_enabled() {
             eprintln!(
                 "[mistral5-prefix] captured len={} bytes={} layers={} in {:.1}ms (sync={:.1} cap={:.1} ins={:.1}; mem entries={} bytes={})",
+                prefix_len,
+                bytes,
+                n_layers,
+                t0.elapsed().as_secs_f64() * 1000.0,
+                t_sync.as_secs_f64() * 1000.0,
+                cap_ms,
+                ins_ms,
+                self.prefix_cache.memory_entries(),
+                self.prefix_cache.memory_bytes()
+            );
+        }
+        Ok(())
+    }
+
+    /// Best-effort per-slot snapshot; same eligibility/dimension/byte policies
+    /// as [`Self::try_maybe_snapshot_prefix`], but captures the slot's own
+    /// buffers. Any capture/write error is logged and never fails generation.
+    fn maybe_snapshot_slot_prefix(&mut self, slot: usize, tokens: &[u32], prefix_len: usize) {
+        if let Err(e) = self.try_maybe_snapshot_slot_prefix(slot, tokens, prefix_len) {
+            if self.prefix_cache.log_enabled() {
+                eprintln!(
+                    "[mistral5-prefix] slot {slot} snapshot len={prefix_len} failed (ignored): {e:#}"
+                );
+            }
+        }
+    }
+
+    fn try_maybe_snapshot_slot_prefix(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        prefix_len: usize,
+    ) -> Result<()> {
+        if !self.prefix_cache.enabled() {
+            return Ok(());
+        }
+        let slot_cap = self
+            .slots
+            .get(slot)
+            .and_then(|s| s.as_ref())
+            .map(|s| s.cap)
+            .unwrap_or(0);
+        if prefix_len == 0
+            || prefix_len > tokens.len()
+            || prefix_len < self.prefix_cache.min_tokens()
+            || prefix_len > self.max_seq
+            || prefix_len > slot_cap
+        {
+            return Ok(());
+        }
+        let prefix_tokens = &tokens[..prefix_len];
+        if has_image_tokens(prefix_tokens) {
+            if self.prefix_cache.log_enabled() {
+                eprintln!(
+                    "[mistral5-prefix] slot {slot} skip snapshot len={} (contains image tokens)",
+                    prefix_len
+                );
+            }
+            return Ok(());
+        }
+        let bytes = match self.prefix_cache.dims().checked_entry_bytes(prefix_len) {
+            Some(b) => b,
+            None => {
+                if self.prefix_cache.log_enabled() {
+                    eprintln!(
+                        "[mistral5-prefix] slot {slot} skip snapshot len={} (byte size overflow)",
+                        prefix_len
+                    );
+                }
+                return Ok(());
+            }
+        };
+        if !self.prefix_cache.accepts_bytes(bytes) {
+            if self.prefix_cache.log_enabled() {
+                eprintln!(
+                    "[mistral5-prefix] slot {slot} skip snapshot len={} bytes={} (over memory/disk limits)",
+                    prefix_len, bytes
+                );
+            }
+            return Ok(());
+        }
+        let t0 = std::time::Instant::now();
+        // Snapshot must observe completed forward state.
+        self.gpu.sync()?;
+        let t_sync = t0.elapsed();
+        let t_cap = std::time::Instant::now();
+        let entry = self.capture_slot_prefix_entry(slot, tokens, prefix_len)?;
+        let cap_ms = t_cap.elapsed().as_secs_f64() * 1000.0;
+        let dims = self.prefix_cache.dims();
+        if !entry.is_valid_for(&dims) {
+            bail!(
+                "captured slot prefix snapshot len={} failed shape validation (bytes={})",
+                entry.prefix_len,
+                entry.byte_len()
+            );
+        }
+        let bytes = entry.byte_len();
+        let n_layers = entry.layers.len();
+        let t_ins = std::time::Instant::now();
+        self.prefix_cache.insert(Arc::new(entry), self.prefix_tag);
+        let ins_ms = t_ins.elapsed().as_secs_f64() * 1000.0;
+        if self.prefix_cache.log_enabled() {
+            eprintln!(
+                "[mistral5-prefix] captured slot={} len={} bytes={} layers={} in {:.1}ms (sync={:.1} cap={:.1} ins={:.1}; mem entries={} bytes={})",
+                slot,
                 prefix_len,
                 bytes,
                 n_layers,

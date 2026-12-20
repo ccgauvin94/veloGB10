@@ -35,19 +35,26 @@ pub enum Op {
         images: Vec<crate::mistral5::vision::ImageMeta>,
     },
     /// Node -> head prefix handshake reply for a non-zero
-    /// `Op::Forward { prefix_len }`: the announced length if the node found
-    /// that exact entry locally (memory or disk), otherwise 0 (the head
-    /// discards its candidate and both ranks forward the full prompt).
+    /// `Op::Forward { prefix_len }` or `Op::SlotForward { prefix_len }`: the
+    /// announced length if the node found that exact entry locally (memory or
+    /// disk), otherwise 0 (the head discards its candidate and both ranks
+    /// forward the full prompt from position 0).
     PrefixAck { prefix_len: usize },
     Verify { tokens: Vec<u32>, pos0: usize },
     Commit { acc: usize, k: usize, pos0: usize },
     /// Prefill one prompt into a per-sequence batch slot (serialized per
     /// prompt). Both ranks reset that slot and forward the same chunks in
-    /// lockstep (text-only; no prefix cache / MTP / vision).
+    /// lockstep (text-only; no vision). `prefix_len` is the head's matched
+    /// prefix-cache length (0 = full prefill); when non-zero the node resolves
+    /// that exact length from its own memory/disk cache and replies with
+    /// `Op::PrefixAck` before either rank restores/forwards, so a rank-local
+    /// disk/LRU disagreement downgrades both ranks to a full prefill.
     SlotForward {
         slot: u32,
         tokens: Vec<u32>,
         want_logits: bool,
+        #[serde(default)]
+        prefix_len: usize,
     },
     /// Reset a batch slot's GDP state and position to 0 on both ranks.
     SlotReset { slot: u32 },
@@ -142,8 +149,8 @@ impl TpRank {
         Ok(())
     }
 
-    /// Head side: broadcast `op` (must be `Op::Forward` with non-zero
-    /// `prefix_len`) and block for one `Op::PrefixAck` from every node. The
+    /// Head side: broadcast `op` (must be `Op::Forward` or `Op::SlotForward`
+    /// with non-zero `prefix_len`) and block for one `Op::PrefixAck` from every node. The
     /// node sends the ack after resolving the announced prefix from its local
     /// memory/disk cache and before restoring or forwarding, so a missing or
     /// mismatched entry downgrades both ranks to a full prefill instead of
@@ -199,7 +206,7 @@ mod tests {
     #[test]
     fn batch_ops_serde_roundtrip() {
         let ops = vec![
-            Op::SlotForward { slot: 2, tokens: vec![1, 2, 3], want_logits: true },
+            Op::SlotForward { slot: 2, tokens: vec![1, 2, 3], want_logits: true, prefix_len: 7 },
             Op::SlotReset { slot: 2 },
             Op::FreeSlot { slot: 2 },
             Op::BatchDecode {
@@ -222,9 +229,9 @@ mod tests {
                     Op::BatchDecode { steps: a },
                     Op::BatchDecode { steps: b },
                 ) => assert_eq!(a, b),
-                (Op::SlotForward { slot: a, tokens: ta, want_logits: wa },
-                 Op::SlotForward { slot: b, tokens: tb, want_logits: wb }) => {
-                    assert_eq!((a, ta, wa), (b, tb, wb));
+                (Op::SlotForward { slot: a, tokens: ta, want_logits: wa, prefix_len: pa },
+                 Op::SlotForward { slot: b, tokens: tb, want_logits: wb, prefix_len: pb }) => {
+                    assert_eq!((a, ta, wa, pa), (b, tb, wb, pb));
                 }
                 (Op::SlotReset { slot: a }, Op::SlotReset { slot: b }) => assert_eq!(a, b),
                 (Op::FreeSlot { slot: a }, Op::FreeSlot { slot: b }) => assert_eq!(a, b),
@@ -242,6 +249,18 @@ mod tests {
                 }
                 _ => panic!("op roundtrip variant mismatch"),
             }
+        }
+    }
+
+    #[test]
+    fn slot_forward_prefix_len_defaults_to_zero_for_legacy_frames() {
+        let legacy = r#"{"SlotForward":{"slot":3,"tokens":[4,5],"want_logits":true}}"#;
+        let op: Op = serde_json::from_str(legacy).unwrap();
+        match op {
+            Op::SlotForward { slot, tokens, want_logits, prefix_len } => {
+                assert_eq!((slot, tokens, want_logits, prefix_len), (3, vec![4, 5], true, 0));
+            }
+            other => panic!("unexpected op: {other:?}"),
         }
     }
 }
