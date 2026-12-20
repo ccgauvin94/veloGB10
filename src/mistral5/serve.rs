@@ -34,6 +34,7 @@
 use super::chat::{self, ChatMessage, ContentPart, ResponseFormat, ToolCall};
 use super::config::*;
 use super::model::{Mistral5Model, Rng, SamplingParams};
+use super::sched::{CancelReason, CancelToken, Scheduler, SchedulerConfig, SubmitError};
 use super::tok::TekkenTokenizer;
 use super::vision::ImageInput;
 use super::tool_calls::{
@@ -51,6 +52,7 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 const MAX_CHOICES: usize = 64;
 const MAX_TOP_LOGPROBS: usize = 20;
@@ -60,9 +62,19 @@ const DEFAULT_COMPLETION_MAX_TOKENS: usize = 256;
 /// legacy completions through `parse_sampling`).
 const DEFAULT_MIN_P: f32 = 0.005;
 
+/// One unit of scheduled generation work. The scheduler worker supplies the model lock
+/// handle, tokenizer and the job's cancellation token (with the generation deadline already
+/// armed when configured). The task closure is responsible for sending its own result /
+/// stream events back to the HTTP handler.
+type GenerationTask =
+    Box<dyn FnOnce(&Arc<Mutex<Mistral5Model>>, &TekkenTokenizer, &CancelToken) + Send>;
+
 #[derive(Clone)]
 struct App {
-    model: Arc<Mutex<Mistral5Model>>,
+    /// FIFO request scheduler. The scheduler worker owns the model mutex and executes one
+    /// scheduled `GenerationTask` at a time (single-sequence backend today; see
+    /// `scheduler_worker_loop` for the batched-decode hook).
+    sched: Arc<Scheduler<GenerationTask>>,
     tok: Arc<TekkenTokenizer>,
     model_name: Arc<String>,
     default_effort: Arc<String>,
@@ -107,6 +119,66 @@ fn parse_tp_world(args: &[String]) -> Option<u32> {
     None
 }
 
+fn arg_or_env(args: &[String], flag: &str, env: &str) -> Option<String> {
+    arg_val(args, flag).or_else(|| std::env::var(env).ok().filter(|s| !s.trim().is_empty()))
+}
+
+/// Parse scheduler/admission settings. CLI flags win over env vars:
+///   --max-batch N / MISTRAL5_MAX_BATCH               active job limit (default 1, 1..=64)
+///   --max-queue N / MISTRAL5_MAX_QUEUE               waiting queue cap (default 16, 1..=4096)
+///   --queue-timeout-ms MS / MISTRAL5_QUEUE_TIMEOUT_MS    0 = disabled (default 120000)
+///   --generation-timeout-ms MS / MISTRAL5_GENERATION_TIMEOUT_MS  0 = disabled (default 0)
+fn parse_scheduler_config(args: &[String]) -> Result<SchedulerConfig> {
+    let parse_num = |flag: &str, env: &str, default: usize, min: usize, max: usize| -> Result<usize> {
+        match arg_or_env(args, flag, env) {
+            None => Ok(default),
+            Some(raw) => {
+                let v: usize = raw
+                    .trim()
+                    .parse()
+                    .map_err(|_| anyhow!("{flag}/{env} must be an integer (got '{raw}')"))?;
+                if v < min {
+                    bail!("{flag}/{env} must be >= {min} (got {v})");
+                }
+                if v > max {
+                    bail!("{flag}/{env} must be <= {max} (got {v})");
+                }
+                Ok(v)
+            }
+        }
+    };
+    let max_batch = parse_num("--max-batch", "MISTRAL5_MAX_BATCH", 1, 1, 64)?;
+    let max_queue = parse_num("--max-queue", "MISTRAL5_MAX_QUEUE", 16, 1, 4096)?;
+    let queue_timeout_ms = parse_num(
+        "--queue-timeout-ms",
+        "MISTRAL5_QUEUE_TIMEOUT_MS",
+        120_000,
+        0,
+        usize::MAX,
+    )?;
+    let generation_timeout_ms = parse_num(
+        "--generation-timeout-ms",
+        "MISTRAL5_GENERATION_TIMEOUT_MS",
+        0,
+        0,
+        usize::MAX,
+    )?;
+    // Guard against overflow when converting absurdly large values to u64 (32-bit hosts).
+    let to_dur = |ms: usize| -> Option<Duration> {
+        if ms == 0 {
+            None
+        } else {
+            Some(Duration::from_millis(ms.min(u64::MAX as usize) as u64))
+        }
+    };
+    Ok(SchedulerConfig {
+        max_batch,
+        max_queue,
+        queue_timeout: to_dur(queue_timeout_ms),
+        generation_timeout: to_dur(generation_timeout_ms),
+    })
+}
+
 pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     let host = arg_val(args, "--host").unwrap_or_else(|| "127.0.0.1".to_string());
     let port: u16 = arg_val(args, "--port")
@@ -128,6 +200,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
         .or_else(|| std::env::var("CHONKENGINE_DEFAULT_REASONING_EFFORT").ok())
         .unwrap_or_else(|| "max".to_string());
     let api_key = arg_val(args, "--api-key");
+    let sched_cfg = parse_scheduler_config(args)?;
 
     let t0 = std::time::Instant::now();
     let tp_world = parse_tp_world(args).unwrap_or(1);
@@ -168,8 +241,32 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
         if model.cfg.dsa_fp8_kv { "fp8" } else { "bf16" },
         if has_vision { "pixtral-30L" } else { "off" }
     );
+    let sched = Scheduler::new(sched_cfg.clone());
+    eprintln!(
+        "[mistral5] scheduler: max_batch={} (active job limit; single-sequence backend runs 1 at a time) max_queue={} queue_timeout={} generation_timeout={}",
+        sched_cfg.max_batch,
+        sched_cfg.max_queue,
+        sched_cfg
+            .queue_timeout
+            .map(|t| format!("{}ms", t.as_millis()))
+            .unwrap_or_else(|| "disabled".to_string()),
+        sched_cfg
+            .generation_timeout
+            .map(|t| format!("{}ms", t.as_millis()))
+            .unwrap_or_else(|| "disabled".to_string()),
+    );
+    let model = Arc::new(Mutex::new(model));
+    {
+        let sched = sched.clone();
+        let model = model.clone();
+        let tok_worker = tok.clone();
+        std::thread::Builder::new()
+            .name("mistral5-sched".to_string())
+            .spawn(move || scheduler_worker_loop(sched, model, tok_worker))
+            .context("spawn mistral5 scheduler worker")?;
+    }
     let app = Arc::new(App {
-        model: Arc::new(Mutex::new(model)),
+        sched,
         tok,
         model_name: Arc::new(model_name),
         default_effort: Arc::new(default_effort),
@@ -204,7 +301,18 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
 }
 
 fn json_err(status: u16, msg: &str) -> Response {
-    let body = json!({"error": {"message": msg, "type": "invalid_request_error"}}).to_string();
+    json_err_typed(status, "invalid_request_error", msg, None)
+}
+
+/// OpenAI-style error object with explicit `type` and optional `code`.
+fn json_err_typed(status: u16, kind: &str, msg: &str, code: Option<&str>) -> Response {
+    let mut err = Map::new();
+    err.insert("message".into(), Value::String(msg.to_string()));
+    err.insert("type".into(), Value::String(kind.to_string()));
+    if let Some(c) = code {
+        err.insert("code".into(), Value::String(c.to_string()));
+    }
+    let body = json!({"error": Value::Object(err)}).to_string();
     let mut r = Response::new(Body::from(body));
     *r.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
     r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -2443,6 +2551,13 @@ fn sample_dense(dist: &[f32], rng: &mut Rng) -> Result<u32, String> {
     Ok(tok)
 }
 
+/// Cooperative cancellation check used at decode-round / choice / prefill boundaries.
+/// Returns the `CancelReason` as a typed `anyhow` error so handlers can map it to a clean
+/// timeout or cancellation response.
+fn check_cancel(cancel: &CancelToken) -> Result<()> {
+    cancel.check().map_err(anyhow::Error::new)
+}
+
 fn can_spec_greedy(model: &Arc<Mutex<Mistral5Model>>, spec: &GenSpec) -> bool {
     let base = spec.sampling.presence_penalty == 0.0
         && spec.sampling.frequency_penalty == 0.0
@@ -2467,10 +2582,12 @@ fn generate_spec_greedy(
     model: &Arc<Mutex<Mistral5Model>>,
     tok: &TekkenTokenizer,
     spec: &GenSpec,
+    cancel: &CancelToken,
     emit: &mut dyn FnMut(GenEvent),
     depth: usize,
     stochastic: bool,
 ) -> Result<GenSummary> {
+    check_cancel(cancel)?;
     let default_seed = if spec.sampling.temperature > 0.0 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2493,6 +2610,9 @@ fn generate_spec_greedy(
         m.process_tokens_with_images(&spec.prompt_ids, spec.images.as_slice(), true)?;
     }
     let logits = m.read_logits()?;
+    // Prefill is one complete (TP-lockstep) model call; check for cancellation before
+    // sampling / snapshot work. Aborting here is safe: the next request resets both ranks.
+    check_cancel(cancel)?;
     let mut generated: Vec<u32> = Vec::new();
     let mut in_think = false;
     let mut reasoning = String::new();
@@ -2614,9 +2734,11 @@ fn generate_spec_greedy(
     m.finish_deferred_snapshot(&spec.prompt_ids)?;
     m.set_defer_snapshot(false);
     if !done {
+        check_cancel(cancel)?;
         let mut anchor = first_id;
         let mut pos0 = spec.prompt_ids.len();
         m.spec_warm_prompt(&spec.prompt_ids)?;
+        check_cancel(cancel)?;
         if stochastic {
             let draft_temp_factor: f32 = std::env::var("MISTRAL5_DRAFT_TEMP_FACTOR")
                 .ok()
@@ -2641,6 +2763,9 @@ fn generate_spec_greedy(
             let mut stat_draft_s = 0.0f64;
             let dbg = std::env::var("MISTRAL5_SPEC_STATS").ok().as_deref() == Some("1");
             while !done {
+                // Checked at every decode round BEFORE the Verify op: never split a
+                // Verify/Commit pair (or Draft collective) on TP rank 0 / rank 1.
+                check_cancel(cancel)?;
                 let cap = m.max_seq.saturating_sub(pos0).saturating_sub(1);
                 if drafts.len() > cap {
                     drafts.truncate(cap);
@@ -2733,6 +2858,8 @@ fn generate_spec_greedy(
         let mut stat_draft_s = 0.0f64;
         let dbg = std::env::var("MISTRAL5_SPEC_STATS").ok().as_deref() == Some("1");
         while !done {
+            // Decode-round boundary: checked before the complete Verify+Commit model call.
+            check_cancel(cancel)?;
             let cap = m.max_seq.saturating_sub(pos0).saturating_sub(1);
             if drafts.len() > cap {
                 drafts.truncate(cap);
@@ -2827,6 +2954,7 @@ fn generate(
     model: &Arc<Mutex<Mistral5Model>>,
     tok: &TekkenTokenizer,
     spec: &GenSpec,
+    cancel: &CancelToken,
     emit: &mut dyn FnMut(GenEvent),
 ) -> Result<GenSummary> {
     if spec.max_tokens == 0 {
@@ -2847,8 +2975,9 @@ fn generate(
             .unwrap_or(3)
             .clamp(1, 3);
         let stochastic = spec.sampling.temperature > 0.0;
-        return generate_spec_greedy(model, tok, spec, emit, depth, stochastic);
+        return generate_spec_greedy(model, tok, spec, cancel, emit, depth, stochastic);
     }
+    check_cancel(cancel)?;
     let seed = spec.sampling.seed.unwrap_or_else(|| {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2869,6 +2998,8 @@ fn generate(
         m.process_tokens_with_images(&spec.prompt_ids, spec.images.as_slice(), true)?;
     }
     let mut logits = m.read_logits()?;
+    // Prefill done (complete model call); abort cleanly if the client vanished / timed out.
+    check_cancel(cancel)?;
     let mut schema_guard = spec.schema.clone().map(SchemaGuard::new);
     let mut generated: Vec<u32> = Vec::new();
     let mut in_think = false;
@@ -2886,6 +3017,7 @@ fn generate(
     let mut lp_cursor: usize = 0;
 
     for _step in 0..spec.max_tokens {
+        check_cancel(cancel)?;
         let (id, token_lp) = sample_token_ext(
             &logits,
             &spec.sampling,
@@ -3056,6 +3188,404 @@ fn generate(
         generated,
         stopped_by_string,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Scheduler worker + request submission helpers
+// ---------------------------------------------------------------------------
+
+/// Scheduler worker: the single owner of model execution for the current single-sequence
+/// backend.
+///
+/// BATCH HOOK (next step for true batched concurrency): replace the `next_jobs(1)` pop and
+/// the `payload(...)` call below with `next_jobs(sched.config().max_batch)` plus a batched
+/// decode stepper that advances every admitted job's sequence in lockstep. Everything else
+/// stays: the scheduler already enforces the active limit (`--max-batch`), FIFO admission,
+/// queue cap / queue timeout, and per-job cancellation (`ActiveJob::cancel`, checked by the
+/// generation loop at every decode round / choice boundary). A batched stepper must keep
+/// checking each job's cancel token between rounds and must finish any in-flight model
+/// (Verify/Commit, Draft) collective before dropping that job so TP ranks stay in lockstep.
+fn scheduler_worker_loop(
+    sched: Arc<Scheduler<GenerationTask>>,
+    model: Arc<Mutex<Mistral5Model>>,
+    tok: Arc<TekkenTokenizer>,
+) {
+    loop {
+        let mut jobs = sched.next_jobs(1);
+        if jobs.is_empty() {
+            break; // scheduler closed
+        }
+        let mut job = jobs.pop().expect("non-empty batch");
+        let cancel = job.cancel.clone();
+        if let Some(d) = sched.config().generation_timeout {
+            cancel.set_deadline_in(d);
+        }
+        let payload = job.take_payload();
+        if !cancel.is_cancelled() {
+            let model_ref = &model;
+            let tok_ref = &tok;
+            let cancel_ref = &cancel;
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                payload(model_ref, tok_ref, cancel_ref)
+            }));
+            if let Err(p) = res {
+                let msg = p
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| p.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown panic".to_string());
+                eprintln!("[mistral5] scheduler worker: generation task panicked: {msg}");
+            }
+        }
+        drop(job);
+    }
+}
+
+/// Cancels the request token when dropped: an aborted streaming body / dropped handler
+/// future (client disconnect) drops this guard and promptly stops queued or running work.
+struct CancelOnDrop(Option<CancelToken>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(t) = self.0.take() {
+            t.cancel();
+        }
+    }
+}
+
+/// Failure reported by a scheduled generation task itself (worker closure -> handler).
+#[derive(Debug)]
+enum GenFailure {
+    Cancelled,
+    QueueTimeout,
+    Timeout,
+    Error(String),
+}
+
+/// Failure returned to the HTTP handler for a non-streaming scheduled choice.
+#[derive(Debug)]
+enum WaitError {
+    QueueFull,
+    Closed,
+    Cancelled,
+    QueueTimeout,
+    GenerationTimeout,
+    Error(String),
+}
+
+fn classify_gen_error(e: anyhow::Error) -> GenFailure {
+    if let Some(r) = e.downcast_ref::<CancelReason>() {
+        match r {
+            CancelReason::Cancelled => GenFailure::Cancelled,
+            CancelReason::Timeout => GenFailure::Timeout,
+        }
+    } else {
+        GenFailure::Error(format!("{e:#}"))
+    }
+}
+
+fn make_single_task(
+    spec: GenSpec,
+    started: tokio::sync::oneshot::Sender<()>,
+    done: tokio::sync::oneshot::Sender<Result<GenSummary, GenFailure>>,
+) -> GenerationTask {
+    Box::new(move |model, tok, cancel| {
+        let _ = started.send(());
+        let mut noop = |_e: GenEvent| {};
+        let res = generate(model, tok, &spec, cancel, &mut noop).map_err(classify_gen_error);
+        let _ = done.send(res);
+    })
+}
+
+/// Messages from a streaming generation task to its per-request coordinator thread.
+enum WorkerMsg {
+    /// Sent as the first action of the task (job admitted and about to generate).
+    Started,
+    Event(GenEvent),
+    Done(Result<GenSummary, GenFailure>),
+}
+
+struct StreamChoice {
+    rx: std::sync::mpsc::Receiver<WorkerMsg>,
+    submit_time: Instant,
+}
+
+fn make_stream_task(spec: GenSpec, tx: std::sync::mpsc::SyncSender<WorkerMsg>) -> GenerationTask {
+    Box::new(move |model, tok, cancel| {
+        if tx.send(WorkerMsg::Started).is_err() {
+            return;
+        }
+        {
+            let mut emit = |ev: GenEvent| {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                if tx.send(WorkerMsg::Event(ev)).is_err() {
+                    // Coordinator / client is gone: stop at the next decode boundary.
+                    cancel.cancel();
+                }
+            };
+            let res = generate(model, tok, &spec, cancel, &mut emit).map_err(classify_gen_error);
+            drop(emit);
+            let _ = tx.send(WorkerMsg::Done(res));
+        }
+    })
+}
+
+fn submit_stream_choice(
+    sched: &Arc<Scheduler<GenerationTask>>,
+    spec: GenSpec,
+    cancel: &CancelToken,
+) -> Result<StreamChoice, SubmitError> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<WorkerMsg>(64);
+    let task = make_stream_task(spec, tx);
+    let submit_time = Instant::now();
+    sched.submit(task, cancel.clone())?;
+    Ok(StreamChoice { rx, submit_time })
+}
+
+fn classify_stream_closed(
+    cancel: &CancelToken,
+    submit_time: Instant,
+    queue_timeout: Option<Duration>,
+) -> GenFailure {
+    if cancel.is_cancelled() {
+        return GenFailure::Cancelled;
+    }
+    if let Some(t) = queue_timeout {
+        if submit_time.elapsed() >= t {
+            return GenFailure::QueueTimeout;
+        }
+    }
+    GenFailure::Error("generation task ended before completing".to_string())
+}
+
+/// Receive the next message from a streaming task. While waiting for `Started` the queue
+/// timeout applies (measured from submission, so slow prefill/decoding is never mistaken for
+/// queueing once the job is admitted); after `Started`, generation timeouts are enforced by
+/// the worker via the cancel token's deadline.
+fn recv_worker_msg(
+    choice: &StreamChoice,
+    started: &mut bool,
+    cancel: &CancelToken,
+    queue_timeout: Option<Duration>,
+) -> Result<WorkerMsg, GenFailure> {
+    let msg = if !*started {
+        match queue_timeout {
+            Some(qt) => {
+                let deadline = choice.submit_time + qt;
+                let now = Instant::now();
+                if now >= deadline {
+                    cancel.cancel();
+                    return Err(GenFailure::QueueTimeout);
+                }
+                match choice.rx.recv_timeout(deadline - now) {
+                    Ok(m) => m,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        cancel.cancel();
+                        return Err(GenFailure::QueueTimeout);
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err(classify_stream_closed(cancel, choice.submit_time, queue_timeout));
+                    }
+                }
+            }
+            None => match choice.rx.recv() {
+                Ok(m) => m,
+                Err(_) => {
+                    return Err(classify_stream_closed(cancel, choice.submit_time, queue_timeout))
+                }
+            },
+        }
+    } else {
+        match choice.rx.recv() {
+            Ok(m) => m,
+            Err(_) => return Err(classify_stream_closed(cancel, choice.submit_time, queue_timeout)),
+        }
+    };
+    if matches!(msg, WorkerMsg::Started) {
+        *started = true;
+    }
+    Ok(msg)
+}
+
+/// Submit one non-streaming choice and await its result. Queue timeout only covers admission
+/// (waiting for `Started`); the optional generation timeout is armed by the worker on the
+/// request's cancel token and checked at every decode boundary.
+async fn wait_single_job(
+    sched: &Arc<Scheduler<GenerationTask>>,
+    spec: GenSpec,
+    cancel: &CancelToken,
+) -> Result<GenSummary, WaitError> {
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let task = make_single_task(spec, started_tx, done_tx);
+    let submit_time = Instant::now();
+    let queue_timeout = sched.config().queue_timeout;
+    if let Err(e) = sched.submit(task, cancel.clone()) {
+        return Err(match e {
+            SubmitError::QueueFull => WaitError::QueueFull,
+            SubmitError::Closed => WaitError::Closed,
+        });
+    }
+    if let Some(qt) = queue_timeout {
+        match tokio::time::timeout(qt, started_rx).await {
+            Err(_) => {
+                cancel.cancel();
+                return Err(WaitError::QueueTimeout);
+            }
+            Ok(Err(_)) => {
+                return Err(if cancel.is_cancelled() {
+                    WaitError::Cancelled
+                } else if submit_time.elapsed() >= qt {
+                    WaitError::QueueTimeout
+                } else {
+                    WaitError::Error("generation task ended before starting".to_string())
+                });
+            }
+            Ok(Ok(())) => {}
+        }
+    } else if started_rx.await.is_err() {
+        return Err(if cancel.is_cancelled() {
+            WaitError::Cancelled
+        } else {
+            WaitError::Error("generation task ended before starting".to_string())
+        });
+    }
+    match done_rx.await {
+        Ok(Ok(sum)) => Ok(sum),
+        Ok(Err(GenFailure::Cancelled)) => Err(WaitError::Cancelled),
+        Ok(Err(GenFailure::Timeout)) => Err(WaitError::GenerationTimeout),
+        Ok(Err(GenFailure::QueueTimeout)) => Err(WaitError::QueueTimeout),
+        Ok(Err(GenFailure::Error(msg))) => Err(WaitError::Error(msg)),
+        Err(_) => {
+            if cancel.is_cancelled() {
+                Err(WaitError::Cancelled)
+            } else {
+                Err(WaitError::Error("generation task dropped".to_string()))
+            }
+        }
+    }
+}
+
+fn submit_error_parts(
+    e: SubmitError,
+    sched: &Scheduler<GenerationTask>,
+) -> (u16, &'static str, String, &'static str) {
+    match e {
+        SubmitError::QueueFull => (
+            429,
+            "rate_limit_error",
+            format!(
+                "server busy: request queue is full (max_queue={}); retry later",
+                sched.config().max_queue
+            ),
+            "queue_full",
+        ),
+        SubmitError::Closed => (
+            503,
+            "server_error",
+            "scheduler is shutting down".to_string(),
+            "scheduler_closed",
+        ),
+    }
+}
+
+fn submit_error_response(e: SubmitError, sched: &Scheduler<GenerationTask>) -> Response {
+    let (status, kind, msg, code) = submit_error_parts(e, sched);
+    let mut r = json_err_typed(status, kind, &msg, Some(code));
+    if status == 429 {
+        r.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    }
+    r
+}
+
+fn wait_error_response(e: WaitError, sched: &Scheduler<GenerationTask>) -> Response {
+    match e {
+        WaitError::QueueFull => submit_error_response(SubmitError::QueueFull, sched),
+        WaitError::Closed => submit_error_response(SubmitError::Closed, sched),
+        WaitError::Cancelled => {
+            json_err_typed(499, "cancelled", "request cancelled", Some("request_cancelled"))
+        }
+        WaitError::QueueTimeout => json_err_typed(
+            504,
+            "timeout_error",
+            &format!(
+                "request timed out waiting in queue (queue_timeout={}ms)",
+                sched
+                    .config()
+                    .queue_timeout
+                    .map(|t| t.as_millis())
+                    .unwrap_or(0)
+            ),
+            Some("queue_timeout"),
+        ),
+        WaitError::GenerationTimeout => {
+            json_err_typed(504, "timeout_error", "generation timed out", Some("generation_timeout"))
+        }
+        WaitError::Error(msg) => json_err(500, &format!("generation error: {msg}")),
+    }
+}
+
+fn sse_error_chunk(msg: &str, kind: &str, code: &str) -> String {
+    let err = json!({"error": {"message": msg, "type": kind, "code": code}});
+    format!("data: {}\n\n", err)
+}
+
+fn send_sse_error(
+    tx: &tokio::sync::mpsc::Sender<String>,
+    msg: &str,
+    kind: &str,
+    code: &str,
+) -> bool {
+    tx.blocking_send(sse_error_chunk(msg, kind, code)).is_ok()
+}
+
+/// Build the generation spec for choice `choice` of a chat request. Per-choice seeds are
+/// deterministic (`base_seed + choice`) so scheduling order does not change outputs.
+fn chat_gen_spec(req: &ParsedChat, choice: usize, base_seed: u64) -> GenSpec {
+    let mut sampling = req.sampling.clone();
+    sampling.seed = Some(base_seed.wrapping_add(choice as u64));
+    GenSpec {
+        prompt_ids: req.prompt_ids.clone(),
+        images: req.images.clone(),
+        max_tokens: req.max_tokens,
+        sampling,
+        extra: req.extra.clone(),
+        stops: req.stops.clone(),
+        stop_ids: req.stop_ids.clone(),
+        schema: req.schema.clone(),
+        logprobs: req.logprobs,
+        parse_channels: true,
+        preserve_special: req.preserve_special,
+        tools_active: req.tools_active,
+    }
+}
+
+/// Build the generation spec for choice `choice_idx` of a legacy `/v1/completions` request.
+fn completion_gen_spec(
+    req: &ParsedCompletion,
+    prompt_tokens: &[u32],
+    choice_idx: usize,
+    base_seed: u64,
+) -> GenSpec {
+    let mut sampling = req.sampling.clone();
+    sampling.seed = Some(base_seed.wrapping_add(choice_idx as u64));
+    GenSpec {
+        prompt_ids: prompt_tokens.to_vec(),
+        images: Arc::new(Vec::new()),
+        max_tokens: req.max_tokens,
+        sampling,
+        extra: req.extra.clone(),
+        stops: req.stops.clone(),
+        stop_ids: req.stop_ids.clone(),
+        schema: None,
+        logprobs: req.logprobs,
+        parse_channels: false,
+        preserve_special: false,
+        tools_active: false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3334,122 +3864,101 @@ async fn chat_completions(
     let want_logprobs = req.logprobs.is_some();
 
     if !req.stream {
-        let model = a.model.clone();
-        let tok = a.tok.clone();
-        let req2 = req.clone();
-        let res = tokio::task::spawn_blocking(move || -> Result<Vec<GenSummary>> {
-            // Choices are generated sequentially (each resets + prefills, keeping TP=2 ops in
-            // lockstep). Distinct but reproducible per-choice seed = base + index.
-            let base_seed = req2.sampling.seed.unwrap_or_else(now_nanos_u64);
-            let mut out = Vec::with_capacity(req2.n);
-            for i in 0..req2.n {
-                let mut sampling = req2.sampling.clone();
-                sampling.seed = Some(base_seed.wrapping_add(i as u64));
-                let spec = GenSpec {
-                    prompt_ids: req2.prompt_ids.clone(),
-                    images: req2.images.clone(),
-                    max_tokens: req2.max_tokens,
-                    sampling,
-                    extra: req2.extra.clone(),
-                    stops: req2.stops.clone(),
-                    stop_ids: req2.stop_ids.clone(),
-                    schema: req2.schema.clone(),
-                    logprobs: req2.logprobs,
-                    parse_channels: true,
-                    preserve_special: req2.preserve_special,
-                    tools_active: req2.tools_active,
-                };
-                let mut noop = |_e: GenEvent| {};
-                out.push(generate(&model, &tok, &spec, &mut noop)?);
+        let cancel = CancelToken::new();
+        let _cancel_guard = CancelOnDrop(Some(cancel.clone()));
+        // Choices are generated sequentially (each is a separate scheduled job that resets +
+        // prefills, keeping TP=2 ops in lockstep). Distinct but reproducible per-choice seed
+        // = base + index.
+        let base_seed = req.sampling.seed.unwrap_or_else(now_nanos_u64);
+        let mut sums = Vec::with_capacity(req.n);
+        for i in 0..req.n {
+            if cancel.is_cancelled() {
+                return wait_error_response(WaitError::Cancelled, &a.sched);
             }
-            Ok(out)
-        })
-        .await;
-        match res {
-            Ok(Ok(sums)) => {
-                let mut choices: Vec<Value> = Vec::with_capacity(sums.len());
-                let mut total_completion = 0usize;
-                for (i, sum) in sums.into_iter().enumerate() {
-                    total_completion += sum.completion_tokens;
-                    let GenSummary {
-                        content,
-                        reasoning,
-                        finish,
-                        content_logprobs,
-                        ..
-                    } = sum;
-                    let mut content_value = Value::String(content.clone());
-                    let mut tool_calls_value: Option<Value> = None;
-                    let mut finish_reason = finish;
-                    let mut visible_content_len = content.len();
-                    if let Some(opts) = req.tool_parse.as_ref() {
-                        let parsed: ParsedToolOutput =
-                            tool_calls::parse_tool_output_with_options(&content, opts);
-                        if !parsed.tool_calls.is_empty() {
-                            // Valid calls: prose prefix (or null when empty) + structured calls;
-                            // raw [TOOL_CALLS]/[ARGS]/[CALL_ID] markers are stripped.
-                            content_value = if parsed.content.is_empty() {
-                                Value::Null
-                            } else {
-                                Value::String(parsed.content.clone())
-                            };
-                            tool_calls_value = Some(tool_calls_json(&parsed.tool_calls, false));
-                            finish_reason = "tool_calls".to_string();
-                            visible_content_len = parsed.content.len();
-                        }
-                        // Otherwise fallback: keep raw content exactly as generated, no calls.
+            let spec = chat_gen_spec(&req, i, base_seed);
+            match wait_single_job(&a.sched, spec, &cancel).await {
+                Ok(sum) => sums.push(sum),
+                Err(e) => return wait_error_response(e, &a.sched),
+            }
+        }
+        {
+            let mut choices: Vec<Value> = Vec::with_capacity(sums.len());
+            let mut total_completion = 0usize;
+            for (i, sum) in sums.into_iter().enumerate() {
+                total_completion += sum.completion_tokens;
+                let GenSummary {
+                    content,
+                    reasoning,
+                    finish,
+                    content_logprobs,
+                    ..
+                } = sum;
+                let mut content_value = Value::String(content.clone());
+                let mut tool_calls_value: Option<Value> = None;
+                let mut finish_reason = finish;
+                let mut visible_content_len = content.len();
+                if let Some(opts) = req.tool_parse.as_ref() {
+                    let parsed: ParsedToolOutput =
+                        tool_calls::parse_tool_output_with_options(&content, opts);
+                    if !parsed.tool_calls.is_empty() {
+                        // Valid calls: prose prefix (or null when empty) + structured calls;
+                        // raw [TOOL_CALLS]/[ARGS]/[CALL_ID] markers are stripped.
+                        content_value = if parsed.content.is_empty() {
+                            Value::Null
+                        } else {
+                            Value::String(parsed.content.clone())
+                        };
+                        tool_calls_value = Some(tool_calls_json(&parsed.tool_calls, false));
+                        finish_reason = "tool_calls".to_string();
+                        visible_content_len = parsed.content.len();
                     }
-                    let mut msg = Map::new();
-                    msg.insert("role".into(), Value::String("assistant".into()));
-                    msg.insert("content".into(), content_value);
-                    if !reasoning.is_empty() {
-                        msg.insert("reasoning_content".into(), Value::String(reasoning));
-                    }
-                    if let Some(tcs) = tool_calls_value {
-                        msg.insert("tool_calls".into(), tcs);
-                    }
-                    let mut choice = Map::new();
-                    choice.insert("index".into(), json!(i));
-                    choice.insert("message".into(), Value::Object(msg));
-                    if want_logprobs {
-                        let entries = clip_logprob_entries(content_logprobs, visible_content_len);
-                        choice.insert(
-                            "logprobs".into(),
-                            chat_logprobs_json(a.tok.as_ref(), &entries),
-                        );
-                    } else {
-                        choice.insert("logprobs".into(), Value::Null);
-                    }
-                    choice.insert("finish_reason".into(), Value::String(finish_reason));
-                    choices.push(Value::Object(choice));
+                    // Otherwise fallback: keep raw content exactly as generated, no calls.
                 }
-                let body = json!({
-                    "id": id,
-                    "object": "chat.completion",
-                    "created": created,
-                    "model": *model_name,
-                    "choices": choices,
-                    "usage": usage_json(prompt_tokens, total_completion)
-                });
-                let mut resp = json_ok(body);
-                crate::json_schema::attach_schema_header(
-                    &mut resp,
-                    schema_enforced,
-                    req.schema_unenforced,
-                );
-                resp
+                let mut msg = Map::new();
+                msg.insert("role".into(), Value::String("assistant".into()));
+                msg.insert("content".into(), content_value);
+                if !reasoning.is_empty() {
+                    msg.insert("reasoning_content".into(), Value::String(reasoning));
+                }
+                if let Some(tcs) = tool_calls_value {
+                    msg.insert("tool_calls".into(), tcs);
+                }
+                let mut choice = Map::new();
+                choice.insert("index".into(), json!(i));
+                choice.insert("message".into(), Value::Object(msg));
+                if want_logprobs {
+                    let entries = clip_logprob_entries(content_logprobs, visible_content_len);
+                    choice.insert(
+                        "logprobs".into(),
+                        chat_logprobs_json(a.tok.as_ref(), &entries),
+                    );
+                } else {
+                    choice.insert("logprobs".into(), Value::Null);
+                }
+                choice.insert("finish_reason".into(), Value::String(finish_reason));
+                choices.push(Value::Object(choice));
             }
-            Ok(Err(e)) => json_err(500, &format!("generation error: {e:#}")),
-            Err(e) => json_err(500, &format!("generation task failed: {e}")),
+            let body = json!({
+                "id": id,
+                "object": "chat.completion",
+                "created": created,
+                "model": *model_name,
+                "choices": choices,
+                "usage": usage_json(prompt_tokens, total_completion)
+            });
+            let mut resp = json_ok(body);
+            crate::json_schema::attach_schema_header(
+                &mut resp,
+                schema_enforced,
+                req.schema_unenforced,
+            );
+            resp
         }
     } else {
+        let cancel = CancelToken::new();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(128);
-        let model = a.model.clone();
-        let tok_worker = a.tok.clone();
-        let tok_json = a.tok.clone();
-        let req2 = req.clone();
-        let id2 = id.clone();
-        let model_name2 = (*model_name).clone();
+        let base_seed = req.sampling.seed.unwrap_or_else(now_nanos_u64);
+        let queue_timeout = a.sched.config().queue_timeout;
         for i in 0..req.n {
             let _ = tx.try_send(sse_chat_chunk(
                 &id,
@@ -3461,43 +3970,81 @@ async fn chat_completions(
                 None,
             ));
         }
+        // Submit the first choice BEFORE returning the SSE response so a saturated queue is
+        // reported as a clean HTTP 429 JSON error instead of a 200 stream that errors later.
+        let first_choice = match submit_stream_choice(
+            &a.sched,
+            chat_gen_spec(&req, 0, base_seed),
+            &cancel,
+        ) {
+            Ok(c) => c,
+            Err(e) => return submit_error_response(e, &a.sched),
+        };
         let spawn_tx = tx.clone();
+        let tok_json = a.tok.clone();
+        let req2 = req.clone();
+        let id2 = id.clone();
+        let model_name2 = (*model_name).clone();
+        let cancel_worker = cancel.clone();
+        let sched = a.sched.clone();
         let include_usage = req.include_usage;
         tokio::task::spawn_blocking(move || {
-            let base_seed = req2.sampling.seed.unwrap_or_else(now_nanos_u64);
+            let cancel = cancel_worker;
             let mut total_completion = 0usize;
             let mut errored = false;
+            let mut cancelled = false;
+            let mut next_choice = Some(first_choice);
             for i in 0..req2.n {
-                let mut sampling = req2.sampling.clone();
-                sampling.seed = Some(base_seed.wrapping_add(i as u64));
-                let spec = GenSpec {
-                    prompt_ids: req2.prompt_ids.clone(),
-                    images: req2.images.clone(),
-                    max_tokens: req2.max_tokens,
-                    sampling,
-                    extra: req2.extra.clone(),
-                    stops: req2.stops.clone(),
-                    stop_ids: req2.stop_ids.clone(),
-                    schema: req2.schema.clone(),
-                    logprobs: req2.logprobs,
-                    parse_channels: true,
-                    preserve_special: req2.preserve_special,
-                    tools_active: req2.tools_active,
+                // Choice boundary cancellation check.
+                if cancel.is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
+                let choice = match next_choice.take() {
+                    Some(c) => c,
+                    None => {
+                        let spec = chat_gen_spec(&req2, i, base_seed);
+                        match submit_stream_choice(&sched, spec, &cancel) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                let (_, kind, msg, code) = submit_error_parts(e, &sched);
+                                if !send_sse_error(&spawn_tx, &msg, kind, code) {
+                                    cancel.cancel();
+                                    cancelled = true;
+                                    break;
+                                }
+                                errored = true;
+                                break;
+                            }
+                        }
+                    }
                 };
+                if cancel.is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
                 let tool_parse_opts = req2.tool_parse.clone();
                 let mut tool_parser = tool_parse_opts
                     .as_ref()
                     .map(|opts| ToolCallStreamParser::with_options(opts.clone()));
                 let mut tool_lp_pending: Vec<LogprobEntry> = Vec::new();
                 let mut tool_published_bytes: usize = 0;
-                let gen_res = {
+                let mut chunks_ok = true;
+                let mut started = false;
+                let mut gen_res: Result<GenSummary, GenFailure> = Err(GenFailure::Cancelled);
+                {
                     let sink_tx = spawn_tx.clone();
                     let sink_tok = tok_json.clone();
                     let id_s = id2.clone();
                     let model_s = model_name2.clone();
-                    let mut sink = |ev: GenEvent| match ev {
-                        GenEvent::Reasoning(s) => {
-                            let chunk = sse_chat_chunk(
+                    let cancel_sink = cancel.clone();
+                    let mut sink = |ev: GenEvent, chunks_ok: &mut bool| {
+                        if cancel_sink.is_cancelled() {
+                            *chunks_ok = false;
+                            return;
+                        }
+                        let chunk_opt: Option<String> = match ev {
+                            GenEvent::Reasoning(s) => Some(sse_chat_chunk(
                                 &id_s,
                                 created,
                                 &model_s,
@@ -3505,62 +4052,88 @@ async fn chat_completions(
                                 json!({"reasoning_content": s}),
                                 None,
                                 None,
-                            );
-                            let _ = sink_tx.blocking_send(chunk);
-                        }
-                        GenEvent::Content { text, logprobs, .. } => {
-                            if let Some(parser) = tool_parser.as_mut() {
-                                if want_logprobs {
-                                    tool_lp_pending.extend(logprobs);
-                                }
-                                let safe = parser.push(&text);
-                                if !safe.is_empty() {
-                                    tool_published_bytes += safe.len();
+                            )),
+                            GenEvent::Content { text, logprobs, .. } => {
+                                if let Some(parser) = tool_parser.as_mut() {
+                                    if want_logprobs {
+                                        tool_lp_pending.extend(logprobs);
+                                    }
+                                    let safe = parser.push(&text);
+                                    if safe.is_empty() {
+                                        None
+                                    } else {
+                                        tool_published_bytes += safe.len();
+                                        let lp = if want_logprobs {
+                                            let ready = take_ready_logprobs(
+                                                &mut tool_lp_pending,
+                                                tool_published_bytes,
+                                            );
+                                            Some(chat_logprobs_json(sink_tok.as_ref(), &ready))
+                                        } else {
+                                            None
+                                        };
+                                        Some(sse_chat_chunk(
+                                            &id_s,
+                                            created,
+                                            &model_s,
+                                            i,
+                                            json!({"content": safe}),
+                                            None,
+                                            lp,
+                                        ))
+                                    }
+                                } else {
                                     let lp = if want_logprobs {
-                                        let ready = take_ready_logprobs(
-                                            &mut tool_lp_pending,
-                                            tool_published_bytes,
-                                        );
-                                        Some(chat_logprobs_json(sink_tok.as_ref(), &ready))
+                                        Some(chat_logprobs_json(sink_tok.as_ref(), &logprobs))
                                     } else {
                                         None
                                     };
-                                    let chunk = sse_chat_chunk(
+                                    Some(sse_chat_chunk(
                                         &id_s,
                                         created,
                                         &model_s,
                                         i,
-                                        json!({"content": safe}),
+                                        json!({"content": text}),
                                         None,
                                         lp,
-                                    );
-                                    let _ = sink_tx.blocking_send(chunk);
+                                    ))
                                 }
-                            } else {
-                                let lp = if want_logprobs {
-                                    Some(chat_logprobs_json(sink_tok.as_ref(), &logprobs))
-                                } else {
-                                    None
-                                };
-                                let chunk = sse_chat_chunk(
-                                    &id_s,
-                                    created,
-                                    &model_s,
-                                    i,
-                                    json!({"content": text}),
-                                    None,
-                                    lp,
-                                );
-                                let _ = sink_tx.blocking_send(chunk);
+                            }
+                        };
+                        if let Some(chunk) = chunk_opt {
+                            if sink_tx.blocking_send(chunk).is_err() {
+                                *chunks_ok = false;
+                                cancel_sink.cancel();
                             }
                         }
                     };
-                    let res = generate(&model, &tok_worker, &spec, &mut sink);
-                    drop(sink);
-                    res
-                };
+                    loop {
+                        match recv_worker_msg(&choice, &mut started, &cancel, queue_timeout) {
+                            Ok(WorkerMsg::Started) => {}
+                            Ok(WorkerMsg::Event(ev)) => {
+                                sink(ev, &mut chunks_ok);
+                                if !chunks_ok {
+                                    cancelled = true;
+                                    break;
+                                }
+                            }
+                            Ok(WorkerMsg::Done(res)) => {
+                                gen_res = res;
+                                break;
+                            }
+                            Err(f) => {
+                                gen_res = Err(f);
+                                break;
+                            }
+                        }
+                    }
+                }
                 match gen_res {
-                    Ok(sum) => {
+                    Ok(sum) if chunks_ok => {
+                        if cancel.is_cancelled() {
+                            cancelled = true;
+                            break;
+                        }
                         total_completion += sum.completion_tokens;
                         let mut finish_reason = sum.finish.clone();
                         if let Some(parser) = tool_parser.as_mut() {
@@ -3577,7 +4150,10 @@ async fn chat_completions(
                                     None,
                                     None,
                                 );
-                                let _ = spawn_tx.blocking_send(chunk);
+                                if spawn_tx.blocking_send(chunk).is_err() {
+                                    cancelled = true;
+                                    break;
+                                }
                                 finish_reason = "tool_calls".to_string();
                             } else if !fin.content.is_empty() {
                                 // Flush the parser's unpublished tail. If a stop string cut the
@@ -3605,11 +4181,14 @@ async fn chat_completions(
                                         None,
                                         lp,
                                     );
-                                    let _ = spawn_tx.blocking_send(chunk);
+                                    if spawn_tx.blocking_send(chunk).is_err() {
+                                        cancelled = true;
+                                        break;
+                                    }
                                 }
                             }
                         }
-                        let _ = spawn_tx.blocking_send(sse_chat_chunk(
+                        let finish_chunk = sse_chat_chunk(
                             &id2,
                             created,
                             &model_name2,
@@ -3617,11 +4196,42 @@ async fn chat_completions(
                             json!({}),
                             Some(&finish_reason),
                             None,
-                        ));
+                        );
+                        if spawn_tx.blocking_send(finish_chunk).is_err() {
+                            cancelled = true;
+                            break;
+                        }
                     }
-                    Err(e) => {
+                    Ok(_) | Err(GenFailure::Cancelled) => {
+                        if !chunks_ok {
+                            cancel.cancel();
+                        }
+                        cancelled = true;
+                        break;
+                    }
+                    Err(GenFailure::QueueTimeout) => {
+                        let _ = send_sse_error(
+                            &spawn_tx,
+                            "request timed out waiting in queue",
+                            "timeout_error",
+                            "queue_timeout",
+                        );
+                        errored = true;
+                        break;
+                    }
+                    Err(GenFailure::Timeout) => {
+                        let _ = send_sse_error(
+                            &spawn_tx,
+                            "generation timed out",
+                            "timeout_error",
+                            "generation_timeout",
+                        );
+                        errored = true;
+                        break;
+                    }
+                    Err(GenFailure::Error(msg)) => {
                         let err = json!({
-                            "error": {"message": format!("{e:#}"), "type": "server_error"}
+                            "error": {"message": msg, "type": "server_error"}
                         });
                         let _ = spawn_tx.blocking_send(format!("data: {}\n\n", err));
                         errored = true;
@@ -3629,7 +4239,7 @@ async fn chat_completions(
                     }
                 }
             }
-            if !errored && include_usage {
+            if !cancelled && !errored && include_usage {
                 let usage = json!({
                     "id": id2,
                     "object": "chat.completion.chunk",
@@ -3640,9 +4250,13 @@ async fn chat_completions(
                 });
                 let _ = spawn_tx.blocking_send(format!("data: {}\n\n", usage));
             }
-            let _ = spawn_tx.blocking_send("data: [DONE]\n\n".to_string());
+            if !cancelled {
+                let _ = spawn_tx.blocking_send("data: [DONE]\n\n".to_string());
+            }
         });
+        let guard = CancelOnDrop(Some(cancel.clone()));
         let body_stream = async_stream::stream! {
+            let _guard = guard;
             while let Some(chunk) = rx.recv().await {
                 yield Ok::<String, Infallible>(chunk);
             }
@@ -3692,141 +4306,162 @@ async fn completions(
     let want_logprobs = req.logprobs.is_some();
 
     if !req.stream {
-        let model = a.model.clone();
-        let tok = a.tok.clone();
-        let res = tokio::task::spawn_blocking(move || -> Result<(Vec<CompletionChoiceResult>, usize)> {
-            let base_seed = req.sampling.seed.unwrap_or_else(now_nanos_u64);
-            let mut results = Vec::with_capacity(req.prompts.len() * req.n);
-            let mut total_completion = 0usize;
-            for (pi, p) in req.prompts.iter().enumerate() {
-                for ci in 0..req.n {
-                    let idx = pi * req.n + ci;
-                    let mut sampling = req.sampling.clone();
-                    sampling.seed = Some(base_seed.wrapping_add(idx as u64));
-                    let spec = GenSpec {
-                        prompt_ids: p.tokens.clone(),
-                        images: Arc::new(Vec::new()),
-                        max_tokens: req.max_tokens,
-                        sampling,
-                        extra: req.extra.clone(),
-                        stops: req.stops.clone(),
-                        stop_ids: req.stop_ids.clone(),
-                        schema: None,
-                        logprobs: req.logprobs,
-                        parse_channels: false,
-                        preserve_special: false,
-                        tools_active: false,
-                    };
-                    let mut noop = |_e: GenEvent| {};
-                    let sum = generate(&model, &tok, &spec, &mut noop)?;
-                    total_completion += sum.completion_tokens;
-                    let echo_prefix = if req.echo && !p.echo_text.is_empty() {
-                        p.echo_text.clone()
-                    } else {
-                        String::new()
-                    };
-                    let echo_chars = if req.echo { p.echo_text.chars().count() } else { 0 };
-                    let text = format!("{}{}", echo_prefix, &sum.content);
-                    results.push(CompletionChoiceResult {
-                        index: idx,
-                        text,
-                        gen_content: sum.content,
-                        content_logprobs: sum.content_logprobs,
-                        echo_chars,
-                        finish: sum.finish,
-                        completion_tokens: sum.completion_tokens,
-                    });
+        let cancel = CancelToken::new();
+        let _cancel_guard = CancelOnDrop(Some(cancel.clone()));
+        let base_seed = req.sampling.seed.unwrap_or_else(now_nanos_u64);
+        let mut results = Vec::with_capacity(req.prompts.len() * req.n);
+        let mut total_completion = 0usize;
+        for (pi, p) in req.prompts.iter().enumerate() {
+            for ci in 0..req.n {
+                let idx = pi * req.n + ci;
+                if cancel.is_cancelled() {
+                    return wait_error_response(WaitError::Cancelled, &a.sched);
                 }
-            }
-            Ok((results, total_completion))
-        })
-        .await;
-        match res {
-            Ok(Ok((results, total_completion))) => {
-                let mut choices: Vec<Value> = Vec::with_capacity(results.len());
-                for r in results {
-                    let lp_val = if want_logprobs {
-                        completion_logprobs_json(
-                            a.tok.as_ref(),
-                            &r.gen_content,
-                            &r.content_logprobs,
-                            r.echo_chars,
-                        )
-                    } else {
-                        Value::Null
-                    };
-                    choices.push(json!({
-                        "text": r.text,
-                        "index": r.index,
-                        "logprobs": lp_val,
-                        "finish_reason": r.finish
-                    }));
-                }
-                let body = json!({
-                    "id": id,
-                    "object": "text_completion",
-                    "created": created,
-                    "model": *model_name,
-                    "choices": choices,
-                    "usage": usage_json(prompt_tokens, total_completion)
+                let spec = completion_gen_spec(&req, &p.tokens, idx, base_seed);
+                let sum = match wait_single_job(&a.sched, spec, &cancel).await {
+                    Ok(s) => s,
+                    Err(e) => return wait_error_response(e, &a.sched),
+                };
+                total_completion += sum.completion_tokens;
+                let echo_prefix = if req.echo && !p.echo_text.is_empty() {
+                    p.echo_text.clone()
+                } else {
+                    String::new()
+                };
+                let echo_chars = if req.echo { p.echo_text.chars().count() } else { 0 };
+                let text = format!("{}{}", echo_prefix, &sum.content);
+                results.push(CompletionChoiceResult {
+                    index: idx,
+                    text,
+                    gen_content: sum.content,
+                    content_logprobs: sum.content_logprobs,
+                    echo_chars,
+                    finish: sum.finish,
+                    completion_tokens: sum.completion_tokens,
                 });
-                json_ok(body)
             }
-            Ok(Err(e)) => json_err(500, &format!("generation error: {e:#}")),
-            Err(e) => json_err(500, &format!("generation task failed: {e}")),
+        }
+        {
+            let mut choices: Vec<Value> = Vec::with_capacity(results.len());
+            for r in results {
+                let lp_val = if want_logprobs {
+                    completion_logprobs_json(
+                        a.tok.as_ref(),
+                        &r.gen_content,
+                        &r.content_logprobs,
+                        r.echo_chars,
+                    )
+                } else {
+                    Value::Null
+                };
+                choices.push(json!({
+                    "text": r.text,
+                    "index": r.index,
+                    "logprobs": lp_val,
+                    "finish_reason": r.finish
+                }));
+            }
+            let body = json!({
+                "id": id,
+                "object": "text_completion",
+                "created": created,
+                "model": *model_name,
+                "choices": choices,
+                "usage": usage_json(prompt_tokens, total_completion)
+            });
+            json_ok(body)
         }
     } else {
+        let cancel = CancelToken::new();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(128);
-        let model = a.model.clone();
-        let tok_worker = a.tok.clone();
+        let base_seed = req.sampling.seed.unwrap_or_else(now_nanos_u64);
+        let queue_timeout = a.sched.config().queue_timeout;
+        // Submit the first choice (prompt 0, choice 0) before returning the SSE response so
+        // a saturated queue yields a clean HTTP 429 JSON error.
+        let first_spec = completion_gen_spec(&req, &req.prompts[0].tokens, 0, base_seed);
+        let first_choice = match submit_stream_choice(&a.sched, first_spec, &cancel) {
+            Ok(c) => c,
+            Err(e) => return submit_error_response(e, &a.sched),
+        };
+        let spawn_tx = tx.clone();
         let tok_json = a.tok.clone();
         let id2 = id.clone();
         let model_name2 = (*model_name).clone();
-        let spawn_tx = tx.clone();
+        let cancel_worker = cancel.clone();
+        let sched = a.sched.clone();
+        let include_usage = req.include_usage;
         tokio::task::spawn_blocking(move || {
-            let base_seed = req.sampling.seed.unwrap_or_else(now_nanos_u64);
+            let cancel = cancel_worker;
             let mut total_completion = 0usize;
             let mut errored = false;
-            'outer: for (pi, p) in req.prompts.iter().enumerate() {
-                for ci in 0..req.n {
-                    let idx = pi * req.n + ci;
-                    let echo_text = if req.echo { p.echo_text.clone() } else { String::new() };
-                    let echo_chars = if req.echo { p.echo_text.chars().count() } else { 0 };
-                    if req.echo && !echo_text.is_empty() {
-                        let chunk = sse_text_chunk(
-                            &id2,
-                            created,
-                            &model_name2,
-                            idx,
-                            &echo_text,
-                            None,
-                            None,
-                        );
-                        let _ = spawn_tx.blocking_send(chunk);
+            let mut cancelled = false;
+            let mut next_choice = Some(first_choice);
+            let total_choices = req.prompts.len() * req.n;
+            'outer: for idx in 0..total_choices {
+                // Choice boundary cancellation check.
+                if cancel.is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
+                let pi = idx / req.n;
+                let p = &req.prompts[pi];
+                let echo_text = if req.echo { p.echo_text.clone() } else { String::new() };
+                let echo_chars = if req.echo { p.echo_text.chars().count() } else { 0 };
+                if req.echo && !echo_text.is_empty() {
+                    let chunk = sse_text_chunk(
+                        &id2,
+                        created,
+                        &model_name2,
+                        idx,
+                        &echo_text,
+                        None,
+                        None,
+                    );
+                    if spawn_tx.blocking_send(chunk).is_err() {
+                        cancel.cancel();
+                        cancelled = true;
+                        break 'outer;
                     }
-                    let mut sampling = req.sampling.clone();
-                    sampling.seed = Some(base_seed.wrapping_add(idx as u64));
-                    let spec = GenSpec {
-                        prompt_ids: p.tokens.clone(),
-                        images: Arc::new(Vec::new()),
-                        max_tokens: req.max_tokens,
-                        sampling,
-                        extra: req.extra.clone(),
-                        stops: req.stops.clone(),
-                        stop_ids: req.stop_ids.clone(),
-                        schema: None,
-                        logprobs: req.logprobs,
-                        parse_channels: false,
-                        preserve_special: false,
-                        tools_active: false,
-                    };
-                    let gen_res = {
-                        let sink_tx = spawn_tx.clone();
-                        let sink_tok = tok_json.clone();
-                        let id_s = id2.clone();
-                        let model_s = model_name2.clone();
-                        let mut content_char_cursor = 0usize;
-                        let mut sink = move |ev: GenEvent| match ev {
+                }
+                let choice = match next_choice.take() {
+                    Some(c) => c,
+                    None => {
+                        let spec = completion_gen_spec(&req, &p.tokens, idx, base_seed);
+                        match submit_stream_choice(&sched, spec, &cancel) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                let (_, kind, msg, code) = submit_error_parts(e, &sched);
+                                if !send_sse_error(&spawn_tx, &msg, kind, code) {
+                                    cancel.cancel();
+                                    cancelled = true;
+                                    break 'outer;
+                                }
+                                errored = true;
+                                break 'outer;
+                            }
+                        }
+                    }
+                };
+                if cancel.is_cancelled() {
+                    cancelled = true;
+                    break 'outer;
+                }
+                let mut content_char_cursor = 0usize;
+                let mut chunks_ok = true;
+                let mut started = false;
+                let mut gen_res: Result<GenSummary, GenFailure> = Err(GenFailure::Cancelled);
+                {
+                    let sink_tx = spawn_tx.clone();
+                    let sink_tok = tok_json.clone();
+                    let id_s = id2.clone();
+                    let model_s = model_name2.clone();
+                    let cancel_sink = cancel.clone();
+                    let mut sink = move |ev: GenEvent, chunks_ok: &mut bool| {
+                        if cancel_sink.is_cancelled() {
+                            *chunks_ok = false;
+                            return;
+                        }
+                        match ev {
                             GenEvent::Reasoning(_) => {}
                             GenEvent::Content { text, logprobs, start_byte } => {
                                 let lp = if want_logprobs && !logprobs.is_empty() {
@@ -3850,36 +4485,93 @@ async fn completions(
                                     None,
                                     lp,
                                 );
-                                let _ = sink_tx.blocking_send(chunk);
+                                if sink_tx.blocking_send(chunk).is_err() {
+                                    *chunks_ok = false;
+                                    cancel_sink.cancel();
+                                }
                             }
-                        };
-                        generate(&model, &tok_worker, &spec, &mut sink)
-                    };
-                    match gen_res {
-                        Ok(sum) => {
-                            total_completion += sum.completion_tokens;
-                            let _ = spawn_tx.blocking_send(sse_text_chunk(
-                                &id2,
-                                created,
-                                &model_name2,
-                                idx,
-                                "",
-                                Some(&sum.finish),
-                                None,
-                            ));
                         }
-                        Err(e) => {
-                            let err = json!({
-                                "error": {"message": format!("{e:#}"), "type": "server_error"}
-                            });
-                            let _ = spawn_tx.blocking_send(format!("data: {}\n\n", err));
-                            errored = true;
-                            break 'outer;
+                    };
+                    loop {
+                        match recv_worker_msg(&choice, &mut started, &cancel, queue_timeout) {
+                            Ok(WorkerMsg::Started) => {}
+                            Ok(WorkerMsg::Event(ev)) => {
+                                sink(ev, &mut chunks_ok);
+                                if !chunks_ok {
+                                    cancelled = true;
+                                    break;
+                                }
+                            }
+                            Ok(WorkerMsg::Done(res)) => {
+                                gen_res = res;
+                                break;
+                            }
+                            Err(f) => {
+                                gen_res = Err(f);
+                                break;
+                            }
                         }
                     }
                 }
+                match gen_res {
+                    Ok(sum) if chunks_ok => {
+                        if cancel.is_cancelled() {
+                            cancelled = true;
+                            break 'outer;
+                        }
+                        total_completion += sum.completion_tokens;
+                        let chunk = sse_text_chunk(
+                            &id2,
+                            created,
+                            &model_name2,
+                            idx,
+                            "",
+                            Some(&sum.finish),
+                            None,
+                        );
+                        if spawn_tx.blocking_send(chunk).is_err() {
+                            cancelled = true;
+                            break 'outer;
+                        }
+                    }
+                    Ok(_) | Err(GenFailure::Cancelled) => {
+                        if !chunks_ok {
+                            cancel.cancel();
+                        }
+                        cancelled = true;
+                        break 'outer;
+                    }
+                    Err(GenFailure::QueueTimeout) => {
+                        let _ = send_sse_error(
+                            &spawn_tx,
+                            "request timed out waiting in queue",
+                            "timeout_error",
+                            "queue_timeout",
+                        );
+                        errored = true;
+                        break 'outer;
+                    }
+                    Err(GenFailure::Timeout) => {
+                        let _ = send_sse_error(
+                            &spawn_tx,
+                            "generation timed out",
+                            "timeout_error",
+                            "generation_timeout",
+                        );
+                        errored = true;
+                        break 'outer;
+                    }
+                    Err(GenFailure::Error(msg)) => {
+                        let err = json!({
+                            "error": {"message": msg, "type": "server_error"}
+                        });
+                        let _ = spawn_tx.blocking_send(format!("data: {}\n\n", err));
+                        errored = true;
+                        break 'outer;
+                    }
+                }
             }
-            if !errored && req.include_usage {
+            if !cancelled && !errored && include_usage {
                 let usage = json!({
                     "id": id2,
                     "object": "text_completion",
@@ -3890,9 +4582,13 @@ async fn completions(
                 });
                 let _ = spawn_tx.blocking_send(format!("data: {}\n\n", usage));
             }
-            let _ = spawn_tx.blocking_send("data: [DONE]\n\n".to_string());
+            if !cancelled {
+                let _ = spawn_tx.blocking_send("data: [DONE]\n\n".to_string());
+            }
         });
+        let guard = CancelOnDrop(Some(cancel.clone()));
         let body_stream = async_stream::stream! {
+            let _guard = guard;
             while let Some(chunk) = rx.recv().await {
                 yield Ok::<String, Infallible>(chunk);
             }
@@ -3990,6 +4686,70 @@ async fn detokenize(State(a): State<Arc<App>>, headers: HeaderMap, body: String)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduler_config_parsing_and_validation() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let c = parse_scheduler_config(&args(&[])).unwrap();
+        assert_eq!(c.max_batch, 1);
+        assert_eq!(c.max_queue, 16);
+        assert_eq!(c.queue_timeout, Some(Duration::from_millis(120_000)));
+        assert_eq!(c.generation_timeout, None);
+
+        let c = parse_scheduler_config(&args(&[
+            "--max-batch",
+            "4",
+            "--max-queue=8",
+            "--queue-timeout-ms",
+            "2500",
+            "--generation-timeout-ms",
+            "9000",
+        ]))
+        .unwrap();
+        assert_eq!(c.max_batch, 4);
+        assert_eq!(c.max_queue, 8);
+        assert_eq!(c.queue_timeout, Some(Duration::from_millis(2500)));
+        assert_eq!(c.generation_timeout, Some(Duration::from_millis(9000)));
+
+        // 0 disables the timeout knobs.
+        let c = parse_scheduler_config(&args(&[
+            "--queue-timeout-ms=0",
+            "--generation-timeout-ms",
+            "0",
+        ]))
+        .unwrap();
+        assert_eq!(c.queue_timeout, None);
+        assert_eq!(c.generation_timeout, None);
+
+        // Validation errors are explicit.
+        assert!(parse_scheduler_config(&args(&["--max-batch", "0"])).is_err());
+        assert!(parse_scheduler_config(&args(&["--max-batch", "abc"])).is_err());
+        assert!(parse_scheduler_config(&args(&["--max-batch", "65"])).is_err());
+        assert!(parse_scheduler_config(&args(&["--max-queue", "0"])).is_err());
+        assert!(parse_scheduler_config(&args(&["--queue-timeout-ms", "-1"])).is_err());
+        assert!(parse_scheduler_config(&args(&["--generation-timeout-ms", "x"])).is_err());
+    }
+
+    #[test]
+    fn cancel_reason_classifies_for_handlers() {
+        let t = CancelToken::new();
+        assert!(check_cancel(&t).is_ok());
+        t.cancel();
+        let e = check_cancel(&t).unwrap_err();
+        assert!(matches!(classify_gen_error(e), GenFailure::Cancelled));
+
+        let t2 = CancelToken::new();
+        t2.set_deadline_in(Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(15));
+        let e = check_cancel(&t2).unwrap_err();
+        assert!(matches!(classify_gen_error(e), GenFailure::Timeout));
+
+        let e = anyhow!("boom");
+        match classify_gen_error(e) {
+            GenFailure::Error(msg) => assert!(msg.contains("boom")),
+            other => panic!("expected Error, got {other:?}"),
+        }
+    }
 
     #[test]
     fn sampling_validation_and_logprobs() {
