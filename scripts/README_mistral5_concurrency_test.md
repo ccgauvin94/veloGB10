@@ -103,6 +103,18 @@ batches instead of running the first request alone.
   sampling (no repetition penalty/logit bias), no JSON schema, no logprobs, and
   loaded MTP weights; stochastic MTP additionally requires default `top_k`/
   `top_p` (`min_p` is supported).
+- Greedy MTP depth adapts to the number of active MTP slots: one slot uses
+  `MISTRAL5_MTP_DEPTH` (default 3); multiple slots use depth 1 by default
+  (`MISTRAL5_MTP_GREEDY_CONC_SLOTS` default 2, `MISTRAL5_MTP_GREEDY_CONC_DEPTH`
+  default 1, `MISTRAL5_MTP_ADAPTIVE=0` disables). Greedy verification is exact
+  argmax so outputs do not change; stochastic MTP keeps a fixed depth to
+  preserve seeded RNG-sequence parity.
+- Routed MoE experts default to adaptive top-k: keep at least 6 and at most 10
+  experts covering 90% of routing weight; MoE layers 0, 1, 27 and the MTP
+  layer keep all 10. Dropped slots point at the token's top expert with weight
+  0, and the ungrouped kernels early-skip zero-weight pair reads.
+  `MISTRAL5_TOPK_ADAPTIVE=0` restores full top-10 on all layers. Set the env
+  var identically on both TP2 ranks.
 - Prefix caching (memory + optional disk, per rank) works on slots, with the
   TP2 `SlotForward { prefix_len }` / `Op::PrefixAck` lockstep handshake.
   Text-only slots snapshot/restore KV, GDP, `hidden_hist` and `last_hidden`.
@@ -139,10 +151,12 @@ fresh prompts, 8 requests/level):
 
 | concurrency | aggregate tok/s | effective parallelism | mean TTFT |
 |---|---|---|---|
-| 1 | 56.3 | 1.00 | 0.14 s |
-| 2 | 86.9 | 1.55 | 0.21 s |
-| 4 | 127.1 | 2.26 | 0.37 s |
-| 8 | 158.6 | 2.82 | 0.76 s |
+| 1 | 81.4 | 1.00 | 0.16 s |
+| 2 | 116.5 | 1.43 | 0.20 s |
+| 4 | 149.5 | 1.84 | 0.40 s |
+| 8 | 152.5 | 1.87 | 0.88 s |
+
+(Measured with per-slot MTP, adaptive greedy depth and adaptive top-k enabled.)
 
 ### Cross-config parity (`max_batch=1` single slot vs `max_batch=8`)
 
