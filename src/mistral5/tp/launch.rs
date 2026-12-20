@@ -148,8 +148,15 @@ pub fn run_node(
                     return Err(fail(&mut stream, e));
                 }
             }
-            Ok(Op::Forward { tokens, want_logits, prefix_len }) => {
-                if let Err(e) = model.process_tokens_tp_node(&tokens, want_logits, prefix_len) {
+            Ok(Op::Forward { tokens, want_logits, prefix_len, images }) => {
+                let res = if images.is_empty() {
+                    model.process_tokens_tp_node(&tokens, want_logits, prefix_len)
+                } else {
+                    model.process_tokens_tp_node_with_images(
+                        &tokens, want_logits, prefix_len, &images,
+                    )
+                };
+                if let Err(e) = res {
                     return Err(fail(&mut stream, e));
                 }
             }

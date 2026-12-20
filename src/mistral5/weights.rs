@@ -2,8 +2,8 @@
 //!
 //! Layout: `consolidated.safetensors.index.json` + `consolidated-0000N-of-0000M.safetensors`
 //! (`params.json`, `tekken.json`). Trunk weights are loaded as BF16 (validation/exact mode);
-//! routed experts stay quantized on device (MXFP4 or NVFP4). Vision and MTP weights are skipped
-//! by this first-pass loader.
+//! routed experts stay quantized on device (MXFP4 or NVFP4). The Pixtral vision tower is loaded
+//! on TP1 and on the TP2 head (rank 0) only; the TP2 node's shard excludes vision tensors.
 
 use super::config::*;
 use super::tp::shard::TpGeom;
@@ -359,6 +359,8 @@ pub struct Weights {
     pub lm_head_draft: Option<Nv4Mat>,
     pub embed: MatBf16,
     pub mtp: Option<MtpW>,
+    /// Pixtral vision tower (TP1 / TP2 head only; None on the TP2 node or text-only packs).
+    pub vision: Option<super::vision::tower::VisionWeights>,
     pub cfg: Mistral5Config,
 }
 
@@ -1533,6 +1535,16 @@ pub fn load_weights(dir: &Path, gpu: &Gpu, cfg: &Mistral5Config, geom: &TpGeom) 
     };
     let emb_raw = reader.read_bf16_raw("tok_embeddings.weight")?;
     let embed = upload_mat(gpu, &emb_raw, VOCAB, HIDDEN, "embed")?;
+    // Vision tower: head-only under TP2. The TP2 node shard omits all vision tensors and never
+    // runs the tower; rank 0 (and TP1) read the full tower from the source pack.
+    let vision = if cfg.has_vision && (!geom.is_tp() || geom.rank == 0) {
+        Some(
+            super::vision::tower::VisionWeights::load(&reader, gpu)
+                .context("load Pixtral vision tower")?,
+        )
+    } else {
+        None
+    };
     let mtp_disabled = std::env::var("MISTRAL5_MTP").map(|v| v == "0").unwrap_or(false);
     let mtp = if !mtp_disabled && reader.has("mtp_linear.weight") {
         Some(load_mtp(&reader, gpu, mx4)?)
@@ -1553,5 +1565,15 @@ pub fn load_weights(dir: &Path, gpu: &Gpu, cfg: &Mistral5Config, geom: &TpGeom) 
         }
         eprintln!("[mistral5] dense NVFP4 (GDP+shared) built in {:.1}s", t0.elapsed().as_secs_f64());
     }
-    Ok(Weights { blocks, readout_logit, final_norm, lm_head, lm_head_draft, embed, mtp, cfg: cfg.clone() })
+    Ok(Weights {
+        blocks,
+        readout_logit,
+        final_norm,
+        lm_head,
+        lm_head_draft,
+        embed,
+        mtp,
+        vision,
+        cfg: cfg.clone(),
+    })
 }

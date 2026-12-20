@@ -94,6 +94,123 @@ pub const TOK_END_THINK: u32 = 35;
 pub const TOK_BEGIN_MODEL_SETTINGS: u32 = 36;
 pub const TOK_END_MODEL_SETTINGS: u32 = 37;
 
+/// Pixtral vision encoder configuration parsed from `params.json` (`vision_encoder`).
+/// Every field is validated against the fixed engine dimensions so a mismatched pack
+/// fails loudly instead of silently running the wrong geometry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VisionConfig {
+    pub image_token_id: u32,
+    pub image_break_token_id: u32,
+    pub image_end_token_id: u32,
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub num_channels: usize,
+    pub image_size: usize,
+    pub max_image_size: usize,
+    pub patch_size: usize,
+    pub spatial_merge_size: usize,
+    pub rope_theta: f32,
+    pub add_pre_mm_projector_layer_norm: bool,
+    pub adapter_bias: bool,
+    pub projector_gelu_tanh_approximate: bool,
+    pub mm_projector_id: String,
+}
+
+impl VisionConfig {
+    pub fn from_value(vc: &Value) -> Result<Self> {
+        let u = |k: &str| -> Result<usize> {
+            vc.get(k)
+                .and_then(|x| x.as_u64())
+                .map(|x| x as usize)
+                .with_context(|| format!("params.json: vision_encoder.{k} missing or not an integer"))
+        };
+        let b = |k: &str| -> Result<bool> {
+            vc.get(k)
+                .and_then(|x| x.as_bool())
+                .with_context(|| format!("params.json: vision_encoder.{k} missing or not a boolean"))
+        };
+        let eq = |got: usize, want: usize, what: &str| -> Result<()> {
+            if got != want {
+                bail!("params.json: vision_encoder.{what} is {got}, engine supports {want}");
+            }
+            Ok(())
+        };
+        let image_token_id = u("image_token_id")?;
+        let image_break_token_id = u("image_break_token_id")?;
+        let image_end_token_id = u("image_end_token_id")?;
+        eq(image_token_id, TOK_IMG as usize, "image_token_id")?;
+        eq(image_break_token_id, TOK_IMG_BREAK as usize, "image_break_token_id")?;
+        eq(image_end_token_id, TOK_IMG_END as usize, "image_end_token_id")?;
+        let hidden_size = u("hidden_size")?;
+        let intermediate_size = u("intermediate_size")?;
+        let num_hidden_layers = u("num_hidden_layers")?;
+        let num_attention_heads = u("num_attention_heads")?;
+        let num_channels = u("num_channels")?;
+        let image_size = u("image_size")?;
+        let max_image_size = u("max_image_size")?;
+        let patch_size = u("patch_size")?;
+        let spatial_merge_size = u("spatial_merge_size")?;
+        eq(hidden_size, VISION_HIDDEN, "hidden_size")?;
+        eq(intermediate_size, VISION_INTER, "intermediate_size")?;
+        eq(num_hidden_layers, VISION_LAYERS, "num_hidden_layers")?;
+        eq(num_attention_heads, VISION_HEADS, "num_attention_heads")?;
+        eq(num_channels, 3, "num_channels")?;
+        eq(image_size, 1540, "image_size")?;
+        eq(max_image_size, 1540, "max_image_size")?;
+        eq(patch_size, VISION_PATCH_SIZE, "patch_size")?;
+        eq(spatial_merge_size, VISION_SPATIAL_MERGE, "spatial_merge_size")?;
+        let head_dim = hidden_size / num_attention_heads.max(1);
+        if head_dim != 128 {
+            bail!("params.json: vision_encoder head_dim {head_dim} != 128");
+        }
+        let rope_theta = vc.get("rope_theta").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+        if (rope_theta - 10000.0).abs() > 1e-3 {
+            bail!("params.json: vision_encoder.rope_theta {rope_theta} != 10000");
+        }
+        let add_pre_mm_projector_layer_norm = b("add_pre_mm_projector_layer_norm")?;
+        let adapter_bias = b("adapter_bias")?;
+        let projector_gelu_tanh_approximate = b("projector_gelu_tanh_approximate")?;
+        if !add_pre_mm_projector_layer_norm {
+            bail!("params.json: vision_encoder.add_pre_mm_projector_layer_norm must be true");
+        }
+        if adapter_bias {
+            bail!("params.json: vision_encoder.adapter_bias=true is not supported (no bias tensors)");
+        }
+        if !projector_gelu_tanh_approximate {
+            bail!("params.json: vision_encoder.projector_gelu_tanh_approximate must be true");
+        }
+        let mm_projector_id = vc
+            .get("mm_projector_id")
+            .and_then(|x| x.as_str())
+            .context("params.json: vision_encoder.mm_projector_id missing")?
+            .to_string();
+        if mm_projector_id != "patch_merge" {
+            bail!("params.json: vision_encoder.mm_projector_id '{mm_projector_id}' != patch_merge");
+        }
+        Ok(Self {
+            image_token_id: image_token_id as u32,
+            image_break_token_id: image_break_token_id as u32,
+            image_end_token_id: image_end_token_id as u32,
+            hidden_size,
+            intermediate_size,
+            num_hidden_layers,
+            num_attention_heads,
+            num_channels,
+            image_size,
+            max_image_size,
+            patch_size,
+            spatial_merge_size,
+            rope_theta,
+            add_pre_mm_projector_layer_norm,
+            adapter_bias,
+            projector_gelu_tanh_approximate,
+            mm_projector_id,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FfnKind {
     None,
@@ -172,6 +289,8 @@ pub struct Mistral5Config {
     pub expert_fmt: ExpertFmt,
     pub has_mtp: bool,
     pub has_vision: bool,
+    /// Parsed + validated `vision_encoder` block (Some iff `has_vision`).
+    pub vision: Option<VisionConfig>,
     pub dsa_fp8_kv: bool,
     pub max_positions: usize,
 }
@@ -266,7 +385,12 @@ impl Mistral5Config {
         }
 
         let has_mtp = p.get("mtp").map(|x| x.is_object()).unwrap_or(false);
-        let has_vision = p.get("vision_encoder").map(|x| x.is_object()).unwrap_or(false);
+        let vision = match p.get("vision_encoder") {
+            Some(vc) if vc.is_object() => Some(VisionConfig::from_value(vc)?),
+            Some(vc) if !vc.is_null() => bail!("params.json: vision_encoder must be an object"),
+            _ => None,
+        };
+        let has_vision = vision.is_some();
         let max_positions = p
             .get("max_position_embeddings")
             .and_then(|x| x.as_u64())
@@ -277,8 +401,89 @@ impl Mistral5Config {
             expert_fmt,
             has_mtp,
             has_vision,
+            vision,
             dsa_fp8_kv,
             max_positions,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn vision_json() -> Value {
+        json!({
+            "image_token_id": 10,
+            "image_break_token_id": 12,
+            "image_end_token_id": 13,
+            "intermediate_size": 6144,
+            "num_hidden_layers": 30,
+            "num_attention_heads": 16,
+            "mm_projector_id": "patch_merge",
+            "spatial_merge_size": 2,
+            "hidden_size": 2048,
+            "num_channels": 3,
+            "image_size": 1540,
+            "max_image_size": 1540,
+            "patch_size": 14,
+            "rope_theta": 10000.0,
+            "add_pre_mm_projector_layer_norm": true,
+            "adapter_bias": false,
+            "projector_gelu_tanh_approximate": true
+        })
+    }
+
+    #[test]
+    fn vision_config_parses_checkpoint_values_and_rejects_mismatches() {
+        let v = VisionConfig::from_value(&vision_json()).unwrap();
+        assert_eq!(v.hidden_size, VISION_HIDDEN);
+        assert_eq!(v.intermediate_size, VISION_INTER);
+        assert_eq!(v.num_hidden_layers, VISION_LAYERS);
+        assert_eq!(v.num_attention_heads, VISION_HEADS);
+        assert_eq!(v.patch_size, VISION_PATCH_SIZE);
+        assert_eq!(v.spatial_merge_size, VISION_SPATIAL_MERGE);
+        assert_eq!(v.image_token_id, TOK_IMG);
+        assert_eq!(v.image_break_token_id, TOK_IMG_BREAK);
+        assert_eq!(v.image_end_token_id, TOK_IMG_END);
+
+        let mut bad = vision_json();
+        bad["hidden_size"] = json!(1024);
+        assert!(VisionConfig::from_value(&bad).is_err());
+        let mut bad = vision_json();
+        bad["patch_size"] = json!(16);
+        assert!(VisionConfig::from_value(&bad).is_err());
+        let mut bad = vision_json();
+        bad["adapter_bias"] = json!(true);
+        assert!(VisionConfig::from_value(&bad).is_err());
+        let mut bad = vision_json();
+        bad["mm_projector_id"] = json!("mlp");
+        assert!(VisionConfig::from_value(&bad).is_err());
+        let mut bad = vision_json();
+        bad.as_object_mut().unwrap().remove("rope_theta");
+        assert!(VisionConfig::from_value(&bad).is_err());
+    }
+
+    #[test]
+    fn real_params_json_vision_block_validates() {
+        let dir = std::path::Path::new("/home/colin/models/NemoChonk-Nano-95B-A7B-Preview");
+        if !dir.join("params.json").is_file() {
+            return;
+        }
+        let cfg = Mistral5Config::from_dir(dir).unwrap();
+        assert!(cfg.has_vision);
+        let v = cfg.vision.expect("vision_encoder parsed");
+        assert_eq!(v.hidden_size, 2048);
+        assert_eq!(v.intermediate_size, 6144);
+        assert_eq!(v.num_hidden_layers, 30);
+        assert_eq!(v.num_attention_heads, 16);
+        assert_eq!(v.patch_size, 14);
+        assert_eq!(v.max_image_size, 1540);
+        assert_eq!(v.spatial_merge_size, 2);
+        assert_eq!(v.mm_projector_id, "patch_merge");
+        assert!(v.add_pre_mm_projector_layer_norm);
+        assert!(!v.adapter_bias);
+        assert!(v.projector_gelu_tanh_approximate);
     }
 }

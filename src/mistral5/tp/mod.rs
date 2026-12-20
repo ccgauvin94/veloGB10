@@ -25,6 +25,11 @@ pub enum Op {
         /// keeps TP2 suffix forwards and collectives in lockstep.
         #[serde(default)]
         prefix_len: usize,
+        /// Image spans in the prompt (empty for text-only). When non-empty the
+        /// head runs the Pixtral tower, then both ranks join lockstep BF16
+        /// all-reduce(s) broadcasting the projected embeddings to the node.
+        #[serde(default)]
+        images: Vec<crate::mistral5::vision::ImageMeta>,
     },
     Verify { tokens: Vec<u32>, pos0: usize },
     Commit { acc: usize, k: usize, pos0: usize },
