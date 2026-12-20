@@ -22,6 +22,7 @@ use super::gpu::{DevBuf, Gpu};
 use super::vision::{self, ImageInput, ImageMeta};
 use super::weights::*;
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -57,6 +58,68 @@ fn bf16_cublas_mask() -> u32 {
 }
 
 pub const MAX_CHUNK: usize = 4096;
+
+/// Maximum number of independent per-sequence state slots for batched decode.
+/// Row-major decode kernels (`m5_*_gemv`, `m5_dsa_attention` dense/sparse
+/// paths, `lm_head_forward` vocab-sharded TP2 all-reduce) support T <= 8 rows,
+/// and `ws.logits_all` holds `MAX_BATCH_DECODE` vocab rows.
+pub const MAX_BATCH_SLOTS: usize = 8;
+/// Maximum number of active sequences packed into one batched decode forward.
+pub const MAX_BATCH_DECODE: usize = 8;
+
+/// One packed decode work item for [`Mistral5Model::decode_batch`] /
+/// `Op::BatchDecode`: advance `slot` by one `token`, returning that slot's
+/// next-token logits. `reset` zeroes the slot's GDP state and rewinds its
+/// position to 0 before forwarding the token (used when starting a sequence
+/// without a `prefill_slot` call).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BatchStep {
+    pub slot: u32,
+    pub token: u32,
+    #[serde(default)]
+    pub reset: bool,
+}
+
+impl BatchStep {
+    pub fn new(slot: usize, token: u32) -> Self {
+        Self { slot: slot as u32, token, reset: false }
+    }
+    pub fn reset(slot: usize, token: u32) -> Self {
+        Self { slot: slot as u32, token, reset: true }
+    }
+}
+
+/// Device pointers of one per-DSA-layer KV/indexer cache buffer set.
+#[derive(Clone, Copy, Debug, Default)]
+struct KvPtrs {
+    kc: u64,
+    vc: u64,
+    ks: u64,
+    vs: u64,
+    idx_k: u64,
+    idx_ks: u64,
+}
+
+/// Device pointers identifying the recurrent state (KV caches + GDP state) of
+/// one token row in a packed forward. Owned by value so the packed forward
+/// core can be `&self` while slot buffers live inside `self.slots`.
+#[derive(Clone, Copy, Debug)]
+struct RowState {
+    /// Absolute token position of this row's input token.
+    pos: usize,
+    gdp_rec: u64,
+    gdp_conv: u64,
+    kv: [KvPtrs; 8],
+}
+
+/// State layout for a packed forward pass.
+enum FwdState {
+    /// One contiguous sequence `pos0..pos0+t` sharing a single state slot
+    /// (the existing single-sequence path and slot prefill).
+    Contig(RowState),
+    /// Independent per-row slots/positions (batched decode, one token/slot).
+    Rows(Vec<RowState>),
+}
 
 /// Default initial sequence capacity when `MISTRAL5_INIT_SEQ` is unset.
 /// Buffers grow on demand up to `max_seq` (see `ensure_seq_capacity`).
@@ -135,6 +198,132 @@ pub struct KvLayer {
     pub idx_ks: DevBuf,// [seq_cap] f32
 }
 
+impl KvLayer {
+    fn empty() -> Self {
+        Self {
+            kc: DevBuf::empty(),
+            vc: DevBuf::empty(),
+            ks: DevBuf::empty(),
+            vs: DevBuf::empty(),
+            idx_k: DevBuf::empty(),
+            idx_ks: DevBuf::empty(),
+        }
+    }
+    fn ptrs(&self) -> KvPtrs {
+        KvPtrs {
+            kc: self.kc.ptr,
+            vc: self.vc.ptr,
+            ks: self.ks.ptr,
+            vs: self.vs.ptr,
+            idx_k: self.idx_k.ptr,
+            idx_ks: self.idx_ks.ptr,
+        }
+    }
+}
+
+/// Independent per-sequence decode state for the concurrency MVP. Created by
+/// [`Mistral5Model::alloc_slot`]; GPU buffers are allocated lazily on first
+/// use (prefill/decode) at the same initial capacity as the main sequence
+/// buffers and grow geometrically up to `max_seq`.
+///
+/// A slot owns the 8 DSA KV/indexer caches, GDP recurrent/conv state, and its
+/// own `cur_pos`. MTP state, `hidden_hist`, prefix-cache snapshots and Pixtral
+/// vision embeds are single-sequence-only and are not maintained for slots.
+pub struct SeqSlot {
+    pub id: usize,
+    pub cur_pos: usize,
+    cap: usize,
+    kv: Vec<KvLayer>,
+    gdp_rec: DevBuf,  // f32 [GDP_LAYERS][gdp_state_floats]
+    gdp_conv: DevBuf, // bf16 [GDP_LAYERS][gdp_conv_elems]
+}
+
+impl SeqSlot {
+    fn new(id: usize, dsa_layers: usize) -> Self {
+        let mut kv = Vec::with_capacity(dsa_layers);
+        for _ in 0..dsa_layers {
+            kv.push(KvLayer::empty());
+        }
+        Self {
+            id,
+            cur_pos: 0,
+            cap: 0,
+            kv,
+            gdp_rec: DevBuf::empty(),
+            gdp_conv: DevBuf::empty(),
+        }
+    }
+    fn is_allocated(&self) -> bool {
+        self.cap > 0
+    }
+    fn kv_ptrs(&self) -> [KvPtrs; 8] {
+        let mut out = [KvPtrs::default(); 8];
+        for (i, l) in self.kv.iter().take(8).enumerate() {
+            out[i] = l.ptrs();
+        }
+        out
+    }
+    fn state_ptr(&self, pos: usize) -> RowState {
+        RowState {
+            pos,
+            gdp_rec: self.gdp_rec.ptr,
+            gdp_conv: self.gdp_conv.ptr,
+            kv: self.kv_ptrs(),
+        }
+    }
+}
+
+/// Pure batch-packing plan: validates `steps` against per-slot current
+/// positions (`slot_pos[slot]`, `None` = unoccupied/new slot) and returns one
+/// `(slot, base_pos, reset)` per step in input order. `base_pos` is the input
+/// token's absolute position after applying `reset`.
+///
+/// Rules: 1..=MAX_BATCH_DECODE steps; slot id < MAX_BATCH_SLOTS; slots unique
+/// within a batch; `base_pos + 1 <= max_seq`.
+fn plan_batch_steps(
+    steps: &[BatchStep],
+    slot_pos: &[Option<usize>],
+    max_seq: usize,
+) -> Result<Vec<(usize, usize, bool)>> {
+    ensure!(!steps.is_empty(), "batch decode requires at least one step");
+    ensure!(
+        steps.len() <= MAX_BATCH_DECODE,
+        "batch decode steps {} exceeds max {MAX_BATCH_DECODE}",
+        steps.len()
+    );
+    let mut seen = [false; MAX_BATCH_SLOTS];
+    let mut plan = Vec::with_capacity(steps.len());
+    for (i, st) in steps.iter().enumerate() {
+        let slot = st.slot as usize;
+        ensure!(
+            slot < MAX_BATCH_SLOTS,
+            "batch step {i}: slot {} out of range 0..{MAX_BATCH_SLOTS}",
+            st.slot
+        );
+        ensure!(!seen[slot], "batch step {i}: duplicate slot {slot} in one batch");
+        seen[slot] = true;
+        ensure!(
+            (st.token as usize) < VOCAB,
+            "batch step {i}: token {} out of vocab {VOCAB}",
+            st.token
+        );
+        let base = if st.reset {
+            0
+        } else {
+            slot_pos.get(slot).and_then(|p| *p).unwrap_or(0)
+        };
+        let end = base
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("batch step {i}: position overflow at slot {slot}"))?;
+        ensure!(
+            end <= max_seq,
+            "batch step {i}: slot {slot} position {base} exceeds max_seq {max_seq}"
+        );
+        plan.push((slot, base, st.reset));
+    }
+    Ok(plan)
+}
+
 struct Ws {
     tokens: DevBuf,           // i32 [MAX_CHUNK]
     x_res: DevBuf,            // bf16 [MAX_CHUNK][3][3072]
@@ -171,7 +360,7 @@ struct Ws {
     logits: DevBuf,           // f32 [VOCAB]
     mtp_in: DevBuf,           // bf16 [MAX_CHUNK][2*HIDDEN]
     mtp_res: DevBuf,          // bf16 [MAX_CHUNK][HIDDEN]
-    logits_all: DevBuf,       // f32 [4][VOCAB]
+    logits_all: DevBuf,       // f32 [MAX_BATCH_DECODE][VOCAB]
     argmax_ids: DevBuf,       // i32 [16]
     moe_active_e: DevBuf,     // i32 [512]
     moe_active_start: DevBuf, // i32 [512]
@@ -232,6 +421,10 @@ pub struct Mistral5Model {
     gdp_rec_ckpt: Option<DevBuf>,  // f32 [32][4][196608]
     gdp_conv_ckpt: Option<DevBuf>, // bf16 [32][4][3*16896]
     ws: Ws,
+    /// Per-sequence decode slots for batched decode (`MAX_BATCH_SLOTS`,
+    /// lazily allocated GPU state). Independent of the single-sequence
+    /// `kv`/`gdp_*`/`cur_pos` fields above, which remain the live path.
+    slots: Vec<Option<SeqSlot>>,
     prefix_cache: prefix_cache::PrefixCache,
     prefix_tag: u64,
     /// Serving path may defer the post-prefill prefix snapshot until after
@@ -357,7 +550,7 @@ impl Mistral5Model {
             logits: gpu.alloc_named(VOCAB * 4, "logits")?,
             mtp_in: gpu.alloc_named(mt * 2 * HIDDEN * 2, "mtp_in")?,
             mtp_res: gpu.alloc_named(mt * HIDDEN * 2, "mtp_res")?,
-            logits_all: gpu.alloc_named(4 * VOCAB * 4, "logits_all")?,
+            logits_all: gpu.alloc_named(MAX_BATCH_DECODE * VOCAB * 4, "logits_all")?,
             argmax_ids: gpu.alloc_named(16 * 4, "argmax_ids")?,
             moe_active_e: gpu.alloc_named(EXPERTS * 4, "moe_active_e")?,
             moe_active_start: gpu.alloc_named(EXPERTS * 4, "moe_active_start")?,
@@ -407,6 +600,7 @@ impl Mistral5Model {
             gdp_rec_ckpt,
             gdp_conv_ckpt,
             ws,
+            slots: (0..MAX_BATCH_SLOTS).map(|_| None).collect(),
             prefix_cache,
             prefix_tag,
             defer_snapshot: false,
@@ -453,6 +647,324 @@ impl Mistral5Model {
         }
         self.maybe_snapshot_prefix(tokens, plen);
         Ok(())
+    }
+
+    // ---------------------------------------------------------------------
+    // Per-sequence state slots + batched decode (concurrency MVP)
+    // ---------------------------------------------------------------------
+    //
+    // Slot state is completely independent of the single-sequence
+    // `kv`/`gdp_*`/`cur_pos` fields (which remain the live path and are not
+    // touched by slot APIs). `reset()` above does NOT clear slots: the slot
+    // owner (`alloc_slot`/`free_slot`/`reset_slot`/`prefill_slot`) manages
+    // their lifecycle so single-sequence resets cannot clobber active batches.
+    //
+    // Prefix cache is not used for slots (prefill_slot always runs the full
+    // prompt and captures nothing). MTP is disabled for slots (no hidden_hist
+    // or draft KV). Pixtral vision is not supported in slots (text-only).
+
+    /// Allocate the lowest-numbered free slot id (buffers are allocated
+    /// lazily on first use). Occupancy is tracked by the model; `free_slot`
+    /// releases both occupancy and GPU buffers.
+    pub fn alloc_slot(&mut self) -> Result<usize> {
+        let idx = self.slots.iter().position(|s| s.is_none());
+        let idx = idx.ok_or_else(|| anyhow!("no free batch slots (max {MAX_BATCH_SLOTS})"))?;
+        let dsa_layers = self.kv.len();
+        self.slots[idx] = Some(SeqSlot::new(idx, dsa_layers));
+        Ok(idx)
+    }
+
+    /// Release a slot and its GPU buffers. Under TP2 the head broadcasts
+    /// `Op::FreeSlot` so the node frees the matching slot state.
+    pub fn free_slot(&mut self, slot: usize) -> Result<()> {
+        ensure!(
+            slot < MAX_BATCH_SLOTS,
+            "slot {slot} out of range 0..{MAX_BATCH_SLOTS}"
+        );
+        if let Some(tp) = &self.tp {
+            if tp.is_head {
+                tp.broadcast_op(&super::tp::Op::FreeSlot { slot: slot as u32 })?;
+            }
+        }
+        self.slots[slot] = None;
+        Ok(())
+    }
+
+    /// True if the slot is currently occupied/reserved.
+    pub fn slot_occupied(&self, slot: usize) -> bool {
+        slot < MAX_BATCH_SLOTS && self.slots[slot].is_some()
+    }
+
+    /// Current token position of an occupied slot (0 for unallocated slots).
+    pub fn slot_pos(&self, slot: usize) -> Result<usize> {
+        ensure!(
+            slot < MAX_BATCH_SLOTS,
+            "slot {slot} out of range 0..{MAX_BATCH_SLOTS}"
+        );
+        Ok(self.slots[slot].as_ref().map(|s| s.cur_pos).unwrap_or(0))
+    }
+
+    /// Current logical capacity (tokens) of an allocated slot (0 if its GPU
+    /// buffers have not been allocated yet).
+    pub fn slot_capacity(&self, slot: usize) -> usize {
+        self.slots
+            .get(slot)
+            .and_then(|s| s.as_ref())
+            .map(|s| s.cap)
+            .unwrap_or(0)
+    }
+
+    /// Zero a slot's GDP state and rewind `cur_pos` to 0 (KV contents beyond
+    /// the new position are ignored). Under TP2 the head broadcasts
+    /// `Op::SlotReset`.
+    pub fn reset_slot(&mut self, slot: usize) -> Result<()> {
+        ensure!(
+            slot < MAX_BATCH_SLOTS,
+            "slot {slot} out of range 0..{MAX_BATCH_SLOTS}"
+        );
+        if let Some(tp) = &self.tp {
+            if tp.is_head {
+                tp.broadcast_op(&super::tp::Op::SlotReset { slot: slot as u32 })?;
+            }
+        }
+        self.slot_reset_local(slot)
+    }
+
+    fn slot_reset_local(&mut self, slot: usize) -> Result<()> {
+        ensure!(
+            slot < MAX_BATCH_SLOTS,
+            "slot {slot} out of range 0..{MAX_BATCH_SLOTS}"
+        );
+        let gpu = &self.gpu;
+        if let Some(s) = self.slots[slot].as_mut() {
+            if s.is_allocated() {
+                gpu.memset_zero(&s.gdp_rec)?;
+                gpu.memset_zero(&s.gdp_conv)?;
+            }
+            s.cur_pos = 0;
+        }
+        Ok(())
+    }
+
+    /// Allocate or grow a slot's KV buffers up to at least `need` tokens.
+    /// Deterministic given (slot, need, max_seq) so TP2 ranks grow alike.
+    fn ensure_slot_capacity(&mut self, slot: usize, need: usize) -> Result<()> {
+        ensure!(
+            slot < MAX_BATCH_SLOTS,
+            "slot {slot} out of range 0..{MAX_BATCH_SLOTS}"
+        );
+        ensure!(
+            need > 0 && need <= self.max_seq,
+            "slot {slot} length {need} outside 1..=max_seq {}",
+            self.max_seq
+        );
+        if self.slots[slot].is_none() {
+            let dsa_layers = self.kv.len();
+            self.slots[slot] = Some(SeqSlot::new(slot, dsa_layers));
+        }
+        let cur_cap = self.slots[slot].as_ref().map(|s| s.cap).unwrap_or(0);
+        if cur_cap >= need {
+            return Ok(());
+        }
+        let mut new_cap = if cur_cap == 0 {
+            initial_seq_capacity(self.max_seq)
+        } else {
+            cur_cap
+        };
+        while new_cap < need {
+            new_cap = new_cap.saturating_mul(2);
+        }
+        let new_cap = new_cap.min(self.max_seq).max(need);
+        let rec_bytes = GDP_LAYERS * self.geom.gdp_state_floats() * 4;
+        let conv_bytes = GDP_LAYERS * self.geom.gdp_conv_elems() * 2;
+        let gpu = &self.gpu;
+        let s = self.slots[slot].as_mut().expect("slot created above");
+        for layer in s.kv.iter_mut() {
+            grow_kv_layer(gpu, layer, new_cap, "slot_kv")?;
+        }
+        if s.gdp_rec.is_empty() {
+            s.gdp_rec = gpu.alloc_zeroed(rec_bytes, &format!("slot{slot}_gdp_rec"))?;
+        }
+        if s.gdp_conv.is_empty() {
+            s.gdp_conv = gpu.alloc_zeroed(conv_bytes, &format!("slot{slot}_gdp_conv"))?;
+        }
+        s.cap = new_cap;
+        Ok(())
+    }
+
+    fn slot_contig_state(&self, slot: usize, pos0: usize) -> Result<RowState> {
+        let s = self
+            .slots
+            .get(slot)
+            .and_then(|x| x.as_ref())
+            .ok_or_else(|| anyhow!("slot {slot} is not allocated"))?;
+        Ok(s.state_ptr(pos0))
+    }
+
+    fn validate_slot_prefill(&self, slot: usize, tokens: &[u32]) -> Result<()> {
+        ensure!(
+            slot < MAX_BATCH_SLOTS,
+            "slot {slot} out of range 0..{MAX_BATCH_SLOTS}"
+        );
+        ensure!(!tokens.is_empty(), "slot prefill tokens must not be empty");
+        ensure!(
+            tokens.len() <= self.max_seq,
+            "slot prefill length {} exceeds max_seq {}",
+            tokens.len(),
+            self.max_seq
+        );
+        ensure!(
+            !has_image_tokens(tokens),
+            "slot prefill is text-only (image prompts must use the single-sequence path)"
+        );
+        ensure!(
+            tokens.iter().all(|&t| (t as usize) < VOCAB),
+            "slot prefill token id out of vocab {VOCAB}"
+        );
+        Ok(())
+    }
+
+    /// Prefill a prompt into `slot` (resets the slot first) and optionally
+    /// compute last-token logits into `ws.logits` (read via `read_logits`).
+    /// Serialized per prompt; no prefix cache, MTP, or vision. Under TP2 the
+    /// head broadcasts `Op::SlotForward` so both ranks run the same prompt
+    /// chunks in lockstep and join identical collectives.
+    pub fn prefill_slot(&mut self, slot: usize, tokens: &[u32], want_logits: bool) -> Result<()> {
+        self.validate_slot_prefill(slot, tokens)?;
+        // Allocate/grow on the head before broadcasting so a local allocation
+        // failure never leaves the node waiting for a forward.
+        self.ensure_slot_capacity(slot, tokens.len())?;
+        if let Some(tp) = &self.tp {
+            if tp.is_head {
+                tp.broadcast_op(&super::tp::Op::SlotForward {
+                    slot: slot as u32,
+                    tokens: tokens.to_vec(),
+                    want_logits,
+                })?;
+            }
+        }
+        self.slot_prefill_local(slot, tokens, want_logits)
+    }
+
+    fn slot_prefill_local(&mut self, slot: usize, tokens: &[u32], want_logits: bool) -> Result<()> {
+        self.validate_slot_prefill(slot, tokens)?;
+        self.ensure_slot_capacity(slot, tokens.len())?;
+        self.slot_reset_local(slot)?;
+        let mut off = 0usize;
+        while off < tokens.len() {
+            let n = (tokens.len() - off).min(MAX_CHUNK);
+            let last = off + n == tokens.len();
+            let pos0 = self.slots[slot].as_ref().map(|s| s.cur_pos).unwrap_or(0);
+            let state = FwdState::Contig(self.slot_contig_state(slot, pos0)?);
+            self.forward_core(
+                &tokens[off..off + n],
+                if want_logits && last { 1 } else { 0 },
+                false,
+                None,
+                &state,
+                None,
+            )?;
+            self.gpu.sync()?;
+            if let Some(s) = self.slots[slot].as_mut() {
+                s.cur_pos = pos0 + n;
+            }
+            off += n;
+        }
+        Ok(())
+    }
+
+    fn slot_positions_snapshot(&self) -> Vec<Option<usize>> {
+        self.slots
+            .iter()
+            .map(|s| s.as_ref().map(|x| x.cur_pos))
+            .collect()
+    }
+
+    /// Validate a batched decode schedule against current slot positions and
+    /// pre-allocate/grow all touched slot buffers (without applying resets or
+    /// advancing positions). Idempotent; safe to call on both TP ranks.
+    fn batch_prepare_capacity(&mut self, steps: &[BatchStep]) -> Result<Vec<(usize, usize, bool)>> {
+        let positions = self.slot_positions_snapshot();
+        let plan = plan_batch_steps(steps, &positions, self.max_seq)?;
+        for &(slot, base, _) in &plan {
+            self.ensure_slot_capacity(slot, base + 1)?;
+        }
+        Ok(plan)
+    }
+
+    /// Core batched decode forward: packs one token per step into a single
+    /// `forward_core` pass (shared weight GEMMs/MoE/wide-residual across B
+    /// rows; per-row slot KV/GDP launches), leaves the B logits rows in
+    /// `ws.logits_all`, and advances each touched slot's `cur_pos`.
+    fn batch_decode_local(&mut self, steps: &[BatchStep]) -> Result<()> {
+        let plan = self.batch_prepare_capacity(steps)?;
+        for &(slot, _base, reset) in &plan {
+            if reset {
+                self.slot_reset_local(slot)?;
+            }
+        }
+        let mut rows = Vec::with_capacity(plan.len());
+        for &(slot, base, _) in &plan {
+            let s = self
+                .slots
+                .get(slot)
+                .and_then(|x| x.as_ref())
+                .ok_or_else(|| anyhow!("slot {slot} is not allocated"))?;
+            ensure!(
+                s.cur_pos == base,
+                "slot {slot} position changed during batch prep ({} != {base})",
+                s.cur_pos
+            );
+            rows.push(s.state_ptr(base));
+        }
+        let tokens: Vec<u32> = steps.iter().map(|s| s.token).collect();
+        let state = FwdState::Rows(rows);
+        self.forward_core(&tokens, 3, false, None, &state, None)?;
+        for &(slot, base, _) in &plan {
+            if let Some(s) = self.slots[slot].as_mut() {
+                s.cur_pos = base + 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Batched decode leaving the per-step logits rows in `ws.logits_all`
+    /// (rows `0..steps.len()`, row-major `VOCAB` f32) for GPU sampling or
+    /// `read_logits_all` / `logits_softmax_rows`. Under TP2 the head
+    /// broadcasts `Op::BatchDecode` and both ranks join all layer collectives.
+    pub fn decode_batch_logits(&mut self, steps: &[BatchStep]) -> Result<()> {
+        self.batch_prepare_capacity(steps)?;
+        if let Some(tp) = &self.tp {
+            if tp.is_head {
+                tp.broadcast_op(&super::tp::Op::BatchDecode { steps: steps.to_vec() })?;
+            }
+        }
+        self.batch_decode_local(steps)
+    }
+
+    /// Node-side handler for `Op::BatchDecode`: runs the identical packed
+    /// forward (including lm_head all-reduce) without broadcasting or D2H.
+    pub fn tp_node_batch_decode(&mut self, steps: &[BatchStep]) -> Result<()> {
+        self.batch_decode_local(steps)
+    }
+
+    /// Batched decode returning one f32 logits row per step (in step order).
+    pub fn decode_batch(&mut self, steps: &[BatchStep]) -> Result<Vec<Vec<f32>>> {
+        self.decode_batch_logits(steps)?;
+        let flat = self.read_logits_all(steps.len())?;
+        Ok(flat.chunks_exact(VOCAB).map(|r| r.to_vec()).collect())
+    }
+
+    /// Batched decode returning greedy argmax token per step (GPU argmax +
+    /// one small D2H). Equivalent to `argmax(decode_batch(..)[i])`.
+    pub fn decode_batch_argmax(&mut self, steps: &[BatchStep]) -> Result<Vec<u32>> {
+        self.decode_batch_logits(steps)?;
+        let t = steps.len();
+        self.gpu
+            .argmax_rows(self.ws.logits_all.ptr, self.ws.argmax_ids.ptr, t)?;
+        let mut ids = vec![0i32; t];
+        self.gpu.dtoh_at::<i32>(self.ws.argmax_ids.ptr, &mut ids)?;
+        Ok(ids.into_iter().map(|v| v as u32).collect())
     }
 
     /// Ensure all sequence-sized buffers hold at least `need` tokens.
@@ -1056,7 +1568,17 @@ impl Mistral5Model {
         )
     }
 
-    fn run_gdp(&self, gi: usize, w: &GdpW, pos0: usize, t: usize, ckpt: bool) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn run_gdp(
+        &self,
+        gi: usize,
+        w: &GdpW,
+        pos0: usize,
+        t: usize,
+        ckpt: bool,
+        rec_base: u64,
+        conv_base: u64,
+    ) -> Result<()> {
         let ws = &self.ws;
         let geom = &self.geom;
         let h_local = geom.gdp_h();
@@ -1075,8 +1597,8 @@ impl Mistral5Model {
         )?;
         let rec_state_bytes = geom.gdp_state_floats() * 4;
         let conv_state_bytes = geom.gdp_conv_elems() * 2;
-        let rec_layer = self.gdp_rec.ptr + (gi * rec_state_bytes) as u64;
-        let conv_layer = self.gdp_conv.ptr + (gi * conv_state_bytes) as u64;
+        let rec_layer = rec_base + (gi * rec_state_bytes) as u64;
+        let conv_layer = conv_base + (gi * conv_state_bytes) as u64;
         let (rec_ckpt, conv_ckpt) = if ckpt {
             let rc = self
                 .gdp_rec_ckpt
@@ -1130,10 +1652,79 @@ impl Mistral5Model {
         Ok(())
     }
 
-    fn run_dsa(&self, di: usize, w: &DsaW, pos0: usize, t: usize) -> Result<()> {
+    /// Batched GDP mixer for T <= 8 independent rows (per-slot state).
+    /// Dense projections / gating / output-norm / wo run packed across all T
+    /// rows; only the stateful causal conv and recurrent update are launched
+    /// per row (`t = 1`) against each row's slot pointers and position.
+    fn run_gdp_batch(&self, gi: usize, w: &GdpW, rows: &[RowState]) -> Result<()> {
+        let ws = &self.ws;
+        let geom = &self.geom;
+        let t = rows.len();
+        let h_local = geom.gdp_h();
+        let c_local = geom.gdp_c();
+        let ld_local = geom.gdp_total_rows();
+        self.linear(&w.wqkv_gate, ws.norm_a.ptr, t, ws.gdp_qkv_gate.ptr, 0)?;
+        self.linear_f32_bf16(&w.w_decay_beta, ws.norm_a.ptr, t, ws.gdp_decay_beta.ptr)?;
+        self.gpu.gdp_gating(
+            ws.gdp_decay_beta.ptr,
+            w.a_log.ptr(),
+            w.dt_bias.ptr(),
+            ws.gdp_g.ptr,
+            ws.gdp_beta.ptr,
+            t,
+            h_local,
+        )?;
+        let rec_state_bytes = geom.gdp_state_floats() * 4;
+        let conv_state_bytes = geom.gdp_conv_elems() * 2;
+        for (i, row) in rows.iter().enumerate() {
+            let rec_layer = row.gdp_rec + (gi * rec_state_bytes) as u64;
+            let conv_layer = row.gdp_conv + (gi * conv_state_bytes) as u64;
+            let qkv_row = ws.gdp_qkv_gate.ptr + (i * ld_local * 2) as u64;
+            let conv_row = ws.gdp_conv_out.ptr + (i * c_local * 2) as u64;
+            let g_row = ws.gdp_g.ptr + (i * h_local * 4) as u64;
+            let beta_row = ws.gdp_beta.ptr + (i * 3 * h_local * 4) as u64;
+            let core_row = ws.gdp_core.ptr + (i * h_local * 64 * 2) as u64;
+            self.gpu.gdp_conv(
+                qkv_row,
+                w.conv.ptr(),
+                conv_layer,
+                conv_row,
+                1,
+                0,
+                c_local,
+                ld_local,
+            )?;
+            self.gpu.gdp_recurrent(
+                conv_row,
+                g_row,
+                beta_row,
+                rec_layer,
+                core_row,
+                1,
+                0,
+                h_local,
+                c_local,
+            )?;
+        }
+        self.gpu.gdp_out_norm(
+            ws.gdp_core.ptr,
+            ws.gdp_qkv_gate.ptr,
+            w.o_norm.ptr(),
+            ws.gdp_normed.ptr,
+            t,
+            h_local,
+            c_local,
+            ld_local,
+        )?;
+        self.linear(&w.wo, ws.gdp_normed.ptr, t, ws.out_a.ptr, 0)?;
+        self.tp_allreduce_bf16(ws.out_a.ptr, t * HIDDEN)?;
+        Ok(())
+    }
+
+    fn run_dsa(&self, di: usize, w: &DsaW, kv: &KvPtrs, pos0: usize, t: usize) -> Result<()> {
         let g = self.geom;
         self.run_dsa_kv(
-            &self.kv[di],
+            kv,
             w,
             pos0,
             t,
@@ -1148,7 +1739,7 @@ impl Mistral5Model {
     #[allow(clippy::too_many_arguments)]
     fn run_dsa_kv(
         &self,
-        kv: &KvLayer,
+        kv: &KvPtrs,
         w: &DsaW,
         pos0: usize,
         t: usize,
@@ -1160,7 +1751,7 @@ impl Mistral5Model {
     ) -> Result<()> {
         let ws = &self.ws;
         self.linear(&w.qkv, ws.norm_a.ptr, t, ws.dsa_qkv.ptr, 0)?;
-        self.gpu.dsa_kv_append(ws.dsa_qkv.ptr, kv.kc.ptr, kv.vc.ptr, kv.ks.ptr, kv.vs.ptr, pos0, t, qdim)?;
+        self.gpu.dsa_kv_append(ws.dsa_qkv.ptr, kv.kc, kv.vc, kv.ks, kv.vs, pos0, t, qdim)?;
         self.linear_bf16(&w.idx_kw, ws.norm_a.ptr, t, ws.idx_kw.ptr, 0)?;
 
         let any_sparse = pos0 + t > 2048;
@@ -1180,8 +1771,8 @@ impl Mistral5Model {
                 w.idx_k_norm_b.ptr(),
                 pos0,
                 t,
-                kv.idx_k.ptr,
-                kv.idx_ks.ptr,
+                kv.idx_k,
+                kv.idx_ks,
                 ws.idx_q_fp8.ptr,
                 ws.idx_weff.ptr,
             )?;
@@ -1191,8 +1782,8 @@ impl Mistral5Model {
             self.gpu.dsa_indexer_select(
                 ws.idx_q_fp8.ptr,
                 ws.idx_weff.ptr,
-                kv.idx_k.ptr,
-                kv.idx_ks.ptr,
+                kv.idx_k,
+                kv.idx_ks,
                 ws.selected.ptr,
                 ws.counts.ptr,
                 pos0,
@@ -1206,8 +1797,8 @@ impl Mistral5Model {
                 w.idx_k_norm_b.ptr(),
                 pos0,
                 t,
-                kv.idx_k.ptr,
-                kv.idx_ks.ptr,
+                kv.idx_k,
+                kv.idx_ks,
                 0,
                 0,
             )?;
@@ -1223,10 +1814,10 @@ impl Mistral5Model {
         };
         if dense_cap > 0 {
             self.gpu.dsa_attention_tc(
-                kv.kc.ptr,
-                kv.vc.ptr,
-                kv.ks.ptr,
-                kv.vs.ptr,
+                kv.kc,
+                kv.vc,
+                kv.ks,
+                kv.vs,
                 ws.dsa_qkv.ptr,
                 ws.dsa_attn_out.ptr,
                 pos0,
@@ -1245,10 +1836,10 @@ impl Mistral5Model {
             let out_tail = ws.dsa_attn_out.ptr + (tail_start * out_stride * 2) as u64;
             if use_tc {
                 self.gpu.dsa_attention_tc_sparse(
-                    kv.kc.ptr,
-                    kv.vc.ptr,
-                    kv.ks.ptr,
-                    kv.vs.ptr,
+                    kv.kc,
+                    kv.vc,
+                    kv.ks,
+                    kv.vs,
                     qkv_tail,
                     sel_tail,
                     cnt_tail,
@@ -1261,10 +1852,10 @@ impl Mistral5Model {
                 )?;
             } else {
                 self.gpu.dsa_attention(
-                    kv.kc.ptr,
-                    kv.vc.ptr,
-                    kv.ks.ptr,
-                    kv.vs.ptr,
+                    kv.kc,
+                    kv.vc,
+                    kv.ks,
+                    kv.vs,
                     qkv_tail,
                     sel_tail,
                     cnt_tail,
@@ -1276,6 +1867,117 @@ impl Mistral5Model {
                     out_stride,
                 )?;
             }
+        }
+        self.linear(&w.wo, ws.dsa_attn_out.ptr, t, ws.out_a.ptr, 0)?;
+        if do_ar {
+            self.tp_allreduce_bf16(ws.out_a.ptr, t * HIDDEN)?;
+        }
+        Ok(())
+    }
+
+    /// Batched DSA mixer for T <= 8 independent rows (per-slot KV/indexer
+    /// caches). Dense projections run packed across all T rows; the stateful
+    /// per-token KV append, indexer prepare/select, and attention launch once
+    /// per row (`t = 1`) against that row's slot cache pointers and position.
+    /// Attention always uses the scalar kernel (matching the existing t <= 8
+    /// decode path; dense rows ignore selected/counts, sparse rows are
+    /// selected per row).
+    fn run_dsa_batch(&self, di: usize, w: &DsaW, rows: &[RowState]) -> Result<()> {
+        let g = self.geom;
+        let ws = &self.ws;
+        let t = rows.len();
+        let q_heads = g.dsa_q_heads();
+        let qdim = g.dsa_qdim();
+        let qkv_rows = g.dsa_qkv_rows();
+        let out_stride = qdim;
+        let do_ar = g.is_tp();
+        self.linear(&w.qkv, ws.norm_a.ptr, t, ws.dsa_qkv.ptr, 0)?;
+        for (i, row) in rows.iter().enumerate() {
+            let kv = &row.kv[di];
+            self.gpu.dsa_kv_append(
+                ws.dsa_qkv.ptr + (i * qkv_rows * 2) as u64,
+                kv.kc,
+                kv.vc,
+                kv.ks,
+                kv.vs,
+                row.pos,
+                1,
+                qdim,
+            )?;
+        }
+        self.linear_bf16(&w.idx_kw, ws.norm_a.ptr, t, ws.idx_kw.ptr, 0)?;
+        let any_sparse = rows.iter().any(|r| r.pos >= INDEXER_TOPK);
+        if any_sparse {
+            self.gpu.dsa_ln3072(
+                ws.norm_a.ptr,
+                w.idx_q_norm_w.ptr(),
+                w.idx_q_norm_b.ptr(),
+                ws.idx_q_in.ptr,
+                t,
+            )?;
+            self.linear(&w.idx_wq_b, ws.idx_q_in.ptr, t, ws.idx_q.ptr, 0)?;
+        }
+        for (i, row) in rows.iter().enumerate() {
+            let kv = &row.kv[di];
+            let kw_row = ws.idx_kw.ptr + (i * INDEXER_KW_ROWS * 2) as u64;
+            if row.pos >= INDEXER_TOPK {
+                let q_row = ws.idx_q.ptr + (i * INDEXER_Q_ROWS * 2) as u64;
+                let qfp8_row = ws.idx_q_fp8.ptr + (i * INDEXER_Q_ROWS) as u64;
+                let weff_row = ws.idx_weff.ptr + (i * 4 * 4) as u64;
+                self.gpu.dsa_indexer_prepare(
+                    q_row,
+                    kw_row,
+                    w.idx_k_norm_w.ptr(),
+                    w.idx_k_norm_b.ptr(),
+                    row.pos,
+                    1,
+                    kv.idx_k,
+                    kv.idx_ks,
+                    qfp8_row,
+                    weff_row,
+                )?;
+                self.gpu.dsa_indexer_select(
+                    qfp8_row,
+                    weff_row,
+                    kv.idx_k,
+                    kv.idx_ks,
+                    ws.selected.ptr + (i * INDEXER_TOPK * 4) as u64,
+                    ws.counts.ptr + (i * 4) as u64,
+                    row.pos,
+                    1,
+                )?;
+            } else {
+                self.gpu.dsa_indexer_prepare(
+                    0,
+                    kw_row,
+                    w.idx_k_norm_w.ptr(),
+                    w.idx_k_norm_b.ptr(),
+                    row.pos,
+                    1,
+                    kv.idx_k,
+                    kv.idx_ks,
+                    0,
+                    0,
+                )?;
+            }
+        }
+        for (i, row) in rows.iter().enumerate() {
+            let kv = &row.kv[di];
+            self.gpu.dsa_attention(
+                kv.kc,
+                kv.vc,
+                kv.ks,
+                kv.vs,
+                ws.dsa_qkv.ptr + (i * qkv_rows * 2) as u64,
+                ws.selected.ptr + (i * INDEXER_TOPK * 4) as u64,
+                ws.counts.ptr + (i * 4) as u64,
+                ws.dsa_attn_out.ptr + (i * out_stride * 2) as u64,
+                row.pos,
+                1,
+                q_heads,
+                qkv_rows,
+                out_stride,
+            )?;
         }
         self.linear(&w.wo, ws.dsa_attn_out.ptr, t, ws.out_a.ptr, 0)?;
         if do_ar {
@@ -1477,6 +2179,47 @@ impl Mistral5Model {
             .ok_or_else(|| anyhow!("chunk position overflow pos0={pos0} t={t}"))?;
         ensure!(end <= self.max_seq, "position {end} exceeds max_seq {}", self.max_seq);
         self.ensure_seq_capacity(end)?;
+        let state = FwdState::Contig(self.main_contig_state(pos0));
+        self.forward_core(tokens, logits_rows, ckpt, vision, &state, Some(pos0))
+    }
+
+    fn main_contig_state(&self, pos0: usize) -> RowState {
+        let mut kv = [KvPtrs::default(); 8];
+        for (i, l) in self.kv.iter().take(8).enumerate() {
+            kv[i] = l.ptrs();
+        }
+        RowState {
+            pos: pos0,
+            gdp_rec: self.gdp_rec.ptr,
+            gdp_conv: self.gdp_conv.ptr,
+            kv,
+        }
+    }
+
+    /// Packed forward core shared by the single-sequence path, per-slot
+    /// prompt prefill, and batched decode. `state` maps rows to KV/GDP state
+    /// and absolute positions; linear/MoE/wide-residual work runs packed over
+    /// all `t` rows, while stateful GDP/DSA updates dispatch to the contiguous
+    /// kernels (`Contig`) or per-row `t = 1` launches (`Rows`).
+    /// When `aux_pos0` is `Some(pos0)` the main-sequence `last_hidden` and
+    /// `hidden_hist` (MTP) side buffers are updated; slot rows pass `None`.
+    fn forward_core(
+        &self,
+        tokens: &[u32],
+        logits_rows: u8,
+        ckpt: bool,
+        vision: Option<&VisionChunk>,
+        state: &FwdState,
+        aux_pos0: Option<usize>,
+    ) -> Result<()> {
+        let t = tokens.len();
+        ensure!(t > 0 && t <= MAX_CHUNK, "chunk size {t} outside 1..={MAX_CHUNK}");
+        if logits_rows >= 2 {
+            ensure!(
+                t <= MAX_BATCH_DECODE,
+                "packed logits rows t={t} exceeds max {MAX_BATCH_DECODE}"
+            );
+        }
         let ws = &self.ws;
         // Upload tokens as i32 (on stream)
         let tok_i32: Vec<i32> = tokens.iter().map(|&x| x as i32).collect();
@@ -1501,9 +2244,30 @@ impl Mistral5Model {
 
         for b in 0..LAYERS {
             let blk = &self.weights.blocks[b];
-            match &blk.mixer {
-                MixerW::Gdp(g) => self.run_gdp(blk.spec.gdp_idx as usize, g, pos0, t, ckpt)?,
-                MixerW::Dsa(d) => self.run_dsa(blk.spec.dsa_idx as usize, d, pos0, t)?,
+            match state {
+                FwdState::Contig(cs) => match &blk.mixer {
+                    MixerW::Gdp(g) => self.run_gdp(
+                        blk.spec.gdp_idx as usize,
+                        g,
+                        cs.pos,
+                        t,
+                        ckpt,
+                        cs.gdp_rec,
+                        cs.gdp_conv,
+                    )?,
+                    MixerW::Dsa(d) => {
+                        let di = blk.spec.dsa_idx as usize;
+                        self.run_dsa(di, d, &cs.kv[di], cs.pos, t)?
+                    }
+                },
+                FwdState::Rows(rows) => match &blk.mixer {
+                    MixerW::Gdp(g) => {
+                        self.run_gdp_batch(blk.spec.gdp_idx as usize, g, rows)?
+                    }
+                    MixerW::Dsa(d) => {
+                        self.run_dsa_batch(blk.spec.dsa_idx as usize, d, rows)?
+                    }
+                },
             }
             // Shortcut MoE routed partial reads norm_b (pre-mixer shortcut read).
             // For large TP prefill launch it on the alternate stream and join only
@@ -1595,17 +2359,19 @@ impl Mistral5Model {
             )?;
         }
 
-        if t > 0 {
-            let last_row = ws.hidden.ptr + ((t - 1) * HIDDEN * 2) as u64;
-            self.gpu
-                .d2d_copy(self.last_hidden.ptr, last_row, HIDDEN * 2)?;
-        }
-        if self.mtp_kv.is_some() && t > 0 {
-            self.gpu.d2d_copy(
-                self.hidden_hist.ptr + (pos0 * HIDDEN * 2) as u64,
-                ws.hidden.ptr,
-                t * HIDDEN * 2,
-            )?;
+        if let Some(pos0) = aux_pos0 {
+            if t > 0 {
+                let last_row = ws.hidden.ptr + ((t - 1) * HIDDEN * 2) as u64;
+                self.gpu
+                    .d2d_copy(self.last_hidden.ptr, last_row, HIDDEN * 2)?;
+            }
+            if self.mtp_kv.is_some() && t > 0 {
+                self.gpu.d2d_copy(
+                    self.hidden_hist.ptr + (pos0 * HIDDEN * 2) as u64,
+                    ws.hidden.ptr,
+                    t * HIDDEN * 2,
+                )?;
+            }
         }
         if logits_rows == 1 {
             let last_row = ws.hidden.ptr + ((t - 1) * HIDDEN * 2) as u64;
@@ -2123,14 +2889,21 @@ impl Mistral5Model {
     }
 
     pub fn read_logits_all(&self, rows: usize) -> Result<Vec<f32>> {
+        ensure!(
+            rows > 0 && rows <= MAX_BATCH_DECODE,
+            "logits rows {rows} out of range 1..={MAX_BATCH_DECODE}"
+        );
         let mut out = vec![0f32; rows * VOCAB];
         self.gpu.dtoh_at::<f32>(self.ws.logits_all.ptr, &mut out)?;
         Ok(out)
     }
 
-    /// In-place softmax (temperature + min_p) of `rows` verify logits rows in one launch.
+    /// In-place softmax (temperature + min_p) of `rows` verify/batch logits rows in one launch.
     pub fn logits_softmax_rows(&self, rows: usize, inv_temp: f32, min_p: f32) -> Result<()> {
-        ensure!(rows > 0 && rows <= 4, "logits rows {rows} out of range");
+        ensure!(
+            rows > 0 && rows <= MAX_BATCH_DECODE,
+            "logits rows {rows} out of range 1..={MAX_BATCH_DECODE}"
+        );
         self.gpu
             .softmax_minp(self.ws.logits_all.ptr, self.ws.logits_all.ptr, rows, VOCAB, inv_temp, min_p)
     }
@@ -2155,7 +2928,10 @@ impl Mistral5Model {
     }
 
     pub fn logits_row_prob(&self, row: usize, tok: u32) -> Result<f32> {
-        ensure!(row < 4 && (tok as usize) < VOCAB, "logits_row_prob out of range");
+        ensure!(
+            row < MAX_BATCH_DECODE && (tok as usize) < VOCAB,
+            "logits_row_prob out of range"
+        );
         let p = self.ws.logits_all.ptr + (row * VOCAB * 4 + tok as usize * 4) as u64;
         let mut v = [0f32; 1];
         self.gpu.dtoh_at::<f32>(p, &mut v)?;
@@ -2185,13 +2961,13 @@ impl Mistral5Model {
     }
 
     pub fn logits_row_sample(&self, row: usize, u: f32) -> Result<u32> {
-        ensure!(row < 4, "logits row {row} out of range");
+        ensure!(row < MAX_BATCH_DECODE, "logits row {row} out of range");
         let p = self.ws.logits_all.ptr + (row * VOCAB * 4) as u64;
         self.sample_prob_vec(p, 0, false, u)
     }
 
     pub fn residual_sample_rows(&self, p_row: usize, q_row: usize, u: f32) -> Result<u32> {
-        ensure!(p_row < 4 && q_row < 4, "residual rows out of range");
+        ensure!(p_row < MAX_BATCH_DECODE && q_row < 4, "residual rows out of range");
         let p = self.ws.logits_all.ptr + (p_row * VOCAB * 4) as u64;
         let q = self.ws.draft_probs.ptr + (q_row * VOCAB * 4) as u64;
         self.sample_prob_vec(p, q, true, u)
@@ -2345,7 +3121,7 @@ impl Mistral5Model {
             ws.norm_b.ptr,
             1,
         )?;
-        self.run_dsa_kv(kv, &mtp.dsa, pos, 1, DSA_HEADS, DSA_ATTN_OUT, DSA_ATTN_OUT + 2 * DSA_KV_DIM, DSA_ATTN_OUT, false)?;
+        self.run_dsa_kv(&kv.ptrs(), &mtp.dsa, pos, 1, DSA_HEADS, DSA_ATTN_OUT, DSA_ATTN_OUT + 2 * DSA_KV_DIM, DSA_ATTN_OUT, false)?;
         self.run_moe_routed_partial(&mtp.moe, 1, EXPERT_INTER, EXPERT_INTER, false)?;
         self.gpu.mtp_add_rms_norm(
             ws.mtp_res.ptr,
@@ -2924,4 +3700,85 @@ pub fn sample_token(
         }
     }
     best as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_batch_steps_packs_positions_and_resets() {
+        let slot_pos = [Some(7usize), None, Some(0)];
+        let steps = vec![
+            BatchStep::new(0, 11),
+            BatchStep::new(1, 22),
+            BatchStep { slot: 2, token: 33, reset: true },
+        ];
+        let plan = plan_batch_steps(&steps, &slot_pos, 1024).unwrap();
+        assert_eq!(plan, vec![(0, 7, false), (1, 0, false), (2, 0, true)]);
+    }
+
+    #[test]
+    fn plan_batch_steps_advances_sequentially_per_slot() {
+        let mut cur = [0usize; MAX_BATCH_SLOTS];
+        for round in 0..4usize {
+            let slots: Vec<Option<usize>> = cur.iter().map(|p| Some(*p)).collect();
+            let steps = vec![
+                BatchStep::new(3, (100 + round) as u32),
+                BatchStep::new(0, (200 + round) as u32),
+            ];
+            let plan = plan_batch_steps(&steps, &slots, 1024).unwrap();
+            assert_eq!(plan[0], (3, round, false));
+            assert_eq!(plan[1], (0, round, false));
+            for (slot, base, _) in plan {
+                cur[slot] = base + 1;
+            }
+        }
+        assert_eq!(cur[0], 4);
+        assert_eq!(cur[3], 4);
+    }
+
+    #[test]
+    fn plan_batch_steps_rejects_bad_batches() {
+        let slots = vec![Some(0usize); MAX_BATCH_SLOTS];
+        assert!(plan_batch_steps(&[], &slots, 1024).is_err());
+        // duplicate slot
+        let dup = vec![BatchStep::new(1, 5), BatchStep::new(1, 6)];
+        assert!(plan_batch_steps(&dup, &slots, 1024).is_err());
+        // slot out of range
+        let bad = vec![BatchStep::new(MAX_BATCH_SLOTS, 5)];
+        assert!(plan_batch_steps(&bad, &slots, 1024).is_err());
+        // token out of vocab
+        let bad_tok = vec![BatchStep::new(0, VOCAB as u32)];
+        assert!(plan_batch_steps(&bad_tok, &slots, 1024).is_err());
+        // over max batch width
+        let too_many: Vec<BatchStep> = (0..=MAX_BATCH_DECODE)
+            .map(|i| BatchStep::new(i, 1))
+            .collect();
+        assert!(plan_batch_steps(&too_many, &slots, 1024).is_err());
+        // position at max_seq
+        let mut at_end = vec![None; MAX_BATCH_SLOTS];
+        at_end[0] = Some(1024);
+        assert!(plan_batch_steps(&[BatchStep::new(0, 1)], &at_end, 1024).is_err());
+        // a reset at max_seq is allowed (rewinds to position 0)
+        let reset = vec![BatchStep { slot: 0, token: 1, reset: true }];
+        assert_eq!(plan_batch_steps(&reset, &at_end, 1024).unwrap(), vec![(0, 0, true)]);
+    }
+
+    #[test]
+    fn batch_step_serde_roundtrip() {
+        let s = BatchStep::reset(3, 42);
+        let j = serde_json::to_string(&s).unwrap();
+        let back: BatchStep = serde_json::from_str(&j).unwrap();
+        assert_eq!(s, back);
+        // reset field defaults to false for older/clients omitting it.
+        let plain: BatchStep = serde_json::from_str(r#"{"slot":2,"token":9}"#).unwrap();
+        assert_eq!(plain, BatchStep::new(2, 9));
+    }
+
+    #[test]
+    fn decode_row_bounds_fit_max_batch() {
+        assert!(MAX_BATCH_DECODE <= 8, "row-major gemv kernels support T <= 8");
+        assert!(MAX_BATCH_SLOTS >= MAX_BATCH_DECODE);
+    }
 }

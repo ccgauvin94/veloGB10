@@ -182,6 +182,26 @@ pub fn run_node(
                     return Err(fail(&mut stream, e));
                 }
             }
+            Ok(Op::SlotForward { slot, tokens, want_logits }) => {
+                if let Err(e) = model.prefill_slot(slot as usize, &tokens, want_logits) {
+                    return Err(fail(&mut stream, e));
+                }
+            }
+            Ok(Op::SlotReset { slot }) => {
+                if let Err(e) = model.reset_slot(slot as usize) {
+                    return Err(fail(&mut stream, e));
+                }
+            }
+            Ok(Op::FreeSlot { slot }) => {
+                if let Err(e) = model.free_slot(slot as usize) {
+                    return Err(fail(&mut stream, e));
+                }
+            }
+            Ok(Op::BatchDecode { steps }) => {
+                if let Err(e) = model.tp_node_batch_decode(&steps) {
+                    return Err(fail(&mut stream, e));
+                }
+            }
             Ok(Op::PrefixAck { .. }) => {
                 return Err(fail(
                     &mut stream,

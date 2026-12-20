@@ -13,6 +13,7 @@ pub mod chat;
 pub mod gpu;
 pub mod weights;
 pub mod model;
+pub mod sched;
 pub mod serve;
 pub mod tp;
 pub mod vision;

@@ -41,6 +41,24 @@ pub enum Op {
     PrefixAck { prefix_len: usize },
     Verify { tokens: Vec<u32>, pos0: usize },
     Commit { acc: usize, k: usize, pos0: usize },
+    /// Prefill one prompt into a per-sequence batch slot (serialized per
+    /// prompt). Both ranks reset that slot and forward the same chunks in
+    /// lockstep (text-only; no prefix cache / MTP / vision).
+    SlotForward {
+        slot: u32,
+        tokens: Vec<u32>,
+        want_logits: bool,
+    },
+    /// Reset a batch slot's GDP state and position to 0 on both ranks.
+    SlotReset { slot: u32 },
+    /// Release a batch slot (drops GPU state) on both ranks.
+    FreeSlot { slot: u32 },
+    /// Batched decode: one token per step against per-slot state, packed into
+    /// a single forward with shared weight reads. Both ranks apply the same
+    /// schedule and join the same collectives; only the head reads logits.
+    BatchDecode {
+        steps: Vec<crate::mistral5::model::BatchStep>,
+    },
     /// Draft-step synchronization: head has placed its MTP hidden in `out_a`;
     /// both ranks run the vocab-sharded draft lm_head and FP32 logits all-reduce.
     Draft { step: usize },
@@ -150,5 +168,40 @@ impl TpRank {
         let mut buf = vec![0u8; len];
         stream.read_exact(&mut buf)?;
         Ok(serde_json::from_slice(&buf)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mistral5::model::BatchStep;
+
+    #[test]
+    fn batch_ops_serde_roundtrip() {
+        let ops = vec![
+            Op::SlotForward { slot: 2, tokens: vec![1, 2, 3], want_logits: true },
+            Op::SlotReset { slot: 2 },
+            Op::FreeSlot { slot: 2 },
+            Op::BatchDecode {
+                steps: vec![BatchStep::new(0, 11), BatchStep::reset(3, 22)],
+            },
+        ];
+        for op in ops {
+            let j = serde_json::to_string(&op).unwrap();
+            let back: Op = serde_json::from_str(&j).unwrap();
+            match (&op, &back) {
+                (
+                    Op::BatchDecode { steps: a },
+                    Op::BatchDecode { steps: b },
+                ) => assert_eq!(a, b),
+                (Op::SlotForward { slot: a, tokens: ta, want_logits: wa },
+                 Op::SlotForward { slot: b, tokens: tb, want_logits: wb }) => {
+                    assert_eq!((a, ta, wa), (b, tb, wb));
+                }
+                (Op::SlotReset { slot: a }, Op::SlotReset { slot: b }) => assert_eq!(a, b),
+                (Op::FreeSlot { slot: a }, Op::FreeSlot { slot: b }) => assert_eq!(a, b),
+                _ => panic!("op roundtrip variant mismatch"),
+            }
+        }
     }
 }
