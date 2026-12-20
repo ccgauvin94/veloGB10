@@ -38,6 +38,17 @@ pub const FNS: &[&str] = &[
     "m5_dsa_indexer_select_rows",
     "m5_dsa_indexer_select_from_scores",
     "m5_dsa_indexer_select_rows_from_scores",
+    "m5_dsa_sel_init",
+    "m5_dsa_sel_hist_hi",
+    "m5_dsa_sel_hist_mid",
+    "m5_dsa_sel_hist_lo",
+    "m5_dsa_sel_choose_hi",
+    "m5_dsa_sel_choose_mid",
+    "m5_dsa_sel_choose_lo",
+    "m5_dsa_sel_gather",
+    "m5_dsa_sel_tie_prefix",
+    "m5_dsa_sel_tie_gather",
+    "m5_dsa_sel_sort",
     "m5_dsa_attention",
     "m5_dsa_attention_rows",
     "m5_moe_up_nv4",
@@ -973,13 +984,14 @@ impl Gpu {
         if t == 0 {
             return Ok(());
         }
-        let gx = (pos0 + t).div_ceil(8).max(1) as u32;
+        let gx = (pos0 + t).div_ceil(64).max(1) as u32;
+        let gy = t.div_ceil(4).max(1) as u32;
         let mut a = KArgs::new();
         a.v(qfp8).v(weff).v(kcache).v(kscache).v(scores)
             .v(pos0 as i32).v(t as i32).v(stride as i32);
         self.launch(
             "m5_dsa_indexer_score_range",
-            (gx, t as u32, 1),
+            (gx, gy, 1),
             (256, 1, 1),
             0,
             &mut a,
@@ -1004,7 +1016,7 @@ impl Gpu {
         if t == 0 || max_n_keys == 0 {
             return Ok(());
         }
-        let gx = max_n_keys.div_ceil(8).max(1) as u32;
+        let gx = max_n_keys.div_ceil(64).max(1) as u32;
         let mut a = KArgs::new();
         a.v(desc).v(qfp8).v(weff).v(scores)
             .v(layer as i32).v(t as i32).v(stride as i32);
@@ -1070,6 +1082,93 @@ impl Gpu {
             0,
             &mut a,
         )
+    }
+
+    /// Multi-block parallel top-2048 selection from cached ordered scores.
+    /// `desc == 0` selects contiguous rows at positions `pos_base + row`;
+    /// otherwise positions come from the row-batch descriptor. Dense rows are
+    /// skipped (or zeroed with counts=0 when `zero_dense`), sparse rows get
+    /// `counts[row] = 2048`. Exact output match with the single-block selectors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_indexer_select_parallel(
+        &self,
+        desc: u64,
+        scores: u64,
+        selected_tmp: u64,
+        selected: u64,
+        counts: u64,
+        pos_base: usize,
+        t: usize,
+        stride: usize,
+        chunks: usize,
+        hist: u64,
+        state: u64,
+        tie_counts: u64,
+        tie_prefix: u64,
+        zero_dense: bool,
+    ) -> Result<()> {
+        if t == 0 {
+            return Ok(());
+        }
+        let chunks = chunks.clamp(1, 64);
+        let rows = t as u32;
+        let ch = chunks as u32;
+        let pos_base_i = pos_base as i32;
+        let stride_i = stride as i32;
+        let zero_i = if zero_dense { 1i32 } else { 0i32 };
+        // init
+        {
+            let mut a = KArgs::new();
+            a.v(hist).v(state).v(t as i32);
+            self.launch("m5_dsa_sel_init", (rows, 1, 1), (256, 1, 1), 0, &mut a)?;
+        }
+        let hist_choose = [
+            ("m5_dsa_sel_hist_hi", "m5_dsa_sel_choose_hi"),
+            ("m5_dsa_sel_hist_mid", "m5_dsa_sel_choose_mid"),
+            ("m5_dsa_sel_hist_lo", "m5_dsa_sel_choose_lo"),
+        ];
+        for (hist_name, choose_name) in hist_choose {
+            {
+                let mut a = KArgs::new();
+                a.v(desc).v(scores).v(stride_i).v(pos_base_i).v(t as i32)
+                    .v(chunks as i32).v(state).v(hist);
+                self.launch(hist_name, (ch, rows, 1), (256, 1, 1), 0, &mut a)?;
+            }
+            {
+                let mut a = KArgs::new();
+                a.v(desc).v(hist).v(state).v(pos_base_i).v(t as i32);
+                self.launch(choose_name, (rows, 1, 1), (256, 1, 1), 0, &mut a)?;
+            }
+        }
+        // gather strict winners + per-chunk tie counts
+        {
+            let mut a = KArgs::new();
+            a.v(desc).v(scores).v(stride_i).v(pos_base_i).v(t as i32)
+                .v(chunks as i32).v(state).v(selected_tmp).v(tie_counts);
+            self.launch("m5_dsa_sel_gather", (ch, rows, 1), (256, 1, 1), 0, &mut a)?;
+        }
+        // exclusive prefix of tie counts per chunk
+        {
+            let mut a = KArgs::new();
+            a.v(desc).v(state).v(tie_counts).v(tie_prefix)
+                .v(pos_base_i).v(t as i32).v(chunks as i32);
+            self.launch("m5_dsa_sel_tie_prefix", (rows, 1, 1), (64, 1, 1), 0, &mut a)?;
+        }
+        // gather threshold ties in key-index order
+        {
+            let mut a = KArgs::new();
+            a.v(desc).v(scores).v(stride_i).v(pos_base_i).v(t as i32).v(chunks as i32)
+                .v(state).v(tie_counts).v(tie_prefix).v(selected_tmp);
+            self.launch("m5_dsa_sel_tie_gather", (ch, rows, 1), (256, 1, 1), 0, &mut a)?;
+        }
+        // pack, sort descending, write indices + counts
+        {
+            let mut a = KArgs::new();
+            a.v(desc).v(scores).v(stride_i).v(pos_base_i).v(t as i32)
+                .v(selected_tmp).v(counts).v(selected).v(zero_i);
+            self.launch("m5_dsa_sel_sort", (rows, 1, 1), (512, 1, 1), 0, &mut a)?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

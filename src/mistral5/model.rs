@@ -108,6 +108,9 @@ const DSA_SEL_SCORE_CACHE: usize = 4096;
 /// Query rows per prefill tile for the long-context cached DSA indexer score
 /// workspace (<= MAX_SLOT_ROWS so `ws.dsa_scores` holds a whole tile).
 const DSA_SCORE_TILE_ROWS: usize = 32;
+/// Minimum context length at which top-2048 selection switches from the
+/// single-block per-row selector to the multi-block parallel radix selector.
+const DSA_PAR_SELECT_MIN: usize = 65536;
 /// Maximum rows held by the per-slot stochastic draft-probability workspace.
 pub const MAX_DRAFT_ROWS: usize = MAX_BATCH_SLOTS * MAX_MTP_GROUP_ROWS; // 32
 
@@ -583,6 +586,11 @@ struct Ws {
     idx_q_fp8: DevBuf,        // u8 [MAX_CHUNK][512]
     idx_weff: DevBuf,         // f32 [MAX_CHUNK][4]
     dsa_scores: DevBuf,       // u32 [MAX_SLOT_ROWS][max_seq] ordered indexer scores
+    dsa_sel_hist: DevBuf,     // u32 [MAX_SLOT_ROWS][2048] parallel-select histograms
+    dsa_sel_state: DevBuf,    // M5SelState [MAX_SLOT_ROWS] (opaque 32 B/row)
+    dsa_sel_tie_counts: DevBuf, // i32 [MAX_SLOT_ROWS][64]
+    dsa_sel_tie_prefix: DevBuf, // i32 [MAX_SLOT_ROWS][64]
+    dsa_sel_tmp: DevBuf,      // i32 [MAX_SLOT_ROWS][2048] unsorted gather buffer
     dsa_attn_out: DevBuf,     // bf16 [MAX_CHUNK][4096]
     router_logits: DevBuf,    // f32 [MAX_CHUNK][512]
     h_lat: DevBuf,            // bf16 [MAX_CHUNK][768]
@@ -955,6 +963,11 @@ impl Mistral5Model {
             idx_q_fp8: gpu.alloc_named(mt * 512, "idx_q_fp8")?,
             idx_weff: gpu.alloc_named(mt * 4 * 4, "idx_weff")?,
             dsa_scores: gpu.alloc_named(MAX_SLOT_ROWS * max_seq * 4, "dsa_scores")?,
+            dsa_sel_hist: gpu.alloc_named(MAX_SLOT_ROWS * 2048 * 4, "dsa_sel_hist")?,
+            dsa_sel_state: gpu.alloc_named(MAX_SLOT_ROWS * 32, "dsa_sel_state")?,
+            dsa_sel_tie_counts: gpu.alloc_named(MAX_SLOT_ROWS * 64 * 4, "dsa_sel_tie_counts")?,
+            dsa_sel_tie_prefix: gpu.alloc_named(MAX_SLOT_ROWS * 64 * 4, "dsa_sel_tie_prefix")?,
+            dsa_sel_tmp: gpu.alloc_named(MAX_SLOT_ROWS * INDEXER_TOPK * 4, "dsa_sel_tmp")?,
             dsa_attn_out: gpu.alloc_named(mt * 4096 * 2, "dsa_attn_out")?,
             router_logits: gpu.alloc_named(mt * 512 * 4, "router_logits")?,
             h_lat: gpu.alloc_named(mt * 768 * 2, "h_lat")?,
@@ -2709,9 +2722,10 @@ impl Mistral5Model {
         Ok(RowBatch { desc: self.ws.row_batch_desc.ptr, n_groups })
     }
 
-    /// Upload a minimal row-batch descriptor for MTP draft rows: only per-row
-    /// position and idx_k/idx_ks pointers are consumed by the long-context DSA
-    /// indexer score/select kernels.
+    /// Upload the row-batch descriptor for MTP draft rows: per-row position,
+    /// layer-0 KV pointers (attention) and idx_k/idx_ks pointers (indexer),
+    /// grouped by slot (identical idx_k pointer) so the tiled score kernel
+    /// shares one K pass across rows of the same slot.
     fn upload_dsa_mtp_row_batch(&self, rows: &[(KvPtrs, usize)]) -> Result<u64> {
         ensure!(
             !rows.is_empty() && rows.len() <= MAX_SLOT_ROWS,
@@ -2723,11 +2737,41 @@ impl Mistral5Model {
         for (i, (kv, pos)) in rows.iter().enumerate() {
             let r = &mut desc.rows[i];
             r.pos = *pos as u32;
+            r.kv_kc[0] = kv.kc;
+            r.kv_vc[0] = kv.vc;
+            r.kv_ks[0] = kv.ks;
+            r.kv_vs[0] = kv.vs;
             for l in 0..8 {
                 r.idx_k[l] = kv.idx_k;
                 r.idx_ks[l] = kv.idx_ks;
             }
         }
+        let mut keys: Vec<u64> = Vec::new();
+        let mut members: Vec<Vec<usize>> = Vec::new();
+        for (i, (kv, _)) in rows.iter().enumerate() {
+            if let Some(g) = keys.iter().position(|&k| k == kv.idx_k) {
+                members[g].push(i);
+            } else {
+                keys.push(kv.idx_k);
+                members.push(vec![i]);
+            }
+        }
+        let mut order = Vec::with_capacity(rows.len());
+        let mut group_start = Vec::with_capacity(members.len() + 1);
+        for m in &members {
+            group_start.push(order.len() as u32);
+            for &i in m {
+                order.push(i as u32);
+            }
+        }
+        group_start.push(order.len() as u32);
+        for (i, &ri) in order.iter().enumerate() {
+            desc.order[i] = ri;
+        }
+        for (g, &st) in group_start.iter().enumerate() {
+            desc.group_start[g] = st;
+        }
+        desc.n_groups = (group_start.len() - 1) as u32;
         let bytes = unsafe {
             std::slice::from_raw_parts(
                 &desc as *const RowBatchDesc as *const u8,
@@ -2736,6 +2780,42 @@ impl Mistral5Model {
         };
         self.gpu.htod(self.ws.row_batch_desc.ptr, bytes)?;
         Ok(self.ws.row_batch_desc.ptr)
+    }
+
+    /// Multi-block parallel top-2048 selection from `scores` (cached ordered
+    /// scores) into `selected`/`counts`. `desc == 0` selects contiguous rows at
+    /// positions `pos_base + row`.
+    #[allow(clippy::too_many_arguments)]
+    fn dsa_select_parallel(
+        &self,
+        desc: u64,
+        scores: u64,
+        selected: u64,
+        counts: u64,
+        pos_base: usize,
+        t: usize,
+        stride: usize,
+        max_n_keys: usize,
+        zero_dense: bool,
+    ) -> Result<()> {
+        let chunks = max_n_keys.div_ceil(16384).clamp(1, 64);
+        let ws = &self.ws;
+        self.gpu.dsa_indexer_select_parallel(
+            desc,
+            scores,
+            ws.dsa_sel_tmp.ptr,
+            selected,
+            counts,
+            pos_base,
+            t,
+            stride,
+            chunks,
+            ws.dsa_sel_hist.ptr,
+            ws.dsa_sel_state.ptr,
+            ws.dsa_sel_tie_counts.ptr,
+            ws.dsa_sel_tie_prefix.ptr,
+            zero_dense,
+        )
     }
 
     /// Batched GDP mixer for independent rows (per-slot state; packed slot/MTP
@@ -2889,14 +2969,28 @@ impl Mistral5Model {
                             stride,
                         )?;
                     }
-                    self.gpu.dsa_indexer_select_from_scores(
-                        ws.dsa_scores.ptr,
-                        selected,
-                        counts,
-                        tile_pos0,
-                        tile_t,
-                        stride,
-                    )?;
+                    if tile_max_pos + 1 >= DSA_PAR_SELECT_MIN {
+                        self.dsa_select_parallel(
+                            0,
+                            ws.dsa_scores.ptr,
+                            selected,
+                            counts,
+                            tile_pos0,
+                            tile_t,
+                            stride,
+                            tile_max_pos + 1,
+                            true,
+                        )?;
+                    } else {
+                        self.gpu.dsa_indexer_select_from_scores(
+                            ws.dsa_scores.ptr,
+                            selected,
+                            counts,
+                            tile_pos0,
+                            tile_t,
+                            stride,
+                        )?;
+                    }
                     row += tile_t;
                 }
             } else {
@@ -3063,14 +3157,28 @@ impl Mistral5Model {
                     stride,
                     max_n_keys,
                 )?;
-                self.gpu.dsa_indexer_select_rows_from_scores(
-                    batch.desc,
-                    ws.dsa_scores.ptr,
-                    ws.selected.ptr,
-                    ws.counts.ptr,
-                    t,
-                    stride,
-                )?;
+                if max_pos + 1 >= DSA_PAR_SELECT_MIN {
+                    self.dsa_select_parallel(
+                        batch.desc,
+                        ws.dsa_scores.ptr,
+                        ws.selected.ptr,
+                        ws.counts.ptr,
+                        0,
+                        t,
+                        stride,
+                        max_pos + 1,
+                        false,
+                    )?;
+                } else {
+                    self.gpu.dsa_indexer_select_rows_from_scores(
+                        batch.desc,
+                        ws.dsa_scores.ptr,
+                        ws.selected.ptr,
+                        ws.counts.ptr,
+                        t,
+                        stride,
+                    )?;
+                }
             } else {
                 // short context (all sparse rows n_keys <= 4096): fused
                 // shared-memory score + select path.
@@ -4179,55 +4287,20 @@ impl Mistral5Model {
             )?;
             self.linear(&w.idx_wq_b, ws.idx_q_in.ptr, t, ws.idx_q.ptr, 0)?;
         }
+        let desc = self.upload_dsa_mtp_row_batch(rows)?;
+        self.gpu.dsa_indexer_prepare_rows(
+            desc,
+            ws.idx_kw.ptr,
+            ws.idx_q.ptr,
+            ws.idx_q_fp8.ptr,
+            ws.idx_weff.ptr,
+            w.idx_k_norm_w.ptr(),
+            w.idx_k_norm_b.ptr(),
+            0,
+            t,
+        )?;
         let max_pos = rows.iter().map(|(_, pos)| *pos).max().unwrap_or(0);
-        let use_score_cache = any_sparse && max_pos + 1 > DSA_SEL_SCORE_CACHE;
-        for (i, (kv, pos)) in rows.iter().enumerate() {
-            let kw_row = ws.idx_kw.ptr + (i * INDEXER_KW_ROWS * 2) as u64;
-            if *pos >= INDEXER_TOPK {
-                let q_row = ws.idx_q.ptr + (i * INDEXER_Q_ROWS * 2) as u64;
-                let qfp8_row = ws.idx_q_fp8.ptr + (i * INDEXER_Q_ROWS) as u64;
-                let weff_row = ws.idx_weff.ptr + (i * 4 * 4) as u64;
-                self.gpu.dsa_indexer_prepare(
-                    q_row,
-                    kw_row,
-                    w.idx_k_norm_w.ptr(),
-                    w.idx_k_norm_b.ptr(),
-                    *pos,
-                    1,
-                    kv.idx_k,
-                    kv.idx_ks,
-                    qfp8_row,
-                    weff_row,
-                )?;
-                if !use_score_cache {
-                    self.gpu.dsa_indexer_select(
-                        qfp8_row,
-                        weff_row,
-                        kv.idx_k,
-                        kv.idx_ks,
-                        ws.selected.ptr + (i * INDEXER_TOPK * 4) as u64,
-                        ws.counts.ptr + (i * 4) as u64,
-                        *pos,
-                        1,
-                    )?;
-                }
-            } else {
-                self.gpu.dsa_indexer_prepare(
-                    0,
-                    kw_row,
-                    w.idx_k_norm_w.ptr(),
-                    w.idx_k_norm_b.ptr(),
-                    *pos,
-                    1,
-                    kv.idx_k,
-                    kv.idx_ks,
-                    0,
-                    0,
-                )?;
-            }
-        }
-        if use_score_cache {
-            let desc = self.upload_dsa_mtp_row_batch(rows)?;
+        if any_sparse && max_pos + 1 > DSA_SEL_SCORE_CACHE {
             let stride = self.max_seq;
             self.gpu.dsa_indexer_score_rows(
                 desc,
@@ -4239,32 +4312,61 @@ impl Mistral5Model {
                 stride,
                 max_pos + 1,
             )?;
-            self.gpu.dsa_indexer_select_rows_from_scores(
-                desc,
-                ws.dsa_scores.ptr,
-                ws.selected.ptr,
-                ws.counts.ptr,
-                t,
-                stride,
-            )?;
+            if max_pos + 1 >= DSA_PAR_SELECT_MIN {
+                self.dsa_select_parallel(
+                    desc,
+                    ws.dsa_scores.ptr,
+                    ws.selected.ptr,
+                    ws.counts.ptr,
+                    0,
+                    t,
+                    stride,
+                    max_pos + 1,
+                    false,
+                )?;
+            } else {
+                self.gpu.dsa_indexer_select_rows_from_scores(
+                    desc,
+                    ws.dsa_scores.ptr,
+                    ws.selected.ptr,
+                    ws.counts.ptr,
+                    t,
+                    stride,
+                )?;
+            }
+        } else if any_sparse {
+            // Short context (all sparse rows n_keys <= 4096): fused
+            // shared-memory score + select path.
+            for (i, (kv, pos)) in rows.iter().enumerate() {
+                if *pos < INDEXER_TOPK {
+                    continue;
+                }
+                let qfp8_row = ws.idx_q_fp8.ptr + (i * INDEXER_Q_ROWS) as u64;
+                let weff_row = ws.idx_weff.ptr + (i * 4 * 4) as u64;
+                self.gpu.dsa_indexer_select(
+                    qfp8_row,
+                    weff_row,
+                    kv.idx_k,
+                    kv.idx_ks,
+                    ws.selected.ptr + (i * INDEXER_TOPK * 4) as u64,
+                    ws.counts.ptr + (i * 4) as u64,
+                    *pos,
+                    1,
+                )?;
+            }
         }
-        for (i, (kv, pos)) in rows.iter().enumerate() {
-            self.gpu.dsa_attention(
-                kv.kc,
-                kv.vc,
-                kv.ks,
-                kv.vs,
-                ws.dsa_qkv.ptr + (i * qkv_rows * 2) as u64,
-                ws.selected.ptr + (i * INDEXER_TOPK * 4) as u64,
-                ws.counts.ptr + (i * 4) as u64,
-                ws.dsa_attn_out.ptr + (i * out_stride * 2) as u64,
-                *pos,
-                1,
-                q_heads,
-                qkv_rows,
-                out_stride,
-            )?;
-        }
+        self.gpu.dsa_attention_rows(
+            desc,
+            ws.dsa_qkv.ptr,
+            ws.selected.ptr,
+            ws.counts.ptr,
+            ws.dsa_attn_out.ptr,
+            0,
+            t,
+            q_heads,
+            qkv_rows,
+            out_stride,
+        )?;
         self.linear(&w.wo, ws.dsa_attn_out.ptr, t, ws.out_a.ptr, 0)?;
         Ok(())
     }

@@ -157,6 +157,50 @@ __device__ __forceinline__ float ue8m0_pow2_scale(float amax) {
     return __uint_as_float(bits);
 }
 
+// Hardware E4M3 -> F32 conversion (exact: every finite E4M3 value, including
+// subnormals and signed zero, is exactly representable in F16). Bit-identical
+// to e4m3_to_f32 above but without ldexpf.
+__device__ __forceinline__ float m5_fast_e4m3_to_f32(uint8_t b) {
+    uint32_t r;
+    uint16_t in = static_cast<uint16_t>(b);
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(in));
+    __half2 h = *reinterpret_cast<__half2*>(&r);
+    return __low2float(h);
+}
+
+__device__ __forceinline__ float4 m5_fast_e4m3x4(uint32_t bits) {
+    const uint16_t lo = static_cast<uint16_t>(bits);
+    const uint16_t hi = static_cast<uint16_t>(bits >> 16);
+    uint32_t r0, r1;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r0) : "h"(lo));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r1) : "h"(hi));
+    __half2 h0 = *reinterpret_cast<__half2*>(&r0);
+    __half2 h1 = *reinterpret_cast<__half2*>(&r1);
+    const float2 f0 = __half22float2(h0);
+    const float2 f1 = __half22float2(h1);
+    return make_float4(f0.x, f0.y, f1.x, f1.y);
+}
+
+// Four independent warp sums with the exact scalar XOR reduction tree of
+// warp_sum (verified bit-identical): result for input j lands in lane group
+// (lane >> 3) == j (i.e. lanes 8j..8j+7).
+__device__ __forceinline__ float m5_warp_sum4_exact(float v0, float v1, float v2, float v3, int lane) {
+    const bool upper16 = (lane & 16) != 0;
+    const float pair0 = (upper16 ? v2 : v0) + __shfl_xor_sync(0xffffffffu, upper16 ? v0 : v2, 16);
+    const float pair1 = (upper16 ? v3 : v1) + __shfl_xor_sync(0xffffffffu, upper16 ? v1 : v3, 16);
+    const bool upper8 = (lane & 8) != 0;
+    float sum = (upper8 ? pair1 : pair0) + __shfl_xor_sync(0xffffffffu, upper8 ? pair0 : pair1, 8);
+    sum += __shfl_xor_sync(0xffffffffu, sum, 4);
+    sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+    return sum;
+}
+
+// Same nesting/FMA order as dsa_score_one (q3*k3 innermost).
+__device__ __forceinline__ float m5_dot4(float4 q, float4 k) {
+    return fmaf(q.x, k.x, fmaf(q.y, k.y, fmaf(q.z, k.z, q.w * k.w)));
+}
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -1928,73 +1972,209 @@ extern "C" __global__ __launch_bounds__(512) void m5_dsa_indexer_select_rows(
 }
 
 // -----------------------------------------------------------------------------
-// Long-context DSA indexer score caching: compute ordered scores once into a
-// global workspace (uint32 [row][stride]) so the 4 radix passes and gather pass
-// of top-2048 selection never rescore keys. Grid=(key blocks, rows), 8 keys per
-// block (one key per warp, 256 threads), exact dsa_score_one arithmetic.
+// Long-context DSA indexer score caching (tiled, exact).
+//
+// Computes ordered scores once into a global workspace (uint32 [row][stride])
+// so selection never rescores keys. Both kernels share one K/value pass across
+// up to four rows of the same slot group (MTP verify rows), use hardware
+// E4M3 -> F32 conversion and the 4-key warp reduction, and reproduce
+// m5_dsa_indexer_score bit-for-bit.
+//   Grid: (ceil(max_keys / 64), rows_or_groups), block 256 (8 warps).
+//   Each block scores a 64-key tile: warp w handles keys w*8 .. w*8+7 in two
+//   groups of four; rows share the loaded K tile and q lives in shared memory.
 // -----------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(256) void m5_dsa_indexer_score_range(
     const uint8_t* __restrict__ qfp8, const float* __restrict__ weff,
     const uint8_t* __restrict__ kcache, const float* __restrict__ kscache,
     uint32_t* __restrict__ scores, int pos0, int T, int stride) {
-    const int t = static_cast<int>(blockIdx.y);
-    if (t >= T) return;
-    const int pos = pos0 + t;
-    if (pos < kDsaSelTopK) return;  // dense row: select zeroes the row
-    const int n_keys = pos + 1;
-    const int warp = static_cast<int>(threadIdx.x) >> 5;
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    const int s = static_cast<int>(blockIdx.x) * 8 + warp;
-    if (s >= n_keys) return;
-    DsaQPack qp;
-#pragma unroll
-    for (int h = 0; h < 4; ++h) {
-        const uint8_t* qrow = qfp8 + static_cast<long long>(t) * 512 + h * 128 + lane * 4;
-        qp.q[h * 4 + 0] = e4m3_to_f32(qrow[0]);
-        qp.q[h * 4 + 1] = e4m3_to_f32(qrow[1]);
-        qp.q[h * 4 + 2] = e4m3_to_f32(qrow[2]);
-        qp.q[h * 4 + 3] = e4m3_to_f32(qrow[3]);
-        qp.w[h] = weff[static_cast<long long>(t) * 4 + h];
+    const int row_base = static_cast<int>(blockIdx.y) * 4;
+    if (row_base >= T) return;
+    const int tile_rows = min(4, T - row_base);
+    int sel_rows[4];
+    int R = 0;
+    int max_n = 0;
+    for (int r = 0; r < tile_rows; ++r) {
+        const int pos = pos0 + row_base + r;
+        if (pos >= kDsaSelTopK) {
+            sel_rows[R++] = r;
+            if (pos + 1 > max_n) max_n = pos + 1;
+        }
     }
-    const float sc = dsa_score_one(kcache, kscache, s, lane, qp);
-    if (lane == 0) {
-        scores[static_cast<long long>(t) * stride + s] = dsa_order_f32(sc);
+    if (R == 0) return;  // all-dense tile: selects zero those rows
+    const int key_base = static_cast<int>(blockIdx.x) * 64;
+    if (key_base >= max_n) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    __shared__ float4 s_q[4][4][32];
+    __shared__ float s_w[4][4];
+    for (int i = tid; i < R * 4 * 32; i += 256) {
+        const int ri = i / 128;
+        const int h = (i / 32) & 3;
+        const int l = i & 31;
+        const int row = row_base + sel_rows[ri];
+        const uint8_t* qp = qfp8 + static_cast<long long>(row) * 512 + h * 128 + l * 4;
+        s_q[ri][h][l] = m5_fast_e4m3x4(*reinterpret_cast<const uint32_t*>(qp));
+    }
+    if (tid < R * 4) {
+        const int ri = tid / 4;
+        const int h = tid & 3;
+        s_w[ri][h] = weff[static_cast<long long>(row_base + sel_rows[ri]) * 4 + h];
+    }
+    __syncthreads();
+    const int kbase = key_base + warp * 8;
+    if (kbase >= max_n) return;
+    const int j_grp = lane >> 3;
+    const bool writer = ((lane & 7) == 0);
+    float4 k[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int key = kbase + j;
+        uint32_t bits = 0u;
+        if (key < max_n) {
+            bits = *reinterpret_cast<const uint32_t*>(kcache + static_cast<long long>(key) * 128 + lane * 4);
+        }
+        k[j] = m5_fast_e4m3x4(bits);
+    }
+    const int key0 = kbase + j_grp;
+    const int key1 = key0 + 4;
+    const bool v0 = key0 < max_n;
+    const bool v1 = key1 < max_n;
+    const float ks0 = v0 ? kscache[key0] : 0.0f;
+    const float ks1 = v1 ? kscache[key1] : 0.0f;
+    for (int ri = 0; ri < R; ++ri) {
+        const int row = row_base + sel_rows[ri];
+        const int n_r = pos0 + row + 1;
+        float sc0 = 0.0f;
+        float sc1 = 0.0f;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const float4 q = s_q[ri][h][lane];
+            const float wa = s_w[ri][h];
+            const float d0 = m5_warp_sum4_exact(
+                m5_dot4(q, k[0]), m5_dot4(q, k[1]), m5_dot4(q, k[2]), m5_dot4(q, k[3]), lane);
+            if (d0 > 0.0f) sc0 = fmaf(wa, d0, sc0);
+            const float d1 = m5_warp_sum4_exact(
+                m5_dot4(q, k[4]), m5_dot4(q, k[5]), m5_dot4(q, k[6]), m5_dot4(q, k[7]), lane);
+            if (d1 > 0.0f) sc1 = fmaf(wa, d1, sc1);
+        }
+        if (writer) {
+            if (v0 && key0 < n_r) {
+                scores[static_cast<long long>(row) * stride + key0] = dsa_order_f32(sc0 * ks0);
+            }
+            if (v1 && key1 < n_r) {
+                scores[static_cast<long long>(row) * stride + key1] = dsa_order_f32(sc1 * ks1);
+            }
+        }
     }
 }
 
-// Row-batched score kernel for packed slot/MTP rows: grid=(key blocks, T),
-// per-row idx_k/idx_ks cache pointers and position from M5RowBatchDesc.
+// Row-batched tiled score kernel for packed slot/MTP rows. Rows are grouped by
+// slot via the descriptor's order/group_start (rows in one group share the
+// indexer cache and are scored in one K pass). When n_groups == 0 each row is
+// its own group (descriptor rows carry independent caches).
 extern "C" __global__ __launch_bounds__(256) void m5_dsa_indexer_score_rows(
     const M5RowBatchDesc* __restrict__ batch,
     const uint8_t* __restrict__ qfp8_base, const float* __restrict__ weff_base,
     uint32_t* __restrict__ scores, int layer, int T, int stride) {
-    const int t = static_cast<int>(blockIdx.y);
-    if (t >= T) return;
-    const M5RowDesc* rd = &batch->rows[t];
-    const int pos = static_cast<int>(rd->pos);
-    if (pos < kDsaSelTopK) return;  // dense row: select leaves it untouched
-    const int n_keys = pos + 1;
-    const int warp = static_cast<int>(threadIdx.x) >> 5;
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    const int s = static_cast<int>(blockIdx.x) * 8 + warp;
-    if (s >= n_keys) return;
-    const uint8_t* qfp8 = qfp8_base + static_cast<long long>(t) * 512;
-    const float* weff = weff_base + static_cast<long long>(t) * 4;
-    const uint8_t* kcache = reinterpret_cast<const uint8_t*>(rd->idx_k[layer]);
-    const float* kscache = reinterpret_cast<const float*>(rd->idx_ks[layer]);
-    DsaQPack qp;
-#pragma unroll
-    for (int h = 0; h < 4; ++h) {
-        const uint8_t* qrow = qfp8 + h * 128 + lane * 4;
-        qp.q[h * 4 + 0] = e4m3_to_f32(qrow[0]);
-        qp.q[h * 4 + 1] = e4m3_to_f32(qrow[1]);
-        qp.q[h * 4 + 2] = e4m3_to_f32(qrow[2]);
-        qp.q[h * 4 + 3] = e4m3_to_f32(qrow[3]);
-        qp.w[h] = weff[h];
+    const int n_groups = static_cast<int>(batch->n_groups);
+    int gs, ge;
+    if (n_groups > 0) {
+        const int g = static_cast<int>(blockIdx.y);
+        if (g >= n_groups) return;
+        gs = static_cast<int>(batch->group_start[g]);
+        ge = static_cast<int>(batch->group_start[g + 1]);
+    } else {
+        if (static_cast<int>(blockIdx.y) >= T) return;
+        gs = static_cast<int>(blockIdx.y);
+        ge = gs + 1;
     }
-    const float sc = dsa_score_one(kcache, kscache, s, lane, qp);
-    if (lane == 0) {
-        scores[static_cast<long long>(t) * stride + s] = dsa_order_f32(sc);
+    const int key_base = static_cast<int>(blockIdx.x) * 64;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int j_grp = lane >> 3;
+    const bool writer = ((lane & 7) == 0);
+    __shared__ float4 s_q[4][4][32];
+    __shared__ float s_w[4][4];
+    __shared__ int s_rows[4];
+    for (int slab = gs; slab < ge; slab += 4) {
+        const int slab_end = min(ge, slab + 4);
+        int R = 0;
+        int max_n = 0;
+        for (int i = slab; i < slab_end; ++i) {
+            const int ri = (n_groups > 0) ? static_cast<int>(batch->order[i]) : i;
+            const int pos = static_cast<int>(batch->rows[ri].pos);
+            if (pos < kDsaSelTopK) continue;  // dense row: select leaves it untouched
+            if (tid == 0) s_rows[R] = ri;
+            ++R;
+            if (pos + 1 > max_n) max_n = pos + 1;
+        }
+        __syncthreads();
+        if (R == 0 || key_base >= max_n) {
+            __syncthreads();
+            continue;
+        }
+        const int r0 = s_rows[0];
+        const uint8_t* kcache = reinterpret_cast<const uint8_t*>(batch->rows[r0].idx_k[layer]);
+        const float* kscache = reinterpret_cast<const float*>(batch->rows[r0].idx_ks[layer]);
+        for (int i = tid; i < R * 4 * 32; i += 256) {
+            const int ri = i / 128;
+            const int h = (i / 32) & 3;
+            const int l = i & 31;
+            const int row = s_rows[ri];
+            const uint8_t* qp = qfp8_base + static_cast<long long>(row) * 512 + h * 128 + l * 4;
+            s_q[ri][h][l] = m5_fast_e4m3x4(*reinterpret_cast<const uint32_t*>(qp));
+        }
+        if (tid < R * 4) {
+            const int ri = tid / 4;
+            const int h = tid & 3;
+            s_w[ri][h] = weff_base[static_cast<long long>(s_rows[ri]) * 4 + h];
+        }
+        __syncthreads();
+        const int kbase = key_base + warp * 8;
+        float4 k[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int key = kbase + j;
+            uint32_t bits = 0u;
+            if (key < max_n) {
+                bits = *reinterpret_cast<const uint32_t*>(kcache + static_cast<long long>(key) * 128 + lane * 4);
+            }
+            k[j] = m5_fast_e4m3x4(bits);
+        }
+        const int key0 = kbase + j_grp;
+        const int key1 = key0 + 4;
+        const bool v0 = key0 < max_n;
+        const bool v1 = key1 < max_n;
+        const float ks0 = v0 ? kscache[key0] : 0.0f;
+        const float ks1 = v1 ? kscache[key1] : 0.0f;
+        for (int ri = 0; ri < R; ++ri) {
+            const int row = s_rows[ri];
+            const int n_r = static_cast<int>(batch->rows[row].pos) + 1;
+            float sc0 = 0.0f;
+            float sc1 = 0.0f;
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                const float4 q = s_q[ri][h][lane];
+                const float wa = s_w[ri][h];
+                const float d0 = m5_warp_sum4_exact(
+                    m5_dot4(q, k[0]), m5_dot4(q, k[1]), m5_dot4(q, k[2]), m5_dot4(q, k[3]), lane);
+                if (d0 > 0.0f) sc0 = fmaf(wa, d0, sc0);
+                const float d1 = m5_warp_sum4_exact(
+                    m5_dot4(q, k[4]), m5_dot4(q, k[5]), m5_dot4(q, k[6]), m5_dot4(q, k[7]), lane);
+                if (d1 > 0.0f) sc1 = fmaf(wa, d1, sc1);
+            }
+            if (writer) {
+                if (v0 && key0 < n_r) {
+                    scores[static_cast<long long>(row) * stride + key0] = dsa_order_f32(sc0 * ks0);
+                }
+                if (v1 && key1 < n_r) {
+                    scores[static_cast<long long>(row) * stride + key1] = dsa_order_f32(sc1 * ks1);
+                }
+            }
+        }
+        __syncthreads();
     }
 }
 
@@ -2059,74 +2239,450 @@ extern "C" __global__ __launch_bounds__(512) void m5_dsa_indexer_select_rows_fro
 }
 
 // -----------------------------------------------------------------------------
-// DSA sparse/dense MQA attention. Grid: (16 heads, T tokens), block 256 threads.
+// Multi-block parallel top-2048 selection from cached ordered scores (long
+// context). Same exact result as m5_dsa_indexer_select_rows_from_scores /
+// _from_scores: 3 radix passes (11/11/10 bits) find the k-th ordered score,
+// gather emits all strictly-greater keys plus the first r ties in key-index
+// order, and a shared-memory bitonic sort orders packed (ord, ~idx) keys.
+// Works over either a row-batch descriptor (batch != null) or contiguous rows
+// whose positions are pos_base + row (batch == null).
 // -----------------------------------------------------------------------------
-extern "C" __global__ __launch_bounds__(256) void m5_dsa_attention(
-    const uint8_t* __restrict__ kc, const uint8_t* __restrict__ vc,
-    const float* __restrict__ ks, const float* __restrict__ vs,
-    const __nv_bfloat16* __restrict__ qkv, const int* __restrict__ selected,
-    const int* __restrict__ counts, __nv_bfloat16* __restrict__ out,
-    int pos0, int T, int Q_HEADS, int QKV_STRIDE, int OUT_STRIDE) {
-    const int h = blockIdx.x;
-    if (h >= Q_HEADS) return;
-    const int t = blockIdx.y;
-    if (t >= T) return;
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
+struct M5SelState {
+    uint32_t pval;
+    uint32_t pmask;
+    int above;
+    int need;
+    int gt_count;
+    uint32_t pad;
+};
+
+constexpr int kM5SelMaxChunks = 64;
+
+__device__ __forceinline__ int m5_sel_row_pos(
+    const M5RowBatchDesc* batch, int pos_base, int row) {
+    return batch ? static_cast<int>(batch->rows[row].pos) : (pos_base + row);
+}
+
+extern "C" __global__ __launch_bounds__(256) void m5_dsa_sel_init(
+    uint32_t* __restrict__ hist, M5SelState* __restrict__ st, int T) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= T) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    for (int i = tid; i < 2048; i += 256) hist[row * 2048 + i] = 0u;
+    if (tid == 0) {
+        st[row].pval = 0u;
+        st[row].pmask = 0u;
+        st[row].above = 0;
+        st[row].need = kDsaSelTopK;
+        st[row].gt_count = 0;
+        st[row].pad = 0u;
+    }
+}
+
+template <int BINS, int SHIFT>
+__device__ __forceinline__ void m5_sel_hist_body(
+    const M5RowBatchDesc* __restrict__ batch,
+    const uint32_t* __restrict__ scores, int stride, int pos_base, int T, int chunks,
+    const M5SelState* __restrict__ st, uint32_t* __restrict__ ghist) {
+    const int row = static_cast<int>(blockIdx.y);
+    if (row >= T) return;
+    const int pos = m5_sel_row_pos(batch, pos_base, row);
+    if (pos < 2048) return;
+    const int n = pos + 1;
+    const int chunk = static_cast<int>(blockIdx.x);
+    if (chunk >= chunks || chunk >= kM5SelMaxChunks) return;
+    const int per = (n + chunks - 1) / chunks;
+    const int begin = chunk * per;
+    int end = begin + per;
+    if (end > n) end = n;
+    if (begin >= end) return;
+    const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
-    const int pos = pos0 + t;
-    const int n_keys = pos + 1;
-    const bool is_sparse = n_keys > 2048;
-    // Clamp key count (dense: n_keys, sparse: counts[t]) to shared-memory
-    // bounds [0, 2048] so stale/corrupt counts cannot index s_scores OOB.
-    int total_k = is_sparse ? counts[t] : n_keys;
-    if (total_k < 0) total_k = 0;
-    if (total_k > 2048) total_k = 2048;
-    const int* sel = is_sparse ? (selected + static_cast<long long>(t) * 2048) : nullptr;
-    const __nv_bfloat16* q_row = qkv + static_cast<long long>(t) * QKV_STRIDE + h * 256;
-    float qreg[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) qreg[i] = __bfloat162float(q_row[lane * 8 + i]);
-    __shared__ float s_scores[2048];
-    const float kScaleLog2 = 0.0625f * 1.4426950408889634f;
-    // Pass 1: scores (warp per key)
-    for (int base = 0; base < total_k; base += 8) {
-        const int k = base + warp;
-        if (k < total_k) {
-            const int posk = sel ? sel[k] : k;
-            const bool ok = (posk >= 0) && (posk <= pos);
-            if (ok) {
-                const uint8_t* krow = kc + static_cast<long long>(posk) * 256 + lane * 8;
-                const int grp = (lane >= 16) ? 1 : 0;
-                const float kscale = ks[posk * 2 + grp];
-                float dot = 0.0f;
-#pragma unroll
-                for (int i = 0; i < 8; ++i) dot = fmaf(qreg[i], e4m3_to_f32(krow[i]) * kscale, dot);
-                dot = warp_sum(dot) * kScaleLog2;
-                if (lane == 0) s_scores[k] = dot;
-            } else if (lane == 0) {
-                // Invalid selected index: contribute zero attention weight.
-                s_scores[k] = -INFINITY;
-            }
+    const uint32_t pval = st[row].pval;
+    const uint32_t pmask = st[row].pmask;
+    __shared__ uint32_t sh[BINS];
+    for (int i = tid; i < BINS; i += 256) sh[i] = 0u;
+    __syncthreads();
+    const uint32_t* rp = scores + static_cast<long long>(row) * stride;
+    for (int base = begin; base < end; base += 256) {
+        const int i = base + tid;
+        int digit = -1;
+        if (i < end) {
+            const uint32_t ord = rp[i];
+            if ((ord & pmask) == pval) digit = static_cast<int>((ord >> SHIFT) & (BINS - 1));
+        }
+        const unsigned peers = __match_any_sync(0xffffffffu, digit);
+        if (digit >= 0 && lane == __ffs(peers) - 1) {
+            atomicAdd(&sh[digit], __popc(peers));
         }
     }
     __syncthreads();
-    // max
+    for (int i = tid; i < BINS; i += 256) {
+        const uint32_t c = sh[i];
+        if (c) atomicAdd(&ghist[row * 2048 + i], c);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256) void m5_dsa_sel_hist_hi(
+    const M5RowBatchDesc* __restrict__ batch, const uint32_t* __restrict__ scores,
+    int stride, int pos_base, int T, int chunks, const M5SelState* __restrict__ st,
+    uint32_t* __restrict__ ghist) {
+    m5_sel_hist_body<2048, 21>(batch, scores, stride, pos_base, T, chunks, st, ghist);
+}
+extern "C" __global__ __launch_bounds__(256) void m5_dsa_sel_hist_mid(
+    const M5RowBatchDesc* __restrict__ batch, const uint32_t* __restrict__ scores,
+    int stride, int pos_base, int T, int chunks, const M5SelState* __restrict__ st,
+    uint32_t* __restrict__ ghist) {
+    m5_sel_hist_body<2048, 10>(batch, scores, stride, pos_base, T, chunks, st, ghist);
+}
+extern "C" __global__ __launch_bounds__(256) void m5_dsa_sel_hist_lo(
+    const M5RowBatchDesc* __restrict__ batch, const uint32_t* __restrict__ scores,
+    int stride, int pos_base, int T, int chunks, const M5SelState* __restrict__ st,
+    uint32_t* __restrict__ ghist) {
+    m5_sel_hist_body<1024, 0>(batch, scores, stride, pos_base, T, chunks, st, ghist);
+}
+
+template <int BINS, int SHIFT, int DIGIT_BITS>
+__device__ __forceinline__ void m5_sel_choose_body(
+    const M5RowBatchDesc* __restrict__ batch, uint32_t* __restrict__ hist,
+    M5SelState* __restrict__ st, int pos_base, int T) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= T) return;
+    const int pos = m5_sel_row_pos(batch, pos_base, row);
+    if (pos < 2048) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    uint32_t* h = hist + row * 2048;
+    __shared__ uint32_t sh[2048];
+    for (int i = tid; i < 2048; i += 256) {
+        const uint32_t v = (i < BINS) ? h[i] : 0u;
+        sh[i] = v;
+        h[i] = 0u;
+    }
+    __syncthreads();
+    constexpr int width = BINS / 256;
+    const int first = BINS - 1 - tid * width;
+    int count = 0;
+#pragma unroll
+    for (int j = 0; j < width; ++j) count += static_cast<int>(sh[first - j]);
+    int inc = count;
+#pragma unroll
+    for (int d = 1; d < 32; d *= 2) {
+        const int p = __shfl_up_sync(0xffffffffu, inc, d);
+        if (lane >= d) inc += p;
+    }
+    __shared__ int warp_tot[8];
+    if (lane == 31) warp_tot[warp] = inc;
+    __syncthreads();
+    int prior = 0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (w < warp) prior += warp_tot[w];
+    }
+    const int excl = prior + inc - count;
+    const int need = st[row].need;
+    __shared__ int picked_bin, picked_above, picked_need;
+    if (tid == 0) {
+        picked_bin = 0;
+        picked_above = 0;
+        picked_need = need;
+    }
+    __syncthreads();
+    if (excl < need && need <= excl + count) {
+        int rem = need - excl;
+        int acc = 0;
+        int bin = first;
+        for (int j = 0; j < width; ++j) {
+            const int b = first - j;
+            if (acc + static_cast<int>(sh[b]) >= rem) {
+                bin = b;
+                break;
+            }
+            acc += static_cast<int>(sh[b]);
+        }
+        picked_bin = bin;
+        picked_above = excl + acc;
+        picked_need = need - picked_above;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        st[row].above += picked_above;
+        st[row].need = picked_need;
+        st[row].pval |= (static_cast<uint32_t>(picked_bin) << SHIFT);
+        st[row].pmask |= (((1u << DIGIT_BITS) - 1u) << SHIFT);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256) void m5_dsa_sel_choose_hi(
+    const M5RowBatchDesc* __restrict__ batch, uint32_t* __restrict__ hist,
+    M5SelState* __restrict__ st, int pos_base, int T) {
+    m5_sel_choose_body<2048, 21, 11>(batch, hist, st, pos_base, T);
+}
+extern "C" __global__ __launch_bounds__(256) void m5_dsa_sel_choose_mid(
+    const M5RowBatchDesc* __restrict__ batch, uint32_t* __restrict__ hist,
+    M5SelState* __restrict__ st, int pos_base, int T) {
+    m5_sel_choose_body<2048, 10, 11>(batch, hist, st, pos_base, T);
+}
+extern "C" __global__ __launch_bounds__(256) void m5_dsa_sel_choose_lo(
+    const M5RowBatchDesc* __restrict__ batch, uint32_t* __restrict__ hist,
+    M5SelState* __restrict__ st, int pos_base, int T) {
+    m5_sel_choose_body<1024, 0, 10>(batch, hist, st, pos_base, T);
+}
+
+extern "C" __global__ __launch_bounds__(256) void m5_dsa_sel_gather(
+    const M5RowBatchDesc* __restrict__ batch, const uint32_t* __restrict__ scores,
+    int stride, int pos_base, int T, int chunks, M5SelState* __restrict__ st,
+    int* __restrict__ selected_tmp, int* __restrict__ tie_counts) {
+    const int row = static_cast<int>(blockIdx.y);
+    if (row >= T) return;
+    const int pos = m5_sel_row_pos(batch, pos_base, row);
+    if (pos < 2048) return;
+    const int n = pos + 1;
+    const int chunk = static_cast<int>(blockIdx.x);
+    if (chunk >= chunks || chunk >= kM5SelMaxChunks) return;
+    const int per = (n + chunks - 1) / chunks;
+    const int begin = chunk * per;
+    int end = begin + per;
+    if (end > n) end = n;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const uint32_t thr = st[row].pval;
+    const uint32_t* rp = scores + static_cast<long long>(row) * stride;
+    int* srow = selected_tmp + static_cast<long long>(row) * kDsaSelTopK;
+    int local_ties = 0;
+    if (begin < end) {
+        for (int base = begin; base < end; base += 256) {
+            const int i = base + tid;
+            const bool valid = i < end;
+            const uint32_t ord = valid ? rp[i] : 0u;
+            if (valid && ord > thr) {
+                const int pos_slot = atomicAdd(&st[row].gt_count, 1);
+                if (pos_slot < kDsaSelTopK) srow[pos_slot] = i;
+            }
+            local_ties += (valid && ord == thr);
+        }
+    }
+    int wt = local_ties;
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) wt += __shfl_xor_sync(0xffffffffu, wt, d);
+    __shared__ int sw[8];
+    if (lane == 0) sw[warp] = wt;
+    __syncthreads();
+    if (tid == 0) {
+        int tot = 0;
+        for (int w = 0; w < 8; ++w) tot += sw[w];
+        tie_counts[row * kM5SelMaxChunks + chunk] = tot;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(64) void m5_dsa_sel_tie_prefix(
+    const M5RowBatchDesc* __restrict__ batch, const M5SelState* __restrict__ st,
+    const int* __restrict__ tie_counts, int* __restrict__ tie_prefix,
+    int pos_base, int T, int chunks) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= T) return;
+    const int pos = m5_sel_row_pos(batch, pos_base, row);
+    if (pos < 2048) return;
+    if (threadIdx.x == 0) {
+        int acc = 0;
+        for (int c = 0; c < chunks; ++c) {
+            tie_prefix[row * kM5SelMaxChunks + c] = acc;
+            acc += tie_counts[row * kM5SelMaxChunks + c];
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256) void m5_dsa_sel_tie_gather(
+    const M5RowBatchDesc* __restrict__ batch, const uint32_t* __restrict__ scores,
+    int stride, int pos_base, int T, int chunks,
+    const M5SelState* __restrict__ st, const int* __restrict__ tie_counts,
+    const int* __restrict__ tie_prefix, int* __restrict__ selected_tmp) {
+    const int row = static_cast<int>(blockIdx.y);
+    if (row >= T) return;
+    const int pos = m5_sel_row_pos(batch, pos_base, row);
+    if (pos < 2048) return;
+    const int chunk = static_cast<int>(blockIdx.x);
+    if (chunk >= chunks || chunk >= kM5SelMaxChunks) return;
+    const int tc = tie_counts[row * kM5SelMaxChunks + chunk];
+    if (tc == 0) return;
+    const int base_rank = tie_prefix[row * kM5SelMaxChunks + chunk];
+    const int r = st[row].need;
+    if (base_rank >= r) return;
+    const int limit = min(tc, r - base_rank);
+    const int n = pos + 1;
+    const int per = (n + chunks - 1) / chunks;
+    const int begin = chunk * per;
+    int end = begin + per;
+    if (end > n) end = n;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const uint32_t thr = st[row].pval;
+    const int G = st[row].above;
+    const uint32_t* rp = scores + static_cast<long long>(row) * stride;
+    int* srow = selected_tmp + static_cast<long long>(row) * kDsaSelTopK;
+    __shared__ int sw[8];
+    __shared__ int written;
+    if (tid == 0) written = 0;
+    __syncthreads();
+    for (int base = begin; base < end; base += 256) {
+        if (written >= limit) break;
+        const int i = base + tid;
+        const bool valid = i < end;
+        const bool is_tie = valid && rp[i] == thr;
+        const unsigned m = __ballot_sync(0xffffffffu, is_tie);
+        const int rank_w = __popc(m & ((1u << lane) - 1u));
+        if (lane == 0) sw[warp] = __popc(m);
+        __syncthreads();
+        int off = 0;
+        int tot = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const int c = sw[w];
+            if (w < warp) off += c;
+            tot += c;
+        }
+        const int wr = written + off + rank_w;
+        if (is_tie && wr < limit) srow[G + base_rank + wr] = i;
+        __syncthreads();
+        if (tid == 0) written += tot;
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ __launch_bounds__(512) void m5_dsa_sel_sort(
+    const M5RowBatchDesc* __restrict__ batch, const uint32_t* __restrict__ scores,
+    int stride, int pos_base, int T, const int* __restrict__ selected_tmp,
+    int* __restrict__ counts, int* __restrict__ selected_out, int zero_dense) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= T) return;
+    const int pos = m5_sel_row_pos(batch, pos_base, row);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int* sin = selected_tmp + static_cast<long long>(row) * kDsaSelTopK;
+    int* sout = selected_out + static_cast<long long>(row) * kDsaSelTopK;
+    if (pos < 2048) {
+        if (zero_dense) {
+            for (int i = tid; i < kDsaSelTopK; i += 512) sout[i] = 0;
+            if (tid == 0) counts[row] = 0;
+        }
+        return;
+    }
+    const uint32_t* rp = scores + static_cast<long long>(row) * stride;
+    __shared__ unsigned long long s_keys[kDsaSelTopK];
+    for (int i = tid; i < kDsaSelTopK; i += 512) {
+        const int idx = sin[i];
+        const uint32_t ord = rp[idx];
+        s_keys[i] = (static_cast<unsigned long long>(ord) << 32) |
+                    static_cast<unsigned long long>(0xFFFFFFFFu - static_cast<unsigned int>(idx));
+    }
+    __syncthreads();
+    for (int size = 2; size <= kDsaSelTopK; size <<= 1) {
+        for (int st2 = size >> 1; st2 > 0; st2 >>= 1) {
+            for (int i = tid; i < kDsaSelTopK; i += 512) {
+                if ((i & st2) == 0) {
+                    const int p = i | st2;
+                    const unsigned long long a = s_keys[i];
+                    const unsigned long long b = s_keys[p];
+                    const bool desc = ((i & size) == 0);
+                    if (desc ? (a < b) : (a > b)) {
+                        s_keys[i] = b;
+                        s_keys[p] = a;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    for (int i = tid; i < kDsaSelTopK; i += 512) {
+        const unsigned int low = static_cast<unsigned int>(s_keys[i] & 0xFFFFFFFFull);
+        sout[i] = static_cast<int>(0xFFFFFFFFu - low);
+    }
+    if (tid == 0) counts[row] = kDsaSelTopK;
+}
+
+// -----------------------------------------------------------------------------
+// DSA sparse/dense MQA attention. Grid: (Q_HEADS, T rows), block 256 threads.
+// Fast exact implementation: same arithmetic order as the reference scalar
+// kernel, hardware E4M3 conversion, shared selected-index cache, 8-key pass-1
+// batches and 16-key prefetched output accumulation.
+// -----------------------------------------------------------------------------
+__device__ __forceinline__ void m5_dsa_attention_body(
+    const uint8_t* __restrict__ kc, const uint8_t* __restrict__ vc,
+    const float* __restrict__ ks, const float* __restrict__ vs,
+    const __nv_bfloat16* __restrict__ qkv_row, const int* __restrict__ selected_row,
+    int is_sparse, int total_k, int pos, int h,
+    __nv_bfloat16* __restrict__ out_row) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    __shared__ float s_scores[2048];
+    __shared__ int s_sel[2048];
+    if (is_sparse) {
+        for (int i = tid; i < total_k; i += 256) s_sel[i] = selected_row[i];
+    } else {
+        for (int i = tid; i < total_k; i += 256) s_sel[i] = i;
+    }
+    const __nv_bfloat16* q_row = qkv_row + h * 256;
+    float qreg[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) qreg[i] = __bfloat162float(q_row[lane * 8 + i]);
+    const float kScaleLog2 = 0.0625f * 1.4426950408889634f;
+    const int kscale_idx = (lane >= 16) ? 1 : 0;
+    __syncthreads();
+    // Pass 1: scores (each warp handles 8 keys per iteration; warp per key).
+    for (int base = warp * 8; base < total_k; base += 64) {
+        uint2 raw[8];
+        float ksc[8];
+        int ok[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int k = base + j;
+            int o = 0;
+            if (k < total_k) {
+                const int posk = s_sel[k];
+                if (posk >= 0 && posk <= pos) {
+                    const uint8_t* krow = kc + static_cast<long long>(posk) * 256 + lane * 8;
+                    raw[j] = *reinterpret_cast<const uint2*>(krow);
+                    ksc[j] = ks[posk * 2 + kscale_idx];
+                    o = 1;
+                }
+            }
+            ok[j] = o;
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int k = base + j;
+            if (k >= total_k) continue;
+            if (!ok[j]) {
+                if (lane == 0) s_scores[k] = -INFINITY;
+                continue;
+            }
+            const float4 a = m5_fast_e4m3x4(raw[j].x);
+            const float4 b = m5_fast_e4m3x4(raw[j].y);
+            const float kv[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+            float dot = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) dot = fmaf(qreg[i], kv[i] * ksc[j], dot);
+            dot = warp_sum(dot) * kScaleLog2;
+            if (lane == 0) s_scores[k] = dot;
+        }
+    }
+    __syncthreads();
     float lmax = -INFINITY;
     for (int k = tid; k < total_k; k += 256) lmax = fmaxf(lmax, s_scores[k]);
     lmax = warp_max(lmax);
     __shared__ float s_red[8];
     if (lane == 0) s_red[warp] = lmax;
     __syncthreads();
-    float gmax = -INFINITY;
     if (warp == 0) {
         float v = (lane < 8) ? s_red[lane] : -INFINITY;
         v = warp_max(v);
         if (lane == 0) s_red[0] = v;
     }
     __syncthreads();
-    gmax = s_red[0];
-    // exp2 + sum
+    const float gmax = s_red[0];
     float lsum = 0.0f;
     for (int k = tid; k < total_k; k += 256) {
         const float p = exp2f(s_scores[k] - gmax);
@@ -2144,24 +2700,68 @@ extern "C" __global__ __launch_bounds__(256) void m5_dsa_attention(
     }
     __syncthreads();
     const float inv_l = (s_sum[0] > 0.0f) ? (1.0f / s_sum[0]) : 0.0f;
-    // Pass 3: output dim d = tid
+    // Pass 3: output dim d = tid; exact ascending k accumulation, prefetched.
     const int d = tid;
     const int grp_d = (d >= 128) ? 1 : 0;
     float acc = 0.0f;
-    for (int k = 0; k < total_k; ++k) {
-        const int posk = sel ? sel[k] : k;
-        if (posk < 0 || posk > pos) continue;
-        const float vscale = vs[posk * 2 + grp_d];
-        const float p = s_scores[k] * inv_l;
-        acc = fmaf(p, e4m3_to_f32(vc[static_cast<long long>(posk) * 256 + d]) * vscale, acc);
+    for (int k0 = 0; k0 < total_k; k0 += 16) {
+        uint8_t vb[16];
+        float sc[16];
+        float pv[16];
+        int ok[16];
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const int k = k0 + j;
+            int o = 0;
+            if (k < total_k) {
+                const int posk = s_sel[k];
+                if (posk >= 0 && posk <= pos) {
+                    vb[j] = vc[static_cast<long long>(posk) * 256 + d];
+                    sc[j] = vs[posk * 2 + grp_d];
+                    pv[j] = s_scores[k] * inv_l;
+                    o = 1;
+                }
+            }
+            ok[j] = o;
+            if (!o) {
+                vb[j] = 0u;
+                sc[j] = 0.0f;
+                pv[j] = 0.0f;
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            if (!ok[j]) continue;
+            acc = fmaf(pv[j], m5_fast_e4m3_to_f32(vb[j]) * sc[j], acc);
+        }
     }
-    out[static_cast<long long>(t) * OUT_STRIDE + h * 256 + d] = __float2bfloat16_rn(acc);
+    out_row[h * 256 + d] = __float2bfloat16_rn(acc);
 }
 
-// Row-batched DSA scalar attention: grid=(Q_HEADS, T, 1), one block per
-// (head, row), per-row slot KV pointers/position from the descriptor. Grid.y
-// replaces the per-row m5_dsa_attention launches; arithmetic per (row, head)
-// is identical bit-for-bit.
+extern "C" __global__ __launch_bounds__(256) void m5_dsa_attention(
+    const uint8_t* __restrict__ kc, const uint8_t* __restrict__ vc,
+    const float* __restrict__ ks, const float* __restrict__ vs,
+    const __nv_bfloat16* __restrict__ qkv, const int* __restrict__ selected,
+    const int* __restrict__ counts, __nv_bfloat16* __restrict__ out,
+    int pos0, int T, int Q_HEADS, int QKV_STRIDE, int OUT_STRIDE) {
+    const int h = static_cast<int>(blockIdx.x);
+    if (h >= Q_HEADS) return;
+    const int t = static_cast<int>(blockIdx.y);
+    if (t >= T) return;
+    const int pos = pos0 + t;
+    const int n_keys = pos + 1;
+    const bool is_sparse = n_keys > 2048;
+    int total_k = is_sparse ? counts[t] : n_keys;
+    if (total_k < 0) total_k = 0;
+    if (total_k > 2048) total_k = 2048;
+    const int* sel = is_sparse ? (selected + static_cast<long long>(t) * 2048) : nullptr;
+    m5_dsa_attention_body(
+        kc, vc, ks, vs, qkv + static_cast<long long>(t) * QKV_STRIDE, sel,
+        is_sparse ? 1 : 0, total_k, pos, h, out + static_cast<long long>(t) * OUT_STRIDE);
+}
+
+// Row-batched DSA attention: grid=(Q_HEADS, T, 1), one block per (head, row),
+// per-row slot KV pointers/position from the descriptor.
 extern "C" __global__ __launch_bounds__(256) void m5_dsa_attention_rows(
     const M5RowBatchDesc* __restrict__ batch,
     const __nv_bfloat16* __restrict__ qkv_base,
@@ -2178,92 +2778,15 @@ extern "C" __global__ __launch_bounds__(256) void m5_dsa_attention_rows(
     const uint8_t* vc = reinterpret_cast<const uint8_t*>(rd->kv_vc[layer]);
     const float* ks = reinterpret_cast<const float*>(rd->kv_ks[layer]);
     const float* vs = reinterpret_cast<const float*>(rd->kv_vs[layer]);
-    const __nv_bfloat16* qkv = qkv_base + static_cast<long long>(t) * QKV_STRIDE;
-    __nv_bfloat16* out = out_base + static_cast<long long>(t) * OUT_STRIDE;
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
     const int n_keys = pos + 1;
     const bool is_sparse = n_keys > 2048;
-    // Clamp key count (dense: n_keys, sparse: counts[t]) to shared-memory
-    // bounds [0, 2048] so stale/corrupt counts cannot index s_scores OOB.
     int total_k = is_sparse ? counts[t] : n_keys;
     if (total_k < 0) total_k = 0;
     if (total_k > 2048) total_k = 2048;
     const int* sel = is_sparse ? (selected + static_cast<long long>(t) * 2048) : nullptr;
-    const __nv_bfloat16* q_row = qkv + h * 256;
-    float qreg[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) qreg[i] = __bfloat162float(q_row[lane * 8 + i]);
-    __shared__ float s_scores[2048];
-    const float kScaleLog2 = 0.0625f * 1.4426950408889634f;
-    // Pass 1: scores (warp per key)
-    for (int base = 0; base < total_k; base += 8) {
-        const int k = base + warp;
-        if (k < total_k) {
-            const int posk = sel ? sel[k] : k;
-            const bool ok = (posk >= 0) && (posk <= pos);
-            if (ok) {
-                const uint8_t* krow = kc + static_cast<long long>(posk) * 256 + lane * 8;
-                const int grp = (lane >= 16) ? 1 : 0;
-                const float kscale = ks[posk * 2 + grp];
-                float dot = 0.0f;
-#pragma unroll
-                for (int i = 0; i < 8; ++i) dot = fmaf(qreg[i], e4m3_to_f32(krow[i]) * kscale, dot);
-                dot = warp_sum(dot) * kScaleLog2;
-                if (lane == 0) s_scores[k] = dot;
-            } else if (lane == 0) {
-                // Invalid selected index: contribute zero attention weight.
-                s_scores[k] = -INFINITY;
-            }
-        }
-    }
-    __syncthreads();
-    // max
-    float lmax = -INFINITY;
-    for (int k = tid; k < total_k; k += 256) lmax = fmaxf(lmax, s_scores[k]);
-    lmax = warp_max(lmax);
-    __shared__ float s_red[8];
-    if (lane == 0) s_red[warp] = lmax;
-    __syncthreads();
-    float gmax = -INFINITY;
-    if (warp == 0) {
-        float v = (lane < 8) ? s_red[lane] : -INFINITY;
-        v = warp_max(v);
-        if (lane == 0) s_red[0] = v;
-    }
-    __syncthreads();
-    gmax = s_red[0];
-    // exp2 + sum
-    float lsum = 0.0f;
-    for (int k = tid; k < total_k; k += 256) {
-        const float p = exp2f(s_scores[k] - gmax);
-        s_scores[k] = p;
-        lsum += p;
-    }
-    lsum = warp_sum(lsum);
-    __shared__ float s_sum[8];
-    if (lane == 0) s_sum[warp] = lsum;
-    __syncthreads();
-    if (warp == 0) {
-        float v = (lane < 8) ? s_sum[lane] : 0.0f;
-        v = warp_sum(v);
-        if (lane == 0) s_sum[0] = v;
-    }
-    __syncthreads();
-    const float inv_l = (s_sum[0] > 0.0f) ? (1.0f / s_sum[0]) : 0.0f;
-    // Pass 3: output dim d = tid
-    const int d = tid;
-    const int grp_d = (d >= 128) ? 1 : 0;
-    float acc = 0.0f;
-    for (int k = 0; k < total_k; ++k) {
-        const int posk = sel ? sel[k] : k;
-        if (posk < 0 || posk > pos) continue;
-        const float vscale = vs[posk * 2 + grp_d];
-        const float p = s_scores[k] * inv_l;
-        acc = fmaf(p, e4m3_to_f32(vc[static_cast<long long>(posk) * 256 + d]) * vscale, acc);
-    }
-    out[h * 256 + d] = __float2bfloat16_rn(acc);
+    m5_dsa_attention_body(
+        kc, vc, ks, vs, qkv_base + static_cast<long long>(t) * QKV_STRIDE, sel,
+        is_sparse ? 1 : 0, total_k, pos, h, out_base + static_cast<long long>(t) * OUT_STRIDE);
 }
 
 // -----------------------------------------------------------------------------
