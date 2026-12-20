@@ -25,16 +25,10 @@ Usage
     python3 scripts/mistral5_parity_check.py --suite quick \
         --compare /tmp/mistral5_quick.json
 
-    # Report the known default temp=1 stochastic-MTP difference as ignored
-    # instead of failing (strict by default).
-    python3 scripts/mistral5_parity_check.py \
-        --compare /tmp/mistral5_ref.json --ignore-temp1-mtp-difference
-
-Exit status is 0 only when every compared case matches exactly (or, with
-``--ignore-temp1-mtp-difference``, only the known stochastic-MTP-sensitive
-temp=1 case differs).  In ``--save`` mode exit status is 0 only when every
-case was captured cleanly (HTTP 200, valid JSON/SSE, complete [DONE], usage
-present, seeded repeat self-consistent).
+Exit status is 0 only when every compared case matches exactly.  In
+``--save`` mode exit status is 0 only when every case was captured cleanly
+(HTTP 200, valid JSON/SSE, complete [DONE], usage present, seeded repeat
+self-consistent).
 
 Canonical comparison ignores volatile identifiers and timestamps (response
 ``id``, ``created``, tool-call ids) and compares: HTTP status, finish_reason,
@@ -42,14 +36,12 @@ content, reasoning_content, tool_calls (type/name/arguments), prompt and
 completion token counts, requested logprob entries (token/logprob/
 top_logprobs), and for streaming the SSE integrity result.
 
-Note on temp=1: the single-sequence path (``max_batch=1``) normally uses
-stochastic MTP sampling, while the slot engine uses plain sampling.  Seeded
-``temperature=1`` requests can therefore differ across those two configs.
-Set ``MISTRAL5_STOCHASTIC_MTP=0`` on a ``max_batch=1`` reference to force
-plain sampling for exact temp>0 parity; otherwise the case
-``temp1_seeded_twice`` is marked ``stochastic_mtp_sensitive`` and can be
-excused with ``--ignore-temp1-mtp-difference`` (the script still reports the
-difference and still checks seeded repeat determinism within a config).
+Note on temp=1: every server configuration (including ``max_batch=1``, which
+is a single slot) runs the same slot engine, with the same MTP eligibility and
+greedy/stochastic speculative sampling.  Seeded ``temperature=1`` requests are
+therefore deterministic and are compared exactly across configurations, as are
+MTP-ineligible seeded temp=1 requests (top_k/logprobs/penalties -> plain slot
+sampling).
 """
 
 import argparse
@@ -659,7 +651,7 @@ def build_cases(model, seed, suite):
         {
             "name": "long_prefix_repeat",
             "kind": "long_prefix_cache",
-            "description": "same long prompt twice (cold then prefix-cache hit on single path)",
+            "description": "same long prompt twice (cold then prefix-cache hit in slot engine)",
             "stream": False,
             "body": long_repeat_body,
             "repeat": 2,
@@ -696,19 +688,18 @@ def build_cases(model, seed, suite):
         {
             "name": "temp1_plain_topk",
             "kind": "temp1_plain",
-            "description": "seeded temperature=1 with top_k (plain sampling on both paths)",
+            "description": "seeded temperature=1 with top_k (MTP-ineligible, plain slot sampling)",
             "stream": False,
             "body": temp1_plain_body,
         },
         {
             "name": "temp1_seeded_twice",
             "kind": "temp1_seeded",
-            "description": "seeded temperature=1 default repeated twice (determinism; stochastic-MTP-sensitive on single path)",
+            "description": "seeded temperature=1 default repeated twice (determinism across configs)",
             "stream": False,
             "body": temp1_seeded_body,
             "repeat": 2,
             "self_equal": True,
-            "stochastic_mtp_sensitive": True,
         },
     ]
     if suite == "full":
@@ -763,7 +754,6 @@ def run_case(base_url, case, timeout):
         "kind": case.get("kind"),
         "description": case.get("description"),
         "stream": case["stream"],
-        "stochastic_mtp_sensitive": bool(case.get("stochastic_mtp_sensitive")),
         "runs": runs,
     }
     return capture, problems
@@ -891,7 +881,6 @@ def do_compare(args, cases):
 
     pass_count = 0
     diff_count = 0
-    ignored_count = 0
     extra_count = 0
 
     for ref_case in ref["cases"]:
@@ -904,20 +893,9 @@ def do_compare(args, cases):
         probs = all_problems.get(name, [])
         diffs = diff_values(ref_case.get("runs"), cur.get("runs"),
                             max_items=MAX_DIFF_ITEMS)
-        sensitive = bool(ref_case.get("stochastic_mtp_sensitive")
-                         or cur.get("stochastic_mtp_sensitive"))
         if not diffs and not probs:
             print("  PASS     %s" % name)
             pass_count += 1
-            continue
-        if diffs and not probs and sensitive and args.ignore_temp1_mtp_difference:
-            print("  IGNORED  %-26s known stochastic-MTP temp=1 sampling difference"
-                  % name)
-            for line in format_diffs(diffs[:3], indent="           "):
-                print(line)
-            if len(diffs) > 3:
-                print("           ... (%d more difference(s) not shown)" % (len(diffs) - 3))
-            ignored_count += 1
             continue
         print("  DIFF     %s" % name)
         for p in probs:
@@ -935,8 +913,8 @@ def do_compare(args, cases):
             extra_count += 1
 
     elapsed = time.monotonic() - t0
-    print("Summary: %d PASS, %d DIFF, %d IGNORED, %d extra (%d reference case(s)) in %.1fs"
-          % (pass_count, diff_count, ignored_count, extra_count,
+    print("Summary: %d PASS, %d DIFF, %d extra (%d reference case(s)) in %.1fs"
+          % (pass_count, diff_count, extra_count,
              len(ref["cases"]), elapsed))
     if diff_count:
         print("RESULT: DIFF")
@@ -963,9 +941,6 @@ def parse_args(argv):
                    help="case suite to run (default %(default)s)")
     p.add_argument("--seed", type=int, default=DEFAULT_SEED,
                    help="base seed for deterministic seeded cases (default %(default)s)")
-    p.add_argument("--ignore-temp1-mtp-difference", action="store_true",
-                   help="report temp=1 default seeded stochastic-MTP difference as "
-                        "IGNORED instead of failing (still checks repeat determinism)")
     return p.parse_args(argv)
 
 

@@ -11,8 +11,8 @@
 //! two ranks' disk files never collide; however their LRU contents and file
 //! mtimes may legitimately diverge (restarts, stale directory, per-rank disk
 //! eviction). Under TP2 the head therefore picks a longest matching prefix
-//! from its own memory/disk cache, ships `prefix_len` in `Op::Forward`, and —
-//! when non-zero — waits for the node's `Op::PrefixAck`. The node resolves
+//! from its own memory/disk cache, ships `prefix_len` in `Op::SlotForward`,
+//! and — when non-zero — waits for the node's `Op::PrefixAck`. The node resolves
 //! the exact announced length from its own memory or disk and replies with
 //! the accepted length (announced) or 0 (missing/corrupt/ineligible). The
 //! head restores only when the node accepted the same length (the node then
@@ -59,21 +59,20 @@
 //! ```
 //!
 //! MTP KV is intentionally not stored: it is not populated by prefill (only
-//! `spec_warm_prompt` warms it), and `spec_warm_prompt` recomputes every pair
-//! from the restored `hidden_hist` rows after prefill. GDP verify checkpoints
-//! (`gdp_rec_ckpt`/`gdp_conv_ckpt`) are scratch for a single verify round and
-//! are likewise not part of a snapshot.
+//! `slot_warm_prompt` warms it), and `slot_warm_prompt` recomputes every pair
+//! from the slot's restored `hidden_hist` rows after prefill. Per-slot GDP
+//! verify checkpoints (`mtp_rec_ckpt`/`mtp_conv_ckpt`) are scratch for a single
+//! verify round and are likewise not part of a snapshot.
 //!
 //! The disk reader trusts nothing from the filename/header: the expected file
 //! length is validated against metadata and the filename length before any
 //! payload allocation, header fields must agree with the live model dims, and
 //! corrupt/oversized files are removed and skipped.
 //!
-//! Both the single-sequence path and the continuous-batching `SeqSlot` engine
-//! share this cache, tag and entry format. Snapshots restored into/from slots
-//! use the slot's own buffers, but the serialized state is the same
-//! deterministic contiguous-forward state, so entries are interchangeable
-//! between the two engines and avoid duplicate disk files.
+//! The continuous-batching `SeqSlot` engine is the only runtime path and owns
+//! this cache. Snapshots restored into/from slots use the slot's own buffers;
+//! the serialized state is the deterministic contiguous-forward state laid out
+//! per slot, so entries are interchangeable across slots under the model tag.
 
 use crate::mistral5::config::{DSA_KV_DIM, HIDDEN, INDEXER_HEAD_DIM, MAX_POS};
 use std::fs::{File, OpenOptions};
@@ -207,7 +206,7 @@ pub fn cache_policy(requested: bool, disk_requested: bool, is_tp: bool) -> (bool
 }
 
 /// Result of matching the TP node's `Op::PrefixAck` reply against the prefix
-/// length the head announced in `Op::Forward`. A node may accept the exact
+/// length the head announced in `Op::SlotForward`. A node may accept the exact
 /// announced length or reject it (`0`, requesting a full prefill); any other
 /// value is a protocol violation and fails loudly before either rank restores
 /// or forwards.

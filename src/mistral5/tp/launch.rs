@@ -143,54 +143,20 @@ pub fn run_node(
     crate::boot_report::notice(&format!("mistral5-node rank {}: Ready", geom.rank));
     loop {
         match TpRank::recv_op(&mut stream) {
-            Ok(Op::Reset) => {
-                if let Err(e) = model.reset() {
-                    return Err(fail(&mut stream, e));
-                }
-            }
-            Ok(Op::Forward { tokens, want_logits, prefix_len, images }) => {
-                // For a non-zero head-announced prefix the model resolves the
-                // exact length from this rank's memory/disk cache and invokes
-                // this callback with the accepted length (announced or 0)
-                // *before* restoring/forwarding. The head waits for this ack
-                // and falls back to a full prefill on 0, so rank-local disk
-                // divergence can never desync the forward schedule. `images`
-                // carries the head's Pixtral span metadata (empty for text).
-                let res = model.process_tokens_tp_node_acked(
-                    &tokens,
-                    want_logits,
-                    prefix_len,
-                    &images,
-                    &mut |accepted| TpRank::send_op(&mut stream, &Op::PrefixAck { prefix_len: accepted }),
-                );
-                if let Err(e) = res {
-                    return Err(fail(&mut stream, e));
-                }
-            }
-            Ok(Op::Verify { tokens, pos0 }) => {
-                if let Err(e) = model.tp_node_verify(&tokens, pos0) {
-                    return Err(fail(&mut stream, e));
-                }
-            }
-            Ok(Op::Commit { acc, k, pos0 }) => {
-                if let Err(e) = model.tp_node_commit(acc, k, pos0) {
-                    return Err(fail(&mut stream, e));
-                }
-            }
             Ok(Op::Draft { .. }) => {
                 if let Err(e) = model.tp_node_draft() {
                     return Err(fail(&mut stream, e));
                 }
             }
             Ok(Op::SlotForward { slot, tokens, want_logits, prefix_len, images }) => {
-                // Same TP2 prefix handshake as Op::Forward: for a non-zero
-                // head-announced prefix the model resolves that exact length
-                // from this rank's memory/disk cache and sends Op::PrefixAck
-                // (announced or 0) *before* restoring/forwarding, so the head
-                // can fall back to a full prefill in lockstep on mismatch.
-                // `images` carries the head's Pixtral span metadata (empty for
-                // text-only); the node joins the lockstep embedding broadcast
-                // inside the slot prefill executor.
+                // TP2 prefix handshake: for a non-zero head-announced prefix
+                // the model resolves that exact length from this rank's
+                // memory/disk cache and sends Op::PrefixAck (announced or 0)
+                // *before* restoring/forwarding, so the head can fall back to
+                // a full prefill in lockstep on mismatch. `images` carries the
+                // head's Pixtral span metadata (empty for text-only); the node
+                // joins the lockstep embedding broadcast inside the slot
+                // prefill executor.
                 let res = model.slot_prefill_tp_node_acked(
                     slot as usize,
                     &tokens,

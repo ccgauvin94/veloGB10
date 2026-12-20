@@ -40,8 +40,8 @@ Suites
    Skips cleanly if the server reports vision is unsupported.
 5. cancel     : starts a long streaming generation, closes the client
    connection early, immediately probes the server with a normal request, and
-   reports whether the server actually stopped the aborted generation or kept
-   running it (mutex/queue behavior is reported, not assumed).
+   reports whether the scheduler/slot engine stopped the aborted generation or
+   kept it running (observed behavior is reported, not assumed).
 6. stress     : burst of >active-limit requests (default 12).  All must either
    succeed or fail cleanly (429 with JSON error, or clean client timeout); no
    5xx / hangs / connection errors, and the server must remain healthy.
@@ -52,21 +52,20 @@ Suites
    slice locally and pass the local file path; offsets are measured locally
    and a remote file cannot be scanned directly.
 
-What to expect once batching/scheduling lands
----------------------------------------------
-With the current single global ``Arc<Mutex<Mistral5Model>>`` server, every
-request's model execution is serialized: wall time at concurrency c is
-approximately the serialized service time (N * single-request latency),
-effective parallelism / speedup vs serial is ~1.0 regardless of c, per-request
-latency is inflated by queue wait ((N+1)/2 * service time for an all-at-once
-burst), TTFT under load includes queue wait, and aggregate completion tok/s is
-flat.  A real scheduler / continuous-batching implementation should keep
-per-request output parity intact while effective parallelism rises toward c
-and aggregate completion tok/s scales up (speedup > 1, ideally approaching c
-for independent decodes), with lower queueing latency.  Parity / mixed /
-cancel / stress are the correctness gates: outputs must remain deterministic
-and isolated, SSE must stay well-formed, cancellation must not wedge the
-server, and burst load must not produce 5xx or hangs.
+What to expect from the scheduler + slot engine
+-----------------------------------------------
+Every request (including ``max_batch=1``, a single slot) runs through the
+continuous-batching slot engine.  The scheduler admits up to ``max_batch``
+active jobs FIFO; requests beyond that wait in a bounded queue (clean 429 when
+full, queue timeout, optional per-generation timeout).  With more than one
+active slot the engine packs decode/MTP-verify rows into one forward, so
+aggregate completion tok/s should scale with concurrency while each request's
+output stays deterministic and isolated; TTFT includes prefill plus any queue
+wait.  A single active slot (e.g. ``max_batch=1``) serializes work and behaves
+like the historical baseline below.  Parity / mixed / cancel / stress are the
+correctness gates: outputs must remain deterministic and isolated, SSE must
+stay well-formed, cancellation must not wedge the server, and burst load must
+not produce 5xx or hangs.
 
 Dependencies: Python standard library only (http.client, threading,
 concurrent.futures, argparse, json, zlib, struct, base64, re, etc.).

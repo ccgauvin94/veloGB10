@@ -1,31 +1,32 @@
-//! Mistral 5 Nano model runtime: weight/workspace layout, eager TP=1 forward (prefill chunks +
-//! decode steps), KV/GDP state, and sampling helpers.
+//! Mistral 5 Nano model runtime: weight/workspace layout, slot-backed forward
+//! (prefill chunks + packed decode rounds), KV/GDP state, and sampling helpers.
 //!
-//! Sequence-sized buffers (KV caches, `hidden_hist`) start at
+//! All runtime sequence state lives in [`SeqSlot`]s (`MAX_BATCH_SLOTS`), one
+//! per active request. A slot's sequence-sized buffers (KV caches, `hidden_hist`,
+//! MTP KV, `last_hidden`, GDP state) start at
 //! `min(max_seq, MISTRAL5_INIT_SEQ or 2048)` tokens and grow geometrically on
-//! demand up to `max_seq` via `ensure_seq_capacity`. A token-prefix cache
-//! (`prefix_cache.rs`) snapshots the post-prefill sequence state in host
-//! memory (and optionally on disk, on TP1 and both TP2 ranks) and restores the
-//! longest matching prefix before forwarding only the suffix. An exact-length
-//! prompt hit restores KV/GDP/hidden state and last-row hidden, recomputes only
-//! lm_head on the head, and skips all prefill compute. Under TP2 the head
-//! announces `prefix_len` in `Op::Forward`; when non-zero the node resolves
-//! that exact length from its own memory/disk cache and replies
+//! demand up to `max_seq` via `ensure_slot_capacity`. `max_batch=1` is simply
+//! one active slot; there is no separate main-sequence buffer set.
+//!
+//! A token-prefix cache (`prefix_cache.rs`) snapshots slot state after prefill
+//! in host memory (and optionally on disk, on TP1 and both TP2 ranks) and
+//! restores the longest matching prefix before forwarding only the suffix. An
+//! exact-length prompt hit restores KV/GDP/hidden state and last-row hidden,
+//! recomputes only lm_head on the head, and skips all prefill compute. Under
+//! TP2 the head announces `prefix_len` in `Op::SlotForward`; when non-zero the
+//! node resolves that exact length from its own memory/disk cache and replies
 //! `Op::PrefixAck { prefix_len: announced | 0 }` before either rank restores
 //! or forwards. The head restores/announces only the length the node accepted,
 //! so a rank-local disk/LRU disagreement downgrades to a full prefill on both
 //! ranks instead of hanging or diverging.
 //!
-//! The continuous-batching slot engine shares the same cache and entry format
-//! (`Op::SlotForward { prefix_len }` + `Op::PrefixAck` handshake): a slot's
-//! prefill restores/captures its own KV, GDP, `hidden_hist`, `last_hidden` and
-//! `cur_pos`, and post-hit MTP warm/draft recomputes MTP KV from the restored
-//! `hidden_hist` exactly like the single-sequence path. Slot and single-path
-//! entries are interchangeable under the same model tag because both use the
-//! same deterministic contiguous forward state layout. Pixtral vision works in
-//! both paths: the head/TP1 runs the vision tower before announcing a forward,
-//! TP2 broadcasts the projected embeddings in lockstep, and media prompts never
-//! hit or populate the text-only prefix cache.
+//! Slots' prefill restores/captures their own KV, GDP, `hidden_hist`,
+//! `last_hidden` and `cur_pos`; post-hit MTP warm/draft recomputes MTP KV from
+//! the slot's restored `hidden_hist`. Prefix entries use the deterministic
+//! contiguous forward state layout under the shared model tag. Pixtral vision
+//! runs in slots too: the head/TP1 runs the vision tower before announcing a
+//! `SlotForward`, TP2 broadcasts the projected embeddings in lockstep, and
+//! media prompts never hit or populate the text-only prefix cache.
 
 use super::config::*;
 use super::tp::shard::TpGeom;
@@ -193,8 +194,8 @@ impl RowState {
 
 /// State layout for a packed forward pass.
 enum FwdState {
-    /// One contiguous sequence `pos0..pos0+t` sharing a single state slot
-    /// (the existing single-sequence path and slot prefill).
+    /// One contiguous slice `pos0..pos0+t` sharing a single slot's state
+    /// (slot prefill).
     Contig(RowState),
     /// Independent per-row slots/positions (batched decode, one token/slot,
     /// or a packed verify round with slot groups).
@@ -223,8 +224,8 @@ struct SlotRoundPlan {
     layout: SlotRoundLayout,
 }
 
-/// Default initial sequence capacity when `MISTRAL5_INIT_SEQ` is unset.
-/// Buffers grow on demand up to `max_seq` (see `ensure_seq_capacity`).
+/// Default initial slot sequence capacity when `MISTRAL5_INIT_SEQ` is unset.
+/// Slot buffers grow on demand up to `max_seq` (see `ensure_slot_capacity`).
 const DEFAULT_INIT_SEQ: usize = 2048;
 
 fn initial_seq_capacity(max_seq: usize) -> usize {
@@ -237,6 +238,11 @@ fn initial_seq_capacity(max_seq: usize) -> usize {
     };
     // max_seq is sanitized to >= 1 by the caller; keep at least one token slot.
     cap.min(max_seq.max(1)).max(1)
+}
+
+/// Number of DSA layers (must match `BLOCK_SPECS`; 8 today).
+fn dsa_layer_count() -> usize {
+    BLOCK_SPECS.iter().filter(|s| s.is_dsa).count()
 }
 
 /// Checked byte size for a per-token-strided sequence buffer.
@@ -533,9 +539,9 @@ fn image_chunk_positions(
     }
 }
 
-/// Where the MTP step reads its trunk hidden state from. Resolved to a device
-/// pointer only after `ensure_seq_capacity` so growth can never leave a stale
-/// `hidden_hist` pointer.
+/// Where the MTP step reads its trunk hidden state from. Resolved to a slot
+/// device pointer only after `ensure_slot_capacity` so growth can never leave
+/// a stale `hidden_hist` pointer.
 enum MtpHiddenRef {
     Hist(usize),
     WsHidden,
@@ -554,44 +560,25 @@ pub struct Mistral5Model {
     /// the node receives the identical contents via a lockstep BF16 all-reduce.
     vision_embeds: DevBuf,
     pub max_seq: usize,
-    pub cur_pos: usize,
     pub tok: std::sync::Arc<super::tok::TekkenTokenizer>,
-    /// Current logical capacity (tokens) of all sequence-sized buffers.
-    seq_cap: usize,
-    kv: Vec<KvLayer>,
-    mtp_kv: Option<KvLayer>,
-    hidden_hist: DevBuf, // bf16 [seq_cap][HIDDEN]
-    /// Last processed token's final hidden row (bf16 [HIDDEN]). Captured in
-    /// prefix snapshots so an exact-length hit can run lm_head without
-    /// re-running the prompt even when `hidden_hist` is disabled (MTP off).
-    last_hidden: DevBuf,
-    gdp_rec: DevBuf,  // f32 [32][24][64][128]
-    gdp_conv: DevBuf, // bf16 [32][3][16896]
-    gdp_rec_ckpt: Option<DevBuf>,  // f32 [32][4][196608]
-    gdp_conv_ckpt: Option<DevBuf>, // bf16 [32][4][3*16896]
     ws: Ws,
-    /// Per-sequence decode slots for batched decode (`MAX_BATCH_SLOTS`,
-    /// lazily allocated GPU state). Independent of the single-sequence
-    /// `kv`/`gdp_*`/`cur_pos` fields above, which remain the live path.
+    /// Per-sequence state slots (`MAX_BATCH_SLOTS`), lazily allocated GPU state;
+    /// the only runtime sequence state (max_batch=1 uses one slot).
     slots: Vec<Option<SeqSlot>>,
     prefix_cache: prefix_cache::PrefixCache,
     prefix_tag: u64,
-    /// Serving path may defer the post-prefill prefix snapshot until after
-    /// the first token has been emitted, keeping the capture off TTFT.
-    defer_snapshot: bool,
-    pending_snapshot_len: Option<usize>,
     /// Reusable pre-touched host staging buffer for prefix-snapshot capture.
     snapshot_stage: Vec<u8>,
     /// Smoothed measured prefill ms/token, used only for hit/saved-ms logging.
     prefill_ms_per_tok: f64,
     /// True while `forward_core` runs a packed per-slot row batch (`FwdState::Rows`),
     /// allowing linear layers to use the 32-row small-GEMM kernels for packed verify.
-    /// The contiguous single-sequence/prefill path keeps its original T<=8 gate.
+    /// The contiguous slot-prefill path keeps its original T<=8 gate.
     row_batch_ext: std::sync::atomic::AtomicBool,
 }
 
-/// Source pointers for one sequence state snapshot (single-sequence buffers or
-/// a [`SeqSlot`]'s per-slot buffers; both share the same [`PrefixEntry`] layout).
+/// Source pointers for one sequence state snapshot (a [`SeqSlot`]'s per-slot
+/// buffers).
 struct PrefixSnapshotSrc<'a> {
     kv: &'a [KvLayer],
     hidden_hist: &'a DevBuf,
@@ -714,8 +701,8 @@ fn capture_prefix_snapshot(
     })
 }
 
-/// Validate and restore a prefix snapshot into one set of sequence buffers
-/// (single-sequence or a [`SeqSlot`]). Returns `Ok(false)` without copying
+/// Validate and restore a prefix snapshot into a [`SeqSlot`]'s sequence
+/// buffers. Returns `Ok(false)` without copying
 /// anything when the entry shape/length is not valid for these buffers.
 /// Restores KV slices, hidden_hist (when MTP is on), last_hidden (dedicated
 /// buffer + `ws.hidden` row 0 for exact-hit lm_head) and GDP rec/conv state;
@@ -787,7 +774,7 @@ fn restore_prefix_snapshot(
     gpu.htod(gdp_rec.ptr, &entry.gdp_rec)?;
     gpu.htod(gdp_conv.ptr, &entry.gdp_conv)?;
     // Complete the H2D restores before returning (also makes restore_ms and
-    // subsequent default-stream ops such as reset safe).
+    // subsequent default-stream ops such as slot reset safe).
     gpu.sync()?;
     Ok(true)
 }
@@ -803,69 +790,9 @@ impl Mistral5Model {
         let vision = weights.vision.take().map(super::vision::tower::VisionTower::new);
         eprintln!("[mistral5] weights loaded in {:.1}s", t0.elapsed().as_secs_f64());
         let max_seq = max_seq.min(cfg.max_positions.max(1)).max(1);
-        let seq_cap = initial_seq_capacity(max_seq);
-
-        let mut kv = Vec::with_capacity(8);
-        // count dsa layers from spec (8)
-        let dsa_count = BLOCK_SPECS.iter().filter(|s| s.is_dsa).count();
+        let dsa_count = dsa_layer_count();
         ensure!(dsa_count == 8, "expected 8 DSA layers, spec has {dsa_count}");
-        let kc_bytes = checked_seq_bytes(seq_cap, prefix_cache::KC_PER_TOK, "kv_kc")?;
-        let vc_bytes = checked_seq_bytes(seq_cap, prefix_cache::VC_PER_TOK, "kv_vc")?;
-        let ks_bytes = checked_seq_bytes(seq_cap, prefix_cache::KS_PER_TOK, "kv_ks")?;
-        let vs_bytes = checked_seq_bytes(seq_cap, prefix_cache::VS_PER_TOK, "kv_vs")?;
-        let idx_k_bytes = checked_seq_bytes(seq_cap, prefix_cache::IDX_K_PER_TOK, "kv_idx_k")?;
-        let idx_ks_bytes = checked_seq_bytes(seq_cap, prefix_cache::IDX_KS_PER_TOK, "kv_idx_ks")?;
-        for _ in 0..dsa_count {
-            kv.push(KvLayer {
-                kc: gpu.alloc_named(kc_bytes, "kv_kc")?,
-                vc: gpu.alloc_named(vc_bytes, "kv_vc")?,
-                ks: gpu.alloc_named(ks_bytes, "kv_ks")?,
-                vs: gpu.alloc_named(vs_bytes, "kv_vs")?,
-                idx_k: gpu.alloc_named(idx_k_bytes, "kv_idxk")?,
-                idx_ks: gpu.alloc_named(idx_ks_bytes, "kv_idxks")?,
-            });
-        }
         let mtp_on = weights.mtp.is_some();
-        let mtp_kv = if mtp_on {
-            Some(KvLayer {
-                kc: gpu.alloc_named(kc_bytes, "mtp_kc")?,
-                vc: gpu.alloc_named(vc_bytes, "mtp_vc")?,
-                ks: gpu.alloc_named(ks_bytes, "mtp_ks")?,
-                vs: gpu.alloc_named(vs_bytes, "mtp_vs")?,
-                idx_k: gpu.alloc_named(idx_k_bytes, "mtp_idxk")?,
-                idx_ks: gpu.alloc_named(idx_ks_bytes, "mtp_idxks")?,
-            })
-        } else {
-            None
-        };
-        let hidden_hist = if mtp_on {
-            gpu.alloc_named(
-                checked_seq_bytes(seq_cap, HIDDEN * 2, "hidden_hist")?,
-                "hidden_hist",
-            )?
-        } else {
-            DevBuf::empty()
-        };
-        let last_hidden = gpu.alloc_named(HIDDEN * 2, "last_hidden")?;
-        let rec_state_bytes = geom.gdp_state_floats() * 4;
-        let conv_state_bytes = geom.gdp_conv_elems() * 2;
-        // GDP verify/rollback checkpoints are needed by any TP node (the node
-        // must be able to roll back GDP state on Commit) and by MTP speculative
-        // decode on TP1. Allocate them whenever either path can request ckpt.
-        let want_gdp_ckpt = geom.is_tp() || mtp_on;
-        let gdp_rec_ckpt = if want_gdp_ckpt {
-            Some(gpu.alloc_named(GDP_LAYERS * 4 * rec_state_bytes, "gdp_rec_ckpt")?)
-        } else {
-            None
-        };
-        let gdp_conv_ckpt = if want_gdp_ckpt {
-            Some(gpu.alloc_named(GDP_LAYERS * 4 * conv_state_bytes, "gdp_conv_ckpt")?)
-        } else {
-            None
-        };
-        let gdp_rec = gpu.alloc_zeroed(GDP_LAYERS * rec_state_bytes, "gdp_rec")?;
-        let gdp_conv = gpu.alloc_zeroed(GDP_LAYERS * conv_state_bytes, "gdp_conv")?;
-
         let mt = MAX_CHUNK;
         let expert_inter = geom.expert_inter();
         let tc_tile_cap = (MAX_CHUNK * TOP_K).div_ceil(64) + EXPERTS + 2;
@@ -943,84 +870,30 @@ impl Mistral5Model {
             vision,
             vision_embeds: DevBuf::empty(),
             max_seq,
-            cur_pos: 0,
             tok,
-            seq_cap,
-            kv,
-            mtp_kv,
-            hidden_hist,
-            last_hidden,
-            gdp_rec,
-            gdp_conv,
-            gdp_rec_ckpt,
-            gdp_conv_ckpt,
             ws,
             slots: (0..MAX_BATCH_SLOTS).map(|_| None).collect(),
             prefix_cache,
             prefix_tag,
-            defer_snapshot: false,
-            pending_snapshot_len: None,
             snapshot_stage: Vec::new(),
             prefill_ms_per_tok: 0.0,
             row_batch_ext: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
-    pub fn reset(&mut self) -> Result<()> {
-        // Local reset first so we never tell the node to reset after a local
-        // GPU failure; on TP the node resets only when it receives Op::Reset.
-        // Prefix-cache entries are sequence-independent snapshots keyed by
-        // tokens/tag and intentionally persist across requests; GDP state and
-        // cur_pos are always zeroed here even after an exact-hit restore.
-        self.gpu.memset_zero(&self.gdp_rec)?;
-        self.gpu.memset_zero(&self.gdp_conv)?;
-        self.cur_pos = 0;
-        self.pending_snapshot_len = None;
-        if let Some(tp) = &self.tp {
-            if tp.is_head {
-                tp.broadcast_op(&super::tp::Op::Reset)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Defer (or restore) the post-prefill prefix snapshot in the serving path.
-    pub fn set_defer_snapshot(&mut self, defer: bool) {
-        self.defer_snapshot = defer;
-    }
-
-    /// Run a snapshot deferred by `set_defer_snapshot(true)` once the caller
-    /// has already emitted the first token. Safe no-op when nothing is pending.
-    pub fn finish_deferred_snapshot(&mut self, tokens: &[u32]) -> Result<()> {
-        let Some(plen) = self.pending_snapshot_len.take() else {
-            return Ok(());
-        };
-        if plen != tokens.len() || self.cur_pos != tokens.len() {
-            return Ok(());
-        }
-        if has_image_tokens(tokens) {
-            return Ok(());
-        }
-        self.maybe_snapshot_prefix(tokens, plen);
-        Ok(())
-    }
-
     // ---------------------------------------------------------------------
-    // Per-sequence state slots + batched decode (concurrency MVP)
+    // Per-sequence state slots (the only runtime sequence state) + packed decode
     // ---------------------------------------------------------------------
     //
-    // Slot state is completely independent of the single-sequence
-    // `kv`/`gdp_*`/`cur_pos` fields (which remain the live path and are not
-    // touched by slot APIs). `reset()` above does NOT clear slots: the slot
-    // owner (`alloc_slot`/`free_slot`/`reset_slot`/`prefill_slot`) manages
-    // their lifecycle so single-sequence resets cannot clobber active batches.
+    // Slot state owns all per-sequence KV/GDP/hidden/MTP buffers. The slot
+    // owner (`alloc_slot`/`free_slot`/`reset_slot`/`prefill_slot`/verify/commit)
+    // manages their lifecycle.
     //
     // Prefix cache snapshots/restores slot state through the shared cache
-    // (same entry format/tag as the single-sequence path because both run the
-    // same deterministic contiguous forward). Text slots carry per-sequence
-    // MTP state (MTP KV cache, hidden history, lazy GDP verify checkpoints)
-    // for the speculative decode path. Pixtral image prompts are prefilled like
-    // the single-sequence path (per-request vision encode + chunked scatter);
+    // (same deterministic contiguous-forward entry format/tag). Text slots
+    // carry per-sequence MTP state (MTP KV cache, hidden history, lazy GDP
+    // verify checkpoints) for the speculative decode path. Pixtral image
+    // prompts use per-request vision encode + chunked scatter in the slot;
     // their `hidden_hist` is stored in the slot for MTP warm/draft, and media
     // prompts never consult or populate the text-only prefix cache.
 
@@ -1030,8 +903,7 @@ impl Mistral5Model {
     pub fn alloc_slot(&mut self) -> Result<usize> {
         let idx = self.slots.iter().position(|s| s.is_none());
         let idx = idx.ok_or_else(|| anyhow!("no free batch slots (max {MAX_BATCH_SLOTS})"))?;
-        let dsa_layers = self.kv.len();
-        self.slots[idx] = Some(SeqSlot::new(idx, dsa_layers));
+        self.slots[idx] = Some(SeqSlot::new(idx, dsa_layer_count()));
         Ok(idx)
     }
 
@@ -1121,8 +993,7 @@ impl Mistral5Model {
             self.max_seq
         );
         if self.slots[slot].is_none() {
-            let dsa_layers = self.kv.len();
-            self.slots[slot] = Some(SeqSlot::new(slot, dsa_layers));
+            self.slots[slot] = Some(SeqSlot::new(slot, dsa_layer_count()));
         }
         let cur_cap = self.slots[slot].as_ref().map(|s| s.cap).unwrap_or(0);
         if cur_cap >= need {
@@ -1170,9 +1041,8 @@ impl Mistral5Model {
     }
 
     /// Lazily allocate the per-slot GDP verify checkpoints (`[GDP_LAYERS][4]`
-    /// state slices, matching the single-sequence ckpt layout). Called on both
-    /// TP ranks when a slot enters the MTP verify path; deterministic and
-    /// idempotent.
+    /// state slices). Called on both TP ranks when a slot enters the MTP verify
+    /// path; deterministic and idempotent.
     fn ensure_slot_mtp_ckpt(&mut self, slot: usize) -> Result<()> {
         ensure!(
             slot < MAX_BATCH_SLOTS,
@@ -1255,8 +1125,8 @@ impl Mistral5Model {
     /// Head/TP1 consults the shared prefix cache (longest eligible memory/disk
     /// prefix; media prompts are never eligible), restores it, forwards only
     /// the suffix and captures a full-prompt snapshot afterwards; an
-    /// exact-length hit restores state/last hidden and runs only lm_head (like
-    /// the single path). Image prompts run the vision tower into the shared
+    /// exact-length hit restores state/last hidden and runs only lm_head.
+    /// Image prompts run the vision tower into the shared
     /// `vision_embeds` buffer *before* announcing the op (so an encode failure
     /// leaves the TP node idle), then both ranks join the lockstep embedding
     /// broadcast and scatter embeddings per chunk. Under TP2 the head
@@ -1266,8 +1136,7 @@ impl Mistral5Model {
     /// rejection. MTP KV is not snapshotted: subsequent `slot_warm_prompt`
     /// recomputes it from the restored per-slot `hidden_hist` (which is also
     /// populated during image prompt prefill). Snapshots are captured
-    /// synchronously after prefill (correctness first; same as the
-    /// non-deferred single path).
+    /// synchronously after prefill (correctness first).
     pub fn prefill_slot_with_images(
         &mut self,
         slot: usize,
@@ -1281,7 +1150,7 @@ impl Mistral5Model {
         }
         self.validate_slot_prefill(slot, tokens, &metas)?;
         // Validate image spans/placeholders before allocation, encoding, or the
-        // TP2 broadcast (mirrors `process_tokens_inner`).
+        // TP2 broadcast.
         let _ = Self::validate_image_prompt(tokens, &metas)?;
         // Allocate/grow on the head before broadcasting so a local allocation
         // failure never leaves the node waiting for a forward.
@@ -1512,7 +1381,7 @@ impl Mistral5Model {
         let has_media = has_image_tokens(tokens) || !metas.is_empty();
         // Vision: head already encoded before announcing the op; both TP ranks
         // join the lockstep embedding broadcast once per prompt before
-        // forwarding any chunk (mirrors `process_tokens_inner`).
+        // forwarding any chunk.
         if !metas.is_empty() {
             let total_rows: usize = metas.iter().map(|m| m.token_count).sum();
             self.join_vision_broadcast(total_rows)?;
@@ -1539,13 +1408,11 @@ impl Mistral5Model {
             self.forward_core(
                 &tokens[off..off + n],
                 if want_logits && last { 1 } else { 0 },
-                false,
                 vision_chunk.as_ref(),
                 &state,
-                None,
             )?;
-            // Persist the chunk's final hidden row for the slot for prefix
-            // capture and exact-hit parity with single-path `last_hidden`.
+            // Persist the chunk's final hidden row for the slot so prefix
+            // captures and exact-length hits can run lm_head without forwarding.
             let last_row = self.ws.hidden.ptr + ((n - 1) * HIDDEN * 2) as u64;
             {
                 let gpu = &self.gpu;
@@ -1635,7 +1502,7 @@ impl Mistral5Model {
         }
         let tokens: Vec<u32> = steps.iter().map(|s| s.token).collect();
         let state = FwdState::Rows(rows);
-        self.forward_core(&tokens, 3, false, None, &state, None)?;
+        self.forward_core(&tokens, 3, None, &state)?;
         for &(slot, base, _) in &plan {
             if let Some(s) = self.slots[slot].as_mut() {
                 s.cur_pos = base + 1;
@@ -1839,14 +1706,7 @@ impl Mistral5Model {
             rows.len() == plan.layout.total_rows && !rows.is_empty(),
             "slot round row layout mismatch"
         );
-        self.forward_core(
-            &tokens,
-            3,
-            false,
-            None,
-            &FwdState::Rows(rows),
-            None,
-        )?;
+        self.forward_core(&tokens, 3, None, &FwdState::Rows(rows))?;
         for p in &plan.plain {
             if let Some(s) = self.slots[p.slot].as_mut() {
                 ensure!(
@@ -2041,120 +1901,8 @@ impl Mistral5Model {
         Ok(ids.into_iter().map(|v| v as u32).collect())
     }
 
-    /// Ensure all sequence-sized buffers hold at least `need` tokens.
-    /// Grows geometrically up to `max_seq`, copying existing device data.
-    /// Growth is purely local and deterministic given `need`; TP ranks call
-    /// forward with the same token/position schedule so both allocate alike.
-    fn ensure_seq_capacity(&mut self, need: usize) -> Result<()> {
-        ensure!(
-            need <= self.max_seq,
-            "sequence length {need} exceeds max_seq {}",
-            self.max_seq
-        );
-        if need <= self.seq_cap {
-            return Ok(());
-        }
-        let mut new_cap = self.seq_cap.max(1);
-        while new_cap < need {
-            new_cap = new_cap.saturating_mul(2);
-        }
-        let new_cap = new_cap.min(self.max_seq).max(need);
-        if new_cap <= self.seq_cap {
-            return Ok(());
-        }
-        let t0 = std::time::Instant::now();
-        let gpu = &self.gpu;
-        for layer in self.kv.iter_mut() {
-            grow_kv_layer(gpu, layer, new_cap, "kv")?;
-        }
-        if let Some(mtp) = self.mtp_kv.as_mut() {
-            grow_kv_layer(gpu, mtp, new_cap, "mtp")?;
-        }
-        if !self.hidden_hist.is_empty() {
-            let hidden_bytes = checked_seq_bytes(new_cap, HIDDEN * 2, "hidden_hist")?;
-            grow_buf(gpu, &mut self.hidden_hist, hidden_bytes, "hidden_hist")?;
-        }
-        if self.prefix_cache.log_enabled() {
-            eprintln!(
-                "[mistral5] grew seq buffers {} -> {} tokens in {:.1}ms",
-                self.seq_cap,
-                new_cap,
-                t0.elapsed().as_secs_f64() * 1000.0
-            );
-        }
-        self.seq_cap = new_cap;
-        Ok(())
-    }
-
-    /// Current logical capacity of sequence-sized buffers (tokens).
-    pub fn seq_capacity(&self) -> usize {
-        self.seq_cap
-    }
-
-    fn capture_prefix_entry(&mut self, tokens: &[u32], prefix_len: usize) -> Result<prefix_cache::PrefixEntry> {
-        let has_hidden = self.mtp_kv.is_some();
-        let src = PrefixSnapshotSrc {
-            kv: &self.kv,
-            hidden_hist: &self.hidden_hist,
-            last_hidden: &self.last_hidden,
-            gdp_rec: &self.gdp_rec,
-            gdp_conv: &self.gdp_conv,
-            cap: self.seq_cap,
-            has_hidden,
-        };
-        capture_prefix_snapshot(
-            &self.gpu,
-            &self.geom,
-            &src,
-            tokens,
-            prefix_len,
-            &mut self.snapshot_stage,
-        )
-    }
-
-    fn try_restore_prefix(&mut self, entry: &prefix_cache::PrefixEntry) -> Result<bool> {
-        let n = entry.prefix_len;
-        let rec_bytes = GDP_LAYERS * self.geom.gdp_state_floats() * 4;
-        let conv_bytes = GDP_LAYERS * self.geom.gdp_conv_elems() * 2;
-        let has_hidden = self.mtp_kv.is_some();
-        let dims = prefix_cache::PrefixDims::new(self.kv.len(), has_hidden, rec_bytes, conv_bytes);
-        if !entry.is_valid_for(&dims) || n > self.max_seq {
-            if self.prefix_cache.log_enabled() {
-                eprintln!(
-                    "[mistral5-prefix] snapshot shape mismatch len={} (max_seq={}, seq_cap={}); falling back",
-                    n, self.max_seq, self.seq_cap
-                );
-            }
-            return Ok(false);
-        }
-        // Ensure all sequence buffers can hold the restored prefix before any copy.
-        self.ensure_seq_capacity(n)?;
-        let log_enabled = self.prefix_cache.log_enabled();
-        let gpu = &self.gpu;
-        let ok = restore_prefix_snapshot(
-            gpu,
-            &dims,
-            self.max_seq,
-            self.seq_cap,
-            entry,
-            &self.kv,
-            &self.hidden_hist,
-            has_hidden,
-            &self.last_hidden,
-            self.ws.hidden.ptr,
-            &self.gdp_rec,
-            &self.gdp_conv,
-            log_enabled,
-        )?;
-        if ok {
-            self.cur_pos = n;
-        }
-        Ok(ok)
-    }
-
-    /// Per-slot [`Self::capture_prefix_entry`]: snapshots the slot's own KV
-    /// layers, GDP state, `hidden_hist` and `last_hidden` rather than the
-    /// single-sequence buffers (slot `cur_pos` is implicit in the caller).
+    /// Snapshot the slot's own KV layers, GDP state, `hidden_hist` and
+    /// `last_hidden` (slot `cur_pos` is implicit in the caller).
     fn capture_slot_prefix_entry(
         &mut self,
         slot: usize,
@@ -2189,9 +1937,9 @@ impl Mistral5Model {
         )
     }
 
-    /// Per-slot [`Self::try_restore_prefix`]: restores into the slot's own
-    /// buffers and sets `slot.cur_pos = entry.prefix_len`. Returns false (no
-    /// copies) when the entry shape/length does not fit the slot.
+    /// Restore into the slot's own buffers and set
+    /// `slot.cur_pos = entry.prefix_len`. Returns false (no copies) when the
+    /// entry shape/length does not fit the slot.
     fn try_restore_slot_prefix(
         &mut self,
         slot: usize,
@@ -2201,7 +1949,8 @@ impl Mistral5Model {
         let rec_bytes = GDP_LAYERS * self.geom.gdp_state_floats() * 4;
         let conv_bytes = GDP_LAYERS * self.geom.gdp_conv_elems() * 2;
         let has_hidden = self.mtp_available();
-        let dims = prefix_cache::PrefixDims::new(self.kv.len(), has_hidden, rec_bytes, conv_bytes);
+        let dims =
+            prefix_cache::PrefixDims::new(dsa_layer_count(), has_hidden, rec_bytes, conv_bytes);
         let max_seq = self.max_seq;
         let log_enabled = self.prefix_cache.log_enabled();
         if !entry.is_valid_for(&dims) || n > max_seq {
@@ -2243,106 +1992,8 @@ impl Mistral5Model {
         Ok(ok)
     }
 
-    /// Best-effort snapshot: any capture/write error is logged (when enabled)
-    /// and never fails generation or mutates model state.
-    fn maybe_snapshot_prefix(&mut self, tokens: &[u32], prefix_len: usize) {
-        if let Err(e) = self.try_maybe_snapshot_prefix(tokens, prefix_len) {
-            if self.prefix_cache.log_enabled() {
-                eprintln!(
-                    "[mistral5-prefix] snapshot len={} failed (ignored): {e:#}",
-                    prefix_len
-                );
-            }
-        }
-    }
-
-    fn try_maybe_snapshot_prefix(&mut self, tokens: &[u32], prefix_len: usize) -> Result<()> {
-        // TP2 ranks snapshot in lockstep too (both persist to their own
-        // rank-tagged disk store when disk is enabled). They always run the
-        // same forward schedule because the head only restores a prefix the
-        // node acknowledged via Op::PrefixAck, so both capture/write alike.
-        if !self.prefix_cache.enabled() {
-            return Ok(());
-        }
-        if prefix_len == 0
-            || prefix_len > tokens.len()
-            || prefix_len < self.prefix_cache.min_tokens()
-            || prefix_len > self.max_seq
-            || prefix_len > self.seq_cap
-        {
-            return Ok(());
-        }
-        let prefix_tokens = &tokens[..prefix_len];
-        if has_image_tokens(prefix_tokens) {
-            if self.prefix_cache.log_enabled() {
-                eprintln!(
-                    "[mistral5-prefix] skip snapshot len={} (contains image tokens)",
-                    prefix_len
-                );
-            }
-            return Ok(());
-        }
-        let bytes = match self.prefix_cache.dims().checked_entry_bytes(prefix_len) {
-            Some(b) => b,
-            None => {
-                if self.prefix_cache.log_enabled() {
-                    eprintln!(
-                        "[mistral5-prefix] skip snapshot len={} (byte size overflow)",
-                        prefix_len
-                    );
-                }
-                return Ok(());
-            }
-        };
-        if !self.prefix_cache.accepts_bytes(bytes) {
-            if self.prefix_cache.log_enabled() {
-                eprintln!(
-                    "[mistral5-prefix] skip snapshot len={} bytes={} (over memory/disk limits)",
-                    prefix_len, bytes
-                );
-            }
-            return Ok(());
-        }
-        let t0 = std::time::Instant::now();
-        // Snapshot must observe completed forward state.
-        self.gpu.sync()?;
-        let t_sync = t0.elapsed();
-        let t_cap = std::time::Instant::now();
-        let entry = self.capture_prefix_entry(tokens, prefix_len)?;
-        let cap_ms = t_cap.elapsed().as_secs_f64() * 1000.0;
-        let dims = self.prefix_cache.dims();
-        if !entry.is_valid_for(&dims) {
-            bail!(
-                "captured prefix snapshot len={} failed shape validation (bytes={})",
-                entry.prefix_len,
-                entry.byte_len()
-            );
-        }
-        let bytes = entry.byte_len();
-        let n_layers = entry.layers.len();
-        let t_ins = std::time::Instant::now();
-        self.prefix_cache.insert(Arc::new(entry), self.prefix_tag);
-        let ins_ms = t_ins.elapsed().as_secs_f64() * 1000.0;
-        if self.prefix_cache.log_enabled() {
-            eprintln!(
-                "[mistral5-prefix] captured len={} bytes={} layers={} in {:.1}ms (sync={:.1} cap={:.1} ins={:.1}; mem entries={} bytes={})",
-                prefix_len,
-                bytes,
-                n_layers,
-                t0.elapsed().as_secs_f64() * 1000.0,
-                t_sync.as_secs_f64() * 1000.0,
-                cap_ms,
-                ins_ms,
-                self.prefix_cache.memory_entries(),
-                self.prefix_cache.memory_bytes()
-            );
-        }
-        Ok(())
-    }
-
-    /// Best-effort per-slot snapshot; same eligibility/dimension/byte policies
-    /// as [`Self::try_maybe_snapshot_prefix`], but captures the slot's own
-    /// buffers. Any capture/write error is logged and never fails generation.
+    /// Best-effort per-slot prefix snapshot; any capture/write error is logged
+    /// and never fails generation.
     fn maybe_snapshot_slot_prefix(&mut self, slot: usize, tokens: &[u32], prefix_len: usize) {
         if let Err(e) = self.try_maybe_snapshot_slot_prefix(slot, tokens, prefix_len) {
             if self.prefix_cache.log_enabled() {
@@ -2710,16 +2361,6 @@ impl Mistral5Model {
         Ok(())
     }
 
-    fn read_final(&self, t: usize) -> Result<()> {
-        self.gpu.wr_read(
-            self.ws.x_res.ptr,
-            t,
-            self.weights.readout_logit.ptr(),
-            self.weights.final_norm.ptr(),
-            self.ws.hidden.ptr,
-        )
-    }
-
     /// Norm consumers that follow a residual write: (read_logit, norm_w, out)
     /// for the next block's attention + optional MoE shortcut, or the final readout.
     fn next_norm_targets(&self, b: usize) -> (Option<(u64, u64, u64)>, Option<(u64, u64, u64)>) {
@@ -2779,14 +2420,11 @@ impl Mistral5Model {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_gdp(
         &self,
         gi: usize,
         w: &GdpW,
-        pos0: usize,
         t: usize,
-        ckpt: bool,
         rec_base: u64,
         conv_base: u64,
     ) -> Result<()> {
@@ -2810,29 +2448,13 @@ impl Mistral5Model {
         let conv_state_bytes = geom.gdp_conv_elems() * 2;
         let rec_layer = rec_base + (gi * rec_state_bytes) as u64;
         let conv_layer = conv_base + (gi * conv_state_bytes) as u64;
-        let (rec_ckpt, conv_ckpt) = if ckpt {
-            let rc = self
-                .gdp_rec_ckpt
-                .as_ref()
-                .ok_or_else(|| anyhow!("GDP ckpt requested but gdp_rec_ckpt is not allocated"))?;
-            let cc = self
-                .gdp_conv_ckpt
-                .as_ref()
-                .ok_or_else(|| anyhow!("GDP ckpt requested but gdp_conv_ckpt is not allocated"))?;
-            (
-                rc.ptr + (gi * 4 * rec_state_bytes) as u64,
-                cc.ptr + (gi * 4 * conv_state_bytes) as u64,
-            )
-        } else {
-            (0, 0)
-        };
         self.gpu.gdp_conv(
             ws.gdp_qkv_gate.ptr,
             w.conv.ptr(),
             conv_layer,
             ws.gdp_conv_out.ptr,
             t,
-            conv_ckpt,
+            0,
             c_local,
             ld_local,
         )?;
@@ -2843,7 +2465,7 @@ impl Mistral5Model {
             rec_layer,
             ws.gdp_core.ptr,
             t,
-            rec_ckpt,
+            0,
             h_local,
             c_local,
         )?;
@@ -2859,7 +2481,6 @@ impl Mistral5Model {
         )?;
         self.linear(&w.wo, ws.gdp_normed.ptr, t, ws.out_a.ptr, 0)?;
         self.tp_allreduce_bf16(ws.out_a.ptr, t * HIDDEN)?;
-        let _ = pos0;
         Ok(())
     }
 
@@ -3387,52 +3008,17 @@ impl Mistral5Model {
         Ok(())
     }
 
-    fn forward_chunk(&mut self, tokens: &[u32], pos0: usize, want_logits: bool) -> Result<()> {
-        self.forward_chunk_ex(tokens, pos0, if want_logits { 1 } else { 0 }, false, None)
-    }
-
-    fn forward_chunk_ex(
-        &mut self,
-        tokens: &[u32],
-        pos0: usize,
-        logits_rows: u8,
-        ckpt: bool,
-        vision: Option<&VisionChunk>,
-    ) -> Result<()> {
-        let t = tokens.len();
-        ensure!(t > 0 && t <= MAX_CHUNK, "chunk size {t} outside 1..={MAX_CHUNK}");
-        let end = pos0
-            .checked_add(t)
-            .ok_or_else(|| anyhow!("chunk position overflow pos0={pos0} t={t}"))?;
-        ensure!(end <= self.max_seq, "position {end} exceeds max_seq {}", self.max_seq);
-        self.ensure_seq_capacity(end)?;
-        let state = FwdState::Contig(self.main_contig_state(pos0));
-        self.forward_core(tokens, logits_rows, ckpt, vision, &state, Some(pos0))
-    }
-
-    fn main_contig_state(&self, pos0: usize) -> RowState {
-        let mut kv = [KvPtrs::default(); 8];
-        for (i, l) in self.kv.iter().take(8).enumerate() {
-            kv[i] = l.ptrs();
-        }
-        RowState::base(pos0, self.gdp_rec.ptr, self.gdp_conv.ptr, kv)
-    }
-
-    /// Packed forward core shared by the single-sequence path, per-slot
-    /// prompt prefill, and batched decode. `state` maps rows to KV/GDP state
-    /// and absolute positions; linear/MoE/wide-residual work runs packed over
-    /// all `t` rows, while stateful GDP/DSA updates dispatch to the contiguous
-    /// kernels (`Contig`) or per-row `t = 1` launches (`Rows`).
-    /// When `aux_pos0` is `Some(pos0)` the main-sequence `last_hidden` and
-    /// `hidden_hist` (MTP) side buffers are updated; slot rows pass `None`.
+    /// Packed forward core shared by slot prompt prefill (`Contig`) and
+    /// packed slot decode/MTP verify rounds (`Rows`). `state` maps rows to
+    /// KV/GDP state and absolute positions; linear/MoE/wide-residual work runs
+    /// packed over all `t` rows, while stateful GDP/DSA updates dispatch to the
+    /// contiguous kernels (`Contig`) or per-row `t = 1` launches (`Rows`).
     fn forward_core(
         &self,
         tokens: &[u32],
         logits_rows: u8,
-        ckpt: bool,
         vision: Option<&VisionChunk>,
         state: &FwdState,
-        aux_pos0: Option<usize>,
     ) -> Result<()> {
         let prev_ext = self
             .row_batch_ext
@@ -3475,9 +3061,7 @@ impl Mistral5Model {
                     MixerW::Gdp(g) => self.run_gdp(
                         blk.spec.gdp_idx as usize,
                         g,
-                        cs.pos,
                         t,
-                        ckpt,
                         cs.gdp_rec,
                         cs.gdp_conv,
                     )?,
@@ -3601,26 +3185,9 @@ impl Mistral5Model {
                 }
             }
         }
-        if let Some(pos0) = aux_pos0 {
-            if t > 0 {
-                let last_row = ws.hidden.ptr + ((t - 1) * HIDDEN * 2) as u64;
-                self.gpu
-                    .d2d_copy(self.last_hidden.ptr, last_row, HIDDEN * 2)?;
-            }
-            if self.mtp_kv.is_some() && t > 0 {
-                self.gpu.d2d_copy(
-                    self.hidden_hist.ptr + (pos0 * HIDDEN * 2) as u64,
-                    ws.hidden.ptr,
-                    t * HIDDEN * 2,
-                )?;
-            }
-        }
         if logits_rows == 1 {
             let last_row = ws.hidden.ptr + ((t - 1) * HIDDEN * 2) as u64;
             self.lm_head_forward(last_row, 1, ws.logits.ptr, VOCAB)?;
-        } else if logits_rows == 2 {
-            self.lm_head_chunked(ws.hidden.ptr, t, ws.logits_all.ptr, VOCAB)?;
-            self.gpu.argmax_rows(ws.logits_all.ptr, ws.argmax_ids.ptr, t)?;
         } else if logits_rows == 3 {
             self.lm_head_chunked(ws.hidden.ptr, t, ws.logits_all.ptr, VOCAB)?;
         }
@@ -3629,92 +3196,6 @@ impl Mistral5Model {
         self.row_batch_ext
             .store(prev_ext, std::sync::atomic::Ordering::Relaxed);
         res
-    }
-
-    /// Process tokens from the current position (chunked) and optionally compute last-row logits.
-    /// Head/TP1 entry point: decides any prefix-cache hit locally, announces
-    /// `prefix_len` to the TP node, then restores/forwards identically on both
-    /// ranks.
-    pub fn process_tokens(&mut self, tokens: &[u32], want_last_logits: bool) -> Result<()> {
-        self.process_tokens_inner(tokens, want_last_logits, None, None, None, None)
-    }
-
-    /// Head/TP1 entry point for a prompt that may carry Pixtral images. Each
-    /// `ImageInput` carries its processed patches + token span metadata.
-    pub fn process_tokens_with_images(
-        &mut self,
-        tokens: &[u32],
-        images: &[ImageInput],
-        want_last_logits: bool,
-    ) -> Result<()> {
-        self.process_tokens_inner(tokens, want_last_logits, None, None, Some(images), None)
-    }
-
-    /// Node-side entry point for `Op::Forward { prefix_len }`: resolves the
-    /// head's announced prefix length from its local memory/disk cache,
-    /// restores the same state, and forwards the same suffix in lockstep.
-    /// Without an ack callback, a missing entry is a hard error; the serving
-    /// loop uses [`Self::process_tokens_tp_node_acked`] so it can reply
-    /// `Op::PrefixAck { prefix_len: 0 }` and fall back to a full prefill.
-    pub fn process_tokens_tp_node(
-        &mut self,
-        tokens: &[u32],
-        want_last_logits: bool,
-        announced_prefix_len: usize,
-    ) -> Result<()> {
-        self.process_tokens_inner(
-            tokens,
-            want_last_logits,
-            Some(announced_prefix_len),
-            None,
-            None,
-            Some(&[]),
-        )
-    }
-
-    /// Node-side entry point used by the TP serving loop: resolves the
-    /// announced prefix (memory or disk), invokes `prefix_ack(accepted_len)`
-    /// when `announced_prefix_len > 0` (accepted is the announced length or
-    /// 0 to request a head-side full-prefill fallback), then restores and
-    /// forwards in lockstep using only the accepted length. `images` carries
-    /// the head's image span metadata (empty for text-only requests).
-    pub fn process_tokens_tp_node_acked(
-        &mut self,
-        tokens: &[u32],
-        want_last_logits: bool,
-        announced_prefix_len: usize,
-        images: &[ImageMeta],
-        prefix_ack: &mut dyn FnMut(usize) -> Result<()>,
-    ) -> Result<()> {
-        self.process_tokens_inner(
-            tokens,
-            want_last_logits,
-            Some(announced_prefix_len),
-            Some(prefix_ack),
-            None,
-            Some(images),
-        )
-    }
-
-    /// Node-side entry point for `Op::Forward { prefix_len, images }` without a
-    /// prefix-ack callback: receives the image span metadata from the head,
-    /// zeroes its embedding buffer, and joins the lockstep BF16 embedding
-    /// broadcast before forwarding in lockstep.
-    pub fn process_tokens_tp_node_with_images(
-        &mut self,
-        tokens: &[u32],
-        want_last_logits: bool,
-        announced_prefix_len: usize,
-        images: &[ImageMeta],
-    ) -> Result<()> {
-        self.process_tokens_inner(
-            tokens,
-            want_last_logits,
-            Some(announced_prefix_len),
-            None,
-            None,
-            Some(images),
-        )
     }
 
     /// Validate image spans against the prompt tokens and return the global
@@ -3770,9 +3251,9 @@ impl Mistral5Model {
     }
 
     /// Encode every image on the head/TP1 into `self.vision_embeds` (contiguous
-    /// `[total_rows, HIDDEN]` BF16). Runs BEFORE `Op::Forward` is broadcast so a
-    /// preprocessing/vision failure leaves the TP2 node idle instead of spinning
-    /// in the embedding broadcast.
+    /// `[total_rows, HIDDEN]` BF16). Runs BEFORE `Op::SlotForward` is broadcast
+    /// so a preprocessing/vision failure leaves the TP2 node idle instead of
+    /// spinning in the embedding broadcast.
     fn encode_vision_for_prompt(
         &mut self,
         metas: &[ImageMeta],
@@ -3832,293 +3313,6 @@ impl Mistral5Model {
         Ok(())
     }
 
-    fn process_tokens_inner(
-        &mut self,
-        tokens: &[u32],
-        want_last_logits: bool,
-        announced_prefix: Option<usize>,
-        mut prefix_ack: Option<&mut dyn FnMut(usize) -> Result<()>>,
-        images: Option<&[ImageInput]>,
-        image_metas: Option<&[ImageMeta]>,
-    ) -> Result<()> {
-        ensure!(!tokens.is_empty(), "tokens must not be empty");
-        let pipe_log = std::env::var("MISTRAL5_PIPE_LOG").ok().as_deref() == Some("1");
-        let t_enter = std::time::Instant::now();
-        let mut t_ready_prefill = t_enter;
-        let is_node = self.tp.as_ref().map(|t| !t.is_head).unwrap_or(false);
-        if is_node && announced_prefix.is_none() {
-            bail!("mistral5 TP node process_tokens requires an announced prefix_len");
-        }
-        if !is_node && announced_prefix.is_some() {
-            bail!("head/TP1 process_tokens does not accept an announced prefix_len");
-        }
-        let metas: Vec<ImageMeta> = match (images, image_metas) {
-            (Some(imgs), None) => {
-                for (i, im) in imgs.iter().enumerate() {
-                    im.validate().map_err(|e| anyhow!("image[{i}] patches: {e}"))?;
-                }
-                imgs.iter().map(|im| im.meta.clone()).collect()
-            }
-            (None, Some(ms)) => ms.to_vec(),
-            (Some(_), Some(_)) => bail!("image inputs and image metadata both supplied"),
-            (None, None) => Vec::new(),
-        };
-        let image_positions = Self::validate_image_prompt(tokens, &metas)?;
-        let need = self
-            .cur_pos
-            .checked_add(tokens.len())
-            .ok_or_else(|| anyhow!("sequence length overflow at cur_pos={}", self.cur_pos))?;
-        // Ensure sequence-sized buffers cover the whole incoming call before
-        // broadcasting to the node (so a local allocation failure cannot leave
-        // the node committed to a forward the head never runs) or doing any
-        // prefix restore / chunk forward. The node grows itself on receipt.
-        self.ensure_seq_capacity(need)?;
-        let fresh = self.cur_pos == 0;
-        if !metas.is_empty() && !fresh {
-            bail!(
-                "image prompt requires a fresh sequence (cur_pos={}, reset the model first)",
-                self.cur_pos
-            );
-        }
-        let has_media = has_image_tokens(tokens) || !metas.is_empty();
-        let cache_ok = prefix_cache::eligible_for_cache(
-            fresh,
-            has_media,
-            self.prefix_cache.enabled(),
-            tokens.len(),
-            self.prefix_cache.min_tokens(),
-        );
-        // Head/TP1 runs the Pixtral tower BEFORE announcing Op::Forward: any
-        // vision failure returns to the client while the TP2 node stays idle.
-        if !is_node && !metas.is_empty() {
-            self.encode_vision_for_prompt(&metas, images)?;
-        }
-        let mut planned_entry: Option<Arc<prefix_cache::PrefixEntry>> = None;
-        let mut planned_len = 0usize;
-        if !is_node {
-            if cache_ok {
-                let tag = self.prefix_tag;
-                if let Some(entry) = self.prefix_cache.lookup_longest(tokens, tag) {
-                    planned_len = entry.prefix_len;
-                    planned_entry = Some(entry);
-                }
-            }
-            let is_tp_head = self.tp.as_ref().map(|t| t.is_head).unwrap_or(false);
-            if is_tp_head {
-                let op = super::tp::Op::Forward {
-                    tokens: tokens.to_vec(),
-                    want_logits: want_last_logits,
-                    prefix_len: planned_len,
-                    images: metas.clone(),
-                };
-                if planned_len > 0 {
-                    // TP2 prefix handshake: the node resolves the exact
-                    // announced length from its own memory/disk cache and
-                    // replies with the accepted length (announced or 0)
-                    // before either rank restores/forwards.
-                    let node_reply = self
-                        .tp
-                        .as_ref()
-                        .expect("is_tp_head")
-                        .broadcast_op_await_prefix_ack(&op)?;
-                    let accepted = prefix_cache::agree_on_announced(planned_len, node_reply)
-                        .map_err(|e| anyhow!("mistral5 TP prefix handshake: {e}"))?;
-                    if accepted != planned_len {
-                        let rejected_len = planned_len;
-                        if let Some(entry) = planned_entry.take() {
-                            let removed =
-                                self.prefix_cache.forget_candidate(self.prefix_tag, &entry);
-                            if self.prefix_cache.log_enabled() {
-                                eprintln!(
-                                    "[mistral5-prefix] TP node rejected announced prefix_len={rejected_len} \
-                                     (request_len={}); head discarded local candidate \
-                                     (removed={removed}) and both ranks fall back to full prefill",
-                                    tokens.len()
-                                );
-                            }
-                        }
-                        planned_len = 0;
-                    }
-                } else {
-                    self.tp
-                        .as_ref()
-                        .expect("is_tp_head")
-                        .broadcast_op(&op)?;
-                }
-            }
-        } else {
-            let announced = announced_prefix.expect("checked above");
-            let mut accepted = 0usize;
-            if announced > 0 {
-                if cache_ok {
-                    let tag = self.prefix_tag;
-                    if let Some(entry) = self.prefix_cache.resolve_announced(tokens, tag, announced) {
-                        planned_entry = Some(entry);
-                        planned_len = announced;
-                        accepted = announced;
-                    }
-                } else if self.prefix_cache.log_enabled() {
-                    eprintln!(
-                        "[mistral5-prefix] TP node: head announced prefix_len={announced} for an \
-                         ineligible or locally-disabled request (fresh={fresh}, media={has_media}, \
-                         cache_enabled={}, len={}, min_tokens={}); replying 0",
-                        self.prefix_cache.enabled(),
-                        tokens.len(),
-                        self.prefix_cache.min_tokens()
-                    );
-                }
-                if let Some(ack) = prefix_ack.as_mut() {
-                    ack(accepted)?;
-                }
-            } else if cache_ok {
-                let tag = self.prefix_tag;
-                let _ = self.prefix_cache.resolve_announced(tokens, tag, 0);
-            }
-        }
-        let mut start = 0usize;
-        let mut exact_hit = false;
-        if let Some(entry) = planned_entry {
-            let hit = prefix_cache::classify_hit(tokens.len(), planned_len).ok_or_else(|| {
-                anyhow!(
-                    "invalid cached prefix len={planned_len} for request len={}",
-                    tokens.len()
-                )
-            })?;
-            let t0 = std::time::Instant::now();
-            let restored = self.try_restore_prefix(&entry)?;
-            if !restored {
-                if self.geom.is_tp() {
-                    bail!(
-                        "mistral5 TP prefix restore rejected cached entry len={planned_len} \
-                         (request_len={}, seq_cap={}, max_seq={})",
-                        tokens.len(),
-                        self.seq_cap,
-                        self.max_seq
-                    );
-                }
-                self.cur_pos = 0;
-                self.gpu.memset_zero(&self.gdp_rec)?;
-                self.gpu.memset_zero(&self.gdp_conv)?;
-            } else {
-                match hit.kind {
-                    prefix_cache::PrefixHitKind::Exact => {
-                        start = tokens.len();
-                        exact_hit = true;
-                    }
-                    prefix_cache::PrefixHitKind::Suffix => {
-                        start = hit.prefix_len;
-                    }
-                }
-                if self.prefix_cache.log_enabled() {
-                    let restore_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    let saved_ms = hit.prefix_len as f64 * self.prefill_ms_per_tok;
-                    let kind = if exact_hit { "exact" } else { "suffix" };
-                    eprintln!(
-                        "[mistral5-prefix] hit ({kind}) prefix_len={} request_len={} suffix_len={} restore_ms={:.1} saved_ms_est={:.1}",
-                        hit.prefix_len,
-                        tokens.len(),
-                        tokens.len() - hit.prefix_len,
-                        restore_ms,
-                        saved_ms
-                    );
-                }
-            }
-        }
-        if exact_hit {
-            // try_restore_prefix placed last_hidden into ws.hidden row 0 and
-            // set cur_pos == tokens.len(). Under TP2 BOTH ranks must compute their
-            // vocabulary half and join the lm_head all-reduce (the node ignores its copy).
-            if want_last_logits {
-                self.lm_head_forward(self.ws.hidden.ptr, 1, self.ws.logits.ptr, VOCAB)?;
-            }
-            return Ok(());
-        }
-        // Vision: head already encoded; both TP ranks now join the lockstep
-        // embedding broadcast once per prompt before forwarding any chunk.
-        if !metas.is_empty() {
-            let total_rows: usize = metas.iter().map(|m| m.token_count).sum();
-            self.join_vision_broadcast(total_rows)?;
-        }
-        let snapshot_from_zero = fresh;
-        let min_tokens = self.prefix_cache.min_tokens();
-        let snap_stride = self.prefix_cache.snap_stride();
-        let forward_started = std::time::Instant::now();
-        let mut off = start;
-        let mut img_cursor = 0usize;
-        while off < tokens.len() {
-            let n = (tokens.len() - off).min(MAX_CHUNK);
-            let last = off + n == tokens.len();
-            let pos0 = self.cur_pos;
-            let mut vision_chunk: Option<VisionChunk> = None;
-            if !metas.is_empty() {
-                if let Some((first_row, positions)) =
-                    image_chunk_positions(&image_positions, off, n, &mut img_cursor)
-                {
-                    vision_chunk = Some(VisionChunk {
-                        embeds_ptr: self.vision_embeds.ptr + (first_row * HIDDEN * 2) as u64,
-                        positions,
-                    });
-                }
-            }
-            self.forward_chunk_ex(
-                &tokens[off..off + n],
-                pos0,
-                if want_last_logits && last { 1 } else { 0 },
-                false,
-                vision_chunk.as_ref(),
-            )?;
-            self.gpu.sync()?;
-            self.cur_pos += n;
-            off += n;
-            // Optional intermediate snapshots at chunk boundaries (state is synced).
-            if snapshot_from_zero
-                && !has_media
-                && !last
-                && !self.defer_snapshot
-                && self.prefix_cache.enabled()
-                && snap_stride > 0
-                && self.cur_pos % snap_stride == 0
-                && self.cur_pos >= min_tokens
-            {
-                let plen = self.cur_pos;
-                self.maybe_snapshot_prefix(&tokens[..plen], plen);
-            }
-        }
-        let forwarded = tokens.len().saturating_sub(start);
-        if forwarded > 0 {
-            let ms_per_tok = forward_started.elapsed().as_secs_f64() * 1000.0 / forwarded as f64;
-            if self.prefill_ms_per_tok <= 0.0 {
-                self.prefill_ms_per_tok = ms_per_tok;
-            } else {
-                self.prefill_ms_per_tok = 0.7 * self.prefill_ms_per_tok + 0.3 * ms_per_tok;
-            }
-        }
-        t_ready_prefill = std::time::Instant::now();
-        // Snapshot the full prompt once the request's prefill finishes.
-        if snapshot_from_zero
-            && !has_media
-            && self.prefix_cache.enabled()
-            && tokens.len() >= min_tokens
-        {
-            if self.defer_snapshot {
-                self.pending_snapshot_len = Some(tokens.len());
-            } else {
-                self.maybe_snapshot_prefix(tokens, tokens.len());
-            }
-        }
-        if pipe_log {
-            let now = std::time::Instant::now();
-            eprintln!(
-                "[pipe] prefill={:.1}ms snapshot={:.1}ms total={:.1}ms tokens={}",
-                (t_ready_prefill - t_enter).as_secs_f64() * 1000.0,
-                (now - t_ready_prefill).as_secs_f64() * 1000.0,
-                (now - t_enter).as_secs_f64() * 1000.0,
-                tokens.len()
-            );
-        }
-        Ok(())
-    }
-
     pub fn read_logits(&self) -> Result<Vec<f32>> {
         let mut out = vec![0f32; VOCAB];
         self.gpu.dtoh(&self.ws.logits, &mut out)?;
@@ -4147,11 +3341,6 @@ impl Mistral5Model {
             &mut out,
         )?;
         Ok(out)
-    }
-
-    /// In-place softmax (temperature + min_p) of `rows` verify/batch logits rows in one launch.
-    pub fn logits_softmax_rows(&self, rows: usize, inv_temp: f32, min_p: f32) -> Result<()> {
-        self.logits_softmax_rows_at(0, rows, inv_temp, min_p)
     }
 
     /// In-place softmax of `rows` rows starting at `row_start` in `ws.logits_all`.
@@ -4200,15 +3389,10 @@ impl Mistral5Model {
         Ok(out.into_iter().map(|v| v as u32).collect())
     }
 
-    /// Gather p_i[draft_i] (target row probabilities) and q_i[draft_i] (draft row
-    /// probabilities) for i in 0..k with one kernel + one D2H sync.
-    pub fn gather_pq(&self, k: usize, drafts: &[u32]) -> Result<Vec<f32>> {
-        self.gather_pq_rows(0, 0, k, drafts)
-    }
-
-    /// Offset version of [`Self::gather_pq`]: target probability rows start at
-    /// `p_row_start` in `ws.logits_all`, draft probability rows at `q_row_start`
-    /// in `ws.draft_probs`.
+    /// Gather p_i[draft_i] (target row probabilities) and q_i[draft_i] (draft
+    /// row probabilities) for i in 0..k with one kernel + one D2H sync. Target
+    /// probability rows start at `p_row_start` in `ws.logits_all`, draft
+    /// probability rows at `q_row_start` in `ws.draft_probs`.
     pub fn gather_pq_rows(
         &self,
         p_row_start: usize,
@@ -4285,19 +3469,8 @@ impl Mistral5Model {
         self.sample_prob_vec(p, q, true, u)
     }
 
-    pub fn draft_softmax_and_sample(
-        &self,
-        step: usize,
-        inv_temp: f32,
-        min_p: f32,
-        u: f32,
-    ) -> Result<u32> {
-        ensure!(step < 4, "draft step {step} out of range");
-        self.draft_softmax_and_sample_row(step, inv_temp, min_p, u)
-    }
-
     /// Draft-step softmax + GPU sample into an explicit `ws.draft_probs` row.
-    /// Single-sequence path uses rows 0..3; slot engine uses `slot * 4 + step`.
+    /// Slots use row `slot * 4 + step`.
     pub fn draft_softmax_and_sample_row(
         &self,
         q_row: usize,
@@ -4315,45 +3488,10 @@ impl Mistral5Model {
         self.sample_prob_vec(probs, 0, false, u)
     }
 
-    pub fn draft_prob(&self, step: usize, tok: u32) -> Result<f32> {
-        ensure!(step < 4 && (tok as usize) < VOCAB, "draft_prob out of range");
-        let p = self.ws.draft_probs.ptr + (step * VOCAB * 4 + tok as usize * 4) as u64;
-        let mut v = [0f32; 1];
-        self.gpu.dtoh_at::<f32>(p, &mut v)?;
-        Ok(v[0])
-    }
-
-    pub fn draft_sample(&self, step: usize, u: f32) -> Result<u32> {
-        ensure!(step < 4, "draft step {step} out of range");
-        let p = self.ws.draft_probs.ptr + (step * VOCAB * 4) as u64;
-        self.sample_prob_vec(p, 0, false, u)
-    }
-
-    /// Node-side verify forward (matches head's spec_verify_greedy forward exactly).
-    pub fn tp_node_verify(&mut self, tokens: &[u32], pos0: usize) -> Result<()> {
-        self.forward_chunk_ex(tokens, pos0, 2, true, None)
-    }
-
-    /// Node-side commit of a verify round: rollback GDP + cur_pos to the accepted prefix.
-    pub fn tp_node_commit(&mut self, acc: usize, k: usize, pos0: usize) -> Result<()> {
-        ensure!(k <= 3, "commit width {} exceeds 3 drafts", k);
-        ensure!(acc <= k, "commit acc {acc} > k {k}");
-        let step = acc
-            .checked_add(1)
-            .ok_or_else(|| anyhow!("commit acc overflow acc={acc}"))?;
-        let end = pos0
-            .checked_add(step)
-            .ok_or_else(|| anyhow!("commit position overflow pos0={pos0} acc={acc}"))?;
-        ensure!(end <= self.max_seq, "commit pos {end} exceeds max_seq {}", self.max_seq);
-        if acc < k {
-            self.restore_gdp_ckpt(acc)?;
-        }
-        self.cur_pos = end;
-        Ok(())
-    }
-
+    /// True when the pack loaded MTP weights (per-slot MTP caches are
+    /// allocated lazily alongside each slot's sequence buffers).
     pub fn mtp_available(&self) -> bool {
-        self.weights.mtp.is_some() && self.mtp_kv.is_some()
+        self.weights.mtp.is_some()
     }
 
     /// True once the per-slot MTP prompt KV cache has been warmed for the
@@ -4548,9 +3686,9 @@ impl Mistral5Model {
         Ok(id[0] as u32)
     }
 
-    /// Per-slot [`Self::spec_warm_prompt`]: warm this slot's MTP KV cache for
-    /// prompt pairs p = 0 .. L-2 using the slot's own hidden history. Under
-    /// TP2 the head broadcasts `Op::SlotWarm` so both ranks warm identically.
+    /// Warm this slot's MTP KV cache for prompt pairs p = 0 .. L-2 using the
+    /// slot's own hidden history. Under TP2 the head broadcasts `Op::SlotWarm`
+    /// so both ranks warm identically.
     pub fn slot_warm_prompt(&mut self, slot: usize, prompt: &[u32]) -> Result<()> {
         ensure!(
             slot < MAX_BATCH_SLOTS,
@@ -4611,7 +3749,7 @@ impl Mistral5Model {
         Ok(())
     }
 
-    /// Per-slot greedy MTP commit + draft (mirrors [`Self::mtp_commit_and_draft`]).
+    /// Per-slot greedy MTP commit + draft.
     pub fn slot_mtp_commit_and_draft(
         &mut self,
         slot: usize,
@@ -4650,9 +3788,8 @@ impl Mistral5Model {
         Ok(drafts)
     }
 
-    /// Per-slot stochastic MTP commit + draft (mirrors
-    /// [`Self::mtp_commit_and_draft_sampled_gpu`]). Draft distributions for
-    /// slot `slot` are stored in `ws.draft_probs` rows `slot*4 + step`.
+    /// Per-slot stochastic MTP commit + draft. Draft distributions for slot
+    /// `slot` are stored in `ws.draft_probs` rows `slot*4 + step`.
     pub fn slot_mtp_commit_and_draft_sampled_gpu(
         &mut self,
         slot: usize,
@@ -4704,122 +3841,6 @@ impl Mistral5Model {
             drafts.push(tok);
         }
         Ok(drafts)
-    }
-
-    fn hidden_hist_ptr(&self, tok_off: usize, t: usize) -> Result<u64> {
-        ensure!(!self.hidden_hist.is_empty(), "hidden_hist missing with MTP enabled");
-        let rows_end = tok_off
-            .checked_add(t)
-            .ok_or_else(|| anyhow!("hidden_hist range overflow off={tok_off} t={t}"))?;
-        ensure!(
-            rows_end <= self.seq_cap,
-            "hidden_hist range {tok_off}..{rows_end} exceeds seq_cap {}",
-            self.seq_cap
-        );
-        let off = tok_off
-            .checked_mul(HIDDEN * 2)
-            .ok_or_else(|| anyhow!("hidden_hist byte offset overflow off={tok_off}"))?;
-        Ok(self.hidden_hist.ptr + off as u64)
-    }
-
-    fn mtp_cache_only(&mut self, tokens: &[u32], hidden_hist_off: usize, pos0: usize) -> Result<()> {
-        let t = tokens.len();
-        ensure!(t > 0 && t <= MAX_CHUNK, "mtp cache_only chunk {t}");
-        let end = pos0
-            .checked_add(t)
-            .ok_or_else(|| anyhow!("mtp position overflow pos0={pos0} t={t}"))?;
-        ensure!(end <= self.max_seq, "mtp pos {end} exceeds max_seq {}", self.max_seq);
-        self.ensure_seq_capacity(end)?;
-        let hidden_ptr = self.hidden_hist_ptr(hidden_hist_off, t)?;
-        let mtp = self.weights.mtp.as_ref().ok_or_else(|| anyhow!("mtp weights missing"))?;
-        let kv = self.mtp_kv.as_ref().ok_or_else(|| anyhow!("mtp kv missing"))?;
-        let tok_i32: Vec<i32> = tokens.iter().map(|&x| x as i32).collect();
-        self.gpu.htod_i32(self.ws.tokens.ptr, &tok_i32)?;
-        self.gpu.mtp_prepare_batch(
-            self.weights.embed.ptr(),
-            self.ws.tokens.ptr,
-            hidden_ptr,
-            mtp.norm_e.ptr(),
-            mtp.norm_h.ptr(),
-            self.ws.mtp_in.ptr,
-            t,
-        )?;
-        self.linear(&mtp.mtp_linear, self.ws.mtp_in.ptr, t, self.ws.mtp_res.ptr, 0)?;
-        self.gpu.mtp_rms_norm(self.ws.mtp_res.ptr, mtp.attn_norm.ptr(), self.ws.norm_a.ptr, t)?;
-        self.linear(&mtp.dsa.qkv, self.ws.norm_a.ptr, t, self.ws.dsa_qkv.ptr, 0)?;
-        self.gpu.dsa_kv_append(
-            self.ws.dsa_qkv.ptr,
-            kv.kc.ptr,
-            kv.vc.ptr,
-            kv.ks.ptr,
-            kv.vs.ptr,
-            pos0,
-            t,
-            DSA_ATTN_OUT,
-        )?;
-        self.linear_bf16(&mtp.dsa.idx_kw, self.ws.norm_a.ptr, t, self.ws.idx_kw.ptr, 0)?;
-        self.gpu.dsa_indexer_prepare(
-            0,
-            self.ws.idx_kw.ptr,
-            mtp.dsa.idx_k_norm_w.ptr(),
-            mtp.dsa.idx_k_norm_b.ptr(),
-            pos0,
-            t,
-            kv.idx_k.ptr,
-            kv.idx_ks.ptr,
-            0,
-            0,
-        )?;
-        Ok(())
-    }
-
-    fn mtp_full_step_prep(&mut self, token: u32, hidden: MtpHiddenRef, pos: usize) -> Result<()> {
-        ensure!(pos < self.max_seq, "mtp pos {pos} >= max_seq {}", self.max_seq);
-        self.ensure_seq_capacity(pos + 1)?;
-        let hidden_ptr = match hidden {
-            MtpHiddenRef::Hist(tok_off) => self.hidden_hist_ptr(tok_off, 1)?,
-            MtpHiddenRef::WsHidden => self.ws.hidden.ptr,
-        };
-        let mtp = self.weights.mtp.as_ref().ok_or_else(|| anyhow!("mtp weights missing"))?;
-        let kv = self.mtp_kv.as_ref().ok_or_else(|| anyhow!("mtp kv missing"))?;
-        let ws = &self.ws;
-        self.gpu.mtp_prepare_one(
-            self.weights.embed.ptr(),
-            token as i32,
-            hidden_ptr,
-            mtp.norm_e.ptr(),
-            mtp.norm_h.ptr(),
-            ws.mtp_in.ptr,
-        )?;
-        self.linear(&mtp.mtp_linear, ws.mtp_in.ptr, 1, ws.mtp_res.ptr, 0)?;
-        self.gpu.mtp_rms_norm(ws.mtp_res.ptr, mtp.attn_norm.ptr(), ws.norm_a.ptr, 1)?;
-        self.gpu.mtp_rms_norm(
-            ws.mtp_res.ptr,
-            mtp.moe.shortcut_norm.ptr(),
-            ws.norm_b.ptr,
-            1,
-        )?;
-        self.run_dsa_kv(&kv.ptrs(), &mtp.dsa, pos, 1, DSA_HEADS, DSA_ATTN_OUT, DSA_ATTN_OUT + 2 * DSA_KV_DIM, DSA_ATTN_OUT, false)?;
-        self.run_moe_routed_partial(&mtp.moe, 1, EXPERT_INTER, EXPERT_INTER, false)?;
-        self.gpu.mtp_add_rms_norm(
-            ws.mtp_res.ptr,
-            ws.out_a.ptr,
-            mtp.ffn_norm.ptr(),
-            ws.norm_a.ptr,
-            1,
-        )?;
-        self.linear(&mtp.moe.shared_w1, ws.norm_a.ptr, 1, ws.ffn_h.ptr, 1)?;
-        self.linear(&mtp.moe.shared_w2, ws.ffn_h.ptr, 1, ws.out_a.ptr, 0)?;
-        self.gpu.latent_rmsnorm(ws.y_lat.ptr, mtp.moe.latent_norm.ptr(), ws.y_lat_norm.ptr, 1)?;
-        self.linear_bf16(&mtp.moe.up_proj, ws.y_lat_norm.ptr, 1, ws.out_a.ptr, 2)?;
-        self.gpu.mtp_add_rms_norm(
-            ws.mtp_res.ptr,
-            ws.out_a.ptr,
-            mtp.final_norm.ptr(),
-            ws.hidden.ptr,
-            1,
-        )?;
-        Ok(())
     }
 
     /// Compute the MTP draft lm_head logits for the hidden row in `ws.hidden`.
@@ -4937,247 +3958,6 @@ impl Mistral5Model {
         Ok(())
     }
 
-    fn mtp_full_step(&mut self, token: u32, hidden: MtpHiddenRef, pos: usize) -> Result<u32> {
-        self.mtp_full_step_prep(token, hidden, pos)?;
-        self.draft_lm_head_head(0)?;
-        let ws = &self.ws;
-        self.gpu.argmax_rows(ws.logits_all.ptr, ws.argmax_ids.ptr, 1)?;
-        let mut id = [0i32; 1];
-        self.gpu.dtoh_at::<i32>(ws.argmax_ids.ptr, &mut id)?;
-        Ok(id[0] as u32)
-    }
-
-    /// Warm the MTP layer's KV cache for prompt pairs (p = 0 .. L-2):
-    /// pair p = (trunk hidden h_p, next token x_{p+1}).
-    pub fn spec_warm_prompt(&mut self, prompt: &[u32]) -> Result<()> {
-        if !self.mtp_available() {
-            return Ok(());
-        }
-        let l = prompt.len();
-        if l <= 1 {
-            return Ok(());
-        }
-        ensure!(
-            l <= self.max_seq,
-            "spec_warm_prompt len {l} exceeds max_seq {}",
-            self.max_seq
-        );
-        // Grow before every mtp_cache_only call; hidden_hist pointers are
-        // recomputed inside mtp_cache_only after its ensure_seq_capacity.
-        self.ensure_seq_capacity(l)?;
-        let total = l - 1;
-        let mut p0 = 0usize;
-        while p0 < total {
-            let n = (total - p0).min(MAX_CHUNK);
-            self.mtp_cache_only(&prompt[p0 + 1..p0 + 1 + n], p0, p0)?;
-            p0 += n;
-        }
-        Ok(())
-    }
-
-    /// Commit `commit_toks` (pairs starting at MTP index `mtp_start_pos`) into the MTP KV
-    /// cache and then draft up to `depth` tokens autoregressively through the MTP layer.
-    pub fn mtp_commit_and_draft(
-        &mut self,
-        mtp_start_pos: usize,
-        commit_toks: &[u32],
-        depth: usize,
-    ) -> Result<Vec<u32>> {
-        if !self.mtp_available() || depth == 0 {
-            return Ok(Vec::new());
-        }
-        let cnt = commit_toks.len();
-        ensure!(cnt >= 1, "empty commit_toks");
-        let p = mtp_start_pos
-            .checked_add(cnt - 1)
-            .ok_or_else(|| anyhow!("mtp position overflow start={mtp_start_pos} cnt={cnt}"))?;
-        ensure!(p < self.max_seq, "mtp pos {p} >= max_seq {}", self.max_seq);
-        // Grow all sequence buffers up front; mtp_cache_only / mtp_full_step
-        // also resolve hidden_hist pointers only after their own ensure.
-        let need = p.saturating_add(depth).min(self.max_seq);
-        self.ensure_seq_capacity(need)?;
-        if cnt > 1 {
-            self.mtp_cache_only(&commit_toks[..cnt - 1], mtp_start_pos, mtp_start_pos)?;
-        }
-        let d0 = self.mtp_full_step(commit_toks[cnt - 1], MtpHiddenRef::Hist(p), p)?;
-        let mut drafts = vec![d0];
-        for d in 1..depth {
-            let Some(pos) = p.checked_add(d) else { break };
-            if pos >= self.max_seq {
-                break;
-            }
-            let out = self.mtp_full_step(drafts[d - 1], MtpHiddenRef::WsHidden, pos)?;
-            drafts.push(out);
-        }
-        Ok(drafts)
-    }
-
-    /// Stochastic-draft variant of [`Self::mtp_commit_and_draft`]: each draft step's
-    /// logits are softmaxed on GPU into `draft_probs[step]` and sampled on GPU.
-    pub fn mtp_commit_and_draft_sampled_gpu(
-        &mut self,
-        mtp_start_pos: usize,
-        commit_toks: &[u32],
-        depth: usize,
-        inv_temp: f32,
-        min_p: f32,
-        rng: &mut Rng,
-    ) -> Result<Vec<u32>> {
-        if !self.mtp_available() || depth == 0 {
-            return Ok(Vec::new());
-        }
-        let cnt = commit_toks.len();
-        ensure!(cnt >= 1, "empty commit_toks");
-        let p = mtp_start_pos
-            .checked_add(cnt - 1)
-            .ok_or_else(|| anyhow!("mtp position overflow start={mtp_start_pos} cnt={cnt}"))?;
-        ensure!(p < self.max_seq, "mtp pos {p} >= max_seq {}", self.max_seq);
-        let need = p.saturating_add(depth).min(self.max_seq);
-        self.ensure_seq_capacity(need)?;
-        if cnt > 1 {
-            self.mtp_cache_only(&commit_toks[..cnt - 1], mtp_start_pos, mtp_start_pos)?;
-        }
-        let mut drafts = Vec::with_capacity(depth);
-        for d in 0..depth {
-            if d == 0 {
-                self.mtp_full_step_prep(commit_toks[cnt - 1], MtpHiddenRef::Hist(p), p)?;
-            } else {
-                let Some(pos) = p.checked_add(d) else { break };
-                if pos >= self.max_seq {
-                    break;
-                }
-                let prev = *drafts.last().unwrap();
-                self.mtp_full_step_prep(prev, MtpHiddenRef::WsHidden, pos)?;
-            }
-            self.draft_lm_head_head(d)?;
-            let u = rng.next_f32();
-            let tok = self.draft_softmax_and_sample(d, inv_temp, min_p, u)?;
-            drafts.push(tok);
-        }
-        Ok(drafts)
-    }
-
-    fn restore_gdp_ckpt(&self, t: usize) -> Result<()> {
-        ensure!(t < 4, "GDP checkpoint slot {t} out of range 0..4");
-        let rc = self
-            .gdp_rec_ckpt
-            .as_ref()
-            .ok_or_else(|| anyhow!("GDP rollback requested at slot {t} but gdp_rec_ckpt is not allocated"))?;
-        let cc = self
-            .gdp_conv_ckpt
-            .as_ref()
-            .ok_or_else(|| anyhow!("GDP rollback requested at slot {t} but gdp_conv_ckpt is not allocated"))?;
-        let rec_elems = self.geom.gdp_state_floats();
-        let conv_elems = self.geom.gdp_conv_elems();
-        for layer in 0..GDP_LAYERS {
-            let rec_dst = self.gdp_rec.ptr + (layer * rec_elems * 4) as u64;
-            let rec_src = rc.ptr + ((layer * 4 + t) * rec_elems * 4) as u64;
-            self.gpu.d2d_copy(rec_dst, rec_src, rec_elems * 4)?;
-            let conv_dst = self.gdp_conv.ptr + (layer * conv_elems * 2) as u64;
-            let conv_src = cc.ptr + ((layer * 4 + t) * conv_elems * 2) as u64;
-            self.gpu.d2d_copy(conv_dst, conv_src, conv_elems * 2)?;
-        }
-        Ok(())
-    }
-
-    /// Verify `anchor` + greedy `drafts` at trunk position `pos0`. Returns
-    /// (accepted_draft_count, licensed_tokens = accepted drafts + bonus).
-    /// Rolls the GDP state (and cur_pos) back to the accepted prefix.
-    pub fn spec_verify_greedy(
-        &mut self,
-        anchor: u32,
-        drafts: &[u32],
-        pos0: usize,
-    ) -> Result<(usize, Vec<u32>)> {
-        let k = drafts.len();
-        ensure!(1 + k <= 4, "spec width {} exceeds 4", 1 + k);
-        let end = pos0
-            .checked_add(1 + k)
-            .ok_or_else(|| anyhow!("spec verify position overflow pos0={pos0} k={k}"))?;
-        ensure!(end <= self.max_seq, "spec verify pos {end} exceeds max_seq {}", self.max_seq);
-        self.ensure_seq_capacity(end)?;
-        let mut toks = Vec::with_capacity(1 + k);
-        toks.push(anchor);
-        toks.extend_from_slice(drafts);
-        if let Some(tp) = &self.tp {
-            if tp.is_head {
-                tp.broadcast_op(&super::tp::Op::Verify { tokens: toks.clone(), pos0 })?;
-            }
-        }
-        self.forward_chunk_ex(&toks, pos0, 2, true, None)?;
-        let mut preds = vec![0i32; 1 + k];
-        self.gpu.dtoh_at::<i32>(self.ws.argmax_ids.ptr, &mut preds)?;
-        let mut acc = 0usize;
-        while acc < k && preds[acc] as u32 == drafts[acc] {
-            acc += 1;
-        }
-        let bonus = preds[acc] as u32;
-        let mut licensed = Vec::with_capacity(acc + 1);
-        licensed.extend_from_slice(&drafts[..acc]);
-        licensed.push(bonus);
-        // Apply the head's local rollback before telling the node to commit so
-        // a missing checkpoint fails without leaving the node committed.
-        if acc < k {
-            self.restore_gdp_ckpt(acc)?;
-        }
-        self.cur_pos = pos0 + 1 + acc;
-        if let Some(tp) = &self.tp {
-            if tp.is_head {
-                tp.broadcast_op(&super::tp::Op::Commit { acc, k, pos0 })?;
-            }
-        }
-        Ok((acc, licensed))
-    }
-
-    /// Stochastic TP verify forward: runs the same trunk verify pass as
-    /// `spec_verify_greedy` but returns the full f32 logits rows `[0..=k]`
-    /// (row `i` is the target distribution after `anchor + drafts[..i]`).
-    /// The caller decides acceptance/residual sampling on the host and then
-    /// calls [`Self::spec_commit`] with the accepted draft count.
-    pub fn spec_verify_forward(
-        &mut self,
-        anchor: u32,
-        drafts: &[u32],
-        pos0: usize,
-    ) -> Result<()> {
-        let k = drafts.len();
-        ensure!(1 + k <= 4, "spec width {} exceeds 4", 1 + k);
-        let end = pos0
-            .checked_add(1 + k)
-            .ok_or_else(|| anyhow!("spec verify position overflow pos0={pos0} k={k}"))?;
-        ensure!(end <= self.max_seq, "spec verify pos {end} exceeds max_seq {}", self.max_seq);
-        self.ensure_seq_capacity(end)?;
-        let mut toks = Vec::with_capacity(1 + k);
-        toks.push(anchor);
-        toks.extend_from_slice(drafts);
-        if let Some(tp) = &self.tp {
-            if tp.is_head {
-                tp.broadcast_op(&super::tp::Op::Verify { tokens: toks.clone(), pos0 })?;
-            }
-        }
-        self.forward_chunk_ex(&toks, pos0, 3, true, None)?;
-        Ok(())
-    }
-
-    /// Commit a stochastic verify round: roll back GDP + cur_pos to the accepted
-    /// draft prefix and broadcast `Commit` to the TP node.
-    pub fn spec_commit(&mut self, acc: usize, k: usize, pos0: usize) -> Result<()> {
-        ensure!(k <= 3, "commit width {} exceeds 3 drafts", k);
-        ensure!(acc <= k, "commit acc {acc} > k {k}");
-        if acc < k {
-            self.restore_gdp_ckpt(acc)?;
-        }
-        self.cur_pos = pos0
-            .checked_add(1)
-            .and_then(|v| v.checked_add(acc))
-            .ok_or_else(|| anyhow!("commit position overflow pos0={pos0} acc={acc}"))?;
-        if let Some(tp) = &self.tp {
-            if tp.is_head {
-                tp.broadcast_op(&super::tp::Op::Commit { acc, k, pos0 })?;
-            }
-        }
-        Ok(())
-    }
 }
 
 /// Reference top-2048 selection (parity oracle; runtime now uses the fused

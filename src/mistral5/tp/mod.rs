@@ -15,33 +15,12 @@ use std::net::TcpStream;
 /// Control-plane op broadcast by rank 0 (head) and replayed by rank 1 (node).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Op {
-    Reset,
-    Forward {
-        tokens: Vec<u32>,
-        want_logits: bool,
-        /// Prefix length the head matched from its memory/disk prefix cache
-        /// (0 = full prefill). When non-zero the node resolves that exact
-        /// length from its own rank-local memory/disk cache, replies with
-        /// `Op::PrefixAck` *before* restoring/forwarding, and both ranks use
-        /// only the acknowledged length. This keeps TP2 suffix forwards and
-        /// collectives in lockstep even when rank-local disk/LRU state
-        /// diverges (a rejection downgrades both ranks to a full prefill).
-        #[serde(default)]
-        prefix_len: usize,
-        /// Image spans in the prompt (empty for text-only). When non-empty the
-        /// head runs the Pixtral tower, then both ranks join lockstep BF16
-        /// all-reduce(s) broadcasting the projected embeddings to the node.
-        #[serde(default)]
-        images: Vec<crate::mistral5::vision::ImageMeta>,
-    },
     /// Node -> head prefix handshake reply for a non-zero
-    /// `Op::Forward { prefix_len }` or `Op::SlotForward { prefix_len }`: the
-    /// announced length if the node found that exact entry locally (memory or
-    /// disk), otherwise 0 (the head discards its candidate and both ranks
-    /// forward the full prompt from position 0).
+    /// `Op::SlotForward { prefix_len }`: the announced length if the node
+    /// found that exact entry locally (memory or disk), otherwise 0 (the head
+    /// discards its candidate and both ranks forward the full prompt from
+    /// position 0).
     PrefixAck { prefix_len: usize },
-    Verify { tokens: Vec<u32>, pos0: usize },
-    Commit { acc: usize, k: usize, pos0: usize },
     /// Prefill one prompt into a per-sequence batch slot (serialized per
     /// prompt). Both ranks reset that slot and forward the same chunks in
     /// lockstep. `prefix_len` is the head's matched prefix-cache length
@@ -55,10 +34,10 @@ pub enum Op {
         want_logits: bool,
         #[serde(default)]
         prefix_len: usize,
-        /// Image spans in the prompt (empty for text-only). As with
-        /// `Op::Forward`, the head encodes on the head/TP1 before announcing
-        /// the op, and both ranks join lockstep BF16 all-reduce(s) broadcasting
-        /// the projected embeddings to the node (node supplies zeros).
+        /// Image spans in the prompt (empty for text-only). The head encodes
+        /// on the head/TP1 before announcing the op, and both ranks join
+        /// lockstep BF16 all-reduce(s) broadcasting the projected embeddings
+        /// to the node (node supplies zeros).
         #[serde(default)]
         images: Vec<crate::mistral5::vision::ImageMeta>,
     },
@@ -155,8 +134,8 @@ impl TpRank {
         Ok(())
     }
 
-    /// Head side: broadcast `op` (must be `Op::Forward` or `Op::SlotForward`
-    /// with non-zero `prefix_len`) and block for one `Op::PrefixAck` from every node. The
+    /// Head side: broadcast `op` (must be `Op::SlotForward` with non-zero
+    /// `prefix_len`) and block for one `Op::PrefixAck` from every node. The
     /// node sends the ack after resolving the announced prefix from its local
     /// memory/disk cache and before restoring or forwarding, so a missing or
     /// mismatched entry downgrades both ranks to a full prefill instead of

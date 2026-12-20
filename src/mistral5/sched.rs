@@ -13,10 +13,10 @@
 //!  Scheduler<T>::submit(payload, cancel)   ──► FIFO waiting queue (max_queue cap)
 //!        │                                      rejected immediately when full
 //!        ▼
-//!  worker thread: Scheduler::next_jobs(n)  ──► admits up to `max_batch` active jobs FIFO,
-//!        │                                      skipping cancelled / queue-timed-out waiters
+//!  worker thread: Scheduler::next_jobs(max_batch)  ──► admits active jobs FIFO,
+//!        │                                               skipping cancelled / queue-timed-out waiters
 //!        ▼
-//!  single-sequence generation now (n = 1), or a batched-decode stepper later (n = max_batch)
+//!  continuous-batching slot engine (one slot per job; max_batch=1 is a single slot)
 //! ```
 //!
 //! * **Active limit** — `SchedulerConfig::max_batch` bounds the number of jobs handed to the
@@ -32,13 +32,14 @@
 //! * **Cancellation** — [`CancelToken`] is a shared flag + optional deadline. Generation code
 //!   checks [`CancelToken::check`] at every decode round / choice boundary and returns
 //!   [`CancelReason`] as the error (downcastable through `anyhow`). Because checks happen only
-//!   between complete model calls, TP lockstep pairs (Verify+Commit, Draft collectives) are
-//!   never split mid-collective; the next request starts with `Reset` on both ranks.
-//! * **Batch hook** — the worker loop in `serve.rs` currently calls `next_jobs(1)` and runs the
-//!   existing single-sequence `generate()` for each job. A batched-decode engine plugs in by
-//!   replacing that loop body with `next_jobs(sched.config().max_batch)` and stepping each
-//!   admitted job's sequences in lockstep; the scheduler already counts and caps all active
-//!   jobs, preserves FIFO admission, and cancellation is per-job via `ActiveJob::cancel`.
+//!   between complete model calls, TP lockstep pairs (SlotVerify+SlotCommit, Draft
+//!   collectives) are never split mid-collective; cancelled jobs' slots are freed via
+//!   `Op::FreeSlot` on both ranks.
+//! * **Batch hook** — the worker loop in `serve.rs` calls `next_jobs(max_batch)` and hands the
+//!   admitted jobs to the continuous-batching slot engine (`run_batched_jobs`), which pulls
+//!   further queued jobs via `try_next_jobs` between rounds. `max_batch=1` runs the same
+//!   engine with a single slot. The scheduler counts and caps all active jobs, preserves FIFO
+//!   admission, and cancellation is per-job via `ActiveJob::cancel`.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -191,9 +192,8 @@ impl CancelToken {
 /// Scheduler / admission configuration (parsed from CLI flags or env in `serve.rs`).
 #[derive(Clone, Debug)]
 pub struct SchedulerConfig {
-    /// Maximum number of jobs handed to the execution backend at once. The current
-    /// single-sequence worker asks for 1 at a time; a batched worker will ask for up to
-    /// `max_batch`.
+    /// Maximum number of jobs handed to the execution backend at once (and maximum
+    /// active slots in the slot engine; 1 = single-slot operation).
     pub max_batch: usize,
     /// Maximum number of waiting (not yet admitted) requests. `submit` rejects with
     /// [`SubmitError::QueueFull`] beyond this.
@@ -410,8 +410,8 @@ impl<T: Send + 'static> Scheduler<T> {
 
     /// Admit up to `want` jobs (also capped by `max_batch`, free active slots and queue
     /// length), FIFO, skipping cancelled / queue-expired waiters. Blocks until at least one
-    /// job is admitted or the scheduler is closed (returns an empty vec). `want` is 1 for the
-    /// current single-sequence worker; a batched engine passes `max_batch`.
+    /// job is admitted or the scheduler is closed (returns an empty vec). The slot
+    /// engine passes `max_batch`.
     pub fn next_jobs(self: &Arc<Self>, want: usize) -> Vec<ActiveJob<T>> {
         let want = want.max(1).min(self.cfg.max_batch.max(1));
         let mut st = self
@@ -499,7 +499,7 @@ impl<T: Send + 'static> Scheduler<T> {
         }
     }
 
-    /// Convenience wrapper for the single-sequence worker.
+    /// Convenience wrapper for admitting at most one job (`next_jobs(1)`).
     pub fn next_job(self: &Arc<Self>) -> Option<ActiveJob<T>> {
         self.next_jobs(1).into_iter().next()
     }

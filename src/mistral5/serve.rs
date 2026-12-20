@@ -65,8 +65,7 @@ const DEFAULT_COMPLETION_MAX_TOKENS: usize = 256;
 const DEFAULT_MIN_P: f32 = 0.005;
 
 /// One unit of scheduled generation work. The scheduler worker owns the model and drives
-/// the job: a single active job runs the single-sequence generator, while multiple active
-/// jobs run the continuous-batching slot engine.
+/// every admitted job through the continuous-batching slot engine (one slot per job).
 struct GenerationTask {
     spec: GenSpec,
     kind: TaskKind,
@@ -86,8 +85,8 @@ enum TaskKind {
 
 #[derive(Clone)]
 struct App {
-    /// FIFO request scheduler. The scheduler worker owns the model and runs either the
-    /// single-sequence generator (max_batch=1) or the batched slot engine (max_batch>1).
+    /// FIFO request scheduler. The scheduler worker owns the model and runs every job
+    /// through the continuous-batching slot engine (max_batch=1 is a single slot).
     sched: Arc<Scheduler<GenerationTask>>,
     tok: Arc<TekkenTokenizer>,
     model_name: Arc<String>,
@@ -257,12 +256,12 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     );
     let sched = Scheduler::new(sched_cfg.clone());
     eprintln!(
-        "[mistral5] scheduler: max_batch={} ({}) max_queue={} queue_timeout={} generation_timeout={}",
+        "[mistral5] scheduler: max_batch={} (slot engine: {}; MTP + prefix cache + vision) max_queue={} queue_timeout={} generation_timeout={}",
         sched_cfg.max_batch,
-        if sched_cfg.max_batch <= 1 {
-            "single-sequence path: MTP + prefix cache + vision"
+        if sched_cfg.max_batch == 1 {
+            "single slot"
         } else {
-            "continuous-batching slot engine: slot decode + prefix cache + vision (MTP when eligible)"
+            "continuous batching"
         },
         sched_cfg.max_queue,
         sched_cfg
@@ -2349,7 +2348,7 @@ fn sample_token_ext(
 }
 
 // ---------------------------------------------------------------------------
-// Generation: shared plain path (sampling/logprobs/schema/stop ids) + greedy MTP path
+// Generation specs/events and shared sampling helpers (slot engine)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
@@ -2495,107 +2494,11 @@ fn emit_content_to(
     *emitted = target;
 }
 
-/// Dense target/draft probability distribution for the supported stochastic-spec
-/// sampling path (temperature > 0, no penalties/bias/schema, no top_k/top_p truncation).
-/// Mirrors `sample_token_fast_uniform`: softmax(T) -> min_p threshold -> renormalize.
-fn dense_distribution(logits: &[f32], params: &SamplingParams) -> Result<Vec<f32>, String> {
-    dense_distribution_with_temp(logits, params, params.temperature)
-}
-
-fn dense_distribution_with_temp(
-    logits: &[f32],
-    params: &SamplingParams,
-    temperature: f32,
-) -> Result<Vec<f32>, String> {
-    if temperature <= 0.0 {
-        return Err("dense_distribution requires temperature > 0".into());
-    }
-    if params.top_k > 0 || (params.top_p > 0.0 && params.top_p < 1.0) {
-        return Err("dense_distribution requires no top_k/top_p truncation".into());
-    }
-    let inv_t = 1.0f32 / temperature;
-    let mut mx = f32::NEG_INFINITY;
-    for &v in logits {
-        if v.is_finite() {
-            let s = v * inv_t;
-            if s > mx {
-                mx = s;
-            }
-        }
-    }
-    if !mx.is_finite() {
-        return Err("sampling: no finite logits available".into());
-    }
-    let mut probs = Vec::with_capacity(logits.len());
-    let mut max_e = 0.0f32;
-    for &v in logits {
-        let e = if v.is_finite() {
-            let d = v * inv_t - mx;
-            if d < -104.0 { 0.0f32 } else { fast_exp_nonpos(d) }
-        } else {
-            0.0f32
-        };
-        if e > max_e {
-            max_e = e;
-        }
-        probs.push(e);
-    }
-    if !(max_e > 0.0) || !max_e.is_finite() {
-        return Err("sampling: degenerate logits distribution".into());
-    }
-    let thresh = if params.min_p > 0.0 { params.min_p * max_e } else { 0.0f32 };
-    let mut sum = 0.0f64;
-    for &e in &probs {
-        if e >= thresh {
-            sum += e as f64;
-        }
-    }
-    if !(sum > 0.0) || !sum.is_finite() {
-        return Err("sampling: empty truncated candidate distribution".into());
-    }
-    let inv_sum = 1.0f64 / sum;
-    for p in probs.iter_mut() {
-        let e = *p;
-        *p = if e >= thresh { (e as f64 * inv_sum) as f32 } else { 0.0f32 };
-    }
-    Ok(probs)
-}
-
-fn sample_dense(dist: &[f32], rng: &mut Rng) -> Result<u32, String> {
-    let mut sum = 0.0f64;
-    for &p in dist {
-        if p > 0.0 && p.is_finite() {
-            sum += p as f64;
-        }
-    }
-    if !(sum > 0.0) || !sum.is_finite() {
-        return Err("sampling: empty dense distribution".into());
-    }
-    let r = rng.next_f32() as f64 * sum;
-    let mut acc = 0.0f64;
-    let mut tok = 0u32;
-    for (i, &p) in dist.iter().enumerate() {
-        if p > 0.0 && p.is_finite() {
-            acc += p as f64;
-            tok = i as u32;
-            if r <= acc {
-                break;
-            }
-        }
-    }
-    Ok(tok)
-}
-
-/// Cooperative cancellation check used at decode-round / choice / prefill boundaries.
-/// Returns the `CancelReason` as a typed `anyhow` error so handlers can map it to a clean
-/// timeout or cancellation response.
-fn check_cancel(cancel: &CancelToken) -> Result<()> {
-    cancel.check().map_err(anyhow::Error::new)
-}
-
-/// Eligibility for the MTP speculative path, shared by the single-sequence
-/// generator (`max_batch=1`) and the per-slot engine (`max_batch>1`) so both
-/// choose MTP for exactly the same requests.
+/// Eligibility for the slot engine's MTP speculative path (greedy when
+/// `temperature <= 0`, stochastic otherwise). Stochastic speculative decoding
+/// supports `min_p` but requires `top_k`/`top_p` at defaults (dense target and
+/// draft distributions need no sorted truncation); ineligible requests use
+/// plain per-slot decode with the standard sampler.
 fn spec_mtp_eligible(spec: &GenSpec, mtp_available: bool) -> bool {
     let base = spec.sampling.presence_penalty == 0.0
         && spec.sampling.frequency_penalty == 0.0
@@ -2609,26 +2512,8 @@ fn spec_mtp_eligible(spec: &GenSpec, mtp_available: bool) -> bool {
     if spec.sampling.temperature <= 0.0 {
         true
     } else {
-        // Stochastic speculative decoding: dense distribution path supports min_p
-        // but needs top_k/top_p at defaults (no sorted truncation). Setting
-        // MISTRAL5_STOCHASTIC_MTP=0 forces the plain sampler, which makes seeded
-        // temp>0 output identical to the slot engine's plain sampling.
-        let stochastic_enabled = std::env::var("MISTRAL5_STOCHASTIC_MTP")
-            .ok()
-            .as_deref()
-            != Some("0");
-        stochastic_enabled
-            && spec.sampling.top_k <= 0
-            && !(spec.sampling.top_p > 0.0 && spec.sampling.top_p < 1.0)
+        spec.sampling.top_k <= 0 && !(spec.sampling.top_p > 0.0 && spec.sampling.top_p < 1.0)
     }
-}
-
-fn can_spec_greedy(model: &Arc<Mutex<Mistral5Model>>, spec: &GenSpec) -> bool {
-    let mtp_available = model
-        .lock()
-        .map(|m| m.mtp_available())
-        .unwrap_or(false);
-    spec_mtp_eligible(spec, mtp_available)
 }
 
 fn mtp_depth() -> usize {
@@ -2637,614 +2522,6 @@ fn mtp_depth() -> usize {
         .and_then(|v| v.parse().ok())
         .unwrap_or(3)
         .clamp(1, 3)
-}
-
-fn generate_spec_greedy(
-    model: &Arc<Mutex<Mistral5Model>>,
-    tok: &TekkenTokenizer,
-    spec: &GenSpec,
-    cancel: &CancelToken,
-    emit: &mut dyn FnMut(GenEvent),
-    depth: usize,
-    stochastic: bool,
-) -> Result<GenSummary> {
-    check_cancel(cancel)?;
-    let default_seed = if spec.sampling.temperature > 0.0 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(42)
-    } else {
-        42
-    };
-    let mut rng = Rng::new(spec.sampling.seed.unwrap_or(default_seed));
-    let stop_ids = &spec.stop_ids;
-    let mut m = model.lock().map_err(|_| anyhow!("model mutex poisoned"))?;
-    m.reset()?;
-    if spec.prompt_ids.is_empty() {
-        return Err(anyhow!("prompt must not be empty"));
-    }
-    m.set_defer_snapshot(true);
-    if spec.images.is_empty() {
-        m.process_tokens(&spec.prompt_ids, true)?;
-    } else {
-        m.process_tokens_with_images(&spec.prompt_ids, spec.images.as_slice(), true)?;
-    }
-    let logits = m.read_logits()?;
-    // Prefill is one complete (TP-lockstep) model call; check for cancellation before
-    // sampling / snapshot work. Aborting here is safe: the next request resets both ranks.
-    check_cancel(cancel)?;
-    let mut generated: Vec<u32> = Vec::new();
-    let mut in_think = false;
-    let mut reasoning = String::new();
-    let mut reason_buf: Vec<u8> = Vec::new();
-    let mut content = String::new();
-    let mut content_buf: Vec<u8> = Vec::new();
-    let mut emitted: usize = 0;
-    let mut finish = "length".to_string();
-    let holdback = spec.stops.iter().map(|s| s.len()).max().unwrap_or(0);
-    let mut stopped = false;
-    let mut stopped_by_string = false;
-
-    macro_rules! process_id {
-        ($id:expr) => {{
-            let id = $id;
-            if stop_ids.contains(&id) {
-                finish = "stop".to_string();
-                true
-            } else {
-                generated.push(id);
-                let mut hit_content_stop = false;
-                if spec.parse_channels && id == TOK_BEGIN_THINK {
-                    in_think = true;
-                } else if spec.parse_channels && id == TOK_END_THINK {
-                    in_think = false;
-                    let s = utf8_take(&mut reason_buf);
-                    if !s.is_empty() {
-                        reasoning.push_str(&s);
-                        emit(GenEvent::Reasoning(s));
-                    }
-                } else if tok.is_special(id) && tok.is_control(id) && !matches!(id, 9 | 32 | 33) {
-                    // hidden control token
-                } else {
-                    let bytes = tok.decode_bytes(&[id], false);
-                    if spec.parse_channels && in_think {
-                        reason_buf.extend_from_slice(&bytes);
-                        let s = utf8_take(&mut reason_buf);
-                        if !s.is_empty() {
-                            reasoning.push_str(&s);
-                            emit(GenEvent::Reasoning(s));
-                        }
-                    } else {
-                        content_buf.extend_from_slice(&bytes);
-                        let s = utf8_take(&mut content_buf);
-                        content.push_str(&s);
-                        if let Some(pos) = find_stop(&content, &spec.stops) {
-                            let mpos = pos;
-                            if mpos > emitted {
-                                let mut target = mpos;
-                                while target > emitted && !content.is_char_boundary(target) {
-                                    target -= 1;
-                                }
-                                if target > emitted {
-                                    let start_byte = emitted;
-                                    emit(GenEvent::Content {
-                                        text: content[emitted..target].to_string(),
-                                        logprobs: Vec::new(),
-                                        start_byte,
-                                    });
-                                    emitted = target;
-                                }
-                            }
-                            content.truncate(mpos);
-                            finish = "stop".to_string();
-                            stopped = true;
-                            stopped_by_string = true;
-                            hit_content_stop = true;
-                        } else if !spec.stops.is_empty() && content.len() > emitted {
-                            let mut target =
-                                content.len().saturating_sub(holdback).max(emitted);
-                            while target > emitted && !content.is_char_boundary(target) {
-                                target -= 1;
-                            }
-                            if target > emitted {
-                                let start_byte = emitted;
-                                emit(GenEvent::Content {
-                                    text: content[emitted..target].to_string(),
-                                    logprobs: Vec::new(),
-                                    start_byte,
-                                });
-                                emitted = target;
-                            }
-                        } else if content.len() > emitted {
-                            let start_byte = emitted;
-                            emit(GenEvent::Content {
-                                text: content[emitted..].to_string(),
-                                logprobs: Vec::new(),
-                                start_byte,
-                            });
-                            emitted = content.len();
-                        }
-                    }
-                }
-                if hit_content_stop {
-                    true
-                } else if generated.len() >= spec.max_tokens {
-                    finish = "length".to_string();
-                    true
-                } else {
-                    false
-                }
-            }
-        }};
-    }
-
-    let (first_id, _) = sample_token_ext(
-        &logits,
-        &spec.sampling,
-        &spec.extra,
-        &spec.prompt_ids,
-        &[],
-        None,
-        None,
-        &mut rng,
-    )
-    .map_err(|e| anyhow!(e))?;
-    let mut done = process_id!(first_id);
-    // First token is out; now pay the prefix snapshot cost (off TTFT).
-    m.finish_deferred_snapshot(&spec.prompt_ids)?;
-    m.set_defer_snapshot(false);
-    if !done {
-        check_cancel(cancel)?;
-        let mut anchor = first_id;
-        let mut pos0 = spec.prompt_ids.len();
-        m.spec_warm_prompt(&spec.prompt_ids)?;
-        check_cancel(cancel)?;
-        if stochastic {
-            let draft_temp_factor: f32 = std::env::var("MISTRAL5_DRAFT_TEMP_FACTOR")
-                .ok()
-                .and_then(|s| s.parse::<f32>().ok())
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(0.7);
-            let inv_temp = 1.0f32 / spec.sampling.temperature;
-            let draft_inv_temp = 1.0f32 / (spec.sampling.temperature * draft_temp_factor);
-            let min_p = spec.sampling.min_p;
-            let mut drafts = m.mtp_commit_and_draft_sampled_gpu(
-                pos0 - 1,
-                &[first_id],
-                depth,
-                draft_inv_temp,
-                min_p,
-                &mut rng,
-            )?;
-            let mut stat_rounds = 0usize;
-            let mut stat_drafted = 0usize;
-            let mut stat_accepted = 0usize;
-            let mut stat_verify_s = 0.0f64;
-            let mut stat_draft_s = 0.0f64;
-            let dbg = std::env::var("MISTRAL5_SPEC_STATS").ok().as_deref() == Some("1");
-            while !done {
-                // Checked at every decode round BEFORE the Verify op: never split a
-                // Verify/Commit pair (or Draft collective) on TP rank 0 / rank 1.
-                check_cancel(cancel)?;
-                let cap = m.max_seq.saturating_sub(pos0).saturating_sub(1);
-                if drafts.len() > cap {
-                    drafts.truncate(cap);
-                }
-                if drafts.is_empty() {
-                    finish = "length".to_string();
-                    break;
-                }
-                let verify_pos0 = pos0;
-                let k = drafts.len();
-                let tv = std::time::Instant::now();
-                m.spec_verify_forward(anchor, &drafts, verify_pos0)?;
-                m.logits_softmax_rows(k + 1, inv_temp, min_p)?;
-                let pq = m.gather_pq(k, &drafts)?;
-                let mut acc = 0usize;
-                let mut licensed: Vec<u32> = Vec::with_capacity(k + 1);
-                let mut rejected = false;
-                for i in 0..k {
-                    let d = drafts[i];
-                    let pd = pq[2 * i] as f64;
-                    let qd = pq[2 * i + 1] as f64;
-                    let accept_prob = if qd > 0.0 { (pd / qd).min(1.0) } else { 0.0 };
-                    if (rng.next_f32() as f64) < accept_prob {
-                        licensed.push(d);
-                        acc += 1;
-                    } else {
-                        let u = rng.next_f32();
-                        let tok_r = m.residual_sample_rows(i, i, u)?;
-                        licensed.push(tok_r);
-                        rejected = true;
-                        break;
-                    }
-                }
-                if !rejected {
-                    let u = rng.next_f32();
-                    let tok = m.logits_row_sample(k, u)?;
-                    licensed.push(tok);
-                }
-                stat_verify_s += tv.elapsed().as_secs_f64();
-                m.spec_commit(acc, k, verify_pos0)?;
-                stat_rounds += 1;
-                stat_drafted += k;
-                stat_accepted += acc;
-                if dbg {
-                    eprintln!(
-                        "[spec-dbg] round pos0={} drafts={:?} acc={} licensed={:?}",
-                        verify_pos0, drafts, acc, licensed
-                    );
-                }
-                for &tid in &licensed {
-                    if process_id!(tid) {
-                        done = true;
-                        break;
-                    }
-                }
-                if done {
-                    break;
-                }
-                anchor = *licensed.last().unwrap();
-                pos0 = m.cur_pos;
-                let td = std::time::Instant::now();
-                drafts = m.mtp_commit_and_draft_sampled_gpu(
-                    verify_pos0,
-                    &licensed,
-                    depth,
-                    draft_inv_temp,
-                    min_p,
-                    &mut rng,
-                )?;
-                stat_draft_s += td.elapsed().as_secs_f64();
-            }
-            if dbg {
-                eprintln!(
-                    "[spec] tokens={} rounds={} drafted={} accepted={} verify={:.1}ms/rd draft={:.1}ms/rd (stochastic-gpu)",
-                    generated.len(),
-                    stat_rounds,
-                    stat_drafted,
-                    stat_accepted,
-                    if stat_rounds > 0 { stat_verify_s * 1000.0 / stat_rounds as f64 } else { 0.0 },
-                    if stat_rounds > 0 { stat_draft_s * 1000.0 / stat_rounds as f64 } else { 0.0 },
-                );
-            }
-            // skip greedy loop below by jumping to cleanup via the flag structure
-        } else {
-        let mut drafts = m.mtp_commit_and_draft(pos0 - 1, &[first_id], depth)?;
-        let mut stat_rounds = 0usize;
-        let mut stat_drafted = 0usize;
-        let mut stat_accepted = 0usize;
-        let mut stat_verify_s = 0.0f64;
-        let mut stat_draft_s = 0.0f64;
-        let dbg = std::env::var("MISTRAL5_SPEC_STATS").ok().as_deref() == Some("1");
-        while !done {
-            // Decode-round boundary: checked before the complete Verify+Commit model call.
-            check_cancel(cancel)?;
-            let cap = m.max_seq.saturating_sub(pos0).saturating_sub(1);
-            if drafts.len() > cap {
-                drafts.truncate(cap);
-            }
-            if drafts.is_empty() {
-                finish = "length".to_string();
-                break;
-            }
-            let verify_pos0 = pos0;
-            let tv = std::time::Instant::now();
-            let (acc, licensed) = m.spec_verify_greedy(anchor, &drafts, verify_pos0)?;
-            stat_verify_s += tv.elapsed().as_secs_f64();
-            stat_rounds += 1;
-            stat_drafted += drafts.len();
-            stat_accepted += acc;
-            if dbg {
-                eprintln!(
-                    "[spec-dbg] round pos0={} drafts={:?} acc={} licensed={:?}",
-                    verify_pos0, drafts, acc, licensed
-                );
-            }
-            for &tid in &licensed {
-                if process_id!(tid) {
-                    done = true;
-                    break;
-                }
-            }
-            if done {
-                break;
-            }
-            anchor = *licensed.last().unwrap();
-            pos0 = m.cur_pos;
-            let td = std::time::Instant::now();
-            drafts = m.mtp_commit_and_draft(verify_pos0, &licensed, depth)?;
-            stat_draft_s += td.elapsed().as_secs_f64();
-        }
-        if dbg {
-            eprintln!(
-                "[spec] tokens={} rounds={} drafted={} accepted={} verify={:.1}ms/rd draft={:.1}ms/rd",
-                generated.len(),
-                stat_rounds,
-                stat_drafted,
-                stat_accepted,
-                if stat_rounds > 0 { stat_verify_s * 1000.0 / stat_rounds as f64 } else { 0.0 },
-                if stat_rounds > 0 { stat_draft_s * 1000.0 / stat_rounds as f64 } else { 0.0 },
-            );
-        }
-        }
-    }
-    // Flush remaining bytes / held-back content. When a stop string (or schema completion)
-    // stopped the reply, discard any incomplete/held-back content bytes instead of appending
-    // them after the truncation point, and never emit past the (possibly truncated) content.
-    let s = utf8_take(&mut reason_buf);
-    if !s.is_empty() {
-        reasoning.push_str(&s);
-        emit(GenEvent::Reasoning(s));
-    }
-    if !stopped {
-        let s = utf8_take(&mut content_buf);
-        if !s.is_empty() {
-            content.push_str(&s);
-        }
-        if let Some(pos) = find_stop(&content, &spec.stops) {
-            content.truncate(pos);
-            finish = "stop".to_string();
-            stopped_by_string = true;
-        }
-    } else {
-        content_buf.clear();
-    }
-    if emitted < content.len() {
-        let start_byte = emitted;
-        emit(GenEvent::Content {
-            text: content[emitted..].to_string(),
-            logprobs: Vec::new(),
-            start_byte,
-        });
-        emitted = content.len();
-    }
-    Ok(GenSummary {
-        content,
-        reasoning,
-        finish,
-        completion_tokens: generated.len(),
-        content_logprobs: Vec::new(),
-        generated,
-        stopped_by_string,
-    })
-}
-
-fn generate(
-    model: &Arc<Mutex<Mistral5Model>>,
-    tok: &TekkenTokenizer,
-    spec: &GenSpec,
-    cancel: &CancelToken,
-    emit: &mut dyn FnMut(GenEvent),
-) -> Result<GenSummary> {
-    if spec.max_tokens == 0 {
-        return Ok(GenSummary {
-            content: String::new(),
-            reasoning: String::new(),
-            finish: "length".to_string(),
-            completion_tokens: 0,
-            content_logprobs: Vec::new(),
-            generated: Vec::new(),
-            stopped_by_string: false,
-        });
-    }
-    if can_spec_greedy(model, spec) {
-        let depth: usize = mtp_depth();
-        let stochastic = spec.sampling.temperature > 0.0;
-        return generate_spec_greedy(model, tok, spec, cancel, emit, depth, stochastic);
-    }
-    check_cancel(cancel)?;
-    let seed = spec.sampling.seed.unwrap_or_else(|| {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(42)
-    });
-    let mut rng = Rng::new(seed);
-    let stop_ids = &spec.stop_ids;
-    let mut m = model.lock().map_err(|_| anyhow!("model mutex poisoned"))?;
-    m.reset()?;
-    if spec.prompt_ids.is_empty() {
-        return Err(anyhow!("prompt must not be empty"));
-    }
-    m.set_defer_snapshot(false);
-    if spec.images.is_empty() {
-        m.process_tokens(&spec.prompt_ids, true)?;
-    } else {
-        m.process_tokens_with_images(&spec.prompt_ids, spec.images.as_slice(), true)?;
-    }
-    let mut logits = m.read_logits()?;
-    // Prefill done (complete model call); abort cleanly if the client vanished / timed out.
-    check_cancel(cancel)?;
-    let mut schema_guard = spec.schema.clone().map(SchemaGuard::new);
-    let mut generated: Vec<u32> = Vec::new();
-    let mut in_think = false;
-    let mut reasoning = String::new();
-    let mut reason_buf: Vec<u8> = Vec::new();
-    let mut content = String::new();
-    let mut content_buf: Vec<u8> = Vec::new();
-    let mut emitted: usize = 0;
-    let mut finish = "length".to_string();
-    let holdback = spec.stops.iter().map(|s| s.len()).max().unwrap_or(0);
-    let mut stopped = false;
-    let mut stopped_by_string = false;
-    let logprobs_enabled = spec.logprobs.is_some();
-    let mut lp_records: Vec<LpRecord> = Vec::new();
-    let mut lp_cursor: usize = 0;
-
-    for _step in 0..spec.max_tokens {
-        check_cancel(cancel)?;
-        let (id, token_lp) = sample_token_ext(
-            &logits,
-            &spec.sampling,
-            &spec.extra,
-            &spec.prompt_ids,
-            &generated,
-            schema_guard.as_ref(),
-            spec.logprobs,
-            &mut rng,
-        )
-        .map_err(|e| anyhow!(e))?;
-        if stop_ids.contains(&id) {
-            finish = "stop".to_string();
-            break;
-        }
-        // Validate schema token acceptance BEFORE mutating generated/content/logprob state.
-        // Invalid tokens are never emitted; Complete tokens are emitted and then stop cleanly.
-        let mut schema_step: Option<SchemaStep> = None;
-        if let Some(g) = schema_guard.as_mut() {
-            let step = g.step(id);
-            if step == SchemaStep::Invalid {
-                eprintln!("[mistral5] json_schema dead-end on token {id}; stopping the reply");
-                finish = "stop".to_string();
-                stopped = true;
-                break;
-            }
-            schema_step = Some(step);
-        }
-        generated.push(id);
-        let mut hit_content_stop = false;
-        if spec.parse_channels && id == TOK_BEGIN_THINK {
-            in_think = true;
-        } else if spec.parse_channels && id == TOK_END_THINK {
-            in_think = false;
-            let s = utf8_take(&mut reason_buf);
-            if !s.is_empty() {
-                reasoning.push_str(&s);
-                emit(GenEvent::Reasoning(s));
-            }
-        } else if tok.is_special(id) && tok.is_control(id) && !matches!(id, 9 | 32 | 33) {
-            // hidden control token
-        } else {
-            let bytes = tok.decode_bytes(&[id], false);
-            if spec.parse_channels && in_think {
-                reason_buf.extend_from_slice(&bytes);
-                let s = utf8_take(&mut reason_buf);
-                if !s.is_empty() {
-                    reasoning.push_str(&s);
-                    emit(GenEvent::Reasoning(s));
-                }
-            } else {
-                let before = content.len();
-                content_buf.extend_from_slice(&bytes);
-                let s = utf8_take(&mut content_buf);
-                content.push_str(&s);
-                if logprobs_enabled && !bytes.is_empty() {
-                    if let Some(lp) = &token_lp {
-                        lp_records.push(LpRecord {
-                            start: before,
-                            end: content.len(),
-                            token: id,
-                            bytes: bytes.clone(),
-                            lp: lp.clone(),
-                        });
-                    }
-                }
-                if let Some(pos) = find_stop(&content, &spec.stops) {
-                    let mpos = pos;
-                    clip_lp_records(&mut lp_records, mpos);
-                    emit_content_to(
-                        &content,
-                        &mut emitted,
-                        mpos,
-                        &lp_records,
-                        &mut lp_cursor,
-                        &mut *emit,
-                    );
-                    content.truncate(mpos);
-                    finish = "stop".to_string();
-                    stopped = true;
-                    stopped_by_string = true;
-                    hit_content_stop = true;
-                }
-                if !hit_content_stop {
-                    if !spec.stops.is_empty() && content.len() > emitted {
-                        let target = content.len().saturating_sub(holdback).max(emitted);
-                        emit_content_to(
-                            &content,
-                            &mut emitted,
-                            target,
-                            &lp_records,
-                            &mut lp_cursor,
-                            &mut *emit,
-                        );
-                    } else if content.len() > emitted {
-                        let target = content.len();
-                        emit_content_to(
-                            &content,
-                            &mut emitted,
-                            target,
-                            &lp_records,
-                            &mut lp_cursor,
-                            &mut *emit,
-                        );
-                    }
-                }
-            }
-        }
-        if hit_content_stop {
-            break;
-        }
-        if matches!(schema_step, Some(SchemaStep::Complete)) {
-            finish = "stop".to_string();
-            stopped = true;
-            break;
-        }
-        if generated.len() >= spec.max_tokens {
-            finish = "length".to_string();
-            break;
-        }
-        m.process_tokens(&[id], true)?;
-        logits = m.read_logits()?;
-    }
-    // Flush remaining bytes / held-back content. On stop string or schema terminal state,
-    // discard held-back content_buf bytes rather than appending them after the truncation
-    // point; never emit past the final content length.
-    let s = utf8_take(&mut reason_buf);
-    if !s.is_empty() {
-        reasoning.push_str(&s);
-        emit(GenEvent::Reasoning(s));
-    }
-    if !stopped {
-        let s = utf8_take(&mut content_buf);
-        if !s.is_empty() {
-            content.push_str(&s);
-        }
-        if let Some(pos) = find_stop(&content, &spec.stops) {
-            clip_lp_records(&mut lp_records, pos);
-            emit_content_to(&content, &mut emitted, pos, &lp_records, &mut lp_cursor, &mut *emit);
-            content.truncate(pos);
-            finish = "stop".to_string();
-            stopped_by_string = true;
-        }
-    } else {
-        content_buf.clear();
-    }
-    if emitted < content.len() {
-        let target = content.len();
-        emit_content_to(&content, &mut emitted, target, &lp_records, &mut lp_cursor, &mut *emit);
-    }
-    let content_logprobs: Vec<LogprobEntry> = lp_records
-        .into_iter()
-        .take(lp_cursor)
-        .map(|r| LogprobEntry {
-            token_id: r.token,
-            bytes: r.bytes,
-            logprob: r.lp.logprob,
-            top: r.lp.top,
-            start_byte: r.start,
-        })
-        .collect();
-    Ok(GenSummary {
-        content,
-        reasoning,
-        finish,
-        completion_tokens: generated.len(),
-        content_logprobs,
-        generated,
-        stopped_by_string,
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -3292,11 +2569,12 @@ impl TaskKind {
     }
 }
 
-/// Scheduler worker: the single owner of model execution. With `max_batch == 1` it runs the
-/// existing single-sequence generator (MTP speculative decode, prefix cache, vision). With
-/// `max_batch > 1` it runs the continuous-batching slot engine (per-slot prefix cache,
-/// per-slot MTP speculative decode for eligible requests packed together with plain decode for
-/// the rest, and per-request Pixtral vision prefills inside slots).
+/// Scheduler worker: the single owner of model execution. Every admitted job runs through
+/// the continuous-batching slot engine (`run_batched_jobs`), which handles per-slot prefix
+/// cache, per-slot MTP speculative decode for eligible requests packed together with plain
+/// decode for the rest, and per-request Pixtral vision prefills inside slots. `max_batch=1`
+/// simply runs one slot; the same admission, queue timeout, cancellation and output paths
+/// apply at every batch size.
 fn scheduler_worker_loop(
     sched: Arc<Scheduler<GenerationTask>>,
     model: Arc<Mutex<Mistral5Model>>,
@@ -3338,49 +2616,8 @@ fn scheduler_worker_loop(
                 j.cancel.set_deadline_in(d);
             }
         }
-        if max_batch == 1 {
-            let job = jobs.pop().expect("non-empty batch");
-            run_single_job(&model, &tok, job);
-        } else {
-            run_batched_jobs(&sched, &model, &tok, jobs);
-        }
+        run_batched_jobs(&sched, &model, &tok, jobs);
     }
-}
-
-fn run_single_job(
-    model: &Arc<Mutex<Mistral5Model>>,
-    tok: &Arc<TekkenTokenizer>,
-    mut job: ActiveJob<GenerationTask>,
-) {
-    let cancel = job.cancel.clone();
-    let task = job.take_payload();
-    let GenerationTask { spec, mut kind } = task;
-    kind.send_started(&cancel);
-    if cancel.is_cancelled() {
-        kind.complete(Err(GenFailure::Cancelled), &cancel);
-        drop(job);
-        return;
-    }
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        generate(model, tok, &spec, &cancel, &mut |ev| kind.emit(ev, &cancel))
-    }));
-    match res {
-        Ok(Ok(sum)) => kind.complete(Ok(sum), &cancel),
-        Ok(Err(e)) => kind.complete(Err(classify_gen_error(e)), &cancel),
-        Err(p) => {
-            let msg = p
-                .downcast_ref::<&str>()
-                .map(|s| s.to_string())
-                .or_else(|| p.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "unknown panic".to_string());
-            eprintln!("[mistral5] scheduler worker: generation task panicked: {msg}");
-            kind.complete(
-                Err(GenFailure::Error(format!("generation panicked: {msg}"))),
-                &cancel,
-            );
-        }
-    }
-    drop(job);
 }
 
 /// Cancels the request token when dropped: an aborted streaming body / dropped handler
@@ -3413,17 +2650,6 @@ enum WaitError {
     QueueTimeout,
     GenerationTimeout,
     Error(String),
-}
-
-fn classify_gen_error(e: anyhow::Error) -> GenFailure {
-    if let Some(r) = e.downcast_ref::<CancelReason>() {
-        match r {
-            CancelReason::Cancelled => GenFailure::Cancelled,
-            CancelReason::Timeout => GenFailure::Timeout,
-        }
-    } else {
-        GenFailure::Error(format!("{e:#}"))
-    }
 }
 
 fn make_single_task(
@@ -3461,13 +2687,14 @@ fn make_stream_task(spec: GenSpec, tx: std::sync::mpsc::SyncSender<WorkerMsg>) -
 }
 
 // ---------------------------------------------------------------------------
-// Continuous-batching slot engine (max_batch > 1)
+// Continuous-batching slot engine (the only generation path; max_batch=1 = one slot)
 // ---------------------------------------------------------------------------
 
-/// Output/channel/schema state for one generation sequence, mirroring the plain single
-/// generation loop. Used by the batched engine so greedy, sampling, stops, JSON schema and
-/// logprobs behave the same as the serial path.
-struct BatchChoice {
+/// Shared per-sequence generation state machine for the slot engine: greedy/sampling,
+/// stops, JSON schema, reason/content channel split, streaming deltas and logprob records.
+/// Used for plain decode and MTP licensed tokens alike; there is no separate single-sequence
+/// output loop.
+struct GenState {
     rng: Rng,
     schema_guard: Option<SchemaGuard>,
     generated: Vec<u32>,
@@ -3487,11 +2714,10 @@ struct BatchChoice {
     done: bool,
 }
 
-impl BatchChoice {
+impl GenState {
     fn new(spec: &GenSpec) -> Self {
-        // Same seed derivation as the single-sequence paths: explicit seed wins,
-        // otherwise wall-clock nanos for sampling and 42 for greedy (whose RNG is
-        // unused by the deterministic samplers, matching generate_spec_greedy).
+        // Seed derivation: explicit seed wins, otherwise wall-clock nanos for
+        // sampling and 42 for greedy (whose RNG is unused by deterministic samplers).
         let default_seed = if spec.sampling.temperature > 0.0 {
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -3760,7 +2986,7 @@ struct BatchJob {
     spec: GenSpec,
     kind: TaskKind,
     slot: usize,
-    choice: BatchChoice,
+    choice: GenState,
     pending_token: u32,
     mtp: Option<SlotMtpState>,
     max_seq: usize,
@@ -3856,7 +3082,7 @@ fn run_batched_jobs(
                 drop(guard);
                 continue;
             }
-            let prefill_res: Result<(BatchChoice, Option<SlotMtpState>, usize), String> = (|| {
+            let prefill_res: Result<(GenState, Option<SlotMtpState>, usize), String> = (|| {
                 let mut m = model
                     .lock()
                     .map_err(|_| "model mutex poisoned".to_string())?;
@@ -3866,7 +3092,7 @@ fn run_batched_jobs(
                     .read_logits()
                     .map_err(|e| format!("batch read_logits: {e:#}"))?;
                 let max_seq = m.max_seq;
-                let mut choice = BatchChoice::new(&spec);
+                let mut choice = GenState::new(&spec);
                 choice
                     .sample_and_process(&logits, &spec, tok, &mut |ev| kind.emit(ev, &cancel))
                     .map_err(|e| format!("batch sampling: {e}"))?;
@@ -5665,22 +4891,18 @@ mod tests {
     #[test]
     fn cancel_reason_classifies_for_handlers() {
         let t = CancelToken::new();
-        assert!(check_cancel(&t).is_ok());
+        assert!(t.check().is_ok());
         t.cancel();
-        let e = check_cancel(&t).unwrap_err();
-        assert!(matches!(classify_gen_error(e), GenFailure::Cancelled));
+        let reason = t.check().unwrap_err();
+        assert_eq!(reason, CancelReason::Cancelled);
+        assert!(matches!(reason_to_failure(reason), GenFailure::Cancelled));
 
         let t2 = CancelToken::new();
         t2.set_deadline_in(Duration::from_millis(5));
         std::thread::sleep(Duration::from_millis(15));
-        let e = check_cancel(&t2).unwrap_err();
-        assert!(matches!(classify_gen_error(e), GenFailure::Timeout));
-
-        let e = anyhow!("boom");
-        match classify_gen_error(e) {
-            GenFailure::Error(msg) => assert!(msg.contains("boom")),
-            other => panic!("expected Error, got {other:?}"),
-        }
+        let reason = t2.check().unwrap_err();
+        assert_eq!(reason, CancelReason::Timeout);
+        assert!(matches!(reason_to_failure(reason), GenFailure::Timeout));
     }
 
     #[test]

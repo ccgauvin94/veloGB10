@@ -76,34 +76,66 @@ Useful flags: `--nonstream` (default), `--timeout`, `--requests-per-level`
      --log-path /tmp/velo-slice.log --log-start-offset 0
    ```
 
-## Current status (2026-12-19): scheduler + continuous batching
+## Current status (2026-12-20): slot engine is the only path
 
-The server now has a FIFO request scheduler and a continuous-batching slot
-engine. Enable it with `--max-batch N` or `MISTRAL5_MAX_BATCH=N` (default 1;
-maximum 8). `MISTRAL5_BATCH_WINDOW_MS` (default 2 ms under `max_batch > 1`)
-lingers after the first admitted request to collect near-simultaneous arrivals
-so a burst batches instead of running the first request alone.
+The server has a FIFO request scheduler and a continuous-batching slot engine.
+Every request — including `max_batch=1` — runs through the slot engine; there
+is no separate single-sequence engine or fallback path. `max_batch=1` is simply
+one active slot. Enable more concurrent slots with `--max-batch N` or
+`MISTRAL5_MAX_BATCH=N` (default 1; maximum 8). `MISTRAL5_BATCH_WINDOW_MS`
+(default 2 ms under `max_batch > 1`; no linger at `max_batch=1`) lingers after
+the first admitted request to collect near-simultaneous arrivals so a burst
+batches instead of running the first request alone.
 
-- `max_batch=1`: existing single-sequence path, including MTP speculative
-  decode, prefix cache and Pixtral vision.
-- `max_batch>1`: text requests use independent per-sequence slots and one
-  packed decode forward per round. Eligible requests (same rules as
-  `can_spec_greedy`) use per-slot MTP speculative decode (prompt warm, greedy
-  or stochastic draft, batched verify across slots, per-slot GDP rollback);
-  other requests share the same packed round as plain decode. No prefix cache
-  on slots; Pixtral vision requests fall back to the single-sequence path
-  after the batch drains. FIFO queue cap: 16 by default
-  (`--max-queue`/`MISTRAL5_MAX_QUEUE`), returning HTTP 429 with a JSON error
-  when full. Queue timeout default 120 s
+- Each active request owns an independent per-sequence slot with its own KV
+  caches, GDP state, `hidden_hist`, `last_hidden`, MTP KV and lazy GDP verify
+  checkpoints, and `cur_pos`. One packed decode round can mix plain single-token
+  steps with MTP verify groups (anchor + up to 3 drafts) across slots.
+- Text, Pixtral vision, and mixed MTP/plain slots all run in the slot engine.
+  Vision requests encode the Pixtral tower on the head/TP1 before
+  `Op::SlotForward`, then both TP2 ranks join the lockstep embedding broadcast
+  and scatter embeddings per slot prefill chunk; there is no vision fallback
+  path.
+- Eligible requests use per-slot MTP speculative decoding (prompt `SlotWarm`,
+  greedy when `temperature <= 0`, stochastic GPU draft + verify when
+  `temperature > 0`); ineligible requests share the same packed round as plain
+  decode. Eligibility requires no presence/frequency penalty, default extra
+  sampling (no repetition penalty/logit bias), no JSON schema, no logprobs, and
+  loaded MTP weights; stochastic MTP additionally requires default `top_k`/
+  `top_p` (`min_p` is supported).
+- Prefix caching (memory + optional disk, per rank) works on slots, with the
+  TP2 `SlotForward { prefix_len }` / `Op::PrefixAck` lockstep handshake.
+  Text-only slots snapshot/restore KV, GDP, `hidden_hist` and `last_hidden`.
+- FIFO queue cap: 16 by default (`--max-queue`/`MISTRAL5_MAX_QUEUE`), returning
+  HTTP 429 with a JSON error when full. Queue timeout default 120 s
   (`--queue-timeout-ms`/`MISTRAL5_QUEUE_TIMEOUT_MS`); optional per-generation
-  deadline `--generation-timeout-ms`/`MISTRAL5_GENERATION_TIMEOUT_MS`
-  (default off). Client disconnect cancels queued or active work at the next
-  decode boundary, never mid-collective on TP2.
+  deadline `--generation-timeout-ms`/`MISTRAL5_GENERATION_TIMEOUT_MS` (default
+  off). Client disconnect cancels queued or active work at the next decode
+  boundary, never mid-collective on TP2.
 - `/health` reports `scheduler.max_batch`, active/queued counts and the
   submitted/admitted/rejected/dropped counters.
+- There is no parity environment switch: stochastic vs greedy MTP is
+  determined solely by the request temperature and eligibility rules above.
 
-Measured on TP2 (official MXFP4 pack, `max_tokens=64`, streaming, fresh
-prompts, 8 requests/level):
+Known limitations:
+
+- MTP speculative decoding uses the eligibility restrictions listed above;
+  ineligible requests fall back to plain sampling *inside the slot engine*,
+  not to a separate engine.
+- Prefix cache entries are text-only; media prompts never restore or populate
+  the text-only cache, and exact-length hits still run `lm_head` on the head
+  (KV/GDP/prefill forward is skipped).
+- Pixtral vision prefill is serialized per request at admission and is not
+  prefix-cached; embeddings are broadcast in lockstep under TP2.
+- At most 8 active slots (`MAX_BATCH_SLOTS`), at most 32 packed rows per round
+  (8 slots x 4 MTP verify rows); MTP depth is clamped to 1..3.
+- Prefix snapshot capture is synchronous after slot prefill (correctness first;
+  not deferred off TTFT).
+- Cancellation and timeouts are checked at decode-round / prefill / choice
+  boundaries, so an in-flight TP2 collective is never split.
+
+Measured on TP2 (official MXFP4 pack, slot engine, `max_tokens=64`, streaming,
+fresh prompts, 8 requests/level):
 
 | concurrency | aggregate tok/s | effective parallelism | mean TTFT |
 |---|---|---|---|
@@ -112,27 +144,25 @@ prompts, 8 requests/level):
 | 4 | 127.1 | 2.26 | 0.37 s |
 | 8 | 158.6 | 2.82 | 0.76 s |
 
-### Cross-engine parity (slot engine vs single-sequence path)
+### Cross-config parity (`max_batch=1` single slot vs `max_batch=8`)
 
-Parity was checked across server configs (`max_batch=1` reference vs
+Parity was checked across server configs (`max_batch=1` vs
 `max_batch=8` slot engine) with identical requests on the official MXFP4
-pack. Results are exact (content, reasoning, tool calls, finish reason, token
-counts):
+pack, and the 116-check verification matrix was re-run with `max_batch=1`:
+116 PASS / 0 FAIL. Results are exact (content, reasoning, tool calls, finish
+reason, token counts):
 
 - greedy short prompts, streaming and non-streaming;
 - long prompt over 2K tokens (sparse DSA path), including a repeated prompt
-  (prefix-cache hit on the single path, slot prefill on the batch path);
+  (prefix-cache hit in the slot engine);
 - tools, JSON schema, `n=2`, and exact logprob floats;
-- temp=1 with logprobs, `top_k`, or penalties (paths where the single-sequence
-  side uses plain sampling).
+- temp=1 with logprobs, `top_k`, or penalties (MTP-ineligible paths that use
+  plain slot sampling on all configs);
+- seeded temp=1 default (stochastic MTP) is deterministic and matches across
+  configs because all configs run the same per-slot MTP/sampling code.
 
-Slot MTP runs the same greedy and stochastic speculative algorithm (and RNG
-order) as the single-sequence path; `MISTRAL5_STOCHASTIC_MTP=0` still forces
-both paths to the plain sampler for exact cross-config temp>0 parity.
-
-The 116-check verification matrix was also re-run with `max_batch=1`: 116
-PASS / 0 FAIL. Concurrency harness `parity,mixed,cancel,stress,vision`: all
-PASS. Cancellation now classifies as
+Concurrency harness `parity,mixed,cancel,stress,vision`: all PASS.
+Cancellation classifies as
 `server_stopped_aborted_generation_or_freed_quickly` (probe latency ~0.15 s).
 TP1 (`max_batch=4`): 38.3 -> 60.1 -> 80.5 tok/s at c=1/2/4, parity PASS.
 
@@ -142,12 +172,12 @@ TP1 (`max_batch=4`): 38.3 -> 60.1 -> 80.5 tok/s at c=1/2/4, parity PASS.
 deterministic cross-config parity checker. It captures a fixed suite of
 requests against one running server and compares canonical outputs exactly
 against a saved reference from another configuration (for example a
-`max_batch=1` reference vs `max_batch=8`). Cases cover greedy short
+`max_batch=1` single-slot reference vs `max_batch=8`). Cases cover greedy short
 non-stream/stream, long >2K-token sparse-DSA prompt non-stream/stream,
-repeated long prompt (prefix-cache hit on the single path), tools auto
+repeated long prompt (prefix-cache hit in the slot engine), tools auto
 non-stream/stream, JSON schema, content logprobs (+ `top_logprobs`)
-non-stream/stream, `n=2`, temp=1 with `top_k` (plain sampling), and seeded
-temp=1 repeated twice.
+non-stream/stream, `n=2`, temp=1 with `top_k` (plain slot sampling), and seeded
+temp=1 default repeated twice (stochastic MTP determinism).
 
 ```bash
 # Capture reference on config A (e.g. max_batch=1)
@@ -169,16 +199,9 @@ while comparing status, finish reason, content, `reasoning_content`,
 (token/logprob/top_logprobs). Streaming cases also verify SSE integrity
 (`[DONE]` exactly once, no data after `[DONE]`, no parse errors, usage
 present). Outputs are checked exactly, with per-case `PASS`/`DIFF` and a
-summary; exit status is 0 only when all compared cases match.
-
-The stochastic-MTP caveat applies: by default the single-sequence path uses
-stochastic MTP sampling while the slot engine uses plain sampling, so a
-seeded temp=1 request can differ across configs. Set
-`MISTRAL5_STOCHASTIC_MTP=0` on a `max_batch=1` reference to force plain
-sampling for exact temp>0 comparison, or pass
-`--ignore-temp1-mtp-difference` to report only the `temp1_seeded_twice` case
-as `IGNORED` instead of failing (repeat determinism and all other cases are
-still checked strictly).
+summary; exit status is 0 only when all compared cases match. Because
+`max_batch=1` and larger batches share the same slot engine, no environment
+switch or ignored-case exception is needed for temp=1.
 
 ### Baseline before batching (for comparison)
 
