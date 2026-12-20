@@ -502,6 +502,7 @@ struct Ws {
     moe_active_start: DevBuf, // i32 [512]
     moe_active_cnt: DevBuf,   // i32 [512]
     moe_flat_pairs: DevBuf,   // i32 [MAX_CHUNK*10]
+    moe_meta: DevBuf,         // i32 [4]: [0] active experts, [1] TC tiles
     draft_probs: DevBuf,      // f32 [MAX_DRAFT_ROWS][VOCAB] MTP draft proposal distributions
     moe_q: DevBuf,            // u8 activation quant codes for MoE TC prefill
     moe_qs: DevBuf,           // u8 activation quant scales (block-32 ue8m0)
@@ -871,6 +872,7 @@ impl Mistral5Model {
             moe_active_start: gpu.alloc_named(EXPERTS * 4, "moe_active_start")?,
             moe_active_cnt: gpu.alloc_named(EXPERTS * 4, "moe_active_cnt")?,
             moe_flat_pairs: gpu.alloc_named(MAX_CHUNK * TOP_K * 4, "moe_flat_pairs")?,
+            moe_meta: gpu.alloc_named(4 * 4, "moe_meta")?,
             draft_probs: gpu.alloc_named(MAX_DRAFT_ROWS * VOCAB * 4, "draft_probs")?,
             moe_q: gpu.alloc_named(MAX_CHUNK * TOP_K * expert_inter, "moe_q")?,
             moe_qs: gpu.alloc_named(MAX_CHUNK * TOP_K * (expert_inter / 32), "moe_qs")?,
@@ -2883,107 +2885,78 @@ impl Mistral5Model {
         let pairs = t * TOP_K;
         let mx4 = m.experts.mx4;
         if t > 8 {
-            // Grouped expert path: read routing to host, bucket pairs by expert and
-            // reuse each expert's weights across up to 8 pairs per load.
-            let mut idx_host = vec![0i32; pairs];
-            self.gpu.dtoh_at::<i32>(ws.moe_idx.ptr, &mut idx_host)?;
-            let mut counts = vec![0usize; EXPERTS];
-            for &e in &idx_host {
-                let ei = e as usize;
-                if ei < EXPERTS {
-                    counts[ei] += 1;
-                }
-            }
-            let mut starts = vec![0i32; EXPERTS];
-            let mut total = 0i32;
-            for e in 0..EXPERTS {
-                starts[e] = total;
-                total += counts[e] as i32;
-            }
-            let mut cursor: Vec<usize> = starts.iter().map(|&x| x as usize).collect();
-            let mut flat = vec![0i32; pairs];
-            for (p, &e) in idx_host.iter().enumerate() {
-                let ei = e as usize;
-                if ei < EXPERTS {
-                    flat[cursor[ei]] = p as i32;
-                    cursor[ei] += 1;
-                }
-            }
-            let mut act_e = Vec::new();
-            let mut act_s = Vec::new();
-            let mut act_c = Vec::new();
-            for e in 0..EXPERTS {
-                if counts[e] > 0 {
-                    act_e.push(e as i32);
-                    act_s.push(starts[e]);
-                    act_c.push(counts[e] as i32);
-                }
-            }
-            let num_active = act_e.len();
-            self.gpu.htod_i32(ws.moe_active_e.ptr, &act_e)?;
-            self.gpu.htod_i32(ws.moe_active_start.ptr, &act_s)?;
-            self.gpu.htod_i32(ws.moe_active_cnt.ptr, &act_c)?;
-            self.gpu.htod_i32(ws.moe_flat_pairs.ptr, &flat)?;
+            // Grouped expert path: build expert counts/starts/active list, the
+            // flat pair permutation and (for TC prefill) route tiles on device.
+            // The grouped/TC kernels read the active/tile counts from
+            // `ws.moe_meta` and early-exit for the unused upper-bound portion
+            // of the fixed grid, so no routing readback or upload per layer.
             let use_tc = mx4
                 && t > self.small_gemm_limit()
                 && t >= prefill_tc_min()
                 && inter_local % 128 == 0
                 && k_local % 128 == 0
                 && inter_local == k_local;
+            let max_active = pairs.min(EXPERTS).max(1);
             if use_tc {
-                let mut te: Vec<i32> = Vec::new();
-                let mut ts: Vec<i32> = Vec::new();
-                let mut tc: Vec<i32> = Vec::new();
-                for e in 0..EXPERTS {
-                    let c = counts[e];
-                    let mut q = 0usize;
-                    while q < c {
-                        let n = (c - q).min(64);
-                        te.push(e as i32);
-                        ts.push(starts[e] + q as i32);
-                        tc.push(n as i32);
-                        q += n;
-                    }
-                }
-                let ntiles = te.len();
-                let cap = (MAX_CHUNK * TOP_K).div_ceil(64) + EXPERTS + 2;
-                if ntiles > 0 && ntiles <= cap {
-                    self.gpu.htod_i32(ws.moe_tile_e.ptr, &te)?;
-                    self.gpu.htod_i32(ws.moe_tile_start.ptr, &ts)?;
-                    self.gpu.htod_i32(ws.moe_tile_cnt.ptr, &tc)?;
-                    self.gpu.act_quant_mxf8(ws.h_lat.ptr, ws.moe_hq.ptr, ws.moe_hs.ptr, t, 768)?;
-                    self.gpu.moe_up_grouped_tc_q(
-                        ws.moe_hq.ptr,
-                        ws.moe_hs.ptr,
-                        m.experts.w1.ptr,
-                        m.experts.w1_scale.ptr,
-                        ws.moe_q.ptr,
-                        ws.moe_qs.ptr,
-                        ws.moe_flat_pairs.ptr,
-                        ws.moe_tile_e.ptr,
-                        ws.moe_tile_start.ptr,
-                        ws.moe_tile_cnt.ptr,
-                        ntiles,
-                        inter_local,
-                    )?;
-                    self.gpu.moe_down_grouped_tc(
-                        ws.moe_q.ptr,
-                        ws.moe_qs.ptr,
-                        m.experts.w2.ptr,
-                        m.experts.w2_scale.ptr,
-                        ws.moe_wts.ptr,
-                        ws.moe_ytmp.ptr,
-                        ws.moe_flat_pairs.ptr,
-                        ws.moe_tile_e.ptr,
-                        ws.moe_tile_start.ptr,
-                        ws.moe_tile_cnt.ptr,
-                        ntiles,
-                        k_local,
-                    )?;
-                } else {
-                    anyhow::bail!("moe tc tile list overflow: {ntiles} > {cap}");
-                }
+                let max_tiles = (pairs.min(EXPERTS) + pairs.div_ceil(64)).max(1);
+                self.gpu.moe_bucket(
+                    ws.moe_idx.ptr,
+                    pairs,
+                    ws.moe_active_e.ptr,
+                    ws.moe_active_start.ptr,
+                    ws.moe_active_cnt.ptr,
+                    ws.moe_flat_pairs.ptr,
+                    ws.moe_meta.ptr,
+                    true,
+                    ws.moe_tile_e.ptr,
+                    ws.moe_tile_start.ptr,
+                    ws.moe_tile_cnt.ptr,
+                )?;
+                self.gpu.act_quant_mxf8(ws.h_lat.ptr, ws.moe_hq.ptr, ws.moe_hs.ptr, t, 768)?;
+                self.gpu.moe_up_grouped_tc_q(
+                    ws.moe_hq.ptr,
+                    ws.moe_hs.ptr,
+                    m.experts.w1.ptr,
+                    m.experts.w1_scale.ptr,
+                    ws.moe_q.ptr,
+                    ws.moe_qs.ptr,
+                    ws.moe_flat_pairs.ptr,
+                    ws.moe_tile_e.ptr,
+                    ws.moe_tile_start.ptr,
+                    ws.moe_tile_cnt.ptr,
+                    ws.moe_meta.ptr,
+                    max_tiles,
+                    inter_local,
+                )?;
+                self.gpu.moe_down_grouped_tc(
+                    ws.moe_q.ptr,
+                    ws.moe_qs.ptr,
+                    m.experts.w2.ptr,
+                    m.experts.w2_scale.ptr,
+                    ws.moe_wts.ptr,
+                    ws.moe_ytmp.ptr,
+                    ws.moe_flat_pairs.ptr,
+                    ws.moe_tile_e.ptr,
+                    ws.moe_tile_start.ptr,
+                    ws.moe_tile_cnt.ptr,
+                    ws.moe_meta.ptr,
+                    max_tiles,
+                    k_local,
+                )?;
             } else {
+                self.gpu.moe_bucket(
+                    ws.moe_idx.ptr,
+                    pairs,
+                    ws.moe_active_e.ptr,
+                    ws.moe_active_start.ptr,
+                    ws.moe_active_cnt.ptr,
+                    ws.moe_flat_pairs.ptr,
+                    ws.moe_meta.ptr,
+                    false,
+                    ws.moe_tile_e.ptr,
+                    ws.moe_tile_start.ptr,
+                    ws.moe_tile_cnt.ptr,
+                )?;
                 self.gpu.moe_up_grouped(
                     mx4,
                     ws.h_lat.ptr,
@@ -2995,7 +2968,8 @@ impl Mistral5Model {
                     ws.moe_active_start.ptr,
                     ws.moe_active_cnt.ptr,
                     ws.moe_flat_pairs.ptr,
-                    num_active,
+                    ws.moe_meta.ptr,
+                    max_active,
                     inter_local,
                 )?;
                 self.gpu.moe_down_grouped(
@@ -3010,7 +2984,8 @@ impl Mistral5Model {
                     ws.moe_active_start.ptr,
                     ws.moe_active_cnt.ptr,
                     ws.moe_flat_pairs.ptr,
-                    num_active,
+                    ws.moe_meta.ptr,
+                    max_active,
                     k_local,
                 )?;
             }

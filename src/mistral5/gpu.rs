@@ -68,6 +68,7 @@ pub const FNS: &[&str] = &[
     "m5_moe_down_mx4g",
     "m5_moe_up_nv4g",
     "m5_moe_down_nv4g",
+    "m5_moe_bucket",
     "m5_act_quant_mxf8",
     "m5_moe_up_mx4_tc",
     "m5_moe_up_mx4_tc_q",
@@ -1312,6 +1313,28 @@ impl Gpu {
         self.launch("m5_bf16_gemv_r2", grid, (128, 1, 1), 0, &mut a)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_bucket(
+        &self,
+        idx: u64,
+        pairs: usize,
+        active_e: u64,
+        active_start: u64,
+        active_cnt: u64,
+        flat_pairs: u64,
+        meta: u64,
+        make_tiles: bool,
+        tile_e: u64,
+        tile_start: u64,
+        tile_cnt: u64,
+    ) -> Result<()> {
+        let mut a = KArgs::new();
+        a.v(idx).v(pairs as i32).v(active_e).v(active_start).v(active_cnt)
+            .v(flat_pairs).v(meta).v(make_tiles as i32)
+            .v(tile_e).v(tile_start).v(tile_cnt);
+        self.launch("m5_moe_bucket", (1, 1, 1), (512, 1, 1), 0, &mut a)
+    }
+
     pub fn moe_up_grouped(
         &self,
         mx4: bool,
@@ -1324,20 +1347,22 @@ impl Gpu {
         starts: u64,
         counts: u64,
         flat_pairs: u64,
-        num_active: usize,
+        meta: u64,
+        max_active: usize,
         inter_local: usize,
     ) -> Result<()> {
         let mut a = KArgs::new();
         let gx = inter_local.div_ceil(8) as u32;
+        let gy = max_active.max(1) as u32;
         if mx4 {
             a.v(h_lat).v(w1).v(w1_scale).v(act).v(active_e).v(starts).v(counts)
-                .v(flat_pairs).v(num_active as i32).v(inter_local as i32);
+                .v(flat_pairs).v(meta).v(inter_local as i32);
             let smem = (8 * 768 * 2) as u32;
-            self.launch("m5_moe_up_mx4g", (gx, num_active as u32, 1), (256, 1, 1), smem, &mut a)
+            self.launch("m5_moe_up_mx4g", (gx, gy, 1), (256, 1, 1), smem, &mut a)
         } else {
             a.v(h_lat).v(w1).v(w1_scale).v(w1_s2).v(act).v(active_e).v(starts).v(counts)
-                .v(flat_pairs).v(num_active as i32).v(inter_local as i32);
-            self.launch("m5_moe_up_nv4g", (gx, num_active as u32, 1), (256, 1, 1), 0, &mut a)
+                .v(flat_pairs).v(meta).v(inter_local as i32);
+            self.launch("m5_moe_up_nv4g", (gx, gy, 1), (256, 1, 1), 0, &mut a)
         }
     }
 
@@ -1355,19 +1380,21 @@ impl Gpu {
         starts: u64,
         counts: u64,
         flat_pairs: u64,
-        num_active: usize,
+        meta: u64,
+        max_active: usize,
         k_local: usize,
     ) -> Result<()> {
         let mut a = KArgs::new();
+        let gy = max_active.max(1) as u32;
         if mx4 {
             a.v(act).v(wts).v(w2).v(w2_scale).v(ytmp).v(active_e).v(starts).v(counts)
-                .v(flat_pairs).v(num_active as i32).v(k_local as i32);
+                .v(flat_pairs).v(meta).v(k_local as i32);
             let smem = if k_local <= 3072 { (8 * k_local * 2) as u32 } else { 0 };
-            self.launch("m5_moe_down_mx4g", (96, num_active as u32, 1), (256, 1, 1), smem, &mut a)
+            self.launch("m5_moe_down_mx4g", (96, gy, 1), (256, 1, 1), smem, &mut a)
         } else {
             a.v(act).v(wts).v(w2).v(w2_scale).v(w2_s2).v(ytmp).v(active_e).v(starts).v(counts)
-                .v(flat_pairs).v(num_active as i32).v(k_local as i32);
-            self.launch("m5_moe_down_nv4g", (96, num_active as u32, 1), (256, 1, 1), 0, &mut a)
+                .v(flat_pairs).v(meta).v(k_local as i32);
+            self.launch("m5_moe_down_nv4g", (96, gy, 1), (256, 1, 1), 0, &mut a)
         }
     }
 
@@ -1466,14 +1493,16 @@ impl Gpu {
         tile_e: u64,
         tile_start: u64,
         tile_cnt: u64,
-        n_tiles: usize,
+        meta: u64,
+        max_tiles: usize,
         inter_local: usize,
     ) -> Result<()> {
         let gx = (inter_local / 128) as u32;
+        let gy = max_tiles.max(1) as u32;
         let mut a = KArgs::new();
         a.v(hq).v(hs).v(w1).v(w1_scale).v(aq).v(as_).v(flat_pairs)
-            .v(tile_e).v(tile_start).v(tile_cnt).v(n_tiles as i32).v(inter_local as i32);
-        self.launch("m5_moe_up_mx4_tc_q", (gx, n_tiles as u32, 1), (256, 1, 1), 0, &mut a)
+            .v(tile_e).v(tile_start).v(tile_cnt).v(meta).v(inter_local as i32);
+        self.launch("m5_moe_up_mx4_tc_q", (gx, gy, 1), (256, 1, 1), 0, &mut a)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1489,13 +1518,15 @@ impl Gpu {
         tile_e: u64,
         tile_start: u64,
         tile_cnt: u64,
-        n_tiles: usize,
+        meta: u64,
+        max_tiles: usize,
         k_local: usize,
     ) -> Result<()> {
+        let gy = max_tiles.max(1) as u32;
         let mut a = KArgs::new();
         a.v(aq).v(as_).v(w2).v(w2_scale).v(wts).v(ytmp).v(flat_pairs)
-            .v(tile_e).v(tile_start).v(tile_cnt).v(n_tiles as i32).v(k_local as i32);
-        self.launch("m5_moe_down_mx4_tc", (6, n_tiles as u32, 1), (256, 1, 1), 0, &mut a)
+            .v(tile_e).v(tile_start).v(tile_cnt).v(meta).v(k_local as i32);
+        self.launch("m5_moe_down_mx4_tc", (6, gy, 1), (256, 1, 1), 0, &mut a)
     }
 
     // ---- Pixtral vision tower kernels (head-only) ----
