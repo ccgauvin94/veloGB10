@@ -202,6 +202,89 @@ enum FwdState {
     Rows(Vec<RowState>),
 }
 
+/// Must match `M5RowDesc` in kernels/gpu_mistral5.cu (432 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+#[allow(dead_code)]
+struct RowDesc {
+    gdp_rec: u64,
+    gdp_conv: u64,
+    ckpt_rec: u64,
+    ckpt_conv: u64,
+    hidden_dst: u64,
+    kv_kc: [u64; 8],
+    kv_vc: [u64; 8],
+    kv_ks: [u64; 8],
+    kv_vs: [u64; 8],
+    idx_k: [u64; 8],
+    idx_ks: [u64; 8],
+    pos: u32,
+    ckpt_idx: u32,
+}
+
+/// Must match `M5RowBatchDesc` in kernels/gpu_mistral5.cu (14096 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+struct RowBatchDesc {
+    rows: [RowDesc; MAX_SLOT_ROWS],
+    order: [u32; MAX_SLOT_ROWS],
+    group_start: [u32; MAX_SLOT_ROWS + 1],
+    n_rows: u32,
+    n_groups: u32,
+    pad: u32,
+}
+
+impl Default for RowBatchDesc {
+    fn default() -> Self {
+        Self {
+            rows: [RowDesc::default(); MAX_SLOT_ROWS],
+            order: [0; MAX_SLOT_ROWS],
+            group_start: [0; MAX_SLOT_ROWS + 1],
+            n_rows: 0,
+            n_groups: 0,
+            pad: 0,
+        }
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<RowDesc>() == 432);
+const _: () = assert!(std::mem::size_of::<RowBatchDesc>() == 14096);
+
+/// Host-side view of the uploaded per-forward row-batch descriptor.
+struct RowBatch {
+    desc: u64,
+    n_groups: usize,
+}
+
+/// Group row indices into independent GDP state chains keyed by the slot's
+/// (gdp_rec, gdp_conv) pointers, preserving first-appearance group order and
+/// original row order within each chain. Returns (order, group_start) where
+/// group g occupies `order[group_start[g]..group_start[g + 1])`.
+fn gdp_row_groups(rows: &[RowState]) -> (Vec<u32>, Vec<u32>) {
+    let mut keys: Vec<(u64, u64)> = Vec::new();
+    let mut members: Vec<Vec<usize>> = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        let key = (row.gdp_rec, row.gdp_conv);
+        if let Some(g) = keys.iter().position(|&k| k == key) {
+            members[g].push(i);
+        } else {
+            keys.push(key);
+            members.push(vec![i]);
+        }
+    }
+    let mut order = Vec::with_capacity(rows.len());
+    let mut group_start = Vec::with_capacity(members.len() + 1);
+    for m in &members {
+        group_start.push(order.len() as u32);
+        for &i in m {
+            order.push(i as u32);
+        }
+    }
+    group_start.push(order.len() as u32);
+    (order, group_start)
+}
+
 struct PlannedPlainRow {
     slot: usize,
     base: usize,
@@ -511,6 +594,7 @@ struct Ws {
     moe_tile_start: DevBuf,   // i32 first flat_pairs index per TC tile
     moe_tile_cnt: DevBuf,     // i32 route count per TC tile (1..64)
     vision_pos: DevBuf,       // i32 [MAX_CHUNK] chunk-local image token positions
+    row_batch_desc: DevBuf,   // M5RowBatchDesc small CPU->GPU descriptor for packed rows
 }
 
 /// Chunk-local image embedding splice: `positions[i]` is a position inside the
@@ -880,6 +964,10 @@ impl Mistral5Model {
             moe_tile_start: gpu.alloc_named(tc_tile_cap * 4, "moe_tile_start")?,
             moe_tile_cnt: gpu.alloc_named(tc_tile_cap * 4, "moe_tile_cnt")?,
             vision_pos: gpu.alloc_named(MAX_CHUNK * 4, "vision_pos")?,
+            row_batch_desc: gpu.alloc_named(
+                std::mem::size_of::<RowBatchDesc>(),
+                "row_batch_desc",
+            )?,
         };
         let gdp_rec_bytes = GDP_LAYERS * geom.gdp_state_floats() * 4;
         let gdp_conv_bytes = GDP_LAYERS * geom.gdp_conv_elems() * 2;
@@ -2520,12 +2608,89 @@ impl Mistral5Model {
         Ok(())
     }
 
+    /// Build the per-forward row descriptor + GDP state-chain grouping once.
+    /// Rows sharing a slot's GDP state pointers form one sequential chain (MTP
+    /// verify rows of the same slot, in original row order); independent slots
+    /// are separate chains. The descriptor is uploaded once per forward core
+    /// and reused by every GDP/DSA layer and the final hidden scatter.
+    fn build_row_batch_desc(&self, rows: &[RowState]) -> Result<(RowBatchDesc, usize)> {
+        ensure!(
+            !rows.is_empty() && rows.len() <= MAX_SLOT_ROWS,
+            "row batch size {} outside 1..={MAX_SLOT_ROWS}",
+            rows.len()
+        );
+        let geom = &self.geom;
+        let rec_state_bytes = geom.gdp_state_floats() * 4;
+        let conv_state_bytes = geom.gdp_conv_elems() * 2;
+        let mut desc = RowBatchDesc::default();
+        desc.n_rows = rows.len() as u32;
+        for (i, row) in rows.iter().enumerate() {
+            let r = &mut desc.rows[i];
+            r.gdp_rec = row.gdp_rec;
+            r.gdp_conv = row.gdp_conv;
+            // Bake the verify checkpoint row slice (ckpt_idx) into the layer-0
+            // pointer; the kernel adds gi * 4 * layer_bytes for each GDP layer.
+            r.ckpt_rec = if row.ckpt_rec != 0 {
+                row.ckpt_rec + (row.ckpt_idx * rec_state_bytes) as u64
+            } else {
+                0
+            };
+            r.ckpt_conv = if row.ckpt_conv != 0 {
+                row.ckpt_conv + (row.ckpt_idx * conv_state_bytes) as u64
+            } else {
+                0
+            };
+            r.hidden_dst = row.hidden_dst;
+            for l in 0..8 {
+                let kv = &row.kv[l];
+                r.kv_kc[l] = kv.kc;
+                r.kv_vc[l] = kv.vc;
+                r.kv_ks[l] = kv.ks;
+                r.kv_vs[l] = kv.vs;
+                r.idx_k[l] = kv.idx_k;
+                r.idx_ks[l] = kv.idx_ks;
+            }
+            r.pos = row.pos as u32;
+            r.ckpt_idx = row.ckpt_idx as u32;
+        }
+        // Group rows by identical GDP state pointers, preserving row order
+        // within each state chain and first-appearance group order.
+        let (order, group_start) = gdp_row_groups(rows);
+        let n_groups = group_start.len() - 1;
+        for (i, &ri) in order.iter().enumerate() {
+            desc.order[i] = ri;
+        }
+        for (g, &st) in group_start.iter().enumerate() {
+            desc.group_start[g] = st;
+        }
+        desc.n_groups = n_groups as u32;
+        Ok((desc, n_groups))
+    }
+
+    fn upload_row_batch(&self, rows: &[RowState]) -> Result<RowBatch> {
+        let (desc, n_groups) = self.build_row_batch_desc(rows)?;
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                &desc as *const RowBatchDesc as *const u8,
+                std::mem::size_of::<RowBatchDesc>(),
+            )
+        };
+        self.gpu.htod(self.ws.row_batch_desc.ptr, bytes)?;
+        Ok(RowBatch { desc: self.ws.row_batch_desc.ptr, n_groups })
+    }
+
     /// Batched GDP mixer for independent rows (per-slot state; packed slot/MTP
     /// verify rounds use up to `MAX_SLOT_ROWS` rows).
     /// Dense projections / gating / output-norm / wo run packed across all T
-    /// rows; only the stateful causal conv and recurrent update are launched
-    /// per row (`t = 1`) against each row's slot pointers and position.
-    fn run_gdp_batch(&self, gi: usize, w: &GdpW, rows: &[RowState]) -> Result<()> {
+    /// rows; the stateful causal conv and recurrent update each run in one
+    /// row-batched launch over the descriptor's per-slot state chains.
+    fn run_gdp_batch(
+        &self,
+        gi: usize,
+        w: &GdpW,
+        rows: &[RowState],
+        batch: &RowBatch,
+    ) -> Result<()> {
         let ws = &self.ws;
         let geom = &self.geom;
         let t = rows.len();
@@ -2545,50 +2710,29 @@ impl Mistral5Model {
         )?;
         let rec_state_bytes = geom.gdp_state_floats() * 4;
         let conv_state_bytes = geom.gdp_conv_elems() * 2;
-        for (i, row) in rows.iter().enumerate() {
-            let rec_layer = row.gdp_rec + (gi * rec_state_bytes) as u64;
-            let conv_layer = row.gdp_conv + (gi * conv_state_bytes) as u64;
-            let qkv_row = ws.gdp_qkv_gate.ptr + (i * ld_local * 2) as u64;
-            let conv_row = ws.gdp_conv_out.ptr + (i * c_local * 2) as u64;
-            let g_row = ws.gdp_g.ptr + (i * h_local * 4) as u64;
-            let beta_row = ws.gdp_beta.ptr + (i * 3 * h_local * 4) as u64;
-            let core_row = ws.gdp_core.ptr + (i * h_local * 64 * 2) as u64;
-            let rec_ckpt = if row.ckpt_rec != 0 {
-                row.ckpt_rec
-                    + (gi * 4 * rec_state_bytes) as u64
-                    + (row.ckpt_idx * rec_state_bytes) as u64
-            } else {
-                0
-            };
-            let conv_ckpt = if row.ckpt_conv != 0 {
-                row.ckpt_conv
-                    + (gi * 4 * conv_state_bytes) as u64
-                    + (row.ckpt_idx * conv_state_bytes) as u64
-            } else {
-                0
-            };
-            self.gpu.gdp_conv(
-                qkv_row,
-                w.conv.ptr(),
-                conv_layer,
-                conv_row,
-                1,
-                conv_ckpt,
-                c_local,
-                ld_local,
-            )?;
-            self.gpu.gdp_recurrent(
-                conv_row,
-                g_row,
-                beta_row,
-                rec_layer,
-                core_row,
-                1,
-                rec_ckpt,
-                h_local,
-                c_local,
-            )?;
-        }
+        self.gpu.gdp_conv_rows(
+            batch.desc,
+            w.conv.ptr(),
+            ws.gdp_qkv_gate.ptr,
+            ws.gdp_conv_out.ptr,
+            gi,
+            conv_state_bytes,
+            c_local,
+            ld_local,
+            batch.n_groups,
+        )?;
+        self.gpu.gdp_recurrent_rows(
+            batch.desc,
+            ws.gdp_conv_out.ptr,
+            ws.gdp_g.ptr,
+            ws.gdp_beta.ptr,
+            ws.gdp_core.ptr,
+            gi,
+            rec_state_bytes,
+            h_local,
+            c_local,
+            batch.n_groups,
+        )?;
         self.gpu.gdp_out_norm(
             ws.gdp_core.ptr,
             ws.gdp_qkv_gate.ptr,
@@ -2760,12 +2904,18 @@ impl Mistral5Model {
 
     /// Batched DSA mixer for independent rows (per-slot KV/indexer caches,
     /// up to `MAX_SLOT_ROWS` rows in packed verify rounds). Dense projections
-    /// run packed across all T rows; the stateful per-token KV append, indexer
-    /// prepare/select, and attention launch once per row (`t = 1`) against
-    /// that row's slot cache pointers and position. Attention always uses the
-    /// scalar kernel (matching the existing small-T decode path; dense rows
-    /// ignore selected/counts, sparse rows are selected per row).
-    fn run_dsa_batch(&self, di: usize, w: &DsaW, rows: &[RowState]) -> Result<()> {
+    /// run packed across all T rows; per-token KV append, indexer prepare/select
+    /// and attention each run in one row-batched launch over the descriptor's
+    /// cache pointers and positions. Attention always uses the scalar kernel
+    /// (matching the existing small-T decode path; dense rows ignore
+    /// selected/counts, sparse rows are selected per row).
+    fn run_dsa_batch(
+        &self,
+        di: usize,
+        w: &DsaW,
+        rows: &[RowState],
+        batch: &RowBatch,
+    ) -> Result<()> {
         let g = self.geom;
         let ws = &self.ws;
         let t = rows.len();
@@ -2775,19 +2925,7 @@ impl Mistral5Model {
         let out_stride = qdim;
         let do_ar = g.is_tp();
         self.linear(&w.qkv, ws.norm_a.ptr, t, ws.dsa_qkv.ptr, 0)?;
-        for (i, row) in rows.iter().enumerate() {
-            let kv = &row.kv[di];
-            self.gpu.dsa_kv_append(
-                ws.dsa_qkv.ptr + (i * qkv_rows * 2) as u64,
-                kv.kc,
-                kv.vc,
-                kv.ks,
-                kv.vs,
-                row.pos,
-                1,
-                qdim,
-            )?;
-        }
+        self.gpu.dsa_kv_append_rows(batch.desc, ws.dsa_qkv.ptr, di, t, qdim)?;
         self.linear_bf16(&w.idx_kw, ws.norm_a.ptr, t, ws.idx_kw.ptr, 0)?;
         let any_sparse = rows.iter().any(|r| r.pos >= INDEXER_TOPK);
         if any_sparse {
@@ -2800,68 +2938,40 @@ impl Mistral5Model {
             )?;
             self.linear(&w.idx_wq_b, ws.idx_q_in.ptr, t, ws.idx_q.ptr, 0)?;
         }
-        for (i, row) in rows.iter().enumerate() {
-            let kv = &row.kv[di];
-            let kw_row = ws.idx_kw.ptr + (i * INDEXER_KW_ROWS * 2) as u64;
-            if row.pos >= INDEXER_TOPK {
-                let q_row = ws.idx_q.ptr + (i * INDEXER_Q_ROWS * 2) as u64;
-                let qfp8_row = ws.idx_q_fp8.ptr + (i * INDEXER_Q_ROWS) as u64;
-                let weff_row = ws.idx_weff.ptr + (i * 4 * 4) as u64;
-                self.gpu.dsa_indexer_prepare(
-                    q_row,
-                    kw_row,
-                    w.idx_k_norm_w.ptr(),
-                    w.idx_k_norm_b.ptr(),
-                    row.pos,
-                    1,
-                    kv.idx_k,
-                    kv.idx_ks,
-                    qfp8_row,
-                    weff_row,
-                )?;
-                self.gpu.dsa_indexer_select(
-                    qfp8_row,
-                    weff_row,
-                    kv.idx_k,
-                    kv.idx_ks,
-                    ws.selected.ptr + (i * INDEXER_TOPK * 4) as u64,
-                    ws.counts.ptr + (i * 4) as u64,
-                    row.pos,
-                    1,
-                )?;
-            } else {
-                self.gpu.dsa_indexer_prepare(
-                    0,
-                    kw_row,
-                    w.idx_k_norm_w.ptr(),
-                    w.idx_k_norm_b.ptr(),
-                    row.pos,
-                    1,
-                    kv.idx_k,
-                    kv.idx_ks,
-                    0,
-                    0,
-                )?;
-            }
-        }
-        for (i, row) in rows.iter().enumerate() {
-            let kv = &row.kv[di];
-            self.gpu.dsa_attention(
-                kv.kc,
-                kv.vc,
-                kv.ks,
-                kv.vs,
-                ws.dsa_qkv.ptr + (i * qkv_rows * 2) as u64,
-                ws.selected.ptr + (i * INDEXER_TOPK * 4) as u64,
-                ws.counts.ptr + (i * 4) as u64,
-                ws.dsa_attn_out.ptr + (i * out_stride * 2) as u64,
-                row.pos,
-                1,
-                q_heads,
-                qkv_rows,
-                out_stride,
+        self.gpu.dsa_indexer_prepare_rows(
+            batch.desc,
+            ws.idx_kw.ptr,
+            ws.idx_q.ptr,
+            ws.idx_q_fp8.ptr,
+            ws.idx_weff.ptr,
+            w.idx_k_norm_w.ptr(),
+            w.idx_k_norm_b.ptr(),
+            di,
+            t,
+        )?;
+        if any_sparse {
+            self.gpu.dsa_indexer_select_rows(
+                batch.desc,
+                ws.idx_q_fp8.ptr,
+                ws.idx_weff.ptr,
+                ws.selected.ptr,
+                ws.counts.ptr,
+                di,
+                t,
             )?;
         }
+        self.gpu.dsa_attention_rows(
+            batch.desc,
+            ws.dsa_qkv.ptr,
+            ws.selected.ptr,
+            ws.counts.ptr,
+            ws.dsa_attn_out.ptr,
+            di,
+            t,
+            q_heads,
+            qkv_rows,
+            out_stride,
+        )?;
         self.linear(&w.wo, ws.dsa_attn_out.ptr, t, ws.out_a.ptr, 0)?;
         if do_ar {
             self.tp_allreduce_bf16(ws.out_a.ptr, t * HIDDEN)?;
@@ -3069,6 +3179,12 @@ impl Mistral5Model {
             );
         }
         let ws = &self.ws;
+        // Build and upload the per-row descriptor once for the whole forward
+        // core (packed slot/MTP rows only); kernels in all layers read it.
+        let row_batch = match state {
+            FwdState::Rows(rows) => Some(self.upload_row_batch(rows)?),
+            FwdState::Contig(_) => None,
+        };
         // Upload tokens as i32 (on stream)
         let tok_i32: Vec<i32> = tokens.iter().map(|&x| x as i32).collect();
         self.gpu.htod_i32(ws.tokens.ptr, &tok_i32)?;
@@ -3108,10 +3224,20 @@ impl Mistral5Model {
                 },
                 FwdState::Rows(rows) => match &blk.mixer {
                     MixerW::Gdp(g) => {
-                        self.run_gdp_batch(blk.spec.gdp_idx as usize, g, rows)?
+                        self.run_gdp_batch(
+                            blk.spec.gdp_idx as usize,
+                            g,
+                            rows,
+                            row_batch.as_ref().unwrap(),
+                        )?
                     }
                     MixerW::Dsa(d) => {
-                        self.run_dsa_batch(blk.spec.dsa_idx as usize, d, rows)?
+                        self.run_dsa_batch(
+                            blk.spec.dsa_idx as usize,
+                            d,
+                            rows,
+                            row_batch.as_ref().unwrap(),
+                        )?
                     }
                 },
             }
@@ -3213,11 +3339,12 @@ impl Mistral5Model {
                 }
             }
             FwdState::Rows(rows) => {
-                for (i, row) in rows.iter().enumerate() {
-                    if row.hidden_dst != 0 {
-                        let src = ws.hidden.ptr + (i * HIDDEN * 2) as u64;
-                        self.gpu.d2d_copy(row.hidden_dst, src, HIDDEN * 2)?;
-                    }
+                if rows.iter().any(|row| row.hidden_dst != 0) {
+                    self.gpu.hidden_rows_copy(
+                        row_batch.as_ref().unwrap().desc,
+                        ws.hidden.ptr,
+                        t,
+                    )?;
                 }
             }
         }
@@ -4649,6 +4776,37 @@ pub fn sample_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gdp_row_groups_preserve_state_chains() {
+        let kv = [KvPtrs::default(); 8];
+        let mk = |pos, rec, conv| RowState::base(pos, rec, conv, kv);
+        // Rows of one slot (same GDP state pointers) form a sequential chain;
+        // independent slots are separate groups. Row order within each chain
+        // and first-appearance group order are preserved.
+        let rows = vec![
+            mk(10, 0x100, 0x200), // flat A first row
+            mk(20, 0x300, 0x400), // B
+            mk(11, 0x100, 0x200), // flat A second row (contiguous in practice)
+            mk(30, 0x500, 0x600), // C
+            mk(12, 0x100, 0x200), // flat A third row
+            mk(21, 0x300, 0x400), // B second row
+        ];
+        let (order, starts) = gdp_row_groups(&rows);
+        assert_eq!(order, vec![0, 2, 4, 1, 5, 3]);
+        assert_eq!(starts, vec![0, 3, 5, 6]);
+        assert_eq!(starts.len() - 1, 3);
+        // Each group's rows all share the same (gdp_rec, gdp_conv) key.
+        for g in 0..starts.len() - 1 {
+            let members = &order[starts[g] as usize..starts[g + 1] as usize];
+            let first = &rows[members[0] as usize];
+            assert!(members.iter().all(|&i| {
+                let r = &rows[i as usize];
+                r.gdp_rec == first.gdp_rec && r.gdp_conv == first.gdp_conv
+            }));
+            assert!(members.windows(2).all(|w| w[0] < w[1]));
+        }
+    }
 
     #[test]
     fn plan_batch_steps_packs_positions_and_resets() {

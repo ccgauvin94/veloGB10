@@ -26,6 +26,38 @@ extern "C" __global__ void m5_kernel_build_id(unsigned long long* out) {
     }
 }
 
+// Row-batch descriptors for the packed slot/MTP verify path. One host-built
+// buffer covers every row (`MAX_SLOT_ROWS` = 32) for a whole forward core and
+// is uploaded once, so the GDP/DSA state kernels can process all rows (or all
+// independent state chains) without per-row launches or per-layer H2D copies.
+struct M5RowDesc {
+    unsigned long long gdp_rec;     // layer-0 rec state base
+    unsigned long long gdp_conv;    // layer-0 conv state base
+    unsigned long long ckpt_rec;    // layer-0 rec checkpoint base (0 = none), row slice baked in
+    unsigned long long ckpt_conv;   // layer-0 conv checkpoint base (0 = none), row slice baked in
+    unsigned long long hidden_dst;  // final hidden destination (0 = none)
+    unsigned long long kv_kc[8];
+    unsigned long long kv_vc[8];
+    unsigned long long kv_ks[8];
+    unsigned long long kv_vs[8];
+    unsigned long long idx_k[8];
+    unsigned long long idx_ks[8];
+    unsigned int pos;
+    unsigned int ckpt_idx;
+};
+
+struct M5RowBatchDesc {
+    M5RowDesc rows[32];
+    unsigned int order[32];        // GDP state-chain order: row indices
+    unsigned int group_start[33];  // group g occupies order[start[g]..start[g+1])
+    unsigned int n_rows;
+    unsigned int n_groups;
+    unsigned int pad;
+};
+
+static_assert(sizeof(M5RowDesc) == 432, "M5RowDesc layout mismatch");
+static_assert(sizeof(M5RowBatchDesc) == 14096, "M5RowBatchDesc layout mismatch");
+
 namespace {
 
 constexpr int kH = 3072;
@@ -494,6 +526,54 @@ extern "C" __global__ __launch_bounds__(256) void m5_gdp_conv(
     }
 }
 
+// Row-batched GDP causal conv: grid.y selects one independent state chain
+// (all rows sharing a slot's gdp_conv state, in original row order), so the
+// per-token FIR arithmetic, state transitions and per-row checkpoints match
+// m5_gdp_conv(qkv_row, T=1) launched once per row bit-for-bit.
+extern "C" __global__ __launch_bounds__(256) void m5_gdp_conv_rows(
+    const M5RowBatchDesc* __restrict__ batch,
+    const float* __restrict__ conv_w,
+    const __nv_bfloat16* __restrict__ qkv_gate,
+    __nv_bfloat16* __restrict__ conv_out,
+    int gi, int conv_layer_bytes, int C, int LD) {
+    const int c = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (c >= C) return;
+    const int g = static_cast<int>(blockIdx.y);
+    if (g >= static_cast<int>(batch->n_groups)) return;
+    const unsigned int r0 = batch->group_start[g];
+    const unsigned int r1 = batch->group_start[g + 1];
+    if (r0 >= r1) return;
+    const M5RowDesc* first = &batch->rows[batch->order[r0]];
+    __nv_bfloat16* state_conv = reinterpret_cast<__nv_bfloat16*>(
+        first->gdp_conv + static_cast<long long>(gi) * conv_layer_bytes);
+    const float4 w = reinterpret_cast<const float4*>(conv_w)[c];
+    float h0 = __bfloat162float(state_conv[0 * C + c]);
+    float h1 = __bfloat162float(state_conv[1 * C + c]);
+    float h2 = __bfloat162float(state_conv[2 * C + c]);
+    const long long ckpt_layer_bytes = 4LL * conv_layer_bytes;
+    for (unsigned int oi = r0; oi < r1; ++oi) {
+        const int r = static_cast<int>(batch->order[oi]);
+        const M5RowDesc* rd = &batch->rows[r];
+        const float x =
+            __bfloat162float(qkv_gate[static_cast<long long>(r) * LD + c]);
+        const float y = fmaf(w.x, h0, fmaf(w.y, h1, fmaf(w.z, h2, w.w * x)));
+        conv_out[static_cast<long long>(r) * C + c] = __float2bfloat16_rn(silu_f32(y));
+        h0 = h1;
+        h1 = h2;
+        h2 = x;
+        if (rd->ckpt_conv != 0) {
+            __nv_bfloat16* cp = reinterpret_cast<__nv_bfloat16*>(
+                rd->ckpt_conv + static_cast<long long>(gi) * ckpt_layer_bytes);
+            cp[0 * C + c] = __float2bfloat16_rn(h0);
+            cp[1 * C + c] = __float2bfloat16_rn(h1);
+            cp[2 * C + c] = __float2bfloat16_rn(h2);
+        }
+    }
+    state_conv[0 * C + c] = __float2bfloat16_rn(h0);
+    state_conv[1 * C + c] = __float2bfloat16_rn(h1);
+    state_conv[2 * C + c] = __float2bfloat16_rn(h2);
+}
+
 // -----------------------------------------------------------------------------
 // GDP recurrence (3 Householder delta-product updates per token), exact reference math
 // -----------------------------------------------------------------------------
@@ -687,6 +767,153 @@ extern "C" __global__ __launch_bounds__(32) void m5_gdp_recurrent(
     }
 }
 
+// Row-batched GDP recurrence: grid.y selects one independent state chain
+// (rows sharing a slot's gdp_rec state, in original row order). Each block
+// carries S_reg across the chain's rows; per-row math, state update and
+// checkpoint snapshot are identical to m5_gdp_recurrent(T=1) per row.
+extern "C" __global__ __launch_bounds__(32) void m5_gdp_recurrent_rows(
+    const M5RowBatchDesc* __restrict__ batch,
+    const __nv_bfloat16* __restrict__ conv_out, const float* __restrict__ g,
+    const float* __restrict__ beta, __nv_bfloat16* __restrict__ core_out,
+    int gi, int rec_layer_bytes, int H, int C) {
+    const int hv = static_cast<int>(blockIdx.x);
+    const int h = hv >> 3;
+    const int v_blk = hv & 7;
+    const int lane = static_cast<int>(threadIdx.x);
+    const int v_row = v_blk * 8 + (lane >> 2);
+    const int k_lane = lane & 3;
+    const int q_dim = H * gdp::kDKey;
+    const int k_dim = H * gdp::kNH * gdp::kDKey;
+    const int gidx = static_cast<int>(blockIdx.y);
+    if (gidx >= static_cast<int>(batch->n_groups)) return;
+    const unsigned int r0 = batch->group_start[gidx];
+    const unsigned int r1 = batch->group_start[gidx + 1];
+    if (r0 >= r1) return;
+    const M5RowDesc* first = &batch->rows[batch->order[r0]];
+    float* state_rec = reinterpret_cast<float*>(
+        first->gdp_rec + static_cast<long long>(gi) * rec_layer_bytes);
+
+    const long long head_off = static_cast<long long>(h) * gdp::kDVal * gdp::kDKey +
+                               static_cast<long long>(v_row) * gdp::kDKey + k_lane * 32;
+    float S_reg[32];
+    {
+        const float4* sp = reinterpret_cast<const float4*>(state_rec + head_off);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float4 f = sp[i];
+            S_reg[i * 4 + 0] = f.x;
+            S_reg[i * 4 + 1] = f.y;
+            S_reg[i * 4 + 2] = f.z;
+            S_reg[i * 4 + 3] = f.w;
+        }
+    }
+    __shared__ alignas(16) float4 s4[4][32];
+    const long long ckpt_layer_bytes = 4LL * rec_layer_bytes;
+
+    for (unsigned int oi = r0; oi < r1; ++oi) {
+        const int r = static_cast<int>(batch->order[oi]);
+        const M5RowDesc* rd = &batch->rows[r];
+        const __nv_bfloat16* row = conv_out + static_cast<long long>(r) * C;
+        const __nv_bfloat16* q_p = row + h * gdp::kDKey;
+        const __nv_bfloat16* k_p = row + q_dim + h * (gdp::kNH * gdp::kDKey);
+        uint2 raw[4];
+        raw[3] = *reinterpret_cast<const uint2*>(q_p + lane * 4);
+#pragma unroll
+        for (int u = 0; u < gdp::kNH; ++u) {
+            raw[u] = *reinterpret_cast<const uint2*>(k_p + u * gdp::kDKey + lane * 4);
+        }
+
+        float fv[4][4];
+        float sq[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&raw[u]);
+            const float2 a = __bfloat1622float2(p2[0]);
+            const float2 b = __bfloat1622float2(p2[1]);
+            fv[u][0] = a.x; fv[u][1] = a.y; fv[u][2] = b.x; fv[u][3] = b.y;
+            sq[u] = a.x * a.x + a.y * a.y + b.x * b.x + b.y * b.y;
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+#pragma unroll
+            for (int u = 0; u < 4; ++u) sq[u] += __shfl_xor_sync(0xffffffffu, sq[u], off);
+        }
+        const int slot = lane ^ (lane >> 3);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const float inv = rsqrtf(sq[u] + gdp::kL2Eps);
+            s4[u][slot] = make_float4(fv[u][0] * inv, fv[u][1] * inv, fv[u][2] * inv, fv[u][3] * inv);
+        }
+        __syncwarp();
+
+        const __nv_bfloat16* v_p = row + q_dim + k_dim + h * (gdp::kNH * gdp::kDVal);
+        const float g_log = g[static_cast<long long>(r) * H + h];
+        const float decay = __expf(g_log);
+#pragma unroll
+        for (int j = 0; j < 32; ++j) S_reg[j] *= decay;
+        const float* b3 = beta + static_cast<long long>(r) * (H * gdp::kNH) + h * gdp::kNH;
+#pragma unroll
+        for (int u = 0; u < gdp::kNH; ++u) {
+            float4 kv[8];
+            float dot = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                kv[i] = s4[u][gdp::qk_vec_idx(k_lane * 8 + i)];
+                dot = fmaf(S_reg[i * 4 + 0], kv[i].x, dot);
+                dot = fmaf(S_reg[i * 4 + 1], kv[i].y, dot);
+                dot = fmaf(S_reg[i * 4 + 2], kv[i].z, dot);
+                dot = fmaf(S_reg[i * 4 + 3], kv[i].w, dot);
+            }
+            dot += __shfl_xor_sync(0xffffffffu, dot, 1);
+            dot += __shfl_xor_sync(0xffffffffu, dot, 2);
+            const float v_val = __bfloat162float(v_p[u * gdp::kDVal + v_row]);
+            const float delta = b3[u] * (v_val - dot);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                S_reg[i * 4 + 0] = fmaf(delta, kv[i].x, S_reg[i * 4 + 0]);
+                S_reg[i * 4 + 1] = fmaf(delta, kv[i].y, S_reg[i * 4 + 1]);
+                S_reg[i * 4 + 2] = fmaf(delta, kv[i].z, S_reg[i * 4 + 2]);
+                S_reg[i * 4 + 3] = fmaf(delta, kv[i].w, S_reg[i * 4 + 3]);
+            }
+        }
+        float out_dot = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float4 qv = s4[3][gdp::qk_vec_idx(k_lane * 8 + i)];
+            out_dot = fmaf(S_reg[i * 4 + 0], qv.x, out_dot);
+            out_dot = fmaf(S_reg[i * 4 + 1], qv.y, out_dot);
+            out_dot = fmaf(S_reg[i * 4 + 2], qv.z, out_dot);
+            out_dot = fmaf(S_reg[i * 4 + 3], qv.w, out_dot);
+        }
+        out_dot += __shfl_xor_sync(0xffffffffu, out_dot, 1);
+        out_dot += __shfl_xor_sync(0xffffffffu, out_dot, 2);
+        if (k_lane == 0) {
+            __nv_bfloat16* o_p =
+                core_out + static_cast<long long>(r) * (H * gdp::kDVal) + h * gdp::kDVal;
+            o_p[v_row] = __float2bfloat16_rn(out_dot * gdp::kQScale);
+        }
+        if (rd->ckpt_rec != 0) {
+            float* cp = reinterpret_cast<float*>(
+                rd->ckpt_rec + static_cast<long long>(gi) * ckpt_layer_bytes) + head_off;
+            float4* c4 = reinterpret_cast<float4*>(cp);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                c4[i] = make_float4(S_reg[i * 4 + 0], S_reg[i * 4 + 1],
+                                    S_reg[i * 4 + 2], S_reg[i * 4 + 3]);
+            }
+        }
+        __syncwarp();
+    }
+    {
+        float4* dp = reinterpret_cast<float4*>(state_rec + head_off);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            dp[i] = make_float4(S_reg[i * 4 + 0], S_reg[i * 4 + 1],
+                                S_reg[i * 4 + 2], S_reg[i * 4 + 3]);
+        }
+    }
+}
+
 // -----------------------------------------------------------------------------
 // GDP gated output norm (Mamba2 style, group_size 64, silu gate)
 // -----------------------------------------------------------------------------
@@ -712,6 +939,21 @@ extern "C" __global__ __launch_bounds__(256) void m5_gdp_out_norm(
     const float inv_rms = rsqrtf(sq * (1.0f / 64.0f) + 1e-5f);
     o_ptr[d0] = __float2bfloat16_rn(g0 * inv_rms * w_ptr[d0]);
     o_ptr[d1] = __float2bfloat16_rn(g1 * inv_rms * w_ptr[d1]);
+}
+
+// Row-batched final hidden scatter (replaces the per-row d2d_copy loop in
+// forward_core for packed slot/MTP verify rounds). Grid=(T,1,1), 384 threads,
+// each thread copies one 16-byte chunk (8 bf16 = 3072/384 == 8 elements).
+extern "C" __global__ __launch_bounds__(384) void m5_hidden_rows_copy(
+    const M5RowBatchDesc* __restrict__ batch,
+    const __nv_bfloat16* __restrict__ hidden, int T) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= T) return;
+    const M5RowDesc* rd = &batch->rows[row];
+    if (rd->hidden_dst == 0) return;
+    const int off = static_cast<int>(threadIdx.x) * 8;
+    const uint4 v = *reinterpret_cast<const uint4*>(hidden + static_cast<long long>(row) * kH + off);
+    *reinterpret_cast<uint4*>(rd->hidden_dst + static_cast<long long>(off) * 2) = v;
 }
 
 // -----------------------------------------------------------------------------
@@ -783,6 +1025,52 @@ extern "C" __global__ __launch_bounds__(128) void m5_dsa_kv_append(
     const int grp = warp & 1;
     const long long slot = pos0 + t;
     const __nv_bfloat16* row = qkv + static_cast<long long>(t) * (QDIM + 2 * 256);
+    const __nv_bfloat16* src = (part == 0 ? row + QDIM : row + QDIM + 256) + grp * 128 + lane * 4;
+    float vals[4];
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        vals[i] = __bfloat162float(src[i]);
+        amax = fmaxf(amax, fabsf(vals[i]));
+    }
+    amax = warp_max(amax);
+    const float sc = pow2_scale_from_amax(amax);
+    const float inv = (sc == 0.0f) ? 0.0f : (1.0f / sc);
+    uint8_t q4[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float s = fminf(fmaxf(vals[i] * inv, -448.0f), 448.0f);
+        q4[i] = f32_to_e4m3(s);
+    }
+    uint8_t* dst_codes = (part == 0 ? kc : vc);
+    float* dst_scales = (part == 0 ? ks : vs);
+    uint32_t packed;
+    memcpy(&packed, q4, 4);
+    *reinterpret_cast<uint32_t*>(dst_codes + slot * 256 + grp * 128 + lane * 4) = packed;
+    if (lane == 0) dst_scales[slot * 2 + grp] = sc;
+}
+
+// Row-batched DSA KV append: grid=(T,1,1), one row per block, per-row slot KV
+// pointers and position from the descriptor. Arithmetic matches
+// m5_dsa_kv_append(qkv_row, pos=row.pos, T=1) bit-for-bit.
+extern "C" __global__ __launch_bounds__(128) void m5_dsa_kv_append_rows(
+    const M5RowBatchDesc* __restrict__ batch,
+    const __nv_bfloat16* __restrict__ qkv, int layer, int T, int QDIM) {
+    const int row_idx = static_cast<int>(blockIdx.x);
+    if (row_idx >= T) return;
+    const M5RowDesc* rd = &batch->rows[row_idx];
+    const int pos0 = static_cast<int>(rd->pos);
+    uint8_t* kc = reinterpret_cast<uint8_t*>(rd->kv_kc[layer]);
+    uint8_t* vc = reinterpret_cast<uint8_t*>(rd->kv_vc[layer]);
+    float* ks = reinterpret_cast<float*>(rd->kv_ks[layer]);
+    float* vs = reinterpret_cast<float*>(rd->kv_vs[layer]);
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int part = warp >> 1;
+    const int grp = warp & 1;
+    const long long slot = static_cast<long long>(pos0);
+    const __nv_bfloat16* row = qkv + static_cast<long long>(row_idx) * (QDIM + 2 * 256);
     const __nv_bfloat16* src = (part == 0 ? row + QDIM : row + QDIM + 256) + grp * 128 + lane * 4;
     float vals[4];
     float amax = 0.0f;
@@ -890,6 +1178,102 @@ extern "C" __global__ __launch_bounds__(160) void m5_dsa_indexer_prepare(
     uint32_t packed;
     memcpy(&packed, k4, 4);
     const long long slot = pos0 + t;
+    *reinterpret_cast<uint32_t*>(kcache + slot * 128 + lane * 4) = packed;
+    if (lane == 0) kscache[slot] = k_sc;
+}
+
+// Row-batched DSA indexer prepare: grid=(T,1,1), 160 threads/block. Sparse rows
+// (pos >= 2048) quantize Q heads + K cache; dense rows only update the K cache
+// (matching m5_dsa_indexer_prepare(q_bf16=0, T=1) per row).
+extern "C" __global__ __launch_bounds__(160) void m5_dsa_indexer_prepare_rows(
+    const M5RowBatchDesc* __restrict__ batch,
+    const __nv_bfloat16* __restrict__ idx_kw,
+    const __nv_bfloat16* __restrict__ idx_q,
+    uint8_t* __restrict__ idx_q_fp8, float* __restrict__ idx_weff,
+    const float* __restrict__ knw, const float* __restrict__ knb,
+    int layer, int T) {
+    const int row_idx = static_cast<int>(blockIdx.x);
+    if (row_idx >= T) return;
+    const M5RowDesc* rd = &batch->rows[row_idx];
+    const int pos0 = static_cast<int>(rd->pos);
+    uint8_t* kcache = reinterpret_cast<uint8_t*>(rd->idx_k[layer]);
+    float* kscache = reinterpret_cast<float*>(rd->idx_ks[layer]);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    int warp = tid >> 5;
+    const bool sparse = (pos0 >= 2048);
+    const float kWeightsScale = 0.04419417382415922f;
+    const __nv_bfloat16* kw_row = idx_kw + static_cast<long long>(row_idx) * 132;
+    if (warp < 4) {
+        if (!sparse) return;
+        const __nv_bfloat16* q_bf16 = idx_q;
+        uint8_t* qfp8 = idx_q_fp8;
+        float* weff = idx_weff;
+        const __nv_bfloat16* qh =
+            q_bf16 + static_cast<long long>(row_idx) * 512 + warp * 128 + lane * 4;
+        float vals[4];
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            vals[i] = __bfloat162float(qh[i]);
+            amax = fmaxf(amax, fabsf(vals[i]));
+        }
+        amax = warp_max(amax);
+        const float q_sc = ue8m0_pow2_scale(amax);
+        const float inv = (q_sc == 0.0f) ? 0.0f : (1.0f / q_sc);
+        uint8_t q4[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float s = fminf(fmaxf(vals[i] * inv, -448.0f), 448.0f);
+            q4[i] = f32_to_e4m3(s);
+        }
+        uint32_t packed;
+        memcpy(&packed, q4, 4);
+        *reinterpret_cast<uint32_t*>(
+            qfp8 + static_cast<long long>(row_idx) * 512 + warp * 128 + lane * 4) = packed;
+        if (lane == 0) {
+            const float w_raw = __bfloat162float(kw_row[128 + warp]);
+            weff[static_cast<long long>(row_idx) * 4 + warp] = w_raw * q_sc * kWeightsScale;
+        }
+        return;
+    }
+    // warp 4: K LayerNorm(128, 1e-6) -> bf16 round -> FP8 -> cache
+    const __nv_bfloat16* kh = kw_row + lane * 4;
+    float v[4];
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        v[i] = __bfloat162float(kh[i]);
+        sum += v[i];
+    }
+    const float mean = warp_sum(sum) * (1.0f / 128.0f);
+    float var = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        v[i] -= mean;
+        var += v[i] * v[i];
+    }
+    const float inv_std = rsqrtf(warp_sum(var) * (1.0f / 128.0f) + 1e-6f);
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int d = lane * 4 + i;
+        const float yn = v[i] * inv_std * knw[d] + knb[d];
+        v[i] = __bfloat162float(__float2bfloat16_rn(yn));
+        amax = fmaxf(amax, fabsf(v[i]));
+    }
+    amax = warp_max(amax);
+    const float k_sc = ue8m0_pow2_scale(amax);
+    const float inv = (k_sc == 0.0f) ? 0.0f : (1.0f / k_sc);
+    uint8_t k4[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float s = fminf(fmaxf(v[i] * inv, -448.0f), 448.0f);
+        k4[i] = f32_to_e4m3(s);
+    }
+    uint32_t packed;
+    memcpy(&packed, k4, 4);
+    const long long slot = static_cast<long long>(pos0);
     *reinterpret_cast<uint32_t*>(kcache + slot * 128 + lane * 4) = packed;
     if (lane == 0) kscache[slot] = k_sc;
 }
@@ -1198,6 +1582,208 @@ extern "C" __global__ __launch_bounds__(512) void m5_dsa_indexer_select(
     if (tid == 0) counts[t] = k;
 }
 
+// Row-batched DSA indexer score + sparse top-2048 select: grid=(T,1,1), one
+// block per row, per-row slot indexer cache pointers and position from the
+// descriptor. Dense rows (pos < 2048) return untouched, matching run_dsa_batch
+// which only issues select for sparse rows. Sparse rows execute the identical
+// score/radix/gather/bitonic-sort path as m5_dsa_indexer_select bit-for-bit.
+extern "C" __global__ __launch_bounds__(512) void m5_dsa_indexer_select_rows(
+    const M5RowBatchDesc* __restrict__ batch,
+    const uint8_t* __restrict__ qfp8_base, const float* __restrict__ weff_base,
+    int* __restrict__ selected, int* __restrict__ counts, int layer, int T) {
+    const int t = static_cast<int>(blockIdx.x);
+    if (t >= T) return;
+    const M5RowDesc* rd = &batch->rows[t];
+    const int pos = static_cast<int>(rd->pos);
+    if (pos < kDsaSelTopK) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n_keys = pos + 1;
+    const uint8_t* qfp8 = qfp8_base + static_cast<long long>(t) * 512;
+    const float* weff = weff_base + static_cast<long long>(t) * 4;
+    const uint8_t* kcache = reinterpret_cast<const uint8_t*>(rd->idx_k[layer]);
+    const float* kscache = reinterpret_cast<const float*>(rd->idx_ks[layer]);
+    const int k = kDsaSelTopK;
+    const bool cached = (n_keys <= kDsaSelScoreCache);
+
+    __shared__ uint32_t s_ord[kDsaSelScoreCache];
+    __shared__ unsigned long long s_keys[kDsaSelTopK];
+    __shared__ unsigned int s_hist[256];
+    __shared__ unsigned int s_warp_tie[kDsaSelWarps];
+    __shared__ uint32_t s_prefix_val;
+    __shared__ uint32_t s_prefix_mask;
+    __shared__ int s_above;
+    __shared__ int s_need;
+    __shared__ unsigned int s_high_count;
+    __shared__ unsigned int s_tie_taken;
+
+    DsaQPack qp;
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        const uint8_t* qrow = qfp8 + h * 128 + lane * 4;
+        qp.q[h * 4 + 0] = e4m3_to_f32(qrow[0]);
+        qp.q[h * 4 + 1] = e4m3_to_f32(qrow[1]);
+        qp.q[h * 4 + 2] = e4m3_to_f32(qrow[2]);
+        qp.q[h * 4 + 3] = e4m3_to_f32(qrow[3]);
+        qp.w[h] = weff[h];
+    }
+
+    if (tid == 0) {
+        s_prefix_val = 0u;
+        s_prefix_mask = 0u;
+        s_above = 0;
+        s_need = k;
+        s_high_count = 0u;
+        s_tie_taken = 0u;
+    }
+    if (cached) {
+        for (int s = warp; s < n_keys; s += kDsaSelWarps) {
+            const float sc = dsa_score_one(kcache, kscache, s, lane, qp);
+            if (lane == 0) s_ord[s] = dsa_order_f32(sc);
+        }
+    }
+    __syncthreads();
+
+    // Radix-select the k-th largest ordered score; G keys strictly above, r ties.
+    for (int b = 3; b >= 0; --b) {
+        for (int i = tid; i < 256; i += kDsaSelThreads) s_hist[i] = 0u;
+        __syncthreads();
+        const uint32_t pmask = s_prefix_mask;
+        const uint32_t pval = s_prefix_val & pmask;
+        const int shift = b * 8;
+        if (cached) {
+            for (int s = tid; s < n_keys; s += kDsaSelThreads) {
+                const uint32_t ord = s_ord[s];
+                if ((ord & pmask) == pval)
+                    atomicAdd(&s_hist[(ord >> shift) & 0xFFu], 1u);
+            }
+        } else {
+            for (int s = warp; s < n_keys; s += kDsaSelWarps) {
+                const float sc = dsa_score_one(kcache, kscache, s, lane, qp);
+                if (lane == 0) {
+                    const uint32_t ord = dsa_order_f32(sc);
+                    if ((ord & pmask) == pval)
+                        atomicAdd(&s_hist[(ord >> shift) & 0xFFu], 1u);
+                }
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            const unsigned int need = static_cast<unsigned int>(s_need);
+            unsigned int acc = 0u;
+            int chosen = 0;
+            for (int bin = 255; bin >= 0; --bin) {
+                const unsigned int c = s_hist[bin];
+                if (acc + c >= need) {
+                    chosen = bin;
+                    break;
+                }
+                acc += c;
+            }
+            s_above += static_cast<int>(acc);
+            s_need -= static_cast<int>(acc);
+            s_prefix_val |= (static_cast<uint32_t>(chosen) << shift);
+            s_prefix_mask |= (0xFFu << shift);
+        }
+        __syncthreads();
+    }
+
+    const uint32_t thr = s_prefix_val;
+    const int G = s_above;
+    const int r = s_need;
+
+    for (int i = tid; i < kDsaSelTopK; i += kDsaSelThreads) s_keys[i] = 0ULL;
+    if (tid == 0) {
+        s_high_count = 0u;
+        s_tie_taken = 0u;
+    }
+    __syncthreads();
+
+    // Gather: all scores > thr plus the first r ties in key-index order.
+    for (int base = 0; base < n_keys; base += kDsaSelThreads) {
+        const int idx = base + tid;
+        const bool valid = (idx < n_keys);
+        uint32_t ord = 0u;
+        if (cached) {
+            if (valid) ord = s_ord[idx];
+        } else {
+#pragma unroll 1
+            for (int j = 0; j < 32; ++j) {
+                const int s = base + warp * 32 + j;
+                if (s < n_keys) {
+                    const float sc = dsa_score_one(kcache, kscache, s, lane, qp);
+                    if (lane == 0) s_ord[warp * 32 + j] = dsa_order_f32(sc);
+                }
+            }
+            __syncthreads();
+            if (valid) ord = s_ord[tid];
+        }
+        const bool is_high = valid && (ord > thr);
+        const bool is_tie = valid && (ord == thr);
+        const unsigned long long packed =
+            (static_cast<unsigned long long>(ord) << 32) |
+            static_cast<unsigned long long>(0xFFFFFFFFu - static_cast<unsigned int>(idx));
+        if (is_high) {
+            const unsigned int slot = atomicAdd(&s_high_count, 1u);
+            if (slot < static_cast<unsigned int>(k)) s_keys[slot] = packed;
+        }
+        const unsigned int mask = __ballot_sync(0xFFFFFFFFu, is_tie);
+        const unsigned int rank_in_warp = __popc(mask & (0xFFFFFFFFu >> (31 - lane)));
+        if (lane == 0) s_warp_tie[warp] = __popc(mask);
+        __syncthreads();
+        unsigned int warp_off = 0u;
+        unsigned int tile_total = 0u;
+#pragma unroll
+        for (int w = 0; w < kDsaSelWarps; ++w) {
+            const unsigned int c = s_warp_tie[w];
+            if (w < warp) warp_off += c;
+            tile_total += c;
+        }
+        const unsigned int prev = s_tie_taken;
+        if (is_tie) {
+            const unsigned int rank = prev + warp_off + rank_in_warp;
+            if (rank <= static_cast<unsigned int>(r)) {
+                const unsigned int slot = static_cast<unsigned int>(G) + rank - 1u;
+                if (slot < static_cast<unsigned int>(k)) s_keys[slot] = packed;
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            unsigned int nt = prev + tile_total;
+            if (nt > static_cast<unsigned int>(r)) nt = static_cast<unsigned int>(r);
+            s_tie_taken = nt;
+        }
+        __syncthreads();
+    }
+
+    // Bitonic sort s_keys[0..2048) descending (unsigned packed keys).
+    for (int size = 2; size <= kDsaSelTopK; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int i = tid; i < kDsaSelTopK; i += kDsaSelThreads) {
+                if ((i & stride) == 0) {
+                    const int p = i | stride;
+                    const unsigned long long a = s_keys[i];
+                    const unsigned long long b = s_keys[p];
+                    const bool desc = ((i & size) == 0);
+                    if (desc ? (a < b) : (a > b)) {
+                        s_keys[i] = b;
+                        s_keys[p] = a;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    int* out_row = selected + static_cast<long long>(t) * kDsaSelTopK;
+    for (int i = tid; i < k; i += kDsaSelThreads) {
+        const unsigned int low = static_cast<unsigned int>(s_keys[i] & 0xFFFFFFFFull);
+        out_row[i] = static_cast<int>(0xFFFFFFFFu - low);
+    }
+    if (tid == 0) counts[t] = k;
+}
+
 // -----------------------------------------------------------------------------
 // DSA sparse/dense MQA attention. Grid: (16 heads, T tokens), block 256 threads.
 // -----------------------------------------------------------------------------
@@ -1296,6 +1882,114 @@ extern "C" __global__ __launch_bounds__(256) void m5_dsa_attention(
         acc = fmaf(p, e4m3_to_f32(vc[static_cast<long long>(posk) * 256 + d]) * vscale, acc);
     }
     out[static_cast<long long>(t) * OUT_STRIDE + h * 256 + d] = __float2bfloat16_rn(acc);
+}
+
+// Row-batched DSA scalar attention: grid=(Q_HEADS, T, 1), one block per
+// (head, row), per-row slot KV pointers/position from the descriptor. Grid.y
+// replaces the per-row m5_dsa_attention launches; arithmetic per (row, head)
+// is identical bit-for-bit.
+extern "C" __global__ __launch_bounds__(256) void m5_dsa_attention_rows(
+    const M5RowBatchDesc* __restrict__ batch,
+    const __nv_bfloat16* __restrict__ qkv_base,
+    const int* __restrict__ selected, const int* __restrict__ counts,
+    __nv_bfloat16* __restrict__ out_base,
+    int layer, int T, int Q_HEADS, int QKV_STRIDE, int OUT_STRIDE) {
+    const int h = static_cast<int>(blockIdx.x);
+    if (h >= Q_HEADS) return;
+    const int t = static_cast<int>(blockIdx.y);
+    if (t >= T) return;
+    const M5RowDesc* rd = &batch->rows[t];
+    const int pos = static_cast<int>(rd->pos);
+    const uint8_t* kc = reinterpret_cast<const uint8_t*>(rd->kv_kc[layer]);
+    const uint8_t* vc = reinterpret_cast<const uint8_t*>(rd->kv_vc[layer]);
+    const float* ks = reinterpret_cast<const float*>(rd->kv_ks[layer]);
+    const float* vs = reinterpret_cast<const float*>(rd->kv_vs[layer]);
+    const __nv_bfloat16* qkv = qkv_base + static_cast<long long>(t) * QKV_STRIDE;
+    __nv_bfloat16* out = out_base + static_cast<long long>(t) * OUT_STRIDE;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n_keys = pos + 1;
+    const bool is_sparse = n_keys > 2048;
+    // Clamp key count (dense: n_keys, sparse: counts[t]) to shared-memory
+    // bounds [0, 2048] so stale/corrupt counts cannot index s_scores OOB.
+    int total_k = is_sparse ? counts[t] : n_keys;
+    if (total_k < 0) total_k = 0;
+    if (total_k > 2048) total_k = 2048;
+    const int* sel = is_sparse ? (selected + static_cast<long long>(t) * 2048) : nullptr;
+    const __nv_bfloat16* q_row = qkv + h * 256;
+    float qreg[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) qreg[i] = __bfloat162float(q_row[lane * 8 + i]);
+    __shared__ float s_scores[2048];
+    const float kScaleLog2 = 0.0625f * 1.4426950408889634f;
+    // Pass 1: scores (warp per key)
+    for (int base = 0; base < total_k; base += 8) {
+        const int k = base + warp;
+        if (k < total_k) {
+            const int posk = sel ? sel[k] : k;
+            const bool ok = (posk >= 0) && (posk <= pos);
+            if (ok) {
+                const uint8_t* krow = kc + static_cast<long long>(posk) * 256 + lane * 8;
+                const int grp = (lane >= 16) ? 1 : 0;
+                const float kscale = ks[posk * 2 + grp];
+                float dot = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) dot = fmaf(qreg[i], e4m3_to_f32(krow[i]) * kscale, dot);
+                dot = warp_sum(dot) * kScaleLog2;
+                if (lane == 0) s_scores[k] = dot;
+            } else if (lane == 0) {
+                // Invalid selected index: contribute zero attention weight.
+                s_scores[k] = -INFINITY;
+            }
+        }
+    }
+    __syncthreads();
+    // max
+    float lmax = -INFINITY;
+    for (int k = tid; k < total_k; k += 256) lmax = fmaxf(lmax, s_scores[k]);
+    lmax = warp_max(lmax);
+    __shared__ float s_red[8];
+    if (lane == 0) s_red[warp] = lmax;
+    __syncthreads();
+    float gmax = -INFINITY;
+    if (warp == 0) {
+        float v = (lane < 8) ? s_red[lane] : -INFINITY;
+        v = warp_max(v);
+        if (lane == 0) s_red[0] = v;
+    }
+    __syncthreads();
+    gmax = s_red[0];
+    // exp2 + sum
+    float lsum = 0.0f;
+    for (int k = tid; k < total_k; k += 256) {
+        const float p = exp2f(s_scores[k] - gmax);
+        s_scores[k] = p;
+        lsum += p;
+    }
+    lsum = warp_sum(lsum);
+    __shared__ float s_sum[8];
+    if (lane == 0) s_sum[warp] = lsum;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? s_sum[lane] : 0.0f;
+        v = warp_sum(v);
+        if (lane == 0) s_sum[0] = v;
+    }
+    __syncthreads();
+    const float inv_l = (s_sum[0] > 0.0f) ? (1.0f / s_sum[0]) : 0.0f;
+    // Pass 3: output dim d = tid
+    const int d = tid;
+    const int grp_d = (d >= 128) ? 1 : 0;
+    float acc = 0.0f;
+    for (int k = 0; k < total_k; ++k) {
+        const int posk = sel ? sel[k] : k;
+        if (posk < 0 || posk > pos) continue;
+        const float vscale = vs[posk * 2 + grp_d];
+        const float p = s_scores[k] * inv_l;
+        acc = fmaf(p, e4m3_to_f32(vc[static_cast<long long>(posk) * 256 + d]) * vscale, acc);
+    }
+    out[h * 256 + d] = __float2bfloat16_rn(acc);
 }
 
 // -----------------------------------------------------------------------------

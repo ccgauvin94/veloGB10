@@ -20,15 +20,22 @@ pub const FNS: &[&str] = &[
     "m5_latent_rmsnorm",
     "m5_gdp_gating",
     "m5_gdp_conv",
+    "m5_gdp_conv_rows",
     "m5_gdp_recurrent",
+    "m5_gdp_recurrent_rows",
     "m5_gdp_out_norm",
+    "m5_hidden_rows_copy",
     "m5_gdp_ckpt_restore",
     "m5_dsa_ln3072",
     "m5_dsa_kv_append",
+    "m5_dsa_kv_append_rows",
     "m5_dsa_indexer_prepare",
+    "m5_dsa_indexer_prepare_rows",
     "m5_dsa_indexer_score",
     "m5_dsa_indexer_select",
+    "m5_dsa_indexer_select_rows",
     "m5_dsa_attention",
+    "m5_dsa_attention_rows",
     "m5_moe_up_nv4",
     "m5_moe_up_mx4",
     "m5_moe_down_nv4",
@@ -663,6 +670,37 @@ impl Gpu {
         self.launch("m5_gdp_conv", (c_local.div_ceil(256) as u32, gy, 1), (256, 1, 1), 0, &mut a)
     }
 
+    /// Row-batched GDP causal conv across independent per-slot state chains.
+    /// Descriptor buffer is built/uploaded once per forward core by the model.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdp_conv_rows(
+        &self,
+        desc: u64,
+        conv_w: u64,
+        qkv_gate: u64,
+        conv_out: u64,
+        gi: usize,
+        conv_layer_bytes: usize,
+        c_local: usize,
+        ld_local: usize,
+        n_groups: usize,
+    ) -> Result<()> {
+        if n_groups == 0 || c_local == 0 {
+            return Ok(());
+        }
+        let mut a = KArgs::new();
+        a.v(desc).v(conv_w).v(qkv_gate).v(conv_out)
+            .v(gi as i32).v(conv_layer_bytes as i32)
+            .v(c_local as i32).v(ld_local as i32);
+        self.launch(
+            "m5_gdp_conv_rows",
+            (c_local.div_ceil(256) as u32, n_groups as u32, 1),
+            (256, 1, 1),
+            0,
+            &mut a,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn gdp_recurrent(
         &self,
@@ -680,6 +718,37 @@ impl Gpu {
         a.v(conv_out).v(g).v(beta).v(state_rec).v(core_out).v(t as i32).v(ckpt)
             .v(h_local as i32).v(c_local as i32);
         self.launch("m5_gdp_recurrent", ((h_local * 8) as u32, 1, 1), (32, 1, 1), 0, &mut a)
+    }
+
+    /// Row-batched GDP recurrence across independent per-slot state chains.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdp_recurrent_rows(
+        &self,
+        desc: u64,
+        conv_out: u64,
+        g: u64,
+        beta: u64,
+        core_out: u64,
+        gi: usize,
+        rec_layer_bytes: usize,
+        h_local: usize,
+        c_local: usize,
+        n_groups: usize,
+    ) -> Result<()> {
+        if n_groups == 0 || h_local == 0 {
+            return Ok(());
+        }
+        let mut a = KArgs::new();
+        a.v(desc).v(conv_out).v(g).v(beta).v(core_out)
+            .v(gi as i32).v(rec_layer_bytes as i32)
+            .v(h_local as i32).v(c_local as i32);
+        self.launch(
+            "m5_gdp_recurrent_rows",
+            ((h_local * 8) as u32, n_groups as u32, 1),
+            (32, 1, 1),
+            0,
+            &mut a,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -707,6 +776,17 @@ impl Gpu {
         )
     }
 
+    /// Batched final-hidden scatter for packed rows (one launch replaces the
+    /// per-row d2d_copy loop; rows with hidden_dst == 0 are skipped).
+    pub fn hidden_rows_copy(&self, desc: u64, hidden: u64, t: usize) -> Result<()> {
+        if t == 0 {
+            return Ok(());
+        }
+        let mut a = KArgs::new();
+        a.v(desc).v(hidden).v(t as i32);
+        self.launch("m5_hidden_rows_copy", (t as u32, 1, 1), (384, 1, 1), 0, &mut a)
+    }
+
     pub fn dsa_ln3072(&self, x: u64, w: u64, b: u64, out: u64, t: usize) -> Result<()> {
         let mut a = KArgs::new();
         a.v(x).v(w).v(b).v(out).v(t as i32);
@@ -731,6 +811,23 @@ impl Gpu {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn dsa_kv_append_rows(
+        &self,
+        desc: u64,
+        qkv: u64,
+        layer: usize,
+        t: usize,
+        qdim: usize,
+    ) -> Result<()> {
+        if t == 0 {
+            return Ok(());
+        }
+        let mut a = KArgs::new();
+        a.v(desc).v(qkv).v(layer as i32).v(t as i32).v(qdim as i32);
+        self.launch("m5_dsa_kv_append_rows", (t as u32, 1, 1), (128, 1, 1), 0, &mut a)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn dsa_indexer_prepare(
         &self,
         q_bf16: u64,
@@ -749,6 +846,34 @@ impl Gpu {
             .v(qfp8).v(weff);
         let threads = if q_bf16 == 0 { 32u32 } else { 160u32 };
         self.launch("m5_dsa_indexer_prepare", (t as u32, 1, 1), (threads, 1, 1), 0, &mut a)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_indexer_prepare_rows(
+        &self,
+        desc: u64,
+        idx_kw: u64,
+        idx_q: u64,
+        idx_q_fp8: u64,
+        idx_weff: u64,
+        knw: u64,
+        knb: u64,
+        layer: usize,
+        t: usize,
+    ) -> Result<()> {
+        if t == 0 {
+            return Ok(());
+        }
+        let mut a = KArgs::new();
+        a.v(desc).v(idx_kw).v(idx_q).v(idx_q_fp8).v(idx_weff)
+            .v(knw).v(knb).v(layer as i32).v(t as i32);
+        self.launch(
+            "m5_dsa_indexer_prepare_rows",
+            (t as u32, 1, 1),
+            (160, 1, 1),
+            0,
+            &mut a,
+        )
     }
 
     pub fn dsa_indexer_score(
@@ -799,6 +924,32 @@ impl Gpu {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn dsa_indexer_select_rows(
+        &self,
+        desc: u64,
+        idx_q_fp8: u64,
+        idx_weff: u64,
+        selected: u64,
+        counts: u64,
+        layer: usize,
+        t: usize,
+    ) -> Result<()> {
+        if t == 0 {
+            return Ok(());
+        }
+        let mut a = KArgs::new();
+        a.v(desc).v(idx_q_fp8).v(idx_weff).v(selected).v(counts)
+            .v(layer as i32).v(t as i32);
+        self.launch(
+            "m5_dsa_indexer_select_rows",
+            (t as u32, 1, 1),
+            (512, 1, 1),
+            0,
+            &mut a,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn dsa_attention(
         &self,
         kc: u64,
@@ -819,6 +970,36 @@ impl Gpu {
         a.v(kc).v(vc).v(ks).v(vs).v(qkv).v(selected).v(counts).v(out).v(pos0 as i32).v(t as i32)
             .v(q_heads as i32).v(qkv_stride as i32).v(out_stride as i32);
         self.launch("m5_dsa_attention", (q_heads as u32, t as u32, 1), (256, 1, 1), 0, &mut a)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_attention_rows(
+        &self,
+        desc: u64,
+        qkv: u64,
+        selected: u64,
+        counts: u64,
+        out: u64,
+        layer: usize,
+        t: usize,
+        q_heads: usize,
+        qkv_stride: usize,
+        out_stride: usize,
+    ) -> Result<()> {
+        if t == 0 || q_heads == 0 {
+            return Ok(());
+        }
+        let mut a = KArgs::new();
+        a.v(desc).v(qkv).v(selected).v(counts).v(out)
+            .v(layer as i32).v(t as i32).v(q_heads as i32)
+            .v(qkv_stride as i32).v(out_stride as i32);
+        self.launch(
+            "m5_dsa_attention_rows",
+            (q_heads as u32, t as u32, 1),
+            (256, 1, 1),
+            0,
+            &mut a,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
