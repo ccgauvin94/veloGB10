@@ -44,17 +44,23 @@ pub enum Op {
     Commit { acc: usize, k: usize, pos0: usize },
     /// Prefill one prompt into a per-sequence batch slot (serialized per
     /// prompt). Both ranks reset that slot and forward the same chunks in
-    /// lockstep (text-only; no vision). `prefix_len` is the head's matched
-    /// prefix-cache length (0 = full prefill); when non-zero the node resolves
-    /// that exact length from its own memory/disk cache and replies with
-    /// `Op::PrefixAck` before either rank restores/forwards, so a rank-local
-    /// disk/LRU disagreement downgrades both ranks to a full prefill.
+    /// lockstep. `prefix_len` is the head's matched prefix-cache length
+    /// (0 = full prefill); when non-zero the node resolves that exact length
+    /// from its own memory/disk cache and replies with `Op::PrefixAck` before
+    /// either rank restores/forwards, so a rank-local disk/LRU disagreement
+    /// downgrades both ranks to a full prefill.
     SlotForward {
         slot: u32,
         tokens: Vec<u32>,
         want_logits: bool,
         #[serde(default)]
         prefix_len: usize,
+        /// Image spans in the prompt (empty for text-only). As with
+        /// `Op::Forward`, the head encodes on the head/TP1 before announcing
+        /// the op, and both ranks join lockstep BF16 all-reduce(s) broadcasting
+        /// the projected embeddings to the node (node supplies zeros).
+        #[serde(default)]
+        images: Vec<crate::mistral5::vision::ImageMeta>,
     },
     /// Reset a batch slot's GDP state and position to 0 on both ranks.
     SlotReset { slot: u32 },
@@ -202,11 +208,19 @@ impl TpRank {
 mod tests {
     use super::*;
     use crate::mistral5::model::{BatchStep, SlotCommit, SlotMtpVerify};
+    use crate::mistral5::vision::ImageMeta;
 
     #[test]
     fn batch_ops_serde_roundtrip() {
+        let image = ImageMeta::new(5, 4, 6);
         let ops = vec![
-            Op::SlotForward { slot: 2, tokens: vec![1, 2, 3], want_logits: true, prefix_len: 7 },
+            Op::SlotForward {
+                slot: 2,
+                tokens: vec![1, 2, 3],
+                want_logits: true,
+                prefix_len: 7,
+                images: vec![image.clone()],
+            },
             Op::SlotReset { slot: 2 },
             Op::FreeSlot { slot: 2 },
             Op::BatchDecode {
@@ -229,9 +243,23 @@ mod tests {
                     Op::BatchDecode { steps: a },
                     Op::BatchDecode { steps: b },
                 ) => assert_eq!(a, b),
-                (Op::SlotForward { slot: a, tokens: ta, want_logits: wa, prefix_len: pa },
-                 Op::SlotForward { slot: b, tokens: tb, want_logits: wb, prefix_len: pb }) => {
-                    assert_eq!((a, ta, wa, pa), (b, tb, wb, pb));
+                (
+                    Op::SlotForward {
+                        slot: a,
+                        tokens: ta,
+                        want_logits: wa,
+                        prefix_len: pa,
+                        images: ia,
+                    },
+                    Op::SlotForward {
+                        slot: b,
+                        tokens: tb,
+                        want_logits: wb,
+                        prefix_len: pb,
+                        images: ib,
+                    },
+                ) => {
+                    assert_eq!((a, ta, wa, pa, ia), (b, tb, wb, pb, ib));
                 }
                 (Op::SlotReset { slot: a }, Op::SlotReset { slot: b }) => assert_eq!(a, b),
                 (Op::FreeSlot { slot: a }, Op::FreeSlot { slot: b }) => assert_eq!(a, b),
@@ -257,8 +285,9 @@ mod tests {
         let legacy = r#"{"SlotForward":{"slot":3,"tokens":[4,5],"want_logits":true}}"#;
         let op: Op = serde_json::from_str(legacy).unwrap();
         match op {
-            Op::SlotForward { slot, tokens, want_logits, prefix_len } => {
+            Op::SlotForward { slot, tokens, want_logits, prefix_len, images } => {
                 assert_eq!((slot, tokens, want_logits, prefix_len), (3, vec![4, 5], true, 0));
+                assert!(images.is_empty());
             }
             other => panic!("unexpected op: {other:?}"),
         }

@@ -262,7 +262,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
         if sched_cfg.max_batch <= 1 {
             "single-sequence path: MTP + prefix cache + vision"
         } else {
-            "continuous-batching slot engine: slot decode + prefix cache (MTP when eligible); vision uses single path"
+            "continuous-batching slot engine: slot decode + prefix cache + vision (MTP when eligible)"
         },
         sched_cfg.max_queue,
         sched_cfg
@@ -3296,7 +3296,7 @@ impl TaskKind {
 /// existing single-sequence generator (MTP speculative decode, prefix cache, vision). With
 /// `max_batch > 1` it runs the continuous-batching slot engine (per-slot prefix cache,
 /// per-slot MTP speculative decode for eligible requests packed together with plain decode for
-/// the rest; vision requests fall back to the single-sequence path after the batch drains).
+/// the rest, and per-request Pixtral vision prefills inside slots).
 fn scheduler_worker_loop(
     sched: Arc<Scheduler<GenerationTask>>,
     model: Arc<Mutex<Mistral5Model>>,
@@ -3766,8 +3766,6 @@ struct BatchJob {
     max_seq: usize,
 }
 
-type DeferredSingle = (ActiveJob<GenerationTask>, CancelToken, GenSpec, TaskKind);
-
 fn finish_batch_job(
     model: &Arc<Mutex<Mistral5Model>>,
     job: BatchJob,
@@ -3805,7 +3803,6 @@ fn run_batched_jobs(
     let cfg = sched.config().clone();
     let mut active: Vec<BatchJob> = Vec::new();
     let mut pending_prefill: Vec<(ActiveJob<GenerationTask>, CancelToken, GenSpec, TaskKind, usize)> = Vec::new();
-    let mut deferred_single: Vec<DeferredSingle> = Vec::new();
 
     'batch: loop {
         // Pull newly queued requests into free active slots (non-blocking).
@@ -3828,10 +3825,6 @@ fn run_batched_jobs(
             if spec.max_tokens == 0 {
                 kind.complete(Ok(empty_summary()), &cancel);
                 drop(guard);
-                continue;
-            }
-            if !spec.images.is_empty() {
-                deferred_single.push((guard, cancel, spec, kind));
                 continue;
             }
             if spec.prompt_ids.is_empty() {
@@ -3867,7 +3860,7 @@ fn run_batched_jobs(
                 let mut m = model
                     .lock()
                     .map_err(|_| "model mutex poisoned".to_string())?;
-                m.prefill_slot(slot, &spec.prompt_ids, true)
+                m.prefill_slot_with_images(slot, &spec.prompt_ids, spec.images.as_slice(), true)
                     .map_err(|e| format!("batch prefill_slot: {e:#}"))?;
                 let logits = m
                     .read_logits()
@@ -4268,19 +4261,6 @@ fn run_batched_jobs(
             }
         }
         active = next_active;
-    }
-
-    // Vision requests cannot use slots; run them on the single-sequence path once the batch
-    // has drained. They were already started (so queue timeout does not apply).
-    for (guard, cancel, spec, mut kind) in deferred_single {
-        if let Err(reason) = cancel.check() {
-            kind.complete(Err(reason_to_failure(reason)), &cancel);
-            drop(guard);
-            continue;
-        }
-        let res = generate(model, tok, &spec, &cancel, &mut |ev| kind.emit(ev, &cancel));
-        kind.complete(res.map_err(classify_gen_error), &cancel);
-        drop(guard);
     }
 }
 
