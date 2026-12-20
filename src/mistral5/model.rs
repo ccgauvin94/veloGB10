@@ -55,6 +55,26 @@ fn prefill_tc_min() -> usize {
     })
 }
 
+/// Adaptive top-k routed experts: keep the fewest experts covering >= 90% of
+/// routing weight (min 6, max 10), except on MoE layers 0, 1 and 27 and the
+/// MTP draft MoE layer, which always keep all 10. Default ON; set
+/// `MISTRAL5_TOPK_ADAPTIVE=0`/false/no/off to keep all 10 on every layer (A/B
+/// and quality escape hatch). This intentionally changes outputs slightly
+/// versus full top-10: dropped experts contribute exactly zero and retained
+/// weights are not renormalized. Read once per process; under TP2 set the env
+/// var identically on both ranks (routing is local in lockstep).
+fn topk_adaptive_enabled() -> bool {
+    use std::sync::OnceLock;
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| match std::env::var("MISTRAL5_TOPK_ADAPTIVE") {
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        Err(_) => true,
+    })
+}
+
 fn bf16_cublas_mask() -> u32 {
     use std::sync::OnceLock;
     static MASK: OnceLock<u32> = OnceLock::new();
@@ -2981,7 +3001,15 @@ impl Mistral5Model {
         Ok(())
     }
 
-    fn run_moe_routed_partial(&self, m: &MoeW, t: usize, inter_local: usize, k_local: usize, do_ar: bool) -> Result<()> {
+    fn run_moe_routed_partial(
+        &self,
+        m: &MoeW,
+        t: usize,
+        inter_local: usize,
+        k_local: usize,
+        do_ar: bool,
+        keep_full: bool,
+    ) -> Result<()> {
         let ws = &self.ws;
         self.bf16_matmul_out(&m.gate, ws.norm_b.ptr, t, ws.router_logits.ptr)?;
         self.linear_bf16(&m.down_proj, ws.norm_b.ptr, t, ws.h_lat.ptr, 0)?;
@@ -2991,6 +3019,7 @@ impl Mistral5Model {
             ws.moe_idx.ptr,
             ws.moe_wts.ptr,
             t,
+            keep_full || !topk_adaptive_enabled(),
         )?;
         let pairs = t * TOP_K;
         let mx4 = m.experts.mx4;
@@ -3104,6 +3133,7 @@ impl Mistral5Model {
                 mx4,
                 ws.h_lat.ptr,
                 ws.moe_idx.ptr,
+                ws.moe_wts.ptr,
                 m.experts.w1.ptr,
                 m.experts.w1_scale.ptr,
                 m.experts.w1_s2.ptr,
@@ -3181,6 +3211,9 @@ impl Mistral5Model {
         // Initial read for block 0.
         self.read_block_entry(0, t)?;
 
+        // MoE blocks in `BLOCK_SPECS` order: ordinal 0..MOE_LAYERS-1. Adaptive
+        // top-k keeps all 10 experts on ordinals 0, 1 and 27; the rest prune.
+        let mut moe_ordinal = 0usize;
         for b in 0..LAYERS {
             let blk = &self.weights.blocks[b];
             match state {
@@ -3230,7 +3263,9 @@ impl Mistral5Model {
                 if overlap {
                     self.gpu.begin_alt_from_main()?;
                 }
-                let res = self.run_moe_routed_partial(m, t, ein, ein, false);
+                let keep_full = moe_layer_keeps_full(moe_ordinal);
+                moe_ordinal += 1;
+                let res = self.run_moe_routed_partial(m, t, ein, ein, false, keep_full);
                 moe_job = Some((overlap, res));
             }
             match &blk.ffn {
@@ -3977,7 +4012,8 @@ impl Mistral5Model {
             kv_rows.push((s.mtp_kv.ptrs(), row.pos));
         }
         self.run_dsa_mtp_rows(&mtp.dsa, &kv_rows)?;
-        self.run_moe_routed_partial(&mtp.moe, t, EXPERT_INTER, EXPERT_INTER, false)?;
+        // The MTP draft MoE layer always keeps all 10 experts.
+        self.run_moe_routed_partial(&mtp.moe, t, EXPERT_INTER, EXPERT_INTER, false, true)?;
         self.gpu.mtp_add_rms_norm(
             ws.mtp_res.ptr,
             ws.out_a.ptr,
@@ -4568,10 +4604,34 @@ fn topk_2048(scores: &[f32]) -> Vec<u32> {
     keyed.into_iter().map(|(_, i)| i).collect()
 }
 
+/// Adaptive top-k prefix length: smallest k in `ADAPTIVE_TOPK_MIN_K..=TOP_K`
+/// whose cumulative sigmoid mass reaches `ADAPTIVE_TOPK_WEIGHT_COVERAGE` of the
+/// sorted top-10 total. `keep_full` (and a non-positive total) keeps all 10.
+fn adaptive_keep_k(sigs: &[f32; TOP_K], total: f32, keep_full: bool) -> usize {
+    if keep_full || !(total > 0.0) {
+        return TOP_K;
+    }
+    let target = ADAPTIVE_TOPK_WEIGHT_COVERAGE * total;
+    let mut cum = 0f32;
+    for k in 0..TOP_K {
+        cum += sigs[k];
+        if k + 1 >= ADAPTIVE_TOPK_MIN_K && cum >= target {
+            return k + 1;
+        }
+    }
+    TOP_K
+}
+
 /// Reference MoE routing: score = sigmoid(logit); rank by score + bias (ties lower expert);
-/// weights = score_selected * (3.16 / sum(scores)).
+/// weights = score_selected * (3.16 / sum(scores over all top-10)).
+/// With `keep_full == false`, applies adaptive top-k: dropped slots are pointed
+/// at the top expert with weight 0 and retained weights are left unnormalized.
 #[allow(dead_code)]
-fn route_top10(logits: &[f32], biases: &[f32]) -> ([usize; TOP_K], [f32; TOP_K]) {
+fn route_top10(
+    logits: &[f32],
+    biases: &[f32],
+    keep_full: bool,
+) -> ([usize; TOP_K], [f32; TOP_K]) {
     let mut sc = [0f32; EXPERTS];
     let mut keyed: Vec<(f32, usize)> = Vec::with_capacity(EXPERTS);
     for e in 0..EXPERTS {
@@ -4584,16 +4644,26 @@ fn route_top10(logits: &[f32], biases: &[f32]) -> ([usize; TOP_K], [f32; TOP_K])
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.1.cmp(&b.1))
     });
-    let mut ids = [0usize; TOP_K];
-    let mut wts = [0f32; TOP_K];
+    let mut top_ids = [0usize; TOP_K];
+    let mut sig = [0f32; TOP_K];
     let mut sum = 0f32;
     for k in 0..TOP_K {
-        ids[k] = keyed[k].1;
-        sum += sc[ids[k]];
+        top_ids[k] = keyed[k].1;
+        sig[k] = sc[top_ids[k]];
+        sum += sig[k];
     }
     let inv = if sum > 0.0 { ROUTED_SCALE / sum } else { 0.0 };
+    let n_keep = adaptive_keep_k(&sig, sum, keep_full);
+    let mut ids = [0usize; TOP_K];
+    let mut wts = [0f32; TOP_K];
     for k in 0..TOP_K {
-        wts[k] = sc[ids[k]] * inv;
+        if k < n_keep {
+            ids[k] = top_ids[k];
+            wts[k] = sig[k] * inv;
+        } else {
+            ids[k] = top_ids[0];
+            wts[k] = 0.0;
+        }
     }
     (ids, wts)
 }
@@ -4751,6 +4821,86 @@ pub fn sample_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn route_case(rank_sigs: [f32; TOP_K]) -> (Vec<f32>, Vec<f32>) {
+        let mut logits = vec![-30.0f32; EXPERTS];
+        let mut biases = vec![-100.0f32; EXPERTS];
+        for (k, &p) in rank_sigs.iter().enumerate() {
+            let e = 100 + k * 7;
+            logits[e] = (p / (1.0 - p)).ln();
+            biases[e] = (10.0 - k as f32) - p;
+        }
+        (logits, biases)
+    }
+
+    #[test]
+    fn adaptive_route_top10_selects_min_prefix_covering_90_percent() {
+        // (rank-order sigmoid masses, expected kept experts)
+        let cases: [([f32; TOP_K], usize); 5] = [
+            // first 6 cover >90%; also verifies no pruning below k=6.
+            ([0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.01, 0.01, 0.01, 0.01], 6),
+            // 90% reached at k=7.
+            ([0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.9, 0.02, 0.02, 0.02], 7),
+            // 90% reached at k=8.
+            ([0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.2, 0.4, 0.01, 0.01], 8),
+            // 90% reached at k=9.
+            ([0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.5, 0.01], 9),
+            // first 3 already exceed 90%, but minimum keep is 6.
+            ([0.99, 0.99, 0.99, 0.001, 0.001, 0.001, 0.001, 0.001, 0.001, 0.001], 6),
+        ];
+        for (rank_sigs, expect_k) in cases {
+            let (logits, biases) = route_case(rank_sigs);
+            let (full_ids, full_wts) = route_top10(&logits, &biases, true);
+            assert_eq!(full_ids[0], 100);
+            assert!(full_wts.iter().all(|&w| w != 0.0));
+
+            let (ids, wts) = route_top10(&logits, &biases, false);
+            let kept = wts.iter().filter(|&&w| w != 0.0).count();
+            assert_eq!(kept, expect_k, "rank_sigs={rank_sigs:?}");
+            for k in 0..expect_k {
+                assert_eq!(ids[k], full_ids[k]);
+                // Retained weights are bit-identical to the full top-10
+                // weights (no renormalization).
+                assert_eq!(wts[k].to_bits(), full_wts[k].to_bits());
+            }
+            for k in expect_k..TOP_K {
+                assert_eq!(ids[k], ids[0], "dropped slot points at top expert");
+                assert_eq!(wts[k], 0.0, "dropped slot has zero weight");
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_keep_k_handles_full_flag_and_threshold() {
+        let sigs = [0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.9, 0.02, 0.02, 0.02];
+        let total = sigs.iter().sum();
+        assert_eq!(adaptive_keep_k(&sigs, total, true), TOP_K);
+        assert_eq!(adaptive_keep_k(&sigs, total, false), 7);
+        let heavy = [0.99, 0.99, 0.99, 0.001, 0.001, 0.001, 0.001, 0.001, 0.001, 0.001];
+        let heavy_total = heavy.iter().sum::<f32>();
+        assert_eq!(
+            adaptive_keep_k(&heavy, heavy_total, false),
+            ADAPTIVE_TOPK_MIN_K
+        );
+        assert_eq!(adaptive_keep_k(&sigs, 0.0, false), TOP_K);
+    }
+
+    #[test]
+    fn moe_layer_mapping_and_full_keep_layers() {
+        let moe: Vec<_> = BLOCK_SPECS
+            .iter()
+            .filter(|s| s.ffn_kind == FfnKind::Moe)
+            .collect();
+        assert_eq!(moe.len(), MOE_LAYERS);
+        assert_eq!(moe.len(), 28);
+        assert_eq!(moe[0].block_idx, 3);
+        assert_eq!(moe[1].block_idx, 4);
+        assert_eq!(moe[27].block_idx, 37);
+        for (ord, _) in moe.iter().enumerate() {
+            let expect_full = matches!(ord, 0 | 1 | 27);
+            assert_eq!(moe_layer_keeps_full(ord), expect_full, "ordinal {ord}");
+        }
+    }
 
     #[test]
     fn gdp_row_groups_preserve_state_chains() {
