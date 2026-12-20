@@ -4330,3 +4330,245 @@ extern "C" __global__ __launch_bounds__(512, 2) void m5_mxf8_gemm_tc(
         }
     }
 }
+
+// =============================================================================
+// Pixtral 30-layer vision encoder (Mistral 5 Nano, head-only tower).
+//   hidden = 2048, inter = 6144 (SwiGLU), 16 heads x head_dim 128,
+//   RMSNorm(2048, eps=1e-5) with FP32 norm weights, interleaved complex 2D RoPE
+//   (theta = 10000), bidirectional BF16 FlashAttention, channel-major 2x2 patch
+//   merge unfold (8192 -> 2048), GeLU-tanh VL adapter (2048 -> 3072 -> 3072).
+// Ported from the chonkengine-dual-sparks reference CUDA kernels (kernels/vision/vision.cu).
+// =============================================================================
+
+constexpr int kVisH = 2048;
+constexpr int kVisD = 128;
+constexpr float kVisEps = 1e-5f;
+constexpr float kVisTheta = 10000.0f;
+constexpr float kVisAttnScaleLog2 = 0.08838834764831845f * 1.4426950408889634f; // (1/sqrt(128))*log2(e)
+
+// RMSNorm(2048, eps=1e-5): 256 threads x 8 elems = 2048; weight is FP32 [2048].
+extern "C" __global__ __launch_bounds__(256) void m5_vis_rms_norm(
+    const __nv_bfloat16* __restrict__ x, const float* __restrict__ weight,
+    __nv_bfloat16* __restrict__ out) {
+    const long long r = static_cast<long long>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int col = tid * 8;
+    const uint4 raw = *reinterpret_cast<const uint4*>(x + r * kVisH + col);
+    const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(&raw);
+    float v[8];
+    float sq = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 f = __bfloat1622float2(pairs[i]);
+        v[2 * i] = f.x;
+        v[2 * i + 1] = f.y;
+        sq += f.x * f.x + f.y * f.y;
+    }
+    __shared__ float smem[8];
+    sq = warp_sum(sq);
+    if (lane == 0) smem[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float s = (lane < 8) ? smem[lane] : 0.0f;
+        s = warp_sum(s);
+        if (lane == 0) smem[0] = rsqrtf(s * (1.0f / static_cast<float>(kVisH)) + kVisEps);
+    }
+    __syncthreads();
+    const float inv = smem[0];
+    const float4 w0 = *reinterpret_cast<const float4*>(weight + col);
+    const float4 w1 = *reinterpret_cast<const float4*>(weight + col + 4);
+    const float wf[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+    __nv_bfloat16 ob[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) ob[i] = __float2bfloat16_rn(v[i] * inv * wf[i]);
+    *reinterpret_cast<uint4*>(out + r * kVisH + col) = *reinterpret_cast<const uint4*>(ob);
+}
+
+// QKV split + interleaved complex 2D RoPE (pixtral.py precompute_freqs_cis_2d).
+// Grid: (n_patches, local_heads). Block: 64 threads, m = complex pair index 0..63.
+//   m in [0..31]:  angle = row * theta^(-4*m / 128)          (freqs[::2])
+//   m in [32..63]: angle = col * theta^(-(4*(m-32)+2) / 128) (freqs[1::2])
+extern "C" __global__ __launch_bounds__(64) void m5_vis_qkv_rope_split(
+    const __nv_bfloat16* __restrict__ qkv, __nv_bfloat16* __restrict__ q_out,
+    __nv_bfloat16* __restrict__ k_out, __nv_bfloat16* __restrict__ v_out,
+    int grid_h, int grid_w, int local_heads) {
+    const int p = static_cast<int>(blockIdx.x);
+    const int h = static_cast<int>(blockIdx.y);
+    const int m = static_cast<int>(threadIdx.x);
+    const long long n = static_cast<long long>(grid_h) * grid_w;
+    if (p >= n || h >= local_heads) return;
+    const int row = p / grid_w;
+    const int col = p % grid_w;
+    const float exponent = (m < 32) ? (static_cast<float>(4 * m) / static_cast<float>(kVisD))
+                                    : (static_cast<float>(4 * (m - 32) + 2) / static_cast<float>(kVisD));
+    const float freq = powf(kVisTheta, -exponent);
+    const float angle = static_cast<float>(m < 32 ? row : col) * freq;
+    float s_ang = 0.0f, c_ang = 0.0f;
+    __sincosf(angle, &s_ang, &c_ang);
+    const int q_stride = local_heads * kVisD;
+    const __nv_bfloat16* row_in = qkv + static_cast<long long>(p) * (3 * q_stride);
+    const long long dst_off = (static_cast<long long>(h) * n + p) * kVisD + 2 * m;
+    {
+        const float re = __bfloat162float(row_in[h * kVisD + 2 * m]);
+        const float im = __bfloat162float(row_in[h * kVisD + 2 * m + 1]);
+        q_out[dst_off] = __float2bfloat16_rn(re * c_ang - im * s_ang);
+        q_out[dst_off + 1] = __float2bfloat16_rn(re * s_ang + im * c_ang);
+    }
+    {
+        const float re = __bfloat162float(row_in[q_stride + h * kVisD + 2 * m]);
+        const float im = __bfloat162float(row_in[q_stride + h * kVisD + 2 * m + 1]);
+        k_out[dst_off] = __float2bfloat16_rn(re * c_ang - im * s_ang);
+        k_out[dst_off + 1] = __float2bfloat16_rn(re * s_ang + im * c_ang);
+    }
+    {
+        v_out[dst_off] = row_in[2 * q_stride + h * kVisD + 2 * m];
+        v_out[dst_off + 1] = row_in[2 * q_stride + h * kVisD + 2 * m + 1];
+    }
+}
+
+// Bidirectional BF16 FlashAttention (head_dim=128, scale=1/sqrt(128), FP32 online softmax).
+// Grid: (ceil(rows / 8), local_heads). Block: 256 threads (8 warps = 8 queries/CTA).
+extern "C" __global__ __launch_bounds__(256) void m5_vis_flash_attn(
+    const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
+    const __nv_bfloat16* __restrict__ v, __nv_bfloat16* __restrict__ out,
+    int n_patches, int local_heads, int first, int rows) {
+    constexpr int kTileKv = 32;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int q_local = static_cast<int>(blockIdx.x) * 8 + warp;
+    const int h = static_cast<int>(blockIdx.y);
+    const int q_idx = first + q_local;
+    const bool valid_q = (q_local < rows) && (q_idx < n_patches);
+    const long long h_base = static_cast<long long>(h) * n_patches * kVisD;
+    float q_reg[4] = {0, 0, 0, 0};
+    if (valid_q) {
+        const __nv_bfloat16* qp = q + h_base + static_cast<long long>(q_idx) * kVisD + lane * 4;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) q_reg[i] = __bfloat162float(qp[i]);
+    }
+    float o_acc[4] = {0, 0, 0, 0};
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+    __shared__ __nv_bfloat16 s_k[kTileKv][kVisD];
+    __shared__ __nv_bfloat16 s_v[kTileKv][kVisD];
+    for (int kv0 = 0; kv0 < n_patches; kv0 += kTileKv) {
+        const int r0 = tid >> 3;
+        const int c0 = (tid & 7) * 16;
+        const int gk = kv0 + r0;
+        if (gk < n_patches) {
+            const __nv_bfloat16* kp = k + h_base + static_cast<long long>(gk) * kVisD + c0;
+            const __nv_bfloat16* vp = v + h_base + static_cast<long long>(gk) * kVisD + c0;
+            *reinterpret_cast<uint4*>(&s_k[r0][c0]) = *reinterpret_cast<const uint4*>(kp);
+            *reinterpret_cast<uint4*>(&s_k[r0][c0 + 8]) = *reinterpret_cast<const uint4*>(kp + 8);
+            *reinterpret_cast<uint4*>(&s_v[r0][c0]) = *reinterpret_cast<const uint4*>(vp);
+            *reinterpret_cast<uint4*>(&s_v[r0][c0 + 8]) = *reinterpret_cast<const uint4*>(vp + 8);
+        }
+        __syncthreads();
+        if (valid_q) {
+            const int kv_len = min(kTileKv, n_patches - kv0);
+            for (int j = 0; j < kv_len; ++j) {
+                const __nv_bfloat16* kr = &s_k[j][lane * 4];
+                float qk = fmaf(q_reg[0], __bfloat162float(kr[0]),
+                           fmaf(q_reg[1], __bfloat162float(kr[1]),
+                           fmaf(q_reg[2], __bfloat162float(kr[2]),
+                                q_reg[3] * __bfloat162float(kr[3]))));
+                qk = warp_sum(qk) * kVisAttnScaleLog2;
+                const float new_m = fmaxf(m_max, qk);
+                const float alpha = (m_max == -INFINITY) ? 0.0f : exp2f(m_max - new_m);
+                const float p_wt = exp2f(qk - new_m);
+                l_sum = l_sum * alpha + p_wt;
+                m_max = new_m;
+                const __nv_bfloat16* vr = &s_v[j][lane * 4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    o_acc[i] = fmaf(p_wt, __bfloat162float(vr[i]), o_acc[i] * alpha);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (valid_q) {
+        const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+        __nv_bfloat16* op = out + (static_cast<long long>(q_idx) * local_heads + h) * kVisD + lane * 4;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) op[i] = __float2bfloat16_rn(o_acc[i] * inv_l);
+    }
+}
+
+// residual[i] = bf16(float(residual[i]) + float(x[i])).
+extern "C" __global__ __launch_bounds__(256) void m5_vis_residual_add(
+    __nv_bfloat16* __restrict__ residual, const __nv_bfloat16* __restrict__ x,
+    long long count) {
+    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < count) {
+        residual[i] = __float2bfloat16_rn(__bfloat162float(residual[i]) + __bfloat162float(x[i]));
+    }
+}
+
+// Fused SwiGLU: gate_up [rows, 2*inter] (gate | up) -> out [rows, inter] = silu(gate) * up.
+extern "C" __global__ __launch_bounds__(256) void m5_vis_swiglu(
+    const __nv_bfloat16* __restrict__ gate_up, __nv_bfloat16* __restrict__ out,
+    int rows, int inter) {
+    const long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const long long tot = static_cast<long long>(rows) * inter;
+    if (idx >= tot) return;
+    const long long r = idx / inter;
+    const long long c = idx % inter;
+    const float g = __bfloat162float(gate_up[r * (2 * inter) + c]);
+    const float u = __bfloat162float(gate_up[r * (2 * inter) + inter + c]);
+    out[idx] = __float2bfloat16_rn(silu_f32(g) * u);
+}
+
+// Channel-major 2x2 patch merger unfold:
+//   out[mh*mw_tot + mw][d*4 + (dy*2+dx)] = in[(2*mh+dy)*grid_w + (2*mw+dx)][d]
+extern "C" __global__ __launch_bounds__(256) void m5_vis_patch_merge_unfold(
+    const __nv_bfloat16* __restrict__ in, __nv_bfloat16* __restrict__ out,
+    int grid_h, int grid_w) {
+    const int mh_tot = grid_h >> 1;
+    const int mw_tot = grid_w >> 1;
+    const int tok = static_cast<int>(blockIdx.x);
+    if (tok >= mh_tot * mw_tot) return;
+    const int mh = tok / mw_tot;
+    const int mw = tok % mw_tot;
+    const long long p00 = static_cast<long long>(2 * mh + 0) * grid_w + (2 * mw + 0);
+    const long long p01 = static_cast<long long>(2 * mh + 0) * grid_w + (2 * mw + 1);
+    const long long p10 = static_cast<long long>(2 * mh + 1) * grid_w + (2 * mw + 0);
+    const long long p11 = static_cast<long long>(2 * mh + 1) * grid_w + (2 * mw + 1);
+    __nv_bfloat16* dst = out + static_cast<long long>(tok) * (4 * kVisH);
+    for (int d = static_cast<int>(threadIdx.x); d < kVisH; d += 256) {
+        dst[d * 4 + 0] = in[p00 * kVisH + d];
+        dst[d * 4 + 1] = in[p01 * kVisH + d];
+        dst[d * 4 + 2] = in[p10 * kVisH + d];
+        dst[d * 4 + 3] = in[p11 * kVisH + d];
+    }
+}
+
+// Tanh-approximated GeLU (VisionLanguageAdapter, projector_gelu_tanh_approximate=true).
+extern "C" __global__ __launch_bounds__(256) void m5_vis_gelu_tanh(
+    __nv_bfloat16* __restrict__ x, long long count) {
+    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const float v = __bfloat162float(x[i]);
+    constexpr float kSqrt2OverPi = 0.7978845608028654f;
+    const float inner = kSqrt2OverPi * (v + 0.044715f * v * v * v);
+    x[i] = __float2bfloat16_rn(0.5f * v * (1.0f + tanhf(inner)));
+}
+
+// Scatter projected image embeddings into the 3-stream wide residual rows at
+// `pos[0..count]`: X[pos[i]][s][d] = embeds[i][d] for s = 0..2 (384 threads x 8 bf16).
+extern "C" __global__ __launch_bounds__(384) void m5_vis_scatter_embed(
+    const __nv_bfloat16* __restrict__ embeds, const int* __restrict__ pos,
+    __nv_bfloat16* __restrict__ X, int count) {
+    const int i = static_cast<int>(blockIdx.x);
+    if (i >= count) return;
+    const int chunk = static_cast<int>(threadIdx.x);
+    const long long p = static_cast<long long>(pos[i]);
+    const uint4 packed = reinterpret_cast<const uint4*>(embeds + static_cast<long long>(i) * kH)[chunk];
+#pragma unroll
+    for (int s = 0; s < kS; ++s) {
+        reinterpret_cast<uint4*>(X + (p * kS + s) * kH)[chunk] = packed;
+    }
+}

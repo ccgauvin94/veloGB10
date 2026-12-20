@@ -12,6 +12,8 @@
 
 use super::config::*;
 use super::tok::TekkenTokenizer;
+use super::vision::preproc::{process_image_url, ImageProcessOptions, ProcessedImage};
+use super::vision::{emit_image_placeholders, MAX_IMAGES_PER_REQUEST, MAX_TOTAL_PATCHES};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{Map, Value};
 
@@ -22,6 +24,15 @@ pub struct ToolCall {
     pub arguments_json: String,
 }
 
+/// Ordered content part of a chat message. Text-only messages may leave `parts` empty
+/// and use `content`; messages with images populate `parts` so image placeholders stay
+/// at their exact position relative to surrounding text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContentPart {
+    Text(String),
+    ImageUrl(String),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ChatMessage {
     pub role: String,
@@ -29,6 +40,22 @@ pub struct ChatMessage {
     pub reasoning_content: String,
     pub tool_calls: Vec<ToolCall>,
     pub tool_call_id: String,
+    pub parts: Vec<ContentPart>,
+}
+
+/// One processed image and its placeholder span in the encoded prompt.
+#[derive(Clone, Debug)]
+pub struct ChatImage {
+    pub image: ProcessedImage,
+    pub token_offset: usize,
+    pub token_count: usize,
+}
+
+/// Encoded Mistral v15 prompt with processed images (empty for text-only).
+#[derive(Clone, Debug, Default)]
+pub struct EncodedChat {
+    pub token_ids: Vec<u32>,
+    pub images: Vec<ChatImage>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -382,19 +409,61 @@ fn encode_model_settings(
     Ok(())
 }
 
-pub fn encode_chat(
+fn encode_message_parts(
+    tok: &TekkenTokenizer,
+    msg: &ChatMessage,
+    out: &mut Vec<u32>,
+    images: &mut Vec<ChatImage>,
+) -> Result<()> {
+    if msg.parts.is_empty() {
+        append_text(tok, &msg.content, out);
+        return Ok(());
+    }
+    for part in &msg.parts {
+        match part {
+            ContentPart::Text(text) => append_text(tok, text, out),
+            ContentPart::ImageUrl(url) => {
+                if images.len() >= MAX_IMAGES_PER_REQUEST {
+                    bail!("too many images in one request (maximum {MAX_IMAGES_PER_REQUEST})");
+                }
+                let img = process_image_url(url, &ImageProcessOptions::default())
+                    .map_err(|e| anyhow!("invalid image: {e:#}"))?;
+                let total_patches: usize =
+                    images.iter().map(|i| i.image.num_patches()).sum::<usize>() + img.num_patches();
+                if total_patches > MAX_TOTAL_PATCHES {
+                    bail!(
+                        "request image patch count {total_patches} exceeds maximum {MAX_TOTAL_PATCHES}"
+                    );
+                }
+                let token_offset = emit_image_placeholders(img.grid_h, img.grid_w, out)?;
+                let token_count = img.num_image_tokens();
+                images.push(ChatImage {
+                    image: img,
+                    token_offset,
+                    token_count,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Encode a Mistral v15 chat prompt, decoding/preprocessing image content parts and
+/// emitting the `[IMG]` / `[IMG_BREAK]` / `[IMG_END]` placeholder sequence in order.
+pub fn encode_chat_with_images(
     tok: &TekkenTokenizer,
     messages: &[ChatMessage],
     effort: Option<&str>,
     default_effort: &str,
     response_format: &ResponseFormat,
     tool_jsons: &[String],
-) -> Result<Vec<u32>> {
+) -> Result<EncodedChat> {
     if messages.is_empty() {
         bail!("messages must not be empty");
     }
     let effort = resolve_effort(effort, tok, default_effort)?;
     let mut out = Vec::with_capacity(256);
+    let mut images: Vec<ChatImage> = Vec::new();
     out.push(TOK_BOS);
     let mut emitted_preamble = false;
     let mut emit_preamble = |out: &mut Vec<u32>| -> Result<()> {
@@ -410,13 +479,24 @@ pub fn encode_chat(
         match msg.role.as_str() {
             "system" | "developer" => {
                 out.push(TOK_BEGIN_SYSTEM);
-                append_text(tok, &msg.content, &mut out);
+                if msg.parts.is_empty() {
+                    append_text(tok, &msg.content, &mut out);
+                } else {
+                    for part in &msg.parts {
+                        match part {
+                            ContentPart::Text(text) => append_text(tok, text, &mut out),
+                            ContentPart::ImageUrl(_) => {
+                                bail!("images are not supported in system messages")
+                            }
+                        }
+                    }
+                }
                 out.push(TOK_END_SYSTEM);
             }
             "user" => {
                 emit_preamble(&mut out)?;
                 out.push(TOK_BEGIN_INST);
-                append_text(tok, &msg.content, &mut out);
+                encode_message_parts(tok, msg, &mut out, &mut images)?;
                 out.push(TOK_END_INST);
             }
             "assistant" => {
@@ -426,8 +506,16 @@ pub fn encode_chat(
                     append_text(tok, &msg.reasoning_content, &mut out);
                     out.push(TOK_END_THINK);
                 }
-                if !msg.content.is_empty() {
-                    append_text(tok, &msg.content, &mut out);
+                if msg.parts.is_empty() {
+                    if !msg.content.is_empty() {
+                        append_text(tok, &msg.content, &mut out);
+                    }
+                } else {
+                    for part in &msg.parts {
+                        if let ContentPart::Text(text) = part {
+                            append_text(tok, text, &mut out);
+                        }
+                    }
                 }
                 for tc in &msg.tool_calls {
                     out.push(TOK_TOOL_CALLS);
@@ -448,14 +536,34 @@ pub fn encode_chat(
             "tool" => {
                 emit_preamble(&mut out)?;
                 out.push(TOK_BEGIN_TOOL_RESULTS);
-                append_text(tok, &msg.content, &mut out);
+                encode_message_parts(tok, msg, &mut out, &mut images)?;
                 out.push(TOK_END_TOOL_RESULTS);
             }
             other => bail!("unsupported role: {other}"),
         }
     }
     emit_preamble(&mut out)?;
-    Ok(out)
+    Ok(EncodedChat { token_ids: out, images })
+}
+
+/// Text-only-compatible wrapper returning just the token ids.
+pub fn encode_chat(
+    tok: &TekkenTokenizer,
+    messages: &[ChatMessage],
+    effort: Option<&str>,
+    default_effort: &str,
+    response_format: &ResponseFormat,
+    tool_jsons: &[String],
+) -> Result<Vec<u32>> {
+    Ok(encode_chat_with_images(
+        tok,
+        messages,
+        effort,
+        default_effort,
+        response_format,
+        tool_jsons,
+    )?
+    .token_ids)
 }
 
 #[cfg(test)]
@@ -543,6 +651,7 @@ mod tests {
         for dir in [
             "/home/colin/work/velogb10",
             "/home/colin/velo-src",
+            "/home/colin/models/NemoChonk-Nano-95B-A7B-Preview",
             "/mnt/data/model-archive/mistral-5-nano-95b-a7b-preview-mxfp4",
         ] {
             let p = std::path::Path::new(dir).join("tekken.json");
@@ -741,6 +850,70 @@ mod tests {
         let ids = encode_chat(&tok, &msgs_arg, Some("max"), "max", &ResponseFormat::None, &[])
             .unwrap();
         assert!(tok.decode(&ids, false).contains(r#"[ARGS]{"x": 1e-05}"#));
+    }
+
+    #[test]
+    fn image_content_parts_emit_placeholders_in_order() {
+        use crate::mistral5::config::{TOK_IMG, TOK_IMG_END};
+        use base64::Engine as _;
+        let Some(tok) = test_tok() else { return };
+        // 28x28 solid PNG -> grid 2x2 -> 1 merged token row x 1 column -> [IMG][IMG_END].
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(28, 28, image::Rgb([200, 10, 10])))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        let url = format!("data:image/png;base64,{b64}");
+        let msgs = vec![ChatMessage {
+            role: "user".into(),
+            parts: vec![
+                ContentPart::Text("before ".into()),
+                ContentPart::ImageUrl(url),
+                ContentPart::Text(" after".into()),
+            ],
+            ..Default::default()
+        }];
+        let enc = encode_chat_with_images(
+            &tok,
+            &msgs,
+            Some("high"),
+            "high",
+            &ResponseFormat::None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(enc.images.len(), 1);
+        let img = &enc.images[0];
+        assert_eq!((img.image.grid_h, img.image.grid_w), (2, 2));
+        assert_eq!(img.token_count, 1);
+        assert_eq!(img.token_offset, enc.token_ids.iter().position(|&t| t == TOK_IMG).unwrap());
+        assert_eq!(enc.token_ids[img.token_offset], TOK_IMG);
+        assert_eq!(enc.token_ids[img.token_offset + 1], TOK_IMG_END);
+        // "before " text precedes the placeholder, " after" follows it.
+        let before = tok.encode("before ", false);
+        let after = tok.encode(" after", false);
+        let before_off = img.token_offset - before.len();
+        assert_eq!(&enc.token_ids[before_off..img.token_offset], before.as_slice());
+        assert_eq!(
+            &enc.token_ids[img.token_offset + 2..img.token_offset + 2 + after.len()],
+            after.as_slice()
+        );
+
+        // Images are rejected in system messages.
+        let sys = vec![ChatMessage {
+            role: "system".into(),
+            parts: vec![ContentPart::ImageUrl("data:image/png;base64,AAAA".into())],
+            ..Default::default()
+        }];
+        assert!(encode_chat_with_images(
+            &tok,
+            &sys,
+            Some("high"),
+            "high",
+            &ResponseFormat::None,
+            &[]
+        )
+        .is_err());
     }
 
     #[test]

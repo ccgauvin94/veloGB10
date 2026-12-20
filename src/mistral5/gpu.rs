@@ -68,6 +68,15 @@ pub const FNS: &[&str] = &[
     "m5_dsa_attention_tc_sparse",
     "m5_mxf8_gemm_tc",
     "m5_bf16_gemm_tc",
+    // Pixtral vision tower (head-only)
+    "m5_vis_rms_norm",
+    "m5_vis_qkv_rope_split",
+    "m5_vis_flash_attn",
+    "m5_vis_residual_add",
+    "m5_vis_swiglu",
+    "m5_vis_patch_merge_unfold",
+    "m5_vis_gelu_tanh",
+    "m5_vis_scatter_embed",
 ];
 
 /// Owned device allocation (raw CUdeviceptr) that frees on drop.
@@ -1322,6 +1331,126 @@ impl Gpu {
         a.v(aq).v(as_).v(w2).v(w2_scale).v(wts).v(ytmp).v(flat_pairs)
             .v(tile_e).v(tile_start).v(tile_cnt).v(n_tiles as i32).v(k_local as i32);
         self.launch("m5_moe_down_mx4_tc", (6, n_tiles as u32, 1), (256, 1, 1), 0, &mut a)
+    }
+
+    // ---- Pixtral vision tower kernels (head-only) ----
+
+    /// RMSNorm(2048, eps=1e-5) with FP32 weights over `rows` BF16 rows.
+    pub fn vis_rms_norm(&self, x: u64, w: u64, out: u64, rows: usize) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut a = KArgs::new();
+        a.v(x).v(w).v(out);
+        self.launch("m5_vis_rms_norm", (rows as u32, 1, 1), (256, 1, 1), 0, &mut a)
+    }
+
+    /// Split packed QKV [N, 3*H*128] into head-major Q/K/V and apply interleaved 2D RoPE.
+    pub fn vis_qkv_rope_split(
+        &self,
+        qkv: u64,
+        q: u64,
+        k: u64,
+        v: u64,
+        grid_h: usize,
+        grid_w: usize,
+        heads: usize,
+    ) -> Result<()> {
+        let n = grid_h * grid_w;
+        if n == 0 || heads == 0 {
+            return Ok(());
+        }
+        let mut a = KArgs::new();
+        a.v(qkv).v(q).v(k).v(v).v(grid_h as i32).v(grid_w as i32).v(heads as i32);
+        self.launch(
+            "m5_vis_qkv_rope_split",
+            (n as u32, heads as u32, 1),
+            (64, 1, 1),
+            0,
+            &mut a,
+        )
+    }
+
+    /// Bidirectional BF16 FlashAttention over `n_patches` patches for `heads` heads.
+    pub fn vis_flash_attn(
+        &self,
+        q: u64,
+        k: u64,
+        v: u64,
+        out: u64,
+        n_patches: usize,
+        heads: usize,
+        first: usize,
+        rows: usize,
+    ) -> Result<()> {
+        if rows == 0 || n_patches == 0 || heads == 0 {
+            return Ok(());
+        }
+        let gx = rows.div_ceil(8) as u32;
+        let mut a = KArgs::new();
+        a.v(q).v(k).v(v).v(out)
+            .v(n_patches as i32)
+            .v(heads as i32)
+            .v(first as i32)
+            .v(rows as i32);
+        self.launch("m5_vis_flash_attn", (gx, heads as u32, 1), (256, 1, 1), 0, &mut a)
+    }
+
+    pub fn vis_residual_add(&self, residual: u64, x: u64, count: usize) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let grid = count.div_ceil(256) as u32;
+        let mut a = KArgs::new();
+        a.v(residual).v(x).v(count as i64);
+        self.launch("m5_vis_residual_add", (grid, 1, 1), (256, 1, 1), 0, &mut a)
+    }
+
+    pub fn vis_swiglu(&self, gate_up: u64, out: u64, rows: usize, inter: usize) -> Result<()> {
+        let tot = rows.saturating_mul(inter);
+        if tot == 0 {
+            return Ok(());
+        }
+        let grid = tot.div_ceil(256) as u32;
+        let mut a = KArgs::new();
+        a.v(gate_up).v(out).v(rows as i32).v(inter as i32);
+        self.launch("m5_vis_swiglu", (grid, 1, 1), (256, 1, 1), 0, &mut a)
+    }
+
+    pub fn vis_patch_merge_unfold(
+        &self,
+        inp: u64,
+        out: u64,
+        grid_h: usize,
+        grid_w: usize,
+    ) -> Result<()> {
+        let toks = (grid_h / 2).saturating_mul(grid_w / 2);
+        if toks == 0 {
+            return Ok(());
+        }
+        let mut a = KArgs::new();
+        a.v(inp).v(out).v(grid_h as i32).v(grid_w as i32);
+        self.launch("m5_vis_patch_merge_unfold", (toks as u32, 1, 1), (256, 1, 1), 0, &mut a)
+    }
+
+    pub fn vis_gelu_tanh(&self, x: u64, count: usize) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let grid = count.div_ceil(256) as u32;
+        let mut a = KArgs::new();
+        a.v(x).v(count as i64);
+        self.launch("m5_vis_gelu_tanh", (grid, 1, 1), (256, 1, 1), 0, &mut a)
+    }
+
+    /// Scatter `count` BF16 embedding rows into `X[pos[i]][0..3][3072]`.
+    pub fn vis_scatter_embed(&self, embeds: u64, pos: u64, x: u64, count: usize) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let mut a = KArgs::new();
+        a.v(embeds).v(pos).v(x).v(count as i32);
+        self.launch("m5_vis_scatter_embed", (count as u32, 1, 1), (384, 1, 1), 0, &mut a)
     }
 
     pub fn d2d_copy(&self, dst: u64, src: u64, bytes: usize) -> Result<()> {

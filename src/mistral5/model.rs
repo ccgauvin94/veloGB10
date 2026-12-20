@@ -19,6 +19,7 @@
 use super::config::*;
 use super::tp::shard::TpGeom;
 use super::gpu::{DevBuf, Gpu};
+use super::vision::{self, ImageInput, ImageMeta};
 use super::weights::*;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::path::Path;
@@ -80,9 +81,10 @@ fn checked_seq_bytes(cap: usize, per_tok: usize, what: &str) -> Result<usize> {
     })
 }
 
-/// Image placeholder tokens must never hit the text-only prefix cache: this
-/// model has no vision tower yet, so restoring/saving hidden state keyed only
-/// by token ids could later collide with multimodal placeholder encoding.
+/// Image placeholder tokens must never hit the text-only prefix cache:
+/// restoring/saving hidden state keyed only by token ids could collide with a
+/// different image occupying the same placeholder span. Media requests keep the
+/// exact pre-vision text path for everything else.
 fn has_image_tokens(tokens: &[u32]) -> bool {
     tokens
         .iter()
@@ -183,6 +185,14 @@ struct Ws {
     moe_tile_e: DevBuf,       // i32 expert id per TC route tile
     moe_tile_start: DevBuf,   // i32 first flat_pairs index per TC tile
     moe_tile_cnt: DevBuf,     // i32 route count per TC tile (1..64)
+    vision_pos: DevBuf,       // i32 [MAX_CHUNK] chunk-local image token positions
+}
+
+/// Chunk-local image embedding splice: `positions[i]` is a position inside the
+/// chunk whose `[IMG]` embedding is `embeds_ptr + i * HIDDEN * 2`.
+struct VisionChunk {
+    embeds_ptr: u64,
+    positions: Vec<i32>,
 }
 
 /// Where the MTP step reads its trunk hidden state from. Resolved to a device
@@ -199,6 +209,12 @@ pub struct Mistral5Model {
     pub geom: TpGeom,
     pub tp: Option<super::tp::TpRank>,
     pub weights: Weights,
+    /// Pixtral vision tower: present on TP1 and on the TP2 head (rank 0) only.
+    vision: Option<super::vision::tower::VisionTower>,
+    /// BF16 projected image embeddings for the current media prompt:
+    /// contiguous `[total_image_tokens, HIDDEN]`. Under TP2 the head fills it and
+    /// the node receives the identical contents via a lockstep BF16 all-reduce.
+    vision_embeds: DevBuf,
     pub max_seq: usize,
     pub cur_pos: usize,
     pub tok: std::sync::Arc<super::tok::TekkenTokenizer>,
@@ -229,7 +245,8 @@ impl Mistral5Model {
         let gpu = Gpu::new().context("init CUDA/GPU module")?;
         eprintln!("[mistral5] loading weights from {} ({}) ...", dir.display(), geom.describe());
         let t0 = std::time::Instant::now();
-        let weights = load_weights(dir, &gpu, &cfg, &geom)?;
+        let mut weights = load_weights(dir, &gpu, &cfg, &geom)?;
+        let vision = weights.vision.take().map(super::vision::tower::VisionTower::new);
         eprintln!("[mistral5] weights loaded in {:.1}s", t0.elapsed().as_secs_f64());
         let max_seq = max_seq.min(cfg.max_positions.max(1)).max(1);
         let seq_cap = initial_seq_capacity(max_seq);
@@ -348,6 +365,7 @@ impl Mistral5Model {
             moe_tile_e: gpu.alloc_named(tc_tile_cap * 4, "moe_tile_e")?,
             moe_tile_start: gpu.alloc_named(tc_tile_cap * 4, "moe_tile_start")?,
             moe_tile_cnt: gpu.alloc_named(tc_tile_cap * 4, "moe_tile_cnt")?,
+            vision_pos: gpu.alloc_named(MAX_CHUNK * 4, "vision_pos")?,
         };
         let gdp_rec_bytes = GDP_LAYERS * geom.gdp_state_floats() * 4;
         let gdp_conv_bytes = GDP_LAYERS * geom.gdp_conv_elems() * 2;
@@ -368,6 +386,8 @@ impl Mistral5Model {
             geom,
             tp: None,
             weights,
+            vision,
+            vision_embeds: DevBuf::empty(),
             max_seq,
             cur_pos: 0,
             tok,
@@ -1390,7 +1410,7 @@ impl Mistral5Model {
     }
 
     fn forward_chunk(&mut self, tokens: &[u32], pos0: usize, want_logits: bool) -> Result<()> {
-        self.forward_chunk_ex(tokens, pos0, if want_logits { 1 } else { 0 }, false)
+        self.forward_chunk_ex(tokens, pos0, if want_logits { 1 } else { 0 }, false, None)
     }
 
     fn forward_chunk_ex(
@@ -1399,6 +1419,7 @@ impl Mistral5Model {
         pos0: usize,
         logits_rows: u8,
         ckpt: bool,
+        vision: Option<&VisionChunk>,
     ) -> Result<()> {
         let t = tokens.len();
         ensure!(t > 0 && t <= MAX_CHUNK, "chunk size {t} outside 1..={MAX_CHUNK}");
@@ -1412,6 +1433,19 @@ impl Mistral5Model {
         let tok_i32: Vec<i32> = tokens.iter().map(|&x| x as i32).collect();
         self.gpu.htod_i32(ws.tokens.ptr, &tok_i32)?;
         self.gpu.embed_gather(self.weights.embed.ptr(), ws.tokens.ptr, ws.x_res.ptr, t)?;
+        // Pixtral image tokens: overwrite the text-token embeddings for `[IMG]` positions in
+        // this chunk with the projected vision embeddings (all 3 wide-residual streams).
+        if let Some(vc) = vision {
+            if !vc.positions.is_empty() {
+                self.gpu.htod_i32(ws.vision_pos.ptr, &vc.positions)?;
+                self.gpu.vis_scatter_embed(
+                    vc.embeds_ptr,
+                    ws.vision_pos.ptr,
+                    ws.x_res.ptr,
+                    vc.positions.len(),
+                )?;
+            }
+        }
 
         // Initial read for block 0.
         self.read_block_entry(0, t)?;
@@ -1530,7 +1564,18 @@ impl Mistral5Model {
     /// `prefix_len` to the TP node, then restores/forwards identically on both
     /// ranks.
     pub fn process_tokens(&mut self, tokens: &[u32], want_last_logits: bool) -> Result<()> {
-        self.process_tokens_inner(tokens, want_last_logits, None, None)
+        self.process_tokens_inner(tokens, want_last_logits, None, None, None, None)
+    }
+
+    /// Head/TP1 entry point for a prompt that may carry Pixtral images. Each
+    /// `ImageInput` carries its processed patches + token span metadata.
+    pub fn process_tokens_with_images(
+        &mut self,
+        tokens: &[u32],
+        images: &[ImageInput],
+        want_last_logits: bool,
+    ) -> Result<()> {
+        self.process_tokens_inner(tokens, want_last_logits, None, None, Some(images), None)
     }
 
     /// Node-side entry point for `Op::Forward { prefix_len }`: resolves the
@@ -1545,19 +1590,28 @@ impl Mistral5Model {
         want_last_logits: bool,
         announced_prefix_len: usize,
     ) -> Result<()> {
-        self.process_tokens_inner(tokens, want_last_logits, Some(announced_prefix_len), None)
+        self.process_tokens_inner(
+            tokens,
+            want_last_logits,
+            Some(announced_prefix_len),
+            None,
+            None,
+            Some(&[]),
+        )
     }
 
     /// Node-side entry point used by the TP serving loop: resolves the
     /// announced prefix (memory or disk), invokes `prefix_ack(accepted_len)`
     /// when `announced_prefix_len > 0` (accepted is the announced length or
     /// 0 to request a head-side full-prefill fallback), then restores and
-    /// forwards in lockstep using only the accepted length.
+    /// forwards in lockstep using only the accepted length. `images` carries
+    /// the head's image span metadata (empty for text-only requests).
     pub fn process_tokens_tp_node_acked(
         &mut self,
         tokens: &[u32],
         want_last_logits: bool,
         announced_prefix_len: usize,
+        images: &[ImageMeta],
         prefix_ack: &mut dyn FnMut(usize) -> Result<()>,
     ) -> Result<()> {
         self.process_tokens_inner(
@@ -1565,7 +1619,145 @@ impl Mistral5Model {
             want_last_logits,
             Some(announced_prefix_len),
             Some(prefix_ack),
+            None,
+            Some(images),
         )
+    }
+
+    /// Node-side entry point for `Op::Forward { prefix_len, images }` without a
+    /// prefix-ack callback: receives the image span metadata from the head,
+    /// zeroes its embedding buffer, and joins the lockstep BF16 embedding
+    /// broadcast before forwarding in lockstep.
+    pub fn process_tokens_tp_node_with_images(
+        &mut self,
+        tokens: &[u32],
+        want_last_logits: bool,
+        announced_prefix_len: usize,
+        images: &[ImageMeta],
+    ) -> Result<()> {
+        self.process_tokens_inner(
+            tokens,
+            want_last_logits,
+            Some(announced_prefix_len),
+            None,
+            None,
+            Some(images),
+        )
+    }
+
+    /// Validate image spans against the prompt tokens and return the global
+    /// prompt positions of every `[IMG]` token in embedding-row order.
+    fn validate_image_prompt(tokens: &[u32], metas: &[ImageMeta]) -> Result<Vec<usize>> {
+        if metas.len() > vision::MAX_IMAGES_PER_REQUEST {
+            bail!(
+                "too many images in one request: {} > {}",
+                metas.len(),
+                vision::MAX_IMAGES_PER_REQUEST
+            );
+        }
+        let mut positions = Vec::new();
+        let mut last_end = 0usize;
+        let mut total_patches = 0usize;
+        for (i, m) in metas.iter().enumerate() {
+            m.validate().map_err(|e| anyhow!("image[{i}] metadata: {e}"))?;
+            if m.token_offset < last_end {
+                bail!(
+                    "image[{i}] span starts at {} before previous image end {last_end}",
+                    m.token_offset
+                );
+            }
+            vision::validate_image_placeholders(
+                tokens,
+                m.token_offset,
+                m.token_count,
+                m.grid_h,
+                m.grid_w,
+            )
+            .map_err(|e| anyhow!("image[{i}]: {e}"))?;
+            let span = m.placeholder_span();
+            last_end = m
+                .token_offset
+                .checked_add(span)
+                .ok_or_else(|| anyhow!("image[{i}] token span overflow"))?;
+            total_patches = total_patches
+                .checked_add(m.grid_h * m.grid_w)
+                .ok_or_else(|| anyhow!("image patch count overflow"))?;
+            if total_patches > vision::MAX_TOTAL_PATCHES {
+                bail!(
+                    "request carries {total_patches} image patches, exceeding the limit {}",
+                    vision::MAX_TOTAL_PATCHES
+                );
+            }
+            positions.extend(vision::image_token_positions(
+                m.token_offset,
+                m.grid_h,
+                m.grid_w,
+            ));
+        }
+        Ok(positions)
+    }
+
+    /// Encode every image on the head/TP1 into `self.vision_embeds` (contiguous
+    /// `[total_rows, HIDDEN]` BF16). Runs BEFORE `Op::Forward` is broadcast so a
+    /// preprocessing/vision failure leaves the TP2 node idle instead of spinning
+    /// in the embedding broadcast.
+    fn encode_vision_for_prompt(
+        &mut self,
+        metas: &[ImageMeta],
+        images: Option<&[ImageInput]>,
+    ) -> Result<()> {
+        let total_rows: usize = metas.iter().map(|m| m.token_count).sum();
+        let bytes = total_rows
+            .checked_mul(HIDDEN * 2)
+            .ok_or_else(|| anyhow!("vision embedding buffer overflow ({total_rows} rows)"))?;
+        grow_buf(&self.gpu, &mut self.vision_embeds, bytes, "vision_embeds")?;
+        let vision = self
+            .vision
+            .as_mut()
+            .ok_or_else(|| anyhow!("image input requires the Pixtral vision tower (params.json has no vision_encoder)"))?;
+        let imgs = images.ok_or_else(|| anyhow!("head/TP1 image prompt is missing image patches"))?;
+        ensure!(
+            imgs.len() == metas.len(),
+            "image input count {} != metadata count {}",
+            imgs.len(),
+            metas.len()
+        );
+        let mut row = 0usize;
+        for (i, (im, meta)) in imgs.iter().zip(metas.iter()).enumerate() {
+            im.validate().map_err(|e| anyhow!("image[{i}] patches: {e}"))?;
+            ensure!(
+                im.meta == *meta,
+                "image[{i}] metadata mismatch between patches and prompt"
+            );
+            let out_ptr = self.vision_embeds.ptr + (row * HIDDEN * 2) as u64;
+            vision
+                .encode_image(&self.gpu, &im.patches, meta.grid_h, meta.grid_w, out_ptr)
+                .with_context(|| format!("vision encode image[{i}]"))?;
+            row += meta.token_count;
+        }
+        Ok(())
+    }
+
+    /// Lockstep embedding broadcast for TP2. The node zeroes its buffer and
+    /// joins the head's in-place BF16 all-reduce, yielding the exact head
+    /// embeddings on both ranks (emb + 0 = emb). No-op on TP1.
+    fn join_vision_broadcast(&mut self, total_rows: usize) -> Result<()> {
+        let bytes = total_rows
+            .checked_mul(HIDDEN * 2)
+            .ok_or_else(|| anyhow!("vision embedding buffer overflow ({total_rows} rows)"))?;
+        grow_buf(&self.gpu, &mut self.vision_embeds, bytes, "vision_embeds")?;
+        let is_node = self.tp.as_ref().map(|t| !t.is_head).unwrap_or(false);
+        if is_node {
+            self.gpu
+                .memset_zero_async(self.vision_embeds.ptr, bytes)?;
+        }
+        if let Some(tp) = &self.tp {
+            if tp.world() > 1 {
+                tp.all_reduce_bf16(self.gpu.stream, self.vision_embeds.ptr, total_rows * HIDDEN)?;
+                self.tp_check_abort()?;
+            }
+        }
+        Ok(())
     }
 
     fn process_tokens_inner(
@@ -1574,6 +1766,8 @@ impl Mistral5Model {
         want_last_logits: bool,
         announced_prefix: Option<usize>,
         mut prefix_ack: Option<&mut dyn FnMut(usize) -> Result<()>>,
+        images: Option<&[ImageInput]>,
+        image_metas: Option<&[ImageMeta]>,
     ) -> Result<()> {
         ensure!(!tokens.is_empty(), "tokens must not be empty");
         let is_node = self.tp.as_ref().map(|t| !t.is_head).unwrap_or(false);
@@ -1583,6 +1777,18 @@ impl Mistral5Model {
         if !is_node && announced_prefix.is_some() {
             bail!("head/TP1 process_tokens does not accept an announced prefix_len");
         }
+        let metas: Vec<ImageMeta> = match (images, image_metas) {
+            (Some(imgs), None) => {
+                for (i, im) in imgs.iter().enumerate() {
+                    im.validate().map_err(|e| anyhow!("image[{i}] patches: {e}"))?;
+                }
+                imgs.iter().map(|im| im.meta.clone()).collect()
+            }
+            (None, Some(ms)) => ms.to_vec(),
+            (Some(_), Some(_)) => bail!("image inputs and image metadata both supplied"),
+            (None, None) => Vec::new(),
+        };
+        let image_positions = Self::validate_image_prompt(tokens, &metas)?;
         let need = self
             .cur_pos
             .checked_add(tokens.len())
@@ -1593,7 +1799,13 @@ impl Mistral5Model {
         // prefix restore / chunk forward. The node grows itself on receipt.
         self.ensure_seq_capacity(need)?;
         let fresh = self.cur_pos == 0;
-        let has_media = has_image_tokens(tokens);
+        if !metas.is_empty() && !fresh {
+            bail!(
+                "image prompt requires a fresh sequence (cur_pos={}, reset the model first)",
+                self.cur_pos
+            );
+        }
+        let has_media = has_image_tokens(tokens) || !metas.is_empty();
         let cache_ok = prefix_cache::eligible_for_cache(
             fresh,
             has_media,
@@ -1601,6 +1813,11 @@ impl Mistral5Model {
             tokens.len(),
             self.prefix_cache.min_tokens(),
         );
+        // Head/TP1 runs the Pixtral tower BEFORE announcing Op::Forward: any
+        // vision failure returns to the client while the TP2 node stays idle.
+        if !is_node && !metas.is_empty() {
+            self.encode_vision_for_prompt(&metas, images)?;
+        }
         let mut planned_entry: Option<Arc<prefix_cache::PrefixEntry>> = None;
         let mut planned_len = 0usize;
         if !is_node {
@@ -1617,6 +1834,7 @@ impl Mistral5Model {
                     tokens: tokens.to_vec(),
                     want_logits: want_last_logits,
                     prefix_len: planned_len,
+                    images: metas.clone(),
                 };
                 if planned_len > 0 {
                     // TP2 prefix handshake: the node resolves the exact
@@ -1740,16 +1958,49 @@ impl Mistral5Model {
             }
             return Ok(());
         }
+        // Vision: head already encoded; both TP ranks now join the lockstep
+        // embedding broadcast once per prompt before forwarding any chunk.
+        if !metas.is_empty() {
+            let total_rows: usize = metas.iter().map(|m| m.token_count).sum();
+            self.join_vision_broadcast(total_rows)?;
+        }
         let snapshot_from_zero = fresh;
         let min_tokens = self.prefix_cache.min_tokens();
         let snap_stride = self.prefix_cache.snap_stride();
         let forward_started = std::time::Instant::now();
         let mut off = start;
+        let mut img_cursor = 0usize;
         while off < tokens.len() {
             let n = (tokens.len() - off).min(MAX_CHUNK);
             let last = off + n == tokens.len();
             let pos0 = self.cur_pos;
-            self.forward_chunk(&tokens[off..off + n], pos0, want_last_logits && last)?;
+            let mut vision_chunk: Option<VisionChunk> = None;
+            if !metas.is_empty() {
+                let chunk_start = off;
+                let chunk_end = off + n;
+                while img_cursor < image_positions.len() && image_positions[img_cursor] < chunk_start {
+                    img_cursor += 1;
+                }
+                let first_row = img_cursor;
+                let mut positions = Vec::new();
+                while img_cursor < image_positions.len() && image_positions[img_cursor] < chunk_end {
+                    positions.push((image_positions[img_cursor] - chunk_start) as i32);
+                    img_cursor += 1;
+                }
+                if !positions.is_empty() {
+                    vision_chunk = Some(VisionChunk {
+                        embeds_ptr: self.vision_embeds.ptr + (first_row * HIDDEN * 2) as u64,
+                        positions,
+                    });
+                }
+            }
+            self.forward_chunk_ex(
+                &tokens[off..off + n],
+                pos0,
+                if want_last_logits && last { 1 } else { 0 },
+                false,
+                vision_chunk.as_ref(),
+            )?;
             self.gpu.sync()?;
             self.cur_pos += n;
             off += n;
@@ -1897,7 +2148,7 @@ impl Mistral5Model {
 
     /// Node-side verify forward (matches head's spec_verify_greedy forward exactly).
     pub fn tp_node_verify(&mut self, tokens: &[u32], pos0: usize) -> Result<()> {
-        self.forward_chunk_ex(tokens, pos0, 2, true)
+        self.forward_chunk_ex(tokens, pos0, 2, true, None)
     }
 
     /// Node-side commit of a verify round: rollback GDP + cur_pos to the accepted prefix.
@@ -2320,7 +2571,7 @@ impl Mistral5Model {
                 tp.broadcast_op(&super::tp::Op::Verify { tokens: toks.clone(), pos0 })?;
             }
         }
-        self.forward_chunk_ex(&toks, pos0, 2, true)?;
+        self.forward_chunk_ex(&toks, pos0, 2, true, None)?;
         let mut preds = vec![0i32; 1 + k];
         self.gpu.dtoh_at::<i32>(self.ws.argmax_ids.ptr, &mut preds)?;
         let mut acc = 0usize;
@@ -2371,7 +2622,7 @@ impl Mistral5Model {
                 tp.broadcast_op(&super::tp::Op::Verify { tokens: toks.clone(), pos0 })?;
             }
         }
-        self.forward_chunk_ex(&toks, pos0, 3, true)?;
+        self.forward_chunk_ex(&toks, pos0, 3, true, None)?;
         Ok(())
     }
 

@@ -15,4 +15,5 @@ pub mod weights;
 pub mod model;
 pub mod serve;
 pub mod tp;
+pub mod vision;
 pub mod tool_calls;

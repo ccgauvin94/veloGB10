@@ -28,6 +28,11 @@ pub enum Op {
         /// diverges (a rejection downgrades both ranks to a full prefill).
         #[serde(default)]
         prefix_len: usize,
+        /// Image spans in the prompt (empty for text-only). When non-empty the
+        /// head runs the Pixtral tower, then both ranks join lockstep BF16
+        /// all-reduce(s) broadcasting the projected embeddings to the node.
+        #[serde(default)]
+        images: Vec<crate::mistral5::vision::ImageMeta>,
     },
     /// Node -> head prefix handshake reply for a non-zero
     /// `Op::Forward { prefix_len }`: the announced length if the node found

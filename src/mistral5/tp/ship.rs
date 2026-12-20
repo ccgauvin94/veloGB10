@@ -7,7 +7,12 @@
 //! * attention + dense/shared FFN + norms/connections: ~13.4 GB,
 //! * MTP (`mtp_*`, `mtp_layers.0.*`): 1.88 GB,
 //! * Pixtral vision tower (`vision_encoder.*`, `vision_language_adapter.*`, `patch_merger.*`,
-//!   `pre_mm_projector_norm.*`): 3.34 GB — **never read** by `mistral5::weights::load_weights`.
+//!   `pre_mm_projector_norm.*`): 3.34 GB — **head-only**: the TP2 head (rank 0) loads the full
+//!   tower directly from the source pack (`mistral5::weights::load_weights` reads it when
+//!   `rank == 0` / TP1), encodes images, and broadcasts the projected BF16 image embeddings to
+//!   the node via a lockstep all-reduce. The node's shard **keeps excluding** every vision
+//!   tensor (`is_vision`), so existing `~/.cache/gb10_tp` node caches remain valid and need no
+//!   invalidation/re-ship for vision support.
 //!
 //! # Two layouts
 //!
@@ -61,7 +66,8 @@ pub const DEAL: &str = "tp";
 /// (see the module docs for the exact hook). Flip to `true` after applying that loader change.
 pub const LOADER_READS_PRESLICED: bool = true;
 
-/// Vision-tower tensors are head-only (the first-pass loader never opens them).
+/// Vision-tower tensors are head-only: loaded by TP1 / TP2 rank 0 from the full source pack,
+/// never shipped to the TP2 node (its loader skips the tower when `geom.rank != 0`).
 pub fn is_vision(name: &str) -> bool {
     name.starts_with("vision_encoder.")
         || name.starts_with("vision_language_adapter.")
@@ -453,7 +459,7 @@ fn build_plan(dir: &Path, world: usize, rank: usize, presliced_layout: bool) -> 
         let mut pieces: Vec<Piece> = Vec::with_capacity(ents.len());
         for (name, e) in ents {
             if is_vision(&name) {
-                continue; // head-only vision tower: never read by the loader
+                continue; // head-only vision tower: loaded from the source pack on rank 0 only
             }
             let piece = if presliced_layout {
                 slice_piece(&name, &e, &path, &geom, mx4, &mut presliced)?

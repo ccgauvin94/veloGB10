@@ -31,10 +31,11 @@
 //! and accepts `logprobs: true` as depth 0 for client compatibility. Sampling defaults and
 //! validation are shared with chat (`top_p` must be in `(0, 1]`; default `min_p = 0.005`).
 
-use super::chat::{self, ChatMessage, ResponseFormat, ToolCall};
+use super::chat::{self, ChatMessage, ContentPart, ResponseFormat, ToolCall};
 use super::config::*;
 use super::model::{Mistral5Model, Rng, SamplingParams};
 use super::tok::TekkenTokenizer;
+use super::vision::ImageInput;
 use super::tool_calls::{
     self, ParsedToolOutput, ToolCallOut, ToolCallStreamParser, ToolParseOptions,
 };
@@ -67,6 +68,8 @@ struct App {
     default_effort: Arc<String>,
     max_seq: usize,
     api_key: Option<Arc<String>>,
+    /// True when the loaded model pack has a Pixtral vision encoder (params.json vision_encoder).
+    has_vision: bool,
     /// Shared vocabulary byte trie for `crate::json_schema`, built lazily on the first
     /// schema-constrained request (262K Tekken ids; one trie per server process).
     schema_vocab: Arc<OnceLock<VocabTable>>,
@@ -155,13 +158,15 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     // The model clamps the requested context to the checkpoint's max_positions; App.max_seq must
     // reflect the actual capacity so prompt/length checks match what the model can allocate.
     let max_seq = model.max_seq;
+    let has_vision = model.cfg.has_vision;
     let tok = model.tok.clone();
     let default_effort = resolve_default_effort(&tok, &default_effort)?;
     eprintln!(
-        "[mistral5] ready in {:.1}s; expert_fmt={:?} kv={}",
+        "[mistral5] ready in {:.1}s; expert_fmt={:?} kv={} vision={}",
         t0.elapsed().as_secs_f64(),
         model.cfg.expert_fmt,
-        if model.cfg.dsa_fp8_kv { "fp8" } else { "bf16" }
+        if model.cfg.dsa_fp8_kv { "fp8" } else { "bf16" },
+        if has_vision { "pixtral-30L" } else { "off" }
     );
     let app = Arc::new(App {
         model: Arc::new(Mutex::new(model)),
@@ -170,6 +175,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
         default_effort: Arc::new(default_effort),
         max_seq,
         api_key: api_key.map(Arc::new),
+        has_vision,
         schema_vocab: Arc::new(OnceLock::new()),
     });
     let router = Router::new()
@@ -272,14 +278,15 @@ fn parse_content_parts_for_message(
     role: &str,
     index: usize,
     out: &mut String,
+    parts: &mut Vec<ContentPart>,
 ) -> Result<(), String> {
     match content {
         Value::String(s) => {
             out.push_str(s);
             Ok(())
         }
-        Value::Array(parts) => {
-            for p in parts {
+        Value::Array(arr) => {
+            for p in arr {
                 let obj = p
                     .as_object()
                     .ok_or_else(|| format!("messages[{index}]: content parts must be objects"))?;
@@ -295,6 +302,7 @@ fn parse_content_parts_for_message(
                             format!("messages[{index}]: text content part must contain a string text")
                         })?;
                         out.push_str(t);
+                        parts.push(ContentPart::Text(t.to_string()));
                     }
                     "refusal" => {
                         if role != "assistant" {
@@ -308,13 +316,34 @@ fn parse_content_parts_for_message(
                             )
                         })?;
                         out.push_str(t);
+                        parts.push(ContentPart::Text(t.to_string()));
                     }
                     "image_url" | "image" | "input_image" => {
-                        return Err(
-                            "image input is not supported yet by this mistral5 server (text-only \
-                             frontend)"
-                                .into(),
-                        );
+                        let url = if let Some(img) = obj.get("image_url") {
+                            if let Some(s) = img.as_str() {
+                                s.to_string()
+                            } else if let Some(u) = img.get("url").and_then(Value::as_str) {
+                                u.to_string()
+                            } else {
+                                return Err(format!(
+                                    "messages[{index}]: image_url content part must contain a string image_url.url"
+                                ));
+                            }
+                        } else if let Some(u) = obj.get("url").and_then(Value::as_str) {
+                            u.to_string()
+                        } else if let Some(u) = obj.get("image").and_then(Value::as_str) {
+                            u.to_string()
+                        } else if let Some(b) = obj.get("base64").and_then(Value::as_str) {
+                            format!("data:image/png;base64,{b}")
+                        } else {
+                            return Err(format!(
+                                "messages[{index}]: image content part must contain image_url.url, url, image, or base64"
+                            ));
+                        };
+                        if url.is_empty() {
+                            return Err(format!("messages[{index}]: image_url must not be empty"));
+                        }
+                        parts.push(ContentPart::ImageUrl(url));
                     }
                     "video_url" | "input_audio" => {
                         return Err(format!("content part type '{ty}' is not supported"));
@@ -408,6 +437,7 @@ fn parse_messages(v: &Value) -> Result<Vec<ChatMessage>, String> {
         }
 
         let mut content = String::new();
+        let mut parts: Vec<ContentPart> = Vec::new();
         let mut reasoning_content = String::new();
         let mut tool_calls: Vec<ToolCall> = Vec::new();
         let mut tool_call_id = String::new();
@@ -445,7 +475,7 @@ fn parse_messages(v: &Value) -> Result<Vec<ChatMessage>, String> {
                 if cv.is_null() {
                     return Err("tool messages must contain content".into());
                 }
-                parse_content_parts_for_message(cv, "tool", i, &mut content)?;
+                parse_content_parts_for_message(cv, "tool", i, &mut content, &mut parts)?;
             }
             "assistant" => {
                 if let Some(audio) = obj.get("audio") {
@@ -541,7 +571,7 @@ fn parse_messages(v: &Value) -> Result<Vec<ChatMessage>, String> {
                 reasoning_content = r.or(rc).unwrap_or_default();
                 if let Some(cv) = obj.get("content") {
                     if !cv.is_null() {
-                        parse_content_parts_for_message(cv, "assistant", i, &mut content)?;
+                        parse_content_parts_for_message(cv, "assistant", i, &mut content, &mut parts)?;
                     }
                 }
                 if let Some(rv) = obj.get("refusal") {
@@ -573,7 +603,7 @@ fn parse_messages(v: &Value) -> Result<Vec<ChatMessage>, String> {
                 if cv.is_null() {
                     return Err(format!("message {i} must have content"));
                 }
-                parse_content_parts_for_message(cv, role, i, &mut content)?;
+                parse_content_parts_for_message(cv, role, i, &mut content, &mut parts)?;
             }
         }
         out.push(ChatMessage {
@@ -582,6 +612,7 @@ fn parse_messages(v: &Value) -> Result<Vec<ChatMessage>, String> {
             reasoning_content,
             tool_calls,
             tool_call_id,
+            parts,
         });
     }
     Ok(out)
@@ -1303,6 +1334,9 @@ fn compile_schema_request(
 
 struct ParsedChat {
     prompt_ids: Vec<u32>,
+    /// Preprocessed images (empty for text-only prompts). Shared so `n` choices and
+    /// streaming workers clone a pointer, not the patch buffers.
+    images: Arc<Vec<ImageInput>>,
     max_tokens: usize,
     sampling: SamplingParams,
     extra: ExtraSample,
@@ -1326,6 +1360,7 @@ impl Clone for ParsedChat {
     fn clone(&self) -> Self {
         Self {
             prompt_ids: self.prompt_ids.clone(),
+            images: self.images.clone(),
             max_tokens: self.max_tokens,
             sampling: self.sampling.clone(),
             extra: self.extra.clone(),
@@ -1532,7 +1567,16 @@ fn parse_chat_request(a: &App, v: &Value) -> Result<ParsedChat, String> {
         None
     };
     let effort = resolve_chat_effort(&a.tok, &a.default_effort, v)?;
-    let prompt_ids = chat::encode_chat(
+    let has_images = messages
+        .iter()
+        .any(|m| m.parts.iter().any(|p| matches!(p, ContentPart::ImageUrl(_))));
+    if has_images && !a.has_vision {
+        return Err(
+            "image input is not supported by this model pack (params.json has no vision_encoder)"
+                .into(),
+        );
+    }
+    let encoded = chat::encode_chat_with_images(
         &a.tok,
         &messages,
         Some(&effort),
@@ -1541,6 +1585,16 @@ fn parse_chat_request(a: &App, v: &Value) -> Result<ParsedChat, String> {
         &tools.tool_jsons,
     )
     .map_err(|e| e.to_string())?;
+    let prompt_ids = encoded.token_ids;
+    let images: Vec<ImageInput> = encoded
+        .images
+        .into_iter()
+        .map(|ci| ImageInput::from_processed(ci.image, ci.token_offset))
+        .collect();
+    for (i, im) in images.iter().enumerate() {
+        im.validate().map_err(|e| format!("image[{i}]: {e}"))?;
+    }
+    let images = Arc::new(images);
     if prompt_ids.len() >= a.max_seq {
         return Err(format!(
             "prompt of {} tokens exceeds max_seq_len {}",
@@ -1567,6 +1621,7 @@ fn parse_chat_request(a: &App, v: &Value) -> Result<ParsedChat, String> {
     let n = parse_n(v)?;
     Ok(ParsedChat {
         prompt_ids,
+        images,
         max_tokens,
         sampling: sp.sampling,
         extra: sp.extra,
@@ -2157,6 +2212,8 @@ fn sample_token_ext(
 #[derive(Clone, Debug)]
 struct GenSpec {
     prompt_ids: Vec<u32>,
+    /// Preprocessed Pixtral images for a multimodal prompt (empty for text-only).
+    images: Arc<Vec<ImageInput>>,
     max_tokens: usize,
     sampling: SamplingParams,
     extra: ExtraSample,
@@ -2429,7 +2486,11 @@ fn generate_spec_greedy(
     if spec.prompt_ids.is_empty() {
         return Err(anyhow!("prompt must not be empty"));
     }
-    m.process_tokens(&spec.prompt_ids, true)?;
+    if spec.images.is_empty() {
+        m.process_tokens(&spec.prompt_ids, true)?;
+    } else {
+        m.process_tokens_with_images(&spec.prompt_ids, spec.images.as_slice(), true)?;
+    }
     let logits = m.read_logits()?;
     let mut generated: Vec<u32> = Vec::new();
     let mut in_think = false;
@@ -2797,7 +2858,11 @@ fn generate(
     if spec.prompt_ids.is_empty() {
         return Err(anyhow!("prompt must not be empty"));
     }
-    m.process_tokens(&spec.prompt_ids, true)?;
+    if spec.images.is_empty() {
+        m.process_tokens(&spec.prompt_ids, true)?;
+    } else {
+        m.process_tokens_with_images(&spec.prompt_ids, spec.images.as_slice(), true)?;
+    }
     let mut logits = m.read_logits()?;
     let mut schema_guard = spec.schema.clone().map(SchemaGuard::new);
     let mut generated: Vec<u32> = Vec::new();
@@ -3277,6 +3342,7 @@ async fn chat_completions(
                 sampling.seed = Some(base_seed.wrapping_add(i as u64));
                 let spec = GenSpec {
                     prompt_ids: req2.prompt_ids.clone(),
+                    images: req2.images.clone(),
                     max_tokens: req2.max_tokens,
                     sampling,
                     extra: req2.extra.clone(),
@@ -3401,6 +3467,7 @@ async fn chat_completions(
                 sampling.seed = Some(base_seed.wrapping_add(i as u64));
                 let spec = GenSpec {
                     prompt_ids: req2.prompt_ids.clone(),
+                    images: req2.images.clone(),
                     max_tokens: req2.max_tokens,
                     sampling,
                     extra: req2.extra.clone(),
@@ -3633,6 +3700,7 @@ async fn completions(
                     sampling.seed = Some(base_seed.wrapping_add(idx as u64));
                     let spec = GenSpec {
                         prompt_ids: p.tokens.clone(),
+                        images: Arc::new(Vec::new()),
                         max_tokens: req.max_tokens,
                         sampling,
                         extra: req.extra.clone(),
@@ -3735,6 +3803,7 @@ async fn completions(
                     sampling.seed = Some(base_seed.wrapping_add(idx as u64));
                     let spec = GenSpec {
                         prompt_ids: p.tokens.clone(),
+                        images: Arc::new(Vec::new()),
                         max_tokens: req.max_tokens,
                         sampling,
                         extra: req.extra.clone(),
@@ -4037,5 +4106,50 @@ mod tests {
         assert!(!has(&bits, TOK_BEGIN_THINK), "think not allowed once JSON is armed");
         assert_eq!(guard.step(1000), SchemaStep::Continue);
         assert_eq!(guard.step(1001), SchemaStep::Complete);
+    }
+
+    #[test]
+    fn parse_messages_accepts_image_content_parts() {
+        let v = json!([
+            {"role": "user", "content": "plain text"},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "look at "},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                    {"type": "image", "image": "data:image/jpeg;base64,BBBB"},
+                    {"type": "input_image", "base64": "CCCC"},
+                    {"type": "text", "text": " done"}
+                ]
+            }
+        ]);
+        let msgs = parse_messages(&v).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert!(msgs[0].parts.is_empty());
+        assert_eq!(msgs[1].content, "look at  done");
+        assert_eq!(msgs[1].parts.len(), 5);
+        assert_eq!(msgs[1].parts[0], ContentPart::Text("look at ".into()));
+        assert_eq!(
+            msgs[1].parts[1],
+            ContentPart::ImageUrl("data:image/png;base64,AAAA".into())
+        );
+        assert_eq!(
+            msgs[1].parts[2],
+            ContentPart::ImageUrl("data:image/jpeg;base64,BBBB".into())
+        );
+        assert_eq!(
+            msgs[1].parts[3],
+            ContentPart::ImageUrl("data:image/png;base64,CCCC".into())
+        );
+        assert_eq!(msgs[1].parts[4], ContentPart::Text(" done".into()));
+
+        // Malformed image parts are rejected with 400-worthy messages.
+        for bad in [
+            json!([{"role":"user","content":[{"type":"image_url","image_url":{}}]}]),
+            json!([{"role":"user","content":[{"type":"image_url","image_url":{"url":""}}]}]),
+            json!([{"role":"user","content":[{"type":"video_url","video_url":{"url":"x"}}]}]),
+        ] {
+            assert!(parse_messages(&bad).is_err(), "should reject {bad}");
+        }
     }
 }

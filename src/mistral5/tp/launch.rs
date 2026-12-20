@@ -148,17 +148,19 @@ pub fn run_node(
                     return Err(fail(&mut stream, e));
                 }
             }
-            Ok(Op::Forward { tokens, want_logits, prefix_len }) => {
+            Ok(Op::Forward { tokens, want_logits, prefix_len, images }) => {
                 // For a non-zero head-announced prefix the model resolves the
                 // exact length from this rank's memory/disk cache and invokes
                 // this callback with the accepted length (announced or 0)
                 // *before* restoring/forwarding. The head waits for this ack
                 // and falls back to a full prefill on 0, so rank-local disk
-                // divergence can never desync the forward schedule.
+                // divergence can never desync the forward schedule. `images`
+                // carries the head's Pixtral span metadata (empty for text).
                 let res = model.process_tokens_tp_node_acked(
                     &tokens,
                     want_logits,
                     prefix_len,
+                    &images,
                     &mut |accepted| TpRank::send_op(&mut stream, &Op::PrefixAck { prefix_len: accepted }),
                 );
                 if let Err(e) = res {
