@@ -1159,6 +1159,11 @@ struct MemSlot {
     last_used: u64,
 }
 
+enum DiskJob {
+    Write { tag: u64, entry: Arc<PrefixEntry>, done: Option<std::sync::mpsc::SyncSender<()>> },
+    Flush(std::sync::mpsc::SyncSender<()>),
+}
+
 pub struct PrefixCache {
     cfg: CacheConfig,
     dims: PrefixDims,
@@ -1166,6 +1171,17 @@ pub struct PrefixCache {
     total_bytes: usize,
     tick: u64,
     disk: Option<DiskStore>,
+    disk_tx: Option<std::sync::mpsc::Sender<DiskJob>>,
+    disk_worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for PrefixCache {
+    fn drop(&mut self) {
+        self.disk_tx.take();
+        if let Some(h) = self.disk_worker.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 impl PrefixCache {
@@ -1201,7 +1217,81 @@ impl PrefixCache {
                 cfg.snap_stride
             );
         }
-        Self { cfg, dims, entries: Vec::new(), total_bytes: 0, tick: 0, disk }
+        let (disk_tx, disk_worker) = if let Some(disk_w) = disk.clone() {
+            let dims_w = dims;
+            let log_w = cfg.log;
+            let (tx, rx) = std::sync::mpsc::channel::<DiskJob>();
+            let handle = std::thread::Builder::new()
+                .name("mistral5-prefix-disk".into())
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        match job {
+                            DiskJob::Write { tag, entry, done } => {
+                                let bytes = entry.byte_len();
+                                if bytes <= disk_w.limit_bytes as usize {
+                                    match disk_write(&disk_w, &dims_w, tag, &entry) {
+                                        Ok(path) => {
+                                            disk_evict(&disk_w, Some(&path));
+                                            if log_w {
+                                                eprintln!(
+                                                    "[mistral5-prefix] disk write len={} bytes={} -> {}",
+                                                    entry.prefix_len, bytes, path.display()
+                                                );
+                                            }
+                                        }
+                                        Err(e) => {
+                                            if log_w {
+                                                eprintln!("[mistral5-prefix] disk write failed: {e}");
+                                            }
+                                        }
+                                    }
+                                } else if log_w {
+                                    eprintln!(
+                                        "[mistral5-prefix] skip disk write len={} bytes={} > limit {}",
+                                        entry.prefix_len, bytes, disk_w.limit_bytes
+                                    );
+                                }
+                                if let Some(d) = done { let _ = d.send(()); }
+                            }
+                            DiskJob::Flush(done) => { let _ = done.send(()); }
+                        }
+                    }
+                })
+                .ok();
+            if handle.is_some() {
+                (Some(tx), handle)
+            } else {
+                if cfg.log {
+                    eprintln!("[mistral5-prefix] disk worker unavailable; falling back to synchronous writes");
+                }
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        if disk_tx.is_none() && disk.is_some() && cfg.log {
+            eprintln!("[mistral5-prefix] disk thread failed to spawn; disk writes disabled");
+        }
+        Self {
+            cfg,
+            dims,
+            entries: Vec::new(),
+            total_bytes: 0,
+            tick: 0,
+            disk: if disk_tx.is_some() { disk } else { None },
+            disk_tx,
+            disk_worker,
+        }
+    }
+
+    /// Wait until every queued disk write has completed.
+    pub fn flush_disk(&self) {
+        if let Some(tx) = &self.disk_tx {
+            let (dtx, drx) = std::sync::mpsc::sync_channel(1);
+            if tx.send(DiskJob::Flush(dtx)).is_ok() {
+                let _ = drx.recv();
+            }
+        }
     }
 
     pub fn enabled(&self) -> bool {
@@ -1448,6 +1538,9 @@ impl PrefixCache {
             removed = true;
         }
         if let Some(disk) = &self.disk {
+            // Make sure an async write queued before the rejection cannot
+            // re-create the file after we remove it.
+            self.flush_disk();
             let path = disk.dir.join(file_name_for(tag, entry));
             match std::fs::remove_file(&path) {
                 Ok(()) => {
@@ -1487,26 +1580,9 @@ impl PrefixCache {
         }
         let bytes = entry.byte_len();
         self.insert_memory(entry.clone(), tag);
-        if let Some(disk) = &self.disk {
+        if let (Some(tx), Some(_disk)) = (&self.disk_tx, &self.disk) {
             if bytes <= self.cfg.disk_limit_bytes {
-                match disk_write(disk, &self.dims, tag, &entry) {
-                    Ok(path) => {
-                        disk_evict(disk, Some(&path));
-                        if self.cfg.log {
-                            eprintln!(
-                                "[mistral5-prefix] disk write len={} bytes={} -> {}",
-                                entry.prefix_len,
-                                bytes,
-                                path.display()
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        if self.cfg.log {
-                            eprintln!("[mistral5-prefix] disk write failed: {e}");
-                        }
-                    }
-                }
+                let _ = tx.send(DiskJob::Write { tag, entry, done: None });
             } else if self.cfg.log {
                 eprintln!(
                     "[mistral5-prefix] skip disk write len={} bytes={} > limit {}",
@@ -1879,6 +1955,8 @@ mod tests {
             let mut node = PrefixCache::new(disk_cfg(node_dir.path(), 4), dims);
             head.insert(entry.clone(), head_tag);
             node.insert(entry.clone(), node_tag);
+            head.flush_disk();
+            node.flush_disk();
             assert_eq!(disk_files(head_dir.path()), 1);
             assert_eq!(disk_files(node_dir.path()), 1);
             // Rank tags isolate files: head's cache never sees node's file.

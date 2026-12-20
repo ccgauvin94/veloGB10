@@ -2486,6 +2486,7 @@ fn generate_spec_greedy(
     if spec.prompt_ids.is_empty() {
         return Err(anyhow!("prompt must not be empty"));
     }
+    m.set_defer_snapshot(true);
     if spec.images.is_empty() {
         m.process_tokens(&spec.prompt_ids, true)?;
     } else {
@@ -2609,6 +2610,9 @@ fn generate_spec_greedy(
     )
     .map_err(|e| anyhow!(e))?;
     let mut done = process_id!(first_id);
+    // First token is out; now pay the prefix snapshot cost (off TTFT).
+    m.finish_deferred_snapshot(&spec.prompt_ids)?;
+    m.set_defer_snapshot(false);
     if !done {
         let mut anchor = first_id;
         let mut pos0 = spec.prompt_ids.len();
@@ -2858,6 +2862,7 @@ fn generate(
     if spec.prompt_ids.is_empty() {
         return Err(anyhow!("prompt must not be empty"));
     }
+    m.set_defer_snapshot(false);
     if spec.images.is_empty() {
         m.process_tokens(&spec.prompt_ids, true)?;
     } else {

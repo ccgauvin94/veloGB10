@@ -159,6 +159,7 @@ pub struct Gpu {
     pub stream: sys::CUstream,
     stream2: sys::CUstream,
     alt_ev: sys::CUevent,
+    alt_start_ev: sys::CUevent,
     alt: std::sync::atomic::AtomicBool,
     pub blas: blsys::cublasHandle_t,
     funcs: HashMap<&'static str, sys::CUfunction>,
@@ -203,6 +204,9 @@ impl Gpu {
         let mut alt_ev: sys::CUevent = std::ptr::null_mut();
         let r = unsafe { sys::cuEventCreate(&mut alt_ev, 0) };
         ensure!(r == sys::CUresult::CUDA_SUCCESS && !alt_ev.is_null(), "cuEventCreate(alt) failed: {r:?}");
+        let mut alt_start_ev: sys::CUevent = std::ptr::null_mut();
+        let r = unsafe { sys::cuEventCreate(&mut alt_start_ev, 0) };
+        ensure!(r == sys::CUresult::CUDA_SUCCESS && !alt_start_ev.is_null(), "cuEventCreate(alt start) failed: {r:?}");
         let handle = cudarc::cublas::result::create_handle()
             .map_err(|e| anyhow!("cublasCreate: {e:?}"))?;
         unsafe { cudarc::cublas::result::set_stream(handle, stream as *mut _) }
@@ -213,8 +217,8 @@ impl Gpu {
             let mut start_ev = ev;
             let r = unsafe { sys::cuEventCreate(&mut start_ev, 0) };
             ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuEventCreate(prof start): {r:?}");
-            let mut events = Vec::with_capacity(2048);
-            for _ in 0..2048 {
+            let mut events = Vec::with_capacity(4096);
+            for _ in 0..4096 {
                 let mut e = ev;
                 let r = unsafe { sys::cuEventCreate(&mut e, 0) };
                 ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuEventCreate(prof): {r:?}");
@@ -225,7 +229,7 @@ impl Gpu {
             None
         };
         let gpu = Self {
-            dev, ctx, stream, stream2, alt_ev,
+            dev, ctx, stream, stream2, alt_ev, alt_start_ev,
             alt: std::sync::atomic::AtomicBool::new(false),
             blas: handle, funcs, prof,
         };
@@ -252,6 +256,19 @@ impl Gpu {
 
     pub fn set_alt_stream(&self, on: bool) {
         self.alt.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Switch launches to the alternate stream, first making stream2 wait for
+    /// all work already queued on the main stream (so the alternate stream
+    /// observes the main stream's inputs before running concurrently).
+    pub fn begin_alt_from_main(&self) -> Result<()> {
+        self.bind()?;
+        let r = unsafe { sys::cuEventRecord(self.alt_start_ev, self.stream) };
+        ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuEventRecord(alt start): {r:?}");
+        let r = unsafe { sys::cuStreamWaitEvent(self.stream2, self.alt_start_ev, 0) };
+        ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuStreamWaitEvent(main->alt): {r:?}");
+        self.alt.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
     }
 
     /// Make the main stream wait for all work queued on the alternate stream,
@@ -329,6 +346,7 @@ impl Gpu {
         let f = *self.funcs.get(name).ok_or_else(|| anyhow!("unknown kernel {name}"))?;
         let mut ptrs = args.ptrs();
         let st = self.active_stream();
+        self.prof_begin();
         let r = unsafe {
             sys::cuLaunchKernel(
                 f,
@@ -345,18 +363,27 @@ impl Gpu {
             )
         };
         ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuLaunchKernel({name}, {grid:?}): {r:?}");
-        if !self.alt_active() {
-            self.prof_mark(name);
-        }
+        self.prof_end(name);
         Ok(())
     }
 
-    fn prof_mark(&self, name: &'static str) {
+    fn prof_begin(&self) {
+        if let Some(p) = &self.prof {
+            let p = p.lock().unwrap();
+            if p.idx < 2048 {
+                unsafe {
+                    let _ = sys::cuEventRecord(p.events[p.idx * 2], self.active_stream());
+                }
+            }
+        }
+    }
+
+    fn prof_end(&self, name: &'static str) {
         if let Some(p) = &self.prof {
             let mut p = p.lock().unwrap();
-            if p.idx < p.events.len() {
+            if p.idx < 2048 {
                 unsafe {
-                    let _ = sys::cuEventRecord(p.events[p.idx], self.stream);
+                    let _ = sys::cuEventRecord(p.events[p.idx * 2 + 1], self.active_stream());
                 }
                 p.labels.push(name);
                 p.idx += 1;
@@ -368,15 +395,13 @@ impl Gpu {
         let Some(pm) = &self.prof else { return };
         let mut p = pm.lock().unwrap();
         if p.idx == 0 {
-            unsafe { let _ = sys::cuEventRecord(p.start_ev, self.stream); }
             return;
         }
         let mut totals: HashMap<&'static str, (f64, u32)> = HashMap::new();
         let mut total = 0.0f64;
-        let mut prev = p.start_ev;
         for i in 0..p.idx {
             let mut ms = 0f32;
-            let r = unsafe { sys::cuEventElapsedTime(&mut ms, prev, p.events[i]) };
+            let r = unsafe { sys::cuEventElapsedTime(&mut ms, p.events[i * 2], p.events[i * 2 + 1]) };
             if r == sys::CUresult::CUDA_SUCCESS {
                 let d = ms as f64;
                 total += d;
@@ -384,19 +409,17 @@ impl Gpu {
                 e.0 += d;
                 e.1 += 1;
             }
-            prev = p.events[i];
         }
         let mut v: Vec<_> = totals.into_iter().collect();
         v.sort_by(|a, b| b.1.0.partial_cmp(&a.1.0).unwrap());
         let s: Vec<String> = v
             .iter()
-            .take(18)
+            .take(24)
             .map(|(k, (ms, n))| format!("{}:{:.2}ms x{}", k, ms, n))
             .collect();
         eprintln!("[prof] total={:.2}ms events={} | {}", total, p.idx, s.join("  "));
         p.idx = 0;
         p.labels.clear();
-        unsafe { let _ = sys::cuEventRecord(p.start_ev, self.stream); }
     }
 
     pub fn sync(&self) -> Result<()> {
@@ -460,6 +483,27 @@ impl Gpu {
         Ok(())
     }
 
+    /// Queue an async device->host copy on the main stream into a
+    /// pre-touched host buffer. The caller must call `sync()` before reading
+    /// the destination; batching copies avoids the per-call page-fault cost
+    /// of fresh host memory during prefix-snapshot capture.
+    pub fn dtoh_async_at(&self, src_ptr: u64, out: &mut [u8]) -> Result<()> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        self.bind()?;
+        let r = unsafe {
+            sys::cuMemcpyDtoHAsync_v2(
+                out.as_mut_ptr() as *mut c_void,
+                src_ptr as sys::CUdeviceptr,
+                out.len(),
+                self.stream,
+            )
+        };
+        ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuMemcpyDtoHAsync_v2({} B): {r:?}", out.len());
+        Ok(())
+    }
+
     /// Row-major C[T, N] (f32) = X[T, K] (bf16) @ W[N, K]^T (bf16)
     pub fn gemm_f32(&self, w: u64, n: usize, k: usize, x: u64, t: usize, c: u64) -> Result<()> {
         if t == 0 || n == 0 || k == 0 {
@@ -468,6 +512,7 @@ impl Gpu {
         self.bind()?;
         let alpha: f32 = 1.0f32;
         let beta: f32 = 0.0f32;
+        self.prof_begin();
         let r = unsafe {
             cudarc::cublas::result::gemm_ex(
                 self.blas,
@@ -492,7 +537,7 @@ impl Gpu {
             )
         };
         r.map_err(|e| anyhow!("cublasGemmEx(N={n},T={t},K={k}): {e:?}"))?;
-        self.prof_mark("cublas_gemm");
+        self.prof_end("cublas_gemm");
         Ok(())
     }
 
@@ -1258,7 +1303,7 @@ impl Gpu {
         out_stride: usize,
         mode: i32,
     ) -> Result<()> {
-        let gn = (n / 128) as u32;
+        let gn = n.div_ceil(128) as u32;
         let gt = t_total.div_ceil(128) as u32;
         let mut a = KArgs::new();
         a.v(x).v(w).v(out).v(t_total as i32).v(n as i32).v(k as i32)

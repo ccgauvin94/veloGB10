@@ -234,6 +234,12 @@ pub struct Mistral5Model {
     ws: Ws,
     prefix_cache: prefix_cache::PrefixCache,
     prefix_tag: u64,
+    /// Serving path may defer the post-prefill prefix snapshot until after
+    /// the first token has been emitted, keeping the capture off TTFT.
+    defer_snapshot: bool,
+    pending_snapshot_len: Option<usize>,
+    /// Reusable pre-touched host staging buffer for prefix-snapshot capture.
+    snapshot_stage: Vec<u8>,
     /// Smoothed measured prefill ms/token, used only for hit/saved-ms logging.
     prefill_ms_per_tok: f64,
 }
@@ -403,6 +409,9 @@ impl Mistral5Model {
             ws,
             prefix_cache,
             prefix_tag,
+            defer_snapshot: false,
+            pending_snapshot_len: None,
+            snapshot_stage: Vec::new(),
             prefill_ms_per_tok: 0.0,
         })
     }
@@ -416,11 +425,33 @@ impl Mistral5Model {
         self.gpu.memset_zero(&self.gdp_rec)?;
         self.gpu.memset_zero(&self.gdp_conv)?;
         self.cur_pos = 0;
+        self.pending_snapshot_len = None;
         if let Some(tp) = &self.tp {
             if tp.is_head {
                 tp.broadcast_op(&super::tp::Op::Reset)?;
             }
         }
+        Ok(())
+    }
+
+    /// Defer (or restore) the post-prefill prefix snapshot in the serving path.
+    pub fn set_defer_snapshot(&mut self, defer: bool) {
+        self.defer_snapshot = defer;
+    }
+
+    /// Run a snapshot deferred by `set_defer_snapshot(true)` once the caller
+    /// has already emitted the first token. Safe no-op when nothing is pending.
+    pub fn finish_deferred_snapshot(&mut self, tokens: &[u32]) -> Result<()> {
+        let Some(plen) = self.pending_snapshot_len.take() else {
+            return Ok(());
+        };
+        if plen != tokens.len() || self.cur_pos != tokens.len() {
+            return Ok(());
+        }
+        if has_image_tokens(tokens) {
+            return Ok(());
+        }
+        self.maybe_snapshot_prefix(tokens, plen);
         Ok(())
     }
 
@@ -474,20 +505,13 @@ impl Mistral5Model {
         self.seq_cap
     }
 
-    fn read_dev_bytes(&self, ptr: u64, len: usize) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        out.try_reserve_exact(len)
-            .map_err(|e| anyhow!("prefix snapshot alloc {len} bytes failed: {e}"))?;
-        out.resize(len, 0);
-        if len > 0 {
-            self.gpu.dtoh_at::<u8>(ptr, &mut out)?;
-        }
-        Ok(out)
-    }
-
     /// Capture all sequence-dependent state after `prefix_len` tokens.
     /// Caller must ensure GPU work is synchronized and `prefix_len <= seq_cap`.
-    fn capture_prefix_entry(&self, tokens: &[u32], prefix_len: usize) -> Result<prefix_cache::PrefixEntry> {
+    /// All device buffers are copied asynchronously into one pre-touched
+    /// staging buffer (one sync), then split into owned Vectors with CPU
+    /// memcpy; this avoids ~100 ms of page-fault overhead from issuing dozens
+    /// of synchronous D2H copies into freshly allocated host memory.
+    fn capture_prefix_entry(&mut self, tokens: &[u32], prefix_len: usize) -> Result<prefix_cache::PrefixEntry> {
         ensure!(
             prefix_len > 0 && prefix_len <= tokens.len() && prefix_len <= self.seq_cap,
             "capture prefix len {prefix_len} outside capacity {} / tokens {}",
@@ -496,47 +520,76 @@ impl Mistral5Model {
         );
         let rec_bytes = GDP_LAYERS * self.geom.gdp_state_floats() * 4;
         let conv_bytes = GDP_LAYERS * self.geom.gdp_conv_elems() * 2;
-        let mut layers = Vec::with_capacity(self.kv.len());
-        for layer in &self.kv {
-            layers.push(prefix_cache::LayerData {
-                kc: self.read_dev_bytes(
-                    layer.kc.ptr,
-                    checked_seq_bytes(prefix_len, prefix_cache::KC_PER_TOK, "kc")?,
-                )?,
-                vc: self.read_dev_bytes(
-                    layer.vc.ptr,
-                    checked_seq_bytes(prefix_len, prefix_cache::VC_PER_TOK, "vc")?,
-                )?,
-                ks: self.read_dev_bytes(
-                    layer.ks.ptr,
-                    checked_seq_bytes(prefix_len, prefix_cache::KS_PER_TOK, "ks")?,
-                )?,
-                vs: self.read_dev_bytes(
-                    layer.vs.ptr,
-                    checked_seq_bytes(prefix_len, prefix_cache::VS_PER_TOK, "vs")?,
-                )?,
-                idx_k: self.read_dev_bytes(
-                    layer.idx_k.ptr,
-                    checked_seq_bytes(prefix_len, prefix_cache::IDX_K_PER_TOK, "idx_k")?,
-                )?,
-                idx_ks: self.read_dev_bytes(
-                    layer.idx_ks.ptr,
-                    checked_seq_bytes(prefix_len, prefix_cache::IDX_KS_PER_TOK, "idx_ks")?,
-                )?,
-            });
-        }
-        let hidden_hist = if self.mtp_kv.is_some() {
+        let layer_lens = [
+            checked_seq_bytes(prefix_len, prefix_cache::KC_PER_TOK, "kc")?,
+            checked_seq_bytes(prefix_len, prefix_cache::VC_PER_TOK, "vc")?,
+            checked_seq_bytes(prefix_len, prefix_cache::KS_PER_TOK, "ks")?,
+            checked_seq_bytes(prefix_len, prefix_cache::VS_PER_TOK, "vs")?,
+            checked_seq_bytes(prefix_len, prefix_cache::IDX_K_PER_TOK, "idx_k")?,
+            checked_seq_bytes(prefix_len, prefix_cache::IDX_KS_PER_TOK, "idx_ks")?,
+        ];
+        let layer_bytes: usize = layer_lens.iter().sum();
+        let hidden_bytes = if self.mtp_kv.is_some() {
             ensure!(!self.hidden_hist.is_empty(), "hidden_hist missing with MTP enabled");
-            self.read_dev_bytes(
-                self.hidden_hist.ptr,
-                checked_seq_bytes(prefix_len, HIDDEN * 2, "hidden_hist")?,
-            )?
+            checked_seq_bytes(prefix_len, HIDDEN * 2, "hidden_hist")?
         } else {
-            Vec::new()
+            0
         };
-        let last_hidden = self.read_dev_bytes(self.last_hidden.ptr, HIDDEN * 2)?;
-        let gdp_rec = self.read_dev_bytes(self.gdp_rec.ptr, rec_bytes)?;
-        let gdp_conv = self.read_dev_bytes(self.gdp_conv.ptr, conv_bytes)?;
+        let last_bytes = HIDDEN * 2;
+        let total = self.kv.len()
+            .checked_mul(layer_bytes)
+            .and_then(|x| x.checked_add(hidden_bytes))
+            .and_then(|x| x.checked_add(last_bytes))
+            .and_then(|x| x.checked_add(rec_bytes))
+            .and_then(|x| x.checked_add(conv_bytes))
+            .ok_or_else(|| anyhow!("prefix snapshot staging size overflow"))?;
+        if self.snapshot_stage.len() < total {
+            self.snapshot_stage.resize(total, 0);
+        }
+        // Queue every device->host copy into disjoint staging slices.
+        let mut specs: Vec<(u64, usize, usize)> = Vec::with_capacity(self.kv.len() * 6 + 4);
+        let mut off = 0usize;
+        for layer in &self.kv {
+            specs.push((layer.kc.ptr, off, layer_lens[0])); off += layer_lens[0];
+            specs.push((layer.vc.ptr, off, layer_lens[1])); off += layer_lens[1];
+            specs.push((layer.ks.ptr, off, layer_lens[2])); off += layer_lens[2];
+            specs.push((layer.vs.ptr, off, layer_lens[3])); off += layer_lens[3];
+            specs.push((layer.idx_k.ptr, off, layer_lens[4])); off += layer_lens[4];
+            specs.push((layer.idx_ks.ptr, off, layer_lens[5])); off += layer_lens[5];
+        }
+        if hidden_bytes > 0 {
+            specs.push((self.hidden_hist.ptr, off, hidden_bytes)); off += hidden_bytes;
+        }
+        specs.push((self.last_hidden.ptr, off, last_bytes)); off += last_bytes;
+        specs.push((self.gdp_rec.ptr, off, rec_bytes)); off += rec_bytes;
+        specs.push((self.gdp_conv.ptr, off, conv_bytes)); off += conv_bytes;
+        ensure!(off == total, "prefix snapshot layout mismatch {off} != {total}");
+        for (ptr, off, len) in &specs {
+            self.gpu.dtoh_async_at(*ptr, &mut self.snapshot_stage[*off..*off + *len])?;
+        }
+        self.gpu.sync()?;
+        let stage = &self.snapshot_stage;
+        let mut pos = 0usize;
+        let take = |pos: &mut usize, len: usize| -> Vec<u8> {
+            let v = stage[*pos..*pos + len].to_vec();
+            *pos += len;
+            v
+        };
+        let mut layers = Vec::with_capacity(self.kv.len());
+        for _ in 0..self.kv.len() {
+            let kc = take(&mut pos, layer_lens[0]);
+            let vc = take(&mut pos, layer_lens[1]);
+            let ks = take(&mut pos, layer_lens[2]);
+            let vs = take(&mut pos, layer_lens[3]);
+            let idx_k = take(&mut pos, layer_lens[4]);
+            let idx_ks = take(&mut pos, layer_lens[5]);
+            layers.push(prefix_cache::LayerData { kc, vc, ks, vs, idx_k, idx_ks });
+        }
+        let hidden_hist = take(&mut pos, hidden_bytes);
+        let last_hidden = take(&mut pos, last_bytes);
+        let gdp_rec = take(&mut pos, rec_bytes);
+        let gdp_conv = take(&mut pos, conv_bytes);
+        ensure!(pos == total, "prefix snapshot staging split mismatch {pos} != {total}");
         let src_tokens = tokens
             .get(..prefix_len)
             .ok_or_else(|| anyhow!("prefix_len {prefix_len} exceeds token slice {}", tokens.len()))?;
@@ -555,12 +608,6 @@ impl Mistral5Model {
         })
     }
 
-    /// Copy a snapshot back into device buffers before the suffix forward (or
-    /// before lm_head on an exact hit). Validates all shapes first; on failure
-    /// TP1 callers fall back to a full prefill from `cur_pos = 0` (and zero the
-    /// GDP state again), while TP ranks must fail because both ranks already
-    /// committed to the node-acked prefix length via `Op::Forward` /
-    /// `Op::PrefixAck`.
     fn try_restore_prefix(&mut self, entry: &prefix_cache::PrefixEntry) -> Result<bool> {
         let n = entry.prefix_len;
         let rec_bytes = GDP_LAYERS * self.geom.gdp_state_floats() * 4;
@@ -673,7 +720,10 @@ impl Mistral5Model {
         let t0 = std::time::Instant::now();
         // Snapshot must observe completed forward state.
         self.gpu.sync()?;
+        let t_sync = t0.elapsed();
+        let t_cap = std::time::Instant::now();
         let entry = self.capture_prefix_entry(tokens, prefix_len)?;
+        let cap_ms = t_cap.elapsed().as_secs_f64() * 1000.0;
         let dims = self.prefix_cache.dims();
         if !entry.is_valid_for(&dims) {
             bail!(
@@ -684,14 +734,19 @@ impl Mistral5Model {
         }
         let bytes = entry.byte_len();
         let n_layers = entry.layers.len();
+        let t_ins = std::time::Instant::now();
         self.prefix_cache.insert(Arc::new(entry), self.prefix_tag);
+        let ins_ms = t_ins.elapsed().as_secs_f64() * 1000.0;
         if self.prefix_cache.log_enabled() {
             eprintln!(
-                "[mistral5-prefix] captured len={} bytes={} layers={} in {:.1}ms (mem entries={} bytes={})",
+                "[mistral5-prefix] captured len={} bytes={} layers={} in {:.1}ms (sync={:.1} cap={:.1} ins={:.1}; mem entries={} bytes={})",
                 prefix_len,
                 bytes,
                 n_layers,
                 t0.elapsed().as_secs_f64() * 1000.0,
+                t_sync.as_secs_f64() * 1000.0,
+                cap_ms,
+                ins_ms,
                 self.prefix_cache.memory_entries(),
                 self.prefix_cache.memory_bytes()
             );
@@ -889,7 +944,7 @@ impl Mistral5Model {
         if t <= 8 && w.k % 8 == 0 && (mask & bit) == 0 {
             return self.gpu.bf16_gemv(w.ptr(), x, out, w.n, w.k, t, 0, -1);
         }
-        if t > 8 && t >= prefill_tc_min() && w.n % 128 == 0 && w.k % 64 == 0 && (mask & bit) == 0 {
+        if t > 8 && t >= prefill_tc_min() && w.k % 64 == 0 && (mask & bit) == 0 {
             return self.gpu.bf16_gemm_tc(x, w.ptr(), out, t, w.n, w.k, w.n, 3);
         }
         self.gpu.gemm_f32(w.ptr(), w.n, w.k, x, t, out)
@@ -904,7 +959,7 @@ impl Mistral5Model {
         if t <= 8 && w.k % 8 == 0 && (mask & 4) == 0 {
             return self.gpu.bf16_gemv(w.ptr(), x, out, w.n, w.k, t, out, mode);
         }
-        if t > 8 && t >= prefill_tc_min() && w.n % 128 == 0 && w.k % 64 == 0 && (mask & 4) == 0 {
+        if t > 8 && t >= prefill_tc_min() && w.k % 64 == 0 && (mask & 4) == 0 {
             return self.gpu.bf16_gemm_tc(x, w.ptr(), out, t, w.n, w.k, w.n, mode);
         }
         self.gpu.gemm_f32(w.ptr(), w.n, w.k, x, t, self.ws.lin_f32.ptr)?;
@@ -1399,13 +1454,7 @@ impl Mistral5Model {
             )?;
         }
         self.gpu.moe_combine(ws.moe_ytmp.ptr, ws.y_lat.ptr, t)?;
-        // If the routed path ran on the alternate stream (overlapped with the
-        // attention all-reduce on the main stream), join it into the main
-        // stream before the y_lat collective.
-        self.gpu.join_alt_to_main()?;
-        if do_ar {
-            self.tp_allreduce_y_lat(t)?;
-        }
+        let _ = do_ar;
         Ok(())
     }
 
@@ -1456,7 +1505,11 @@ impl Mistral5Model {
                 MixerW::Gdp(g) => self.run_gdp(blk.spec.gdp_idx as usize, g, pos0, t, ckpt)?,
                 MixerW::Dsa(d) => self.run_dsa(blk.spec.dsa_idx as usize, d, pos0, t)?,
             }
-            // Shortcut MoE routed partial reads norm_b (pre-mixer shortcut read) if this block is MoE.
+            // Shortcut MoE routed partial reads norm_b (pre-mixer shortcut read).
+            // For large TP prefill launch it on the alternate stream and join only
+            // after the main-stream shared expert, overlapping MoE experts with
+            // the attention all-reduce, write+norm and shared-expert GEMMs.
+            let mut moe_job: Option<(bool, Result<()>)> = None;
             if let FfnW::Moe(m) = &blk.ffn {
                 let ein = self.geom.expert_inter();
                 let overlap = self.geom.is_tp()
@@ -1466,11 +1519,8 @@ impl Mistral5Model {
                 if overlap {
                     self.gpu.set_alt_stream(true);
                 }
-                let res = self.run_moe_routed_partial(m, t, ein, ein, self.geom.is_tp());
-                if overlap {
-                    self.gpu.join_alt_to_main()?;
-                }
-                res?;
+                let res = self.run_moe_routed_partial(m, t, ein, ein, false);
+                moe_job = Some((overlap, res));
             }
             match &blk.ffn {
                 FfnW::None => {
@@ -1514,9 +1564,19 @@ impl Mistral5Model {
                         ffn_t,
                         None,
                     )?;
-                    // Shared expert
+                    // Shared expert runs on the main stream while routed MoE
+                    // experts (if overlapped) finish on the alternate stream.
                     self.linear(&m.shared_w1, ws.norm_a.ptr, t, ws.ffn_h.ptr, 1)?;
                     self.linear(&m.shared_w2, ws.ffn_h.ptr, t, ws.out_a.ptr, 0)?;
+                    if let Some((overlap, res)) = moe_job.take() {
+                        if overlap {
+                            self.gpu.join_alt_to_main()?;
+                        }
+                        res?;
+                        if self.geom.is_tp() {
+                            self.tp_allreduce_y_lat(t)?;
+                        }
+                    }
                     // Routed latent path -> up_proj added to out_a
                     self.gpu.latent_rmsnorm(ws.y_lat.ptr, m.latent_norm.ptr(), ws.y_lat_norm.ptr, t)?;
                     if !self.geom.is_tp() || self.geom.rank == 0 {
@@ -1770,6 +1830,9 @@ impl Mistral5Model {
         image_metas: Option<&[ImageMeta]>,
     ) -> Result<()> {
         ensure!(!tokens.is_empty(), "tokens must not be empty");
+        let pipe_log = std::env::var("MISTRAL5_PIPE_LOG").ok().as_deref() == Some("1");
+        let t_enter = std::time::Instant::now();
+        let mut t_ready_prefill = t_enter;
         let is_node = self.tp.as_ref().map(|t| !t.is_head).unwrap_or(false);
         if is_node && announced_prefix.is_none() {
             bail!("mistral5 TP node process_tokens requires an announced prefix_len");
@@ -2008,6 +2071,7 @@ impl Mistral5Model {
             if snapshot_from_zero
                 && !has_media
                 && !last
+                && !self.defer_snapshot
                 && self.prefix_cache.enabled()
                 && snap_stride > 0
                 && self.cur_pos % snap_stride == 0
@@ -2026,13 +2090,28 @@ impl Mistral5Model {
                 self.prefill_ms_per_tok = 0.7 * self.prefill_ms_per_tok + 0.3 * ms_per_tok;
             }
         }
+        t_ready_prefill = std::time::Instant::now();
         // Snapshot the full prompt once the request's prefill finishes.
         if snapshot_from_zero
             && !has_media
             && self.prefix_cache.enabled()
             && tokens.len() >= min_tokens
         {
-            self.maybe_snapshot_prefix(tokens, tokens.len());
+            if self.defer_snapshot {
+                self.pending_snapshot_len = Some(tokens.len());
+            } else {
+                self.maybe_snapshot_prefix(tokens, tokens.len());
+            }
+        }
+        if pipe_log {
+            let now = std::time::Instant::now();
+            eprintln!(
+                "[pipe] prefill={:.1}ms snapshot={:.1}ms total={:.1}ms tokens={}",
+                (t_ready_prefill - t_enter).as_secs_f64() * 1000.0,
+                (now - t_ready_prefill).as_secs_f64() * 1000.0,
+                (now - t_enter).as_secs_f64() * 1000.0,
+                tokens.len()
+            );
         }
         Ok(())
     }

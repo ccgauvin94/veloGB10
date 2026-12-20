@@ -4148,8 +4148,11 @@ extern "C" __global__ __launch_bounds__(512, 2) void m5_bf16_gemm_tc(
         for (int idx = tid; idx < 128 * 8; idx += 512) {
             const int r = idx >> 3;
             const int ch = idx & 7;
-            const uint4 va = *reinterpret_cast<const uint4*>(
-                wbase + static_cast<long long>(r) * K + k0 + ch * 8);
+            uint4 va = make_uint4(0u, 0u, 0u, 0u);
+            if (row_tile0 + r < N) {
+                va = *reinterpret_cast<const uint4*>(
+                    wbase + static_cast<long long>(r) * K + k0 + ch * 8);
+            }
             *reinterpret_cast<uint4*>(sA + r * STRIDE + ch * 8) = va;
             uint4 vb = make_uint4(0u, 0u, 0u, 0u);
             if (r < ntok) {
@@ -4183,8 +4186,8 @@ extern "C" __global__ __launch_bounds__(512, 2) void m5_bf16_gemm_tc(
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int tok = t0 + gtok + nt * 8 + 2 * t + (i & 1);
-            if (tok < t0 + ntok) {
-                const int row = row_tile0 + rlocal + g + ((i >= 2) ? 8 : 0);
+            const int row = row_tile0 + rlocal + g + ((i >= 2) ? 8 : 0);
+            if (tok < t0 + ntok && row < N) {
                 if (mode == 3) {
                     reinterpret_cast<float*>(out)[static_cast<long long>(tok) * out_stride + row] = acc[nt][i];
                 } else {
@@ -4206,9 +4209,9 @@ __device__ __forceinline__ void m5_mma_mxf8_e4e4_k32(
     float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
     asm("mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10}, %11, {%12,0}, %13, {%12,0};"
-        : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "f"(0.0f), "r"(sfa), "n"(0), "r"(sfb));
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {%11,0}, %12, {%11,0};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "n"(0), "r"(sfb));
 }
 
 // CTA tile: 128 weight rows x 128 tokens, 512 threads (16 warps) split into two
@@ -4300,10 +4303,7 @@ extern "C" __global__ __launch_bounds__(512, 2) void m5_mxf8_gemm_tc(
                     const uint32_t b0 = *reinterpret_cast<const uint32_t*>(brow + 4 * t);
                     const uint32_t b1 = *reinterpret_cast<const uint32_t*>(brow + 16 + 4 * t);
                     const uint32_t sfb = (t == 0) ? ((ss[s] >> (8 * v)) & 0xFFu) : 0u;
-                    float d[4];
-                    m5_mma_mxf8_e4e4_k32(d, a0, a1, a2, a3, b0, b1, sfa, sfb);
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) acc[nt][i] += d[i];
+                    m5_mma_mxf8_e4e4_k32(acc[nt], a0, a1, a2, a3, b0, b1, sfa, sfb);
                 }
             }
         }
