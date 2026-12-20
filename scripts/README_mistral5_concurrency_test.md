@@ -109,6 +109,27 @@ prompts, 8 requests/level):
 | 4 | 127.1 | 2.26 | 0.37 s |
 | 8 | 158.6 | 2.82 | 0.76 s |
 
+### Cross-engine parity (slot engine vs single-sequence path)
+
+Parity was checked across server configs (`max_batch=1` reference vs
+`max_batch=8` slot engine) with identical requests on the official MXFP4
+pack. Results are exact (content, reasoning, tool calls, finish reason, token
+counts):
+
+- greedy short prompts, streaming and non-streaming;
+- long prompt over 2K tokens (sparse DSA path), including a repeated prompt
+  (prefix-cache hit on the single path, slot prefill on the batch path);
+- tools, JSON schema, `n=2`, and exact logprob floats;
+- temp=1 with logprobs, `top_k`, or penalties (paths where the single-sequence
+  side uses plain sampling).
+
+The one expected difference is default seeded `temperature=1` without logprobs
+or truncation: the single-sequence path uses stochastic MTP speculative
+sampling, while the slot engine uses the plain sampler, so the seeded token
+sequence differs even though both sample from the same logits. Set
+`MISTRAL5_STOCHASTIC_MTP=0` on a `max_batch=1` server to force plain sampling
+for exact cross-config temp>0 parity.
+
 The 116-check verification matrix was also re-run with `max_batch=1`: 116
 PASS / 0 FAIL. Concurrency harness `parity,mixed,cancel,stress,vision`: all
 PASS. Cancellation now classifies as

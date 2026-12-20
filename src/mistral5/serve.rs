@@ -2605,8 +2605,15 @@ fn can_spec_greedy(model: &Arc<Mutex<Mistral5Model>>, spec: &GenSpec) -> bool {
         true
     } else {
         // Stochastic speculative decoding: dense distribution path supports min_p
-        // but needs top_k/top_p at defaults (no sorted truncation).
-        spec.sampling.top_k <= 0
+        // but needs top_k/top_p at defaults (no sorted truncation). Setting
+        // MISTRAL5_STOCHASTIC_MTP=0 forces the plain sampler, which makes seeded
+        // temp>0 output identical to the slot engine's plain sampling.
+        let stochastic_enabled = std::env::var("MISTRAL5_STOCHASTIC_MTP")
+            .ok()
+            .as_deref()
+            != Some("0");
+        stochastic_enabled
+            && spec.sampling.top_k <= 0
             && !(spec.sampling.top_p > 0.0 && spec.sampling.top_p < 1.0)
     }
 }
