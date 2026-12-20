@@ -143,8 +143,8 @@ pub fn run_node(
     crate::boot_report::notice(&format!("mistral5-node rank {}: Ready", geom.rank));
     loop {
         match TpRank::recv_op(&mut stream) {
-            Ok(Op::Draft { .. }) => {
-                if let Err(e) = model.tp_node_draft() {
+            Ok(Op::Draft { rows }) => {
+                if let Err(e) = model.tp_node_draft(rows) {
                     return Err(fail(&mut stream, e));
                 }
             }

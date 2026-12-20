@@ -3082,6 +3082,65 @@ extern "C" __global__ __launch_bounds__(1024) void m5_softmax_minp(
     for (int i = tid; i < V; i += stride) probs[i] *= inv;
 }
 
+// Batched m5_softmax_minp for independent slots: one 1024-thread block per
+// batch row, with per-row source/destination row indices, temperature and
+// min_p. Per-row arithmetic (reduction order, expf, normalization) is identical
+// to m5_softmax_minp.
+extern "C" __global__ __launch_bounds__(1024) void m5_softmax_minp_rows(
+    const float* __restrict__ logits, float* __restrict__ probs,
+    const int* __restrict__ src_rows, const int* __restrict__ dst_rows,
+    const float* __restrict__ inv_temps, const float* __restrict__ min_ps,
+    int V) {
+    __shared__ float sm[1024];
+    const int r = static_cast<int>(blockIdx.x);
+    logits += static_cast<long long>(src_rows[r]) * V;
+    probs += static_cast<long long>(dst_rows[r]) * V;
+    const float inv_temp = inv_temps[r];
+    const float min_p = min_ps[r];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int stride = static_cast<int>(blockDim.x);
+    float mx = -INFINITY;
+    for (int i = tid; i < V; i += stride) {
+        float v = logits[i];
+        if (isfinite(v)) {
+            v *= inv_temp;
+            if (v > mx) mx = v;
+        }
+    }
+    sm[tid] = mx;
+    __syncthreads();
+    for (int off = 512; off > 0; off >>= 1) {
+        if (tid < off) sm[tid] = fmaxf(sm[tid], sm[tid + off]);
+        __syncthreads();
+    }
+    const float gmax = sm[0];
+    if (!isfinite(gmax)) {
+        for (int i = tid; i < V; i += stride) probs[i] = 0.0f;
+        return;
+    }
+    float lsum = 0.0f;
+    for (int i = tid; i < V; i += stride) {
+        float v = logits[i];
+        float e = 0.0f;
+        if (isfinite(v)) {
+            float d = v * inv_temp - gmax;
+            e = (d < -104.0f) ? 0.0f : expf(d);
+        }
+        if (min_p > 0.0f && e < min_p) e = 0.0f;
+        probs[i] = e;
+        lsum += e;
+    }
+    sm[tid] = lsum;
+    __syncthreads();
+    for (int off = 512; off > 0; off >>= 1) {
+        if (tid < off) sm[tid] += sm[tid + off];
+        __syncthreads();
+    }
+    const float total = sm[0];
+    const float inv = (total > 0.0f) ? (1.0f / total) : 0.0f;
+    for (int i = tid; i < V; i += stride) probs[i] *= inv;
+}
+
 // Inclusive scan of per-thread sums in sm[1024] (shared helper inline pattern).
 extern "C" __global__ __launch_bounds__(1024) void m5_sample_dense(
     const float* __restrict__ probs, int V, float u, int* __restrict__ out_tok) {
@@ -3336,6 +3395,139 @@ extern "C" __global__ void m5_sample_finish(
         }
     }
     *out_tok = last;
+}
+
+// Batched m5_sample_part over independent rows (one grid.y slice per batch
+// row). p_rows/q_rows select probability rows inside p/q and residuals[r]
+// chooses p-q vs p. Per-row accumulation order matches m5_sample_part.
+extern "C" __global__ __launch_bounds__(1024) void m5_sample_part_rows(
+    const float* __restrict__ p, const float* __restrict__ q,
+    int V, int chunk, float* __restrict__ partials,
+    const int* __restrict__ p_rows, const int* __restrict__ q_rows,
+    const int* __restrict__ residuals, int nblocks) {
+    const int blk = static_cast<int>(blockIdx.x);
+    const int r = static_cast<int>(blockIdx.y);
+    if (blk >= nblocks) return;
+    const float* pr = p + static_cast<long long>(p_rows[r]) * V;
+    const int res = residuals[r];
+    const float* qr = res ? (q + static_cast<long long>(q_rows[r]) * V) : nullptr;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int start = blk * chunk;
+    const int end = (start + chunk < V) ? (start + chunk) : V;
+    float s = 0.0f;
+    for (int i = start + tid; i < end; i += static_cast<int>(blockDim.x)) {
+        float val;
+        if (res) {
+            val = pr[i] - qr[i];
+        } else {
+            val = pr[i];
+        }
+        if (val > 0.0f && isfinite(val)) s += val;
+    }
+    __shared__ float sm[32];
+    s = warp_sum(s);
+    if ((tid & 31) == 0) sm[tid >> 5] = s;
+    __syncthreads();
+    if (tid < 32) {
+        float v = sm[tid];
+        v = warp_sum(v);
+        if (tid == 0) partials[static_cast<long long>(r) * nblocks + blk] = v;
+    }
+}
+
+// Batched m5_sample_finish: one single-thread block per batch row, using that
+// row's partials slice, uniform us[r], probability rows p_rows/q_rows and
+// residual flag residuals[r]. Exact same sequential scan/tie behavior as
+// m5_sample_finish.
+extern "C" __global__ void m5_sample_finish_rows(
+    const float* __restrict__ p, const float* __restrict__ q,
+    int V, int chunk, const float* __restrict__ partials, int nblocks,
+    const float* __restrict__ us, const int* __restrict__ p_rows,
+    const int* __restrict__ q_rows, const int* __restrict__ residuals,
+    int* __restrict__ out_tok) {
+    if (threadIdx.x != 0) return;
+    const int r = static_cast<int>(blockIdx.x);
+    const float* pr = p + static_cast<long long>(p_rows[r]) * V;
+    const int res = residuals[r];
+    const float* qr = res ? (q + static_cast<long long>(q_rows[r]) * V) : nullptr;
+    const float* part = partials + static_cast<long long>(r) * nblocks;
+    const float u = us[r];
+    float total = 0.0f;
+    for (int b = 0; b < nblocks; ++b) total += part[b];
+    if (!(total > 0.0f)) {
+        out_tok[r] = 0;
+        return;
+    }
+    const float target = u * total;
+    int bsel = nblocks - 1;
+    float acc = 0.0f;
+    for (int b = 0; b < nblocks; ++b) {
+        const float next = acc + part[b];
+        if (target < next) {
+            bsel = b;
+            break;
+        }
+        acc = next;
+    }
+    const int start = bsel * chunk;
+    const int end = (start + chunk < V) ? (start + chunk) : V;
+    int last = start;
+    for (int i = start; i < end; ++i) {
+        float val;
+        if (res) {
+            val = pr[i] - qr[i];
+        } else {
+            val = pr[i];
+        }
+        if (val > 0.0f && isfinite(val)) {
+            acc += val;
+            last = i;
+            if (target < acc) {
+                out_tok[r] = i;
+                return;
+            }
+        }
+    }
+    out_tok[r] = last;
+}
+
+// Batched gather_pq: for each pair i in 0..total read p[p_rows[i]][toks[i]]
+// and q[q_rows[i]][toks[i]] into out[2*i], out[2*i+1]. Same per-element
+// loads/stores as m5_gather_pq.
+extern "C" __global__ __launch_bounds__(128) void m5_gather_pq_rows(
+    const float* __restrict__ p, const float* __restrict__ q,
+    const int* __restrict__ p_rows, const int* __restrict__ q_rows,
+    const int* __restrict__ toks, int total, int V, float* __restrict__ out) {
+    const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                  static_cast<int>(threadIdx.x);
+    if (i < total) {
+        const int d = toks[i];
+        out[2 * i] = p[static_cast<long long>(p_rows[i]) * V + d];
+        out[2 * i + 1] = q[static_cast<long long>(q_rows[i]) * V + d];
+    }
+}
+
+// Restore GDP checkpoint `acc` for every layer from the [layers][4][elems]
+// per-slot verify checkpoints into the contiguous per-layer state buffers.
+// Pure bit-preserving copy (replaces 2*GDP_LAYERS tiny D2D copies per slot).
+extern "C" __global__ __launch_bounds__(256) void m5_gdp_ckpt_restore(
+    float* __restrict__ rec_dst, const float* __restrict__ rec_src,
+    __nv_bfloat16* __restrict__ conv_dst, const __nv_bfloat16* __restrict__ conv_src,
+    int layers, int rec_elems, int conv_elems, int acc) {
+    const long long idx =
+        static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const long long total_rec = static_cast<long long>(layers) * rec_elems;
+    const long long total_conv = static_cast<long long>(layers) * conv_elems;
+    if (idx < total_rec) {
+        const long long layer = idx / rec_elems;
+        const long long off = idx % rec_elems;
+        rec_dst[idx] = rec_src[(layer * 4 + acc) * rec_elems + off];
+    } else if (idx < total_rec + total_conv) {
+        const long long j = idx - total_rec;
+        const long long layer = j / conv_elems;
+        const long long off = j % conv_elems;
+        conv_dst[j] = conv_src[(layer * 4 + acc) * conv_elems + off];
+    }
 }
 
 // -----------------------------------------------------------------------------

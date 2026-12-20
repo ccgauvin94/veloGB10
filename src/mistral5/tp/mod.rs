@@ -71,9 +71,10 @@ pub enum Op {
     SlotCommit {
         commits: Vec<crate::mistral5::model::SlotCommit>,
     },
-    /// Draft-step synchronization: head has placed its MTP hidden in `out_a`;
-    /// both ranks run the vocab-sharded draft lm_head and FP32 logits all-reduce.
-    Draft { step: usize },
+    /// Draft-step synchronization: head has placed `rows` MTP hidden rows in
+    /// `out_a`; both ranks run the vocab-sharded draft lm_head over all rows
+    /// with one batched FP32 logits all-reduce.
+    Draft { rows: usize },
     Shutdown,
 }
 
@@ -213,6 +214,7 @@ mod tests {
             Op::SlotCommit {
                 commits: vec![SlotCommit { slot: 1, acc: 1, k: 2, pos0: 12 }],
             },
+            Op::Draft { rows: 4 },
         ];
         for op in ops {
             let j = serde_json::to_string(&op).unwrap();
@@ -254,6 +256,7 @@ mod tests {
                 (Op::SlotCommit { commits: a }, Op::SlotCommit { commits: b }) => {
                     assert_eq!(a, b);
                 }
+                (Op::Draft { rows: a }, Op::Draft { rows: b }) => assert_eq!(a, b),
                 _ => panic!("op roundtrip variant mismatch"),
             }
         }

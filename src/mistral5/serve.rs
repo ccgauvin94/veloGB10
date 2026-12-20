@@ -34,7 +34,8 @@
 use super::chat::{self, ChatMessage, ContentPart, ResponseFormat, ToolCall};
 use super::config::*;
 use super::model::{
-    BatchStep, Mistral5Model, Rng, SamplingParams, SlotCommit, SlotMtpVerify, MAX_BATCH_SLOTS,
+    BatchStep, Mistral5Model, Rng, SamplingParams, SlotCommit, SlotMtpDraftJob, SlotMtpVerify,
+    MAX_BATCH_SLOTS, MAX_MTP_GROUP_ROWS,
 };
 use super::sched::{ActiveJob, CancelReason, CancelToken, Scheduler, SchedulerConfig, SubmitError};
 use super::tok::TekkenTokenizer;
@@ -2524,6 +2525,16 @@ fn mtp_depth() -> usize {
         .clamp(1, 3)
 }
 
+/// Draft temperature scale applied to stochastic MTP drafts
+/// (`MISTRAL5_DRAFT_TEMP_FACTOR`, default 0.7).
+fn draft_temp_factor() -> f32 {
+    std::env::var("MISTRAL5_DRAFT_TEMP_FACTOR")
+        .ok()
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.7)
+}
+
 // ---------------------------------------------------------------------------
 // Scheduler worker + request submission helpers
 // ---------------------------------------------------------------------------
@@ -3110,11 +3121,7 @@ fn run_batched_jobs(
                         .slot_pos(slot)
                         .map_err(|e| format!("batch slot_pos: {e:#}"))?;
                     let drafts = if stochastic {
-                        let draft_temp_factor: f32 = std::env::var("MISTRAL5_DRAFT_TEMP_FACTOR")
-                            .ok()
-                            .and_then(|s| s.parse::<f32>().ok())
-                            .filter(|v| v.is_finite() && *v > 0.0)
-                            .unwrap_or(0.7);
+                        let draft_temp_factor = draft_temp_factor();
                         let draft_inv_temp = 1.0f32 / (spec.sampling.temperature * draft_temp_factor);
                         let min_p = spec.sampling.min_p;
                         m.slot_mtp_commit_and_draft_sampled_gpu(
@@ -3256,6 +3263,67 @@ fn run_batched_jobs(
                 );
             }
             let mut commits: Vec<SlotCommit> = Vec::with_capacity(mtp_job_idx.len());
+            let n_mtp = mtp_job_idx.len();
+            let mut mtp_argmax: Vec<u32> = Vec::new();
+            let mut any_greedy = false;
+            let mut softmax_rows: Vec<(usize, f32, f32)> = Vec::new();
+            let mut gather_triples: Vec<(usize, usize, u32)> = Vec::new();
+            let mut stoch_info: Vec<Option<(usize, usize)>> = vec![None; n_mtp];
+            let mut mtp_row_base = 0usize;
+            let mut mtp_total_rows = 0usize;
+            if n_mtp > 0 {
+                mtp_row_base = layout.mtp_rows[0].0;
+                mtp_total_rows =
+                    layout.total_rows.saturating_sub(layout.plain_rows.len());
+                for (mi, &job_idx) in mtp_job_idx.iter().enumerate() {
+                    let (row_start, _len) = layout.mtp_rows[mi];
+                    let job = &active[job_idx];
+                    let st = job
+                        .mtp
+                        .as_ref()
+                        .ok_or_else(|| "batch round: missing mtp state".to_string())?;
+                    let k = st.drafts.len();
+                    if st.stochastic {
+                        let inv_temp = 1.0f32 / job.spec.sampling.temperature;
+                        let min_p = job.spec.sampling.min_p;
+                        for i in 0..=k {
+                            softmax_rows.push((row_start + i, inv_temp, min_p));
+                        }
+                        let q_row_base = job.slot * MAX_MTP_GROUP_ROWS;
+                        let pq_off = gather_triples.len();
+                        for i in 0..k {
+                            gather_triples.push((row_start + i, q_row_base + i, st.drafts[i]));
+                        }
+                        stoch_info[mi] = Some((pq_off, q_row_base));
+                    } else {
+                        any_greedy = true;
+                    }
+                }
+            }
+            if any_greedy && mtp_total_rows > 0 {
+                m.argmax_rows_at(mtp_row_base, mtp_total_rows, 0)
+                    .map_err(|e| format!("batch verify argmax: {e:#}"))?;
+                mtp_argmax = m
+                    .read_argmax_at(0, mtp_total_rows)
+                    .map_err(|e| format!("batch verify read argmax: {e:#}"))?;
+            }
+            if !softmax_rows.is_empty() {
+                m.logits_softmax_rows_multi(&softmax_rows)
+                    .map_err(|e| format!("batch verify softmax: {e:#}"))?;
+            }
+            let pq_vals = if !gather_triples.is_empty() {
+                m.gather_pq_rows_multi(&gather_triples)
+                    .map_err(|e| format!("batch verify gather_pq: {e:#}"))?
+            } else {
+                Vec::new()
+            };
+            // Sample requests (one residual or bonus token per stochastic slot)
+            // are collected first so their kernels launch batched, preserving
+            // each slot's own RNG draw order.
+            let mut sample_reqs: Vec<(usize, usize, bool, f32)> = Vec::new();
+            // (sample req index, acc, licensed prefix without sampled token)
+            let mut pending_samples: Vec<Option<(usize, usize, Vec<u32>)>> =
+                (0..n_mtp).map(|_| None).collect();
             for (mi, &job_idx) in mtp_job_idx.iter().enumerate() {
                 let (row_start, _len) = layout.mtp_rows[mi];
                 let job = &mut active[job_idx];
@@ -3267,50 +3335,49 @@ fn run_batched_jobs(
                     (job.slot, st.stochastic, st.drafts.clone(), st.base)
                 };
                 let k = drafts.len();
-                let (acc, licensed) = if stochastic {
-                    let inv_temp = 1.0f32 / job.spec.sampling.temperature;
-                    let min_p = job.spec.sampling.min_p;
-                    m.logits_softmax_rows_at(row_start, k + 1, inv_temp, min_p)
-                        .map_err(|e| format!("batch verify softmax: {e:#}"))?;
-                    let q_row_base = slot * 4;
-                    let pq = m
-                        .gather_pq_rows(row_start, q_row_base, k, &drafts)
-                        .map_err(|e| format!("batch verify gather_pq: {e:#}"))?;
+                if stochastic {
+                    let (pq_off, q_row_base) = stoch_info[mi]
+                        .ok_or_else(|| "batch verify: missing gather info".to_string())?;
                     let mut acc = 0usize;
                     let mut licensed: Vec<u32> = Vec::with_capacity(k + 1);
                     let mut rejected = false;
                     for i in 0..k {
                         let d = drafts[i];
-                        let pd = pq[2 * i] as f64;
-                        let qd = pq[2 * i + 1] as f64;
+                        let pd = pq_vals[2 * (pq_off + i)] as f64;
+                        let qd = pq_vals[2 * (pq_off + i) + 1] as f64;
                         let accept_prob = if qd > 0.0 { (pd / qd).min(1.0) } else { 0.0 };
                         if (job.choice.rng.next_f32() as f64) < accept_prob {
                             licensed.push(d);
                             acc += 1;
                         } else {
                             let u = job.choice.rng.next_f32();
-                            let tok_r = m
-                                .residual_sample_rows(row_start + i, q_row_base + i, u)
-                                .map_err(|e| format!("batch verify residual sample: {e:#}"))?;
-                            licensed.push(tok_r);
+                            let req_i = sample_reqs.len();
+                            sample_reqs.push((row_start + i, q_row_base + i, true, u));
+                            pending_samples[mi] =
+                                Some((req_i, acc, std::mem::take(&mut licensed)));
                             rejected = true;
                             break;
                         }
                     }
                     if !rejected {
                         let u = job.choice.rng.next_f32();
-                        let tok = m
-                            .logits_row_sample(row_start + k, u)
-                            .map_err(|e| format!("batch verify bonus sample: {e:#}"))?;
-                        licensed.push(tok);
+                        let req_i = sample_reqs.len();
+                        sample_reqs.push((row_start + k, 0, false, u));
+                        pending_samples[mi] = Some((req_i, acc, licensed));
                     }
-                    (acc, licensed)
+                    commits.push(SlotCommit {
+                        slot: slot as u32,
+                        acc,
+                        k,
+                        pos0: base,
+                    });
                 } else {
-                    m.argmax_rows_at(row_start, k + 1, 0)
-                        .map_err(|e| format!("batch verify argmax: {e:#}"))?;
-                    let preds = m
-                        .read_argmax_at(0, k + 1)
-                        .map_err(|e| format!("batch verify read argmax: {e:#}"))?;
+                    let pred_off = row_start
+                        .checked_sub(mtp_row_base)
+                        .ok_or_else(|| "batch verify argmax offset underflow".to_string())?;
+                    let preds = mtp_argmax
+                        .get(pred_off..pred_off + k + 1)
+                        .ok_or_else(|| "batch verify argmax slice out of range".to_string())?;
                     let mut acc = 0usize;
                     while acc < k && preds[acc] == drafts[acc] {
                         acc += 1;
@@ -3318,15 +3385,25 @@ fn run_batched_jobs(
                     let mut licensed: Vec<u32> = Vec::with_capacity(acc + 1);
                     licensed.extend_from_slice(&drafts[..acc]);
                     licensed.push(preds[acc]);
-                    (acc, licensed)
-                };
-                commits.push(SlotCommit {
-                    slot: slot as u32,
-                    acc,
-                    k,
-                    pos0: base,
-                });
-                mtp_decisions[job_idx] = Some((acc, licensed));
+                    commits.push(SlotCommit {
+                        slot: slot as u32,
+                        acc,
+                        k,
+                        pos0: base,
+                    });
+                    mtp_decisions[job_idx] = Some((acc, licensed));
+                }
+            }
+            if !sample_reqs.is_empty() {
+                let sampled = m
+                    .sample_rows_batch(&sample_reqs)
+                    .map_err(|e| format!("batch verify sample: {e:#}"))?;
+                for mi in 0..n_mtp {
+                    if let Some((req_i, acc, mut licensed)) = pending_samples[mi].take() {
+                        licensed.push(sampled[req_i]);
+                        mtp_decisions[mtp_job_idx[mi]] = Some((acc, licensed));
+                    }
+                }
             }
             if !commits.is_empty() {
                 m.slot_commit(&commits)
@@ -3437,43 +3514,40 @@ fn run_batched_jobs(
                 let mut m = model
                     .lock()
                     .map_err(|_| "model mutex poisoned".to_string())?;
+                let draft_temp_factor = draft_temp_factor();
+                let mut jobs: Vec<SlotMtpDraftJob> = Vec::with_capacity(pending_drafts.len());
+                let mut job_indices: Vec<usize> = Vec::with_capacity(pending_drafts.len());
                 for (job_idx, old_base, licensed) in pending_drafts.iter() {
-                    let job = &mut next_active[*job_idx];
-                    let (slot, depth, stochastic) = {
-                        let st = job
-                            .mtp
-                            .as_ref()
-                            .ok_or_else(|| "batch draft: missing mtp state".to_string())?;
-                        (job.slot, st.depth, st.stochastic)
-                    };
-                    let drafts = if stochastic {
-                        let draft_temp_factor: f32 = std::env::var("MISTRAL5_DRAFT_TEMP_FACTOR")
-                            .ok()
-                            .and_then(|s| s.parse::<f32>().ok())
-                            .filter(|v| v.is_finite() && *v > 0.0)
-                            .unwrap_or(0.7);
-                        let draft_inv_temp = 1.0f32 / (job.spec.sampling.temperature * draft_temp_factor);
-                        let min_p = job.spec.sampling.min_p;
-                        m.slot_mtp_commit_and_draft_sampled_gpu(
-                            slot,
-                            *old_base,
-                            licensed.as_slice(),
-                            depth,
-                            draft_inv_temp,
-                            min_p,
-                            &mut job.choice.rng,
-                        )
-                        .map_err(|e| format!("batch slot mtp draft: {e:#}"))?
+                    let job = &next_active[*job_idx];
+                    let st = job
+                        .mtp
+                        .as_ref()
+                        .ok_or_else(|| "batch draft: missing mtp state".to_string())?;
+                    let (inv_temp, min_p) = if st.stochastic {
+                        let draft_inv_temp =
+                            1.0f32 / (job.spec.sampling.temperature * draft_temp_factor);
+                        (draft_inv_temp, job.spec.sampling.min_p)
                     } else {
-                        m.slot_mtp_commit_and_draft(
-                            slot,
-                            *old_base,
-                            licensed.as_slice(),
-                            depth,
-                        )
-                        .map_err(|e| format!("batch slot mtp draft: {e:#}"))?
+                        (0.0, 0.0)
                     };
-                    if let Some(st) = job.mtp.as_mut() {
+                    jobs.push(SlotMtpDraftJob {
+                        slot: job.slot,
+                        mtp_start_pos: *old_base,
+                        commit_toks: licensed.as_slice(),
+                        depth: st.depth,
+                        stochastic: st.stochastic,
+                        inv_temp,
+                        min_p,
+                    });
+                    job_indices.push(*job_idx);
+                }
+                let draft_results = m
+                    .slot_mtp_draft_batch(&jobs, |j, _d| {
+                        next_active[job_indices[j]].choice.rng.next_f32()
+                    })
+                    .map_err(|e| format!("batch slot mtp draft: {e:#}"))?;
+                for (j, drafts) in draft_results.into_iter().enumerate() {
+                    if let Some(st) = next_active[job_indices[j]].mtp.as_mut() {
                         st.drafts = drafts;
                     }
                 }

@@ -488,13 +488,21 @@ struct Ws {
     logits: DevBuf,           // f32 [VOCAB]
     mtp_in: DevBuf,           // bf16 [MAX_CHUNK][2*HIDDEN]
     mtp_res: DevBuf,          // bf16 [MAX_CHUNK][HIDDEN]
-    logits_all: DevBuf,       // f32 [MAX_BATCH_DECODE][VOCAB]
-    argmax_ids: DevBuf,       // i32 [16]
+    logits_all: DevBuf,       // f32 [MAX_SLOT_ROWS][VOCAB]
+    argmax_ids: DevBuf,       // i32 [MAX_SLOT_ROWS]
+    draft_src_rows: DevBuf,   // i32 [MAX_SLOT_ROWS] batched draft/verify logits rows
+    draft_dst_rows: DevBuf,   // i32 [MAX_SLOT_ROWS] batched draft_probs/q rows
+    draft_toks: DevBuf,       // i32 [MAX_SLOT_ROWS] batched gather_pq draft tokens
+    draft_residuals: DevBuf,  // i32 [MAX_SLOT_ROWS] per-row residual-sampling flags
+    draft_inv_temps: DevBuf,  // f32 [MAX_SLOT_ROWS] per-row draft inverse temp
+    draft_min_ps: DevBuf,     // f32 [MAX_SLOT_ROWS] per-row draft min_p
+    draft_u: DevBuf,          // f32 [MAX_SLOT_ROWS] per-row sampling uniforms
+    verify_pq: DevBuf,        // f32 [2*MAX_SLOT_ROWS] batched gather_pq output
     moe_active_e: DevBuf,     // i32 [512]
     moe_active_start: DevBuf, // i32 [512]
     moe_active_cnt: DevBuf,   // i32 [512]
     moe_flat_pairs: DevBuf,   // i32 [MAX_CHUNK*10]
-    draft_probs: DevBuf,      // f32 [4][VOCAB] MTP draft proposal distributions
+    draft_probs: DevBuf,      // f32 [MAX_DRAFT_ROWS][VOCAB] MTP draft proposal distributions
     moe_q: DevBuf,            // u8 activation quant codes for MoE TC prefill
     moe_qs: DevBuf,           // u8 activation quant scales (block-32 ue8m0)
     moe_hq: DevBuf,           // u8 latent quant codes [MAX_CHUNK][768]
@@ -539,12 +547,29 @@ fn image_chunk_positions(
     }
 }
 
-/// Where the MTP step reads its trunk hidden state from. Resolved to a slot
-/// device pointer only after `ensure_slot_capacity` so growth can never leave
-/// a stale `hidden_hist` pointer.
-enum MtpHiddenRef {
-    Hist(usize),
-    WsHidden,
+/// One slot's batched MTP draft request for
+/// [`Mistral5Model::slot_mtp_draft_batch`]. `commit_toks` are the newly
+/// accepted tokens ending at `mtp_start_pos + commit_toks.len() - 1` (the
+/// hidden-history row that starts draft depth 0). Stochastic jobs draw
+/// `depth` uniforms (via the batch callback) with `inv_temp`/`min_p`.
+pub struct SlotMtpDraftJob<'a> {
+    pub slot: usize,
+    pub mtp_start_pos: usize,
+    pub commit_toks: &'a [u32],
+    pub depth: usize,
+    pub stochastic: bool,
+    pub inv_temp: f32,
+    pub min_p: f32,
+}
+
+/// One row of a batched MTP draft-layer forward. `hist_tok_off` selects the
+/// slot's `hidden_hist` row to pack into the batch hidden buffer (depth 0);
+/// `None` means depth > 0 reuses the previous depth's hidden row in place.
+struct SlotMtpPrepRow {
+    slot: usize,
+    token: u32,
+    pos: usize,
+    hist_tok_off: Option<usize>,
 }
 
 pub struct Mistral5Model {
@@ -834,6 +859,14 @@ impl Mistral5Model {
             mtp_res: gpu.alloc_named(mt * HIDDEN * 2, "mtp_res")?,
             logits_all: gpu.alloc_named(MAX_SLOT_ROWS * VOCAB * 4, "logits_all")?,
             argmax_ids: gpu.alloc_named(MAX_SLOT_ROWS * 4, "argmax_ids")?,
+            draft_src_rows: gpu.alloc_named(MAX_SLOT_ROWS * 4, "draft_src_rows")?,
+            draft_dst_rows: gpu.alloc_named(MAX_SLOT_ROWS * 4, "draft_dst_rows")?,
+            draft_toks: gpu.alloc_named(MAX_SLOT_ROWS * 4, "draft_toks")?,
+            draft_residuals: gpu.alloc_named(MAX_SLOT_ROWS * 4, "draft_residuals")?,
+            draft_inv_temps: gpu.alloc_named(MAX_SLOT_ROWS * 4, "draft_inv_temps")?,
+            draft_min_ps: gpu.alloc_named(MAX_SLOT_ROWS * 4, "draft_min_ps")?,
+            draft_u: gpu.alloc_named(MAX_SLOT_ROWS * 4, "draft_u")?,
+            verify_pq: gpu.alloc_named(2 * MAX_SLOT_ROWS * 4, "verify_pq")?,
             moe_active_e: gpu.alloc_named(EXPERTS * 4, "moe_active_e")?,
             moe_active_start: gpu.alloc_named(EXPERTS * 4, "moe_active_start")?,
             moe_active_cnt: gpu.alloc_named(EXPERTS * 4, "moe_active_cnt")?,
@@ -1771,14 +1804,16 @@ impl Mistral5Model {
             .ok_or_else(|| anyhow!("slot {slot} GDP rollback requested without mtp_conv_ckpt"))?;
         let rec_elems = self.geom.gdp_state_floats();
         let conv_elems = self.geom.gdp_conv_elems();
-        for layer in 0..GDP_LAYERS {
-            let rec_dst = s.gdp_rec.ptr + (layer * rec_elems * 4) as u64;
-            let rec_src = rc.ptr + ((layer * 4 + acc) * rec_elems * 4) as u64;
-            self.gpu.d2d_copy(rec_dst, rec_src, rec_elems * 4)?;
-            let conv_dst = s.gdp_conv.ptr + (layer * conv_elems * 2) as u64;
-            let conv_src = cc.ptr + ((layer * 4 + acc) * conv_elems * 2) as u64;
-            self.gpu.d2d_copy(conv_dst, conv_src, conv_elems * 2)?;
-        }
+        self.gpu.gdp_ckpt_restore(
+            s.gdp_rec.ptr,
+            rc.ptr,
+            s.gdp_conv.ptr,
+            cc.ptr,
+            GDP_LAYERS,
+            rec_elems,
+            conv_elems,
+            acc,
+        )?;
         Ok(())
     }
 
@@ -2174,13 +2209,14 @@ impl Mistral5Model {
         self.gpu.gemm_f32(w.ptr(), w.bf16.n, w.bf16.k, x, t, out_f32)
     }
 
-    /// lm_head over up to `MAX_SLOT_ROWS` rows, chunked into `<= 8`-row calls so
-    /// every rank uses the exact small-T GEMV path and TP2 all-reduces run on
-    /// identical chunks in lockstep.
+    /// lm_head over up to `MAX_SLOT_ROWS` rows in a single call. The
+    /// `m5_mxfp8_gemv32` kernel covers T <= 32 with per-row arithmetic identical
+    /// to the T <= 8 kernel, so the local head is read once per packed round
+    /// instead of once per 8 rows, and TP2 all-reduces all rows in one call.
     fn lm_head_chunked(&self, x: u64, t: usize, out: u64, row_stride: usize) -> Result<()> {
         let mut off = 0usize;
         while off < t {
-            let n = (t - off).min(8);
+            let n = (t - off).min(MAX_SLOT_ROWS);
             self.lm_head_forward(
                 x + (off * HIDDEN * 2) as u64,
                 n,
@@ -2208,7 +2244,7 @@ impl Mistral5Model {
             return self.matmul_f32(&self.weights.lm_head, x, t, out);
         }
         ensure!(self.geom.world == 2, "lm_head TP-only path assumes world 2");
-        ensure!(t <= 8, "lm_head_forward t={t} > 8");
+        ensure!(t <= MAX_SLOT_ROWS, "lm_head_forward t={t} > {MAX_SLOT_ROWS}");
         let half = VOCAB / 2;
         let w = &self.weights.lm_head;
         ensure!(
@@ -3343,6 +3379,160 @@ impl Mistral5Model {
         Ok(out)
     }
 
+    /// In-place softmax over selected `ws.logits_all` rows with per-row
+    /// inverse temperature / min_p (`(row, inv_temp, min_p)`), one launch.
+    /// Per-row arithmetic matches [`Self::logits_softmax_rows_at`].
+    pub fn logits_softmax_rows_multi(&self, rows: &[(usize, f32, f32)]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            rows.len() <= MAX_SLOT_ROWS,
+            "logits_softmax_rows_multi rows {} exceeds {MAX_SLOT_ROWS}",
+            rows.len()
+        );
+        let mut src = Vec::with_capacity(rows.len());
+        let mut dst = Vec::with_capacity(rows.len());
+        let mut inv = Vec::with_capacity(rows.len());
+        let mut minp = Vec::with_capacity(rows.len());
+        for &(row, inv_temp, min_p) in rows {
+            ensure!(
+                row < MAX_SLOT_ROWS,
+                "logits_softmax_rows_multi row {row} out of range 0..{MAX_SLOT_ROWS}"
+            );
+            src.push(row as i32);
+            dst.push(row as i32);
+            inv.push(inv_temp);
+            minp.push(min_p);
+        }
+        let ws = &self.ws;
+        self.gpu.htod_i32(ws.draft_src_rows.ptr, &src)?;
+        self.gpu.htod_i32(ws.draft_dst_rows.ptr, &dst)?;
+        self.gpu.htod_f32(ws.draft_inv_temps.ptr, &inv)?;
+        self.gpu.htod_f32(ws.draft_min_ps.ptr, &minp)?;
+        self.gpu.softmax_minp_rows(
+            ws.logits_all.ptr,
+            ws.logits_all.ptr,
+            ws.draft_src_rows.ptr,
+            ws.draft_dst_rows.ptr,
+            ws.draft_inv_temps.ptr,
+            ws.draft_min_ps.ptr,
+            rows.len(),
+            VOCAB,
+        )
+    }
+
+    /// Batched gather of target/draft probabilities for
+    /// `(p_row, q_row, token)` triples from `ws.logits_all` / `ws.draft_probs`
+    /// (one kernel + one D2H). Output is `[p0, q0, p1, q1, ...]`.
+    pub fn gather_pq_rows_multi(&self, triples: &[(usize, usize, u32)]) -> Result<Vec<f32>> {
+        if triples.is_empty() {
+            return Ok(Vec::new());
+        }
+        ensure!(
+            triples.len() <= MAX_SLOT_ROWS,
+            "gather_pq_rows_multi pairs {} exceeds {MAX_SLOT_ROWS}",
+            triples.len()
+        );
+        let mut p_rows = Vec::with_capacity(triples.len());
+        let mut q_rows = Vec::with_capacity(triples.len());
+        let mut toks = Vec::with_capacity(triples.len());
+        for &(p_row, q_row, tok) in triples {
+            ensure!(
+                p_row < MAX_SLOT_ROWS && q_row < MAX_DRAFT_ROWS && (tok as usize) < VOCAB,
+                "gather_pq_rows_multi out of range p={p_row} q={q_row} tok={tok}"
+            );
+            p_rows.push(p_row as i32);
+            q_rows.push(q_row as i32);
+            toks.push(tok as i32);
+        }
+        let ws = &self.ws;
+        self.gpu.htod_i32(ws.draft_src_rows.ptr, &p_rows)?;
+        self.gpu.htod_i32(ws.draft_dst_rows.ptr, &q_rows)?;
+        self.gpu.htod_i32(ws.draft_toks.ptr, &toks)?;
+        self.gpu.gather_pq_rows(
+            ws.logits_all.ptr,
+            ws.draft_probs.ptr,
+            ws.draft_src_rows.ptr,
+            ws.draft_dst_rows.ptr,
+            ws.draft_toks.ptr,
+            triples.len(),
+            VOCAB,
+            ws.verify_pq.ptr,
+        )?;
+        let mut out = vec![0f32; 2 * triples.len()];
+        self.gpu.dtoh_at::<f32>(ws.verify_pq.ptr, &mut out)?;
+        Ok(out)
+    }
+
+    /// Batched single-token sampling requests `(p_row, q_row, residual, u)`
+    /// from `ws.logits_all` (and `ws.draft_probs` when `residual`). Mirrors
+    /// [`Self::residual_sample_rows`] / [`Self::logits_row_sample`] per row
+    /// with one sample_part_rows + sample_finish_rows launch and one D2H.
+    pub fn sample_rows_batch(
+        &self,
+        reqs: &[(usize, usize, bool, f32)],
+    ) -> Result<Vec<u32>> {
+        if reqs.is_empty() {
+            return Ok(Vec::new());
+        }
+        ensure!(
+            reqs.len() <= MAX_SLOT_ROWS,
+            "sample_rows_batch rows {} exceeds {MAX_SLOT_ROWS}",
+            reqs.len()
+        );
+        const CHUNK: usize = 1024;
+        let nblocks = VOCAB.div_ceil(CHUNK);
+        let mut p_rows = Vec::with_capacity(reqs.len());
+        let mut q_rows = Vec::with_capacity(reqs.len());
+        let mut residuals = Vec::with_capacity(reqs.len());
+        let mut us = Vec::with_capacity(reqs.len());
+        for &(p_row, q_row, residual, u) in reqs {
+            ensure!(
+                p_row < MAX_SLOT_ROWS && q_row < MAX_DRAFT_ROWS,
+                "sample_rows_batch out of range p={p_row} q={q_row}"
+            );
+            p_rows.push(p_row as i32);
+            q_rows.push(q_row as i32);
+            residuals.push(i32::from(residual));
+            us.push(u);
+        }
+        let ws = &self.ws;
+        self.gpu.htod_i32(ws.draft_src_rows.ptr, &p_rows)?;
+        self.gpu.htod_i32(ws.draft_dst_rows.ptr, &q_rows)?;
+        self.gpu.htod_i32(ws.draft_residuals.ptr, &residuals)?;
+        self.gpu.htod_f32(ws.draft_u.ptr, &us)?;
+        self.gpu.sample_part_rows(
+            ws.logits_all.ptr,
+            ws.draft_probs.ptr,
+            VOCAB,
+            CHUNK,
+            ws.moe_ytmp.ptr,
+            ws.draft_src_rows.ptr,
+            ws.draft_dst_rows.ptr,
+            ws.draft_residuals.ptr,
+            nblocks,
+            reqs.len(),
+        )?;
+        self.gpu.sample_finish_rows(
+            ws.logits_all.ptr,
+            ws.draft_probs.ptr,
+            VOCAB,
+            CHUNK,
+            ws.moe_ytmp.ptr,
+            nblocks,
+            ws.draft_u.ptr,
+            ws.draft_src_rows.ptr,
+            ws.draft_dst_rows.ptr,
+            ws.draft_residuals.ptr,
+            ws.argmax_ids.ptr,
+            reqs.len(),
+        )?;
+        let mut out = vec![0i32; reqs.len()];
+        self.gpu.dtoh_at::<i32>(ws.argmax_ids.ptr, &mut out)?;
+        Ok(out.into_iter().map(|v| v as u32).collect())
+    }
+
     /// In-place softmax of `rows` rows starting at `row_start` in `ws.logits_all`.
     pub fn logits_softmax_rows_at(
         &self,
@@ -3601,89 +3791,215 @@ impl Mistral5Model {
         Ok(())
     }
 
-    fn slot_mtp_full_step_prep(
-        &mut self,
-        slot: usize,
-        token: u32,
-        hidden: MtpHiddenRef,
-        pos: usize,
-    ) -> Result<()> {
-        ensure!(pos < self.max_seq, "slot mtp pos {pos} >= max_seq {}", self.max_seq);
-        self.ensure_slot_capacity(slot, pos + 1)?;
-        let hidden_ptr = match hidden {
-            MtpHiddenRef::Hist(tok_off) => self.slot_hidden_hist_ptr(slot, tok_off, 1)?,
-            MtpHiddenRef::WsHidden => self.ws.hidden.ptr,
-        };
-        let mtp = self.weights.mtp.as_ref().ok_or_else(|| anyhow!("mtp weights missing"))?;
-        let kv_ptrs = self.slots[slot]
+    /// Batched MTP draft-layer forward over up to `MAX_BATCH_SLOTS` slots.
+    /// Writes each row's final hidden state into `ws.hidden` row `j` (rows
+    /// with `hist_tok_off = Some(off)` pack slot `hidden_hist[off]` there
+    /// first; depth > 0 rows reuse their previous hidden row in place).
+    /// Every dense/MoE projection runs packed over all rows, so each weight
+    /// matrix is read once per depth step instead of once per slot; per-row
+    /// arithmetic matches the T = 1 single-slot path bit-for-bit.
+    fn slot_mtp_prepare_batch(&mut self, rows: &[SlotMtpPrepRow]) -> Result<()> {
+        let t = rows.len();
+        ensure!(
+            t > 0 && t <= MAX_BATCH_SLOTS,
+            "slot mtp prepare batch rows {t} outside 1..={MAX_BATCH_SLOTS}"
+        );
+        for row in rows {
+            ensure!(
+                row.slot < MAX_BATCH_SLOTS,
+                "slot {} out of range 0..{MAX_BATCH_SLOTS}",
+                row.slot
+            );
+            ensure!(
+                row.pos < self.max_seq,
+                "slot mtp pos {} >= max_seq {}",
+                row.pos,
+                self.max_seq
+            );
+            self.ensure_slot_capacity(row.slot, row.pos + 1)?;
+            let s = self
+                .slots
+                .get(row.slot)
+                .and_then(|x| x.as_ref())
+                .ok_or_else(|| anyhow!("slot {} is not allocated", row.slot))?;
+            ensure!(
+                !s.hidden_hist.is_empty(),
+                "slot {} hidden_hist missing with MTP enabled",
+                row.slot
+            );
+        }
+        let hidden_ptr = self.ws.hidden.ptr;
+        let mut toks_i32 = Vec::with_capacity(t);
+        for (j, row) in rows.iter().enumerate() {
+            if let Some(off) = row.hist_tok_off {
+                let src = self.slot_hidden_hist_ptr(row.slot, off, 1)?;
+                self.gpu.d2d_copy(
+                    hidden_ptr + (j * HIDDEN * 2) as u64,
+                    src,
+                    HIDDEN * 2,
+                )?;
+            }
+            toks_i32.push(row.token as i32);
+        }
+        self.gpu.htod_i32(self.ws.tokens.ptr, &toks_i32)?;
+        let mtp = self
+            .weights
+            .mtp
             .as_ref()
-            .ok_or_else(|| anyhow!("slot {slot} is not allocated"))?
-            .mtp_kv
-            .ptrs();
+            .ok_or_else(|| anyhow!("mtp weights missing"))?;
         let ws = &self.ws;
-        self.gpu.mtp_prepare_one(
+        self.gpu.mtp_prepare_batch(
             self.weights.embed.ptr(),
-            token as i32,
-            hidden_ptr,
+            ws.tokens.ptr,
+            ws.hidden.ptr,
             mtp.norm_e.ptr(),
             mtp.norm_h.ptr(),
             ws.mtp_in.ptr,
+            t,
         )?;
-        self.linear(&mtp.mtp_linear, ws.mtp_in.ptr, 1, ws.mtp_res.ptr, 0)?;
-        self.gpu.mtp_rms_norm(ws.mtp_res.ptr, mtp.attn_norm.ptr(), ws.norm_a.ptr, 1)?;
+        self.linear(&mtp.mtp_linear, ws.mtp_in.ptr, t, ws.mtp_res.ptr, 0)?;
+        self.gpu.mtp_rms_norm(ws.mtp_res.ptr, mtp.attn_norm.ptr(), ws.norm_a.ptr, t)?;
         self.gpu.mtp_rms_norm(
             ws.mtp_res.ptr,
             mtp.moe.shortcut_norm.ptr(),
             ws.norm_b.ptr,
-            1,
+            t,
         )?;
-        self.run_dsa_kv(
-            &kv_ptrs,
-            &mtp.dsa,
-            pos,
-            1,
-            DSA_HEADS,
-            DSA_ATTN_OUT,
-            DSA_ATTN_OUT + 2 * DSA_KV_DIM,
-            DSA_ATTN_OUT,
-            false,
-        )?;
-        self.run_moe_routed_partial(&mtp.moe, 1, EXPERT_INTER, EXPERT_INTER, false)?;
+        let mut kv_rows = Vec::with_capacity(t);
+        for row in rows {
+            let s = self
+                .slots
+                .get(row.slot)
+                .and_then(|x| x.as_ref())
+                .ok_or_else(|| anyhow!("slot {} is not allocated", row.slot))?;
+            kv_rows.push((s.mtp_kv.ptrs(), row.pos));
+        }
+        self.run_dsa_mtp_rows(&mtp.dsa, &kv_rows)?;
+        self.run_moe_routed_partial(&mtp.moe, t, EXPERT_INTER, EXPERT_INTER, false)?;
         self.gpu.mtp_add_rms_norm(
             ws.mtp_res.ptr,
             ws.out_a.ptr,
             mtp.ffn_norm.ptr(),
             ws.norm_a.ptr,
-            1,
+            t,
         )?;
-        self.linear(&mtp.moe.shared_w1, ws.norm_a.ptr, 1, ws.ffn_h.ptr, 1)?;
-        self.linear(&mtp.moe.shared_w2, ws.ffn_h.ptr, 1, ws.out_a.ptr, 0)?;
-        self.gpu.latent_rmsnorm(ws.y_lat.ptr, mtp.moe.latent_norm.ptr(), ws.y_lat_norm.ptr, 1)?;
-        self.linear_bf16(&mtp.moe.up_proj, ws.y_lat_norm.ptr, 1, ws.out_a.ptr, 2)?;
+        self.linear(&mtp.moe.shared_w1, ws.norm_a.ptr, t, ws.ffn_h.ptr, 1)?;
+        self.linear(&mtp.moe.shared_w2, ws.ffn_h.ptr, t, ws.out_a.ptr, 0)?;
+        self.gpu.latent_rmsnorm(ws.y_lat.ptr, mtp.moe.latent_norm.ptr(), ws.y_lat_norm.ptr, t)?;
+        self.linear_bf16(&mtp.moe.up_proj, ws.y_lat_norm.ptr, t, ws.out_a.ptr, 2)?;
         self.gpu.mtp_add_rms_norm(
             ws.mtp_res.ptr,
             ws.out_a.ptr,
             mtp.final_norm.ptr(),
             ws.hidden.ptr,
-            1,
+            t,
         )?;
         Ok(())
     }
 
-    fn slot_mtp_full_step(
-        &mut self,
-        slot: usize,
-        token: u32,
-        hidden: MtpHiddenRef,
-        pos: usize,
-    ) -> Result<u32> {
-        self.slot_mtp_full_step_prep(slot, token, hidden, pos)?;
-        self.draft_lm_head_head(0)?;
+    /// Batched MTP draft DSA mixer: dense projections run packed across rows,
+    /// while per-slot MTP KV append/indexer/attention launch per row against
+    /// that row's slot MTP cache pointers and position. Mirrors
+    /// [`Self::run_dsa_kv`] with the MTP layout (16 heads, 4096 out dim, no
+    /// TP all-reduce; MTP weights are replicated).
+    fn run_dsa_mtp_rows(&self, w: &DsaW, rows: &[(KvPtrs, usize)]) -> Result<()> {
         let ws = &self.ws;
-        self.gpu.argmax_rows(ws.logits_all.ptr, ws.argmax_ids.ptr, 1)?;
-        let mut id = [0i32; 1];
-        self.gpu.dtoh_at::<i32>(ws.argmax_ids.ptr, &mut id)?;
-        Ok(id[0] as u32)
+        let t = rows.len();
+        ensure!(
+            t > 0 && t <= MAX_BATCH_SLOTS,
+            "run_dsa_mtp_rows t={t} outside 1..={MAX_BATCH_SLOTS}"
+        );
+        let q_heads = DSA_HEADS;
+        let qdim = DSA_ATTN_OUT;
+        let qkv_rows = DSA_ATTN_OUT + 2 * DSA_KV_DIM;
+        let out_stride = DSA_ATTN_OUT;
+        self.linear(&w.qkv, ws.norm_a.ptr, t, ws.dsa_qkv.ptr, 0)?;
+        for (i, (kv, pos)) in rows.iter().enumerate() {
+            self.gpu.dsa_kv_append(
+                ws.dsa_qkv.ptr + (i * qkv_rows * 2) as u64,
+                kv.kc,
+                kv.vc,
+                kv.ks,
+                kv.vs,
+                *pos,
+                1,
+                qdim,
+            )?;
+        }
+        self.linear_bf16(&w.idx_kw, ws.norm_a.ptr, t, ws.idx_kw.ptr, 0)?;
+        let any_sparse = rows.iter().any(|(_, pos)| *pos >= INDEXER_TOPK);
+        if any_sparse {
+            self.gpu.dsa_ln3072(
+                ws.norm_a.ptr,
+                w.idx_q_norm_w.ptr(),
+                w.idx_q_norm_b.ptr(),
+                ws.idx_q_in.ptr,
+                t,
+            )?;
+            self.linear(&w.idx_wq_b, ws.idx_q_in.ptr, t, ws.idx_q.ptr, 0)?;
+        }
+        for (i, (kv, pos)) in rows.iter().enumerate() {
+            let kw_row = ws.idx_kw.ptr + (i * INDEXER_KW_ROWS * 2) as u64;
+            if *pos >= INDEXER_TOPK {
+                let q_row = ws.idx_q.ptr + (i * INDEXER_Q_ROWS * 2) as u64;
+                let qfp8_row = ws.idx_q_fp8.ptr + (i * INDEXER_Q_ROWS) as u64;
+                let weff_row = ws.idx_weff.ptr + (i * 4 * 4) as u64;
+                self.gpu.dsa_indexer_prepare(
+                    q_row,
+                    kw_row,
+                    w.idx_k_norm_w.ptr(),
+                    w.idx_k_norm_b.ptr(),
+                    *pos,
+                    1,
+                    kv.idx_k,
+                    kv.idx_ks,
+                    qfp8_row,
+                    weff_row,
+                )?;
+                self.gpu.dsa_indexer_select(
+                    qfp8_row,
+                    weff_row,
+                    kv.idx_k,
+                    kv.idx_ks,
+                    ws.selected.ptr + (i * INDEXER_TOPK * 4) as u64,
+                    ws.counts.ptr + (i * 4) as u64,
+                    *pos,
+                    1,
+                )?;
+            } else {
+                self.gpu.dsa_indexer_prepare(
+                    0,
+                    kw_row,
+                    w.idx_k_norm_w.ptr(),
+                    w.idx_k_norm_b.ptr(),
+                    *pos,
+                    1,
+                    kv.idx_k,
+                    kv.idx_ks,
+                    0,
+                    0,
+                )?;
+            }
+        }
+        for (i, (kv, pos)) in rows.iter().enumerate() {
+            self.gpu.dsa_attention(
+                kv.kc,
+                kv.vc,
+                kv.ks,
+                kv.vs,
+                ws.dsa_qkv.ptr + (i * qkv_rows * 2) as u64,
+                ws.selected.ptr + (i * INDEXER_TOPK * 4) as u64,
+                ws.counts.ptr + (i * 4) as u64,
+                ws.dsa_attn_out.ptr + (i * out_stride * 2) as u64,
+                *pos,
+                1,
+                q_heads,
+                qkv_rows,
+                out_stride,
+            )?;
+        }
+        self.linear(&w.wo, ws.dsa_attn_out.ptr, t, ws.out_a.ptr, 0)?;
+        Ok(())
     }
 
     /// Warm this slot's MTP KV cache for prompt pairs p = 0 .. L-2 using the
@@ -3749,7 +4065,7 @@ impl Mistral5Model {
         Ok(())
     }
 
-    /// Per-slot greedy MTP commit + draft.
+    /// Per-slot greedy MTP commit + draft (batched path with one row).
     pub fn slot_mtp_commit_and_draft(
         &mut self,
         slot: usize,
@@ -3757,35 +4073,17 @@ impl Mistral5Model {
         commit_toks: &[u32],
         depth: usize,
     ) -> Result<Vec<u32>> {
-        ensure!(
-            slot < MAX_BATCH_SLOTS,
-            "slot {slot} out of range 0..{MAX_BATCH_SLOTS}"
-        );
-        if !self.mtp_available() || depth == 0 {
-            return Ok(Vec::new());
-        }
-        let cnt = commit_toks.len();
-        ensure!(cnt >= 1, "empty commit_toks");
-        let p = mtp_start_pos
-            .checked_add(cnt - 1)
-            .ok_or_else(|| anyhow!("slot mtp position overflow start={mtp_start_pos} cnt={cnt}"))?;
-        ensure!(p < self.max_seq, "slot mtp pos {p} >= max_seq {}", self.max_seq);
-        let need = p.saturating_add(depth).min(self.max_seq).max(1);
-        self.ensure_slot_capacity(slot, need)?;
-        if cnt > 1 {
-            self.slot_mtp_cache_only(slot, &commit_toks[..cnt - 1], mtp_start_pos, mtp_start_pos)?;
-        }
-        let d0 = self.slot_mtp_full_step(slot, commit_toks[cnt - 1], MtpHiddenRef::Hist(p), p)?;
-        let mut drafts = vec![d0];
-        for d in 1..depth {
-            let Some(pos) = p.checked_add(d) else { break };
-            if pos >= self.max_seq {
-                break;
-            }
-            let out = self.slot_mtp_full_step(slot, drafts[d - 1], MtpHiddenRef::WsHidden, pos)?;
-            drafts.push(out);
-        }
-        Ok(drafts)
+        let job = SlotMtpDraftJob {
+            slot,
+            mtp_start_pos,
+            commit_toks,
+            depth,
+            stochastic: false,
+            inv_temp: 0.0,
+            min_p: 0.0,
+        };
+        let mut out = self.slot_mtp_draft_batch(&[job], |_, _| 0.0)?;
+        Ok(out.pop().unwrap_or_default())
     }
 
     /// Per-slot stochastic MTP commit + draft. Draft distributions for slot
@@ -3800,75 +4098,260 @@ impl Mistral5Model {
         min_p: f32,
         rng: &mut Rng,
     ) -> Result<Vec<u32>> {
-        ensure!(
-            slot < MAX_BATCH_SLOTS,
-            "slot {slot} out of range 0..{MAX_BATCH_SLOTS}"
-        );
-        if !self.mtp_available() || depth == 0 {
-            return Ok(Vec::new());
-        }
-        ensure!(
-            depth <= MAX_MTP_GROUP_ROWS,
-            "slot mtp depth {depth} exceeds {MAX_MTP_GROUP_ROWS}"
-        );
-        let cnt = commit_toks.len();
-        ensure!(cnt >= 1, "empty commit_toks");
-        let p = mtp_start_pos
-            .checked_add(cnt - 1)
-            .ok_or_else(|| anyhow!("slot mtp position overflow start={mtp_start_pos} cnt={cnt}"))?;
-        ensure!(p < self.max_seq, "slot mtp pos {p} >= max_seq {}", self.max_seq);
-        let need = p.saturating_add(depth).min(self.max_seq).max(1);
-        self.ensure_slot_capacity(slot, need)?;
-        if cnt > 1 {
-            self.slot_mtp_cache_only(slot, &commit_toks[..cnt - 1], mtp_start_pos, mtp_start_pos)?;
-        }
-        let q_row_base = slot * MAX_MTP_GROUP_ROWS;
-        let mut drafts = Vec::with_capacity(depth);
-        for d in 0..depth {
-            if d == 0 {
-                self.slot_mtp_full_step_prep(slot, commit_toks[cnt - 1], MtpHiddenRef::Hist(p), p)?;
-            } else {
-                let Some(pos) = p.checked_add(d) else { break };
-                if pos >= self.max_seq {
-                    break;
-                }
-                let prev = *drafts.last().unwrap();
-                self.slot_mtp_full_step_prep(slot, prev, MtpHiddenRef::WsHidden, pos)?;
-            }
-            self.draft_lm_head_head(d)?;
-            let u = rng.next_f32();
-            let tok = self.draft_softmax_and_sample_row(q_row_base + d, inv_temp, min_p, u)?;
-            drafts.push(tok);
-        }
-        Ok(drafts)
+        let job = SlotMtpDraftJob {
+            slot,
+            mtp_start_pos,
+            commit_toks,
+            depth,
+            stochastic: true,
+            inv_temp,
+            min_p,
+        };
+        let mut out = self.slot_mtp_draft_batch(&[job], |_, _| rng.next_f32())?;
+        Ok(out.pop().unwrap_or_default())
     }
 
-    /// Compute the MTP draft lm_head logits for the hidden row in `ws.hidden`.
-    /// Under TP2 the draft vocab is sharded exactly like the trunk lm_head: both
-    /// ranks exchange the 6 KiB hidden row, compute their local NVFP4 half, and
-    /// FP32-all-reduce the 1 MiB logits row. The node runs `tp_node_draft`.
-    fn draft_lm_head_head(&mut self, step: usize) -> Result<()> {
+    /// Batched MTP commit + draft across active MTP slots, depth-step-major.
+    ///
+    /// For each depth step `d` in `0..max_depth`: run one packed MTP draft
+    /// layer forward over all slots still active at depth `d`, one batched
+    /// draft lm_head (`Op::Draft { rows }` under TP2) over the same rows, then
+    /// batched greedy argmax / stochastic softmax+sample with each slot's own
+    /// distribution row (`ws.draft_probs[slot*4 + d]`) and RNG draw order
+    /// (one `draw_u(job, depth)` per stochastic job per depth, identical to
+    /// the per-slot path). Returns one draft vector per job in input order.
+    pub fn slot_mtp_draft_batch<F>(
+        &mut self,
+        jobs: &[SlotMtpDraftJob<'_>],
+        mut draw_u: F,
+    ) -> Result<Vec<Vec<u32>>>
+    where
+        F: FnMut(usize, usize) -> f32,
+    {
+        let n = jobs.len();
+        let mut out: Vec<Vec<u32>> = vec![Vec::new(); n];
+        if n == 0 || !self.mtp_available() {
+            return Ok(out);
+        }
+        ensure!(
+            n <= MAX_BATCH_SLOTS,
+            "slot mtp draft batch jobs {n} exceeds {MAX_BATCH_SLOTS}"
+        );
+        let mut p_pos = vec![0usize; n];
+        let mut eff = vec![0usize; n];
+        for (j, job) in jobs.iter().enumerate() {
+            ensure!(
+                job.slot < MAX_BATCH_SLOTS,
+                "slot {} out of range 0..{MAX_BATCH_SLOTS}",
+                job.slot
+            );
+            if job.depth == 0 {
+                continue;
+            }
+            ensure!(
+                job.depth <= MAX_MTP_GROUP_ROWS,
+                "slot mtp depth {} exceeds {MAX_MTP_GROUP_ROWS}",
+                job.depth
+            );
+            let cnt = job.commit_toks.len();
+            ensure!(cnt >= 1, "empty commit_toks");
+            let p = job.mtp_start_pos.checked_add(cnt - 1).ok_or_else(|| {
+                anyhow!(
+                    "slot mtp position overflow start={} cnt={cnt}",
+                    job.mtp_start_pos
+                )
+            })?;
+            ensure!(p < self.max_seq, "slot mtp pos {p} >= max_seq {}", self.max_seq);
+            let need = p.saturating_add(job.depth).min(self.max_seq).max(1);
+            self.ensure_slot_capacity(job.slot, need)?;
+            if cnt > 1 {
+                self.slot_mtp_cache_only(
+                    job.slot,
+                    &job.commit_toks[..cnt - 1],
+                    job.mtp_start_pos,
+                    job.mtp_start_pos,
+                )?;
+            }
+            p_pos[j] = p;
+            eff[j] = job.depth.min(self.max_seq - p);
+            out[j] = Vec::with_capacity(eff[j]);
+        }
+        let max_eff = eff.iter().copied().max().unwrap_or(0);
+        // Hidden row in ws.hidden holding each job's previous-depth hidden state.
+        let mut hid_row = vec![usize::MAX; n];
+        let part_chunk = 1024usize;
+        let nblocks = VOCAB.div_ceil(part_chunk);
+        // Sampled token ids land above the greedy argmax slots in argmax_ids.
+        let sample_out_off = MAX_BATCH_SLOTS;
+        for d in 0..max_eff {
+            let active: Vec<usize> = (0..n).filter(|&j| d < eff[j]).collect();
+            let b = active.len();
+            ensure!(
+                b > 0 && b <= MAX_BATCH_SLOTS,
+                "slot mtp draft depth {d} active rows {b} outside 1..={MAX_BATCH_SLOTS}"
+            );
+            if d > 0 {
+                // Earlier jobs may have finished (max_seq truncation); compact
+                // surviving hidden rows into dense 0..b order for the batched
+                // prep. Ascending destination order never clobbers a source.
+                let hidden_ptr = self.ws.hidden.ptr;
+                for (i, &j) in active.iter().enumerate() {
+                    let src = hid_row[j];
+                    ensure!(
+                        src != usize::MAX,
+                        "slot mtp draft depth {d}: missing previous hidden row for job {j}"
+                    );
+                    if src != i {
+                        self.gpu.d2d_copy(
+                            hidden_ptr + (i * HIDDEN * 2) as u64,
+                            hidden_ptr + (src * HIDDEN * 2) as u64,
+                            HIDDEN * 2,
+                        )?;
+                    }
+                }
+            }
+            let mut prep_rows = Vec::with_capacity(b);
+            for (i, &j) in active.iter().enumerate() {
+                let job = &jobs[j];
+                let token = if d == 0 {
+                    *job.commit_toks.last().expect("commit_toks non-empty")
+                } else {
+                    *out[j].last().expect("draft token available for deeper step")
+                };
+                prep_rows.push(SlotMtpPrepRow {
+                    slot: job.slot,
+                    token,
+                    pos: p_pos[j] + d,
+                    hist_tok_off: if d == 0 { Some(p_pos[j]) } else { None },
+                });
+                hid_row[j] = i;
+            }
+            self.slot_mtp_prepare_batch(&prep_rows)?;
+            self.draft_lm_head_batch(b)?;
+
+            let any_greedy = active.iter().any(|&j| !jobs[j].stochastic);
+            let stoch_idx: Vec<usize> =
+                (0..b).filter(|&i| jobs[active[i]].stochastic).collect();
+            if any_greedy {
+                self.gpu.argmax_rows(
+                    self.ws.logits_all.ptr,
+                    self.ws.argmax_ids.ptr,
+                    b,
+                )?;
+            }
+            if !stoch_idx.is_empty() {
+                let bs = stoch_idx.len();
+                let mut src_rows = Vec::with_capacity(bs);
+                let mut dst_rows = Vec::with_capacity(bs);
+                let mut inv_temps = Vec::with_capacity(bs);
+                let mut min_ps = Vec::with_capacity(bs);
+                let mut uvals = Vec::with_capacity(bs);
+                let mut residuals = Vec::with_capacity(bs);
+                for &i in &stoch_idx {
+                    let j = active[i];
+                    let job = &jobs[j];
+                    src_rows.push(i as i32);
+                    dst_rows.push((job.slot * MAX_MTP_GROUP_ROWS + d) as i32);
+                    inv_temps.push(job.inv_temp);
+                    min_ps.push(job.min_p);
+                    residuals.push(0i32);
+                    // Per-job draw order: depth 0, 1, ... in job order.
+                    uvals.push(draw_u(j, d));
+                }
+                let ws = &self.ws;
+                self.gpu.htod_i32(ws.draft_src_rows.ptr, &src_rows)?;
+                self.gpu.htod_i32(ws.draft_dst_rows.ptr, &dst_rows)?;
+                self.gpu.htod_i32(ws.draft_residuals.ptr, &residuals)?;
+                self.gpu.htod_f32(ws.draft_inv_temps.ptr, &inv_temps)?;
+                self.gpu.htod_f32(ws.draft_min_ps.ptr, &min_ps)?;
+                self.gpu.htod_f32(ws.draft_u.ptr, &uvals)?;
+                self.gpu.softmax_minp_rows(
+                    ws.logits_all.ptr,
+                    ws.draft_probs.ptr,
+                    ws.draft_src_rows.ptr,
+                    ws.draft_dst_rows.ptr,
+                    ws.draft_inv_temps.ptr,
+                    ws.draft_min_ps.ptr,
+                    bs,
+                    VOCAB,
+                )?;
+                self.gpu.sample_part_rows(
+                    ws.draft_probs.ptr,
+                    0,
+                    VOCAB,
+                    part_chunk,
+                    ws.moe_ytmp.ptr,
+                    ws.draft_dst_rows.ptr,
+                    ws.draft_dst_rows.ptr,
+                    ws.draft_residuals.ptr,
+                    nblocks,
+                    bs,
+                )?;
+                self.gpu.sample_finish_rows(
+                    ws.draft_probs.ptr,
+                    0,
+                    VOCAB,
+                    part_chunk,
+                    ws.moe_ytmp.ptr,
+                    nblocks,
+                    ws.draft_u.ptr,
+                    ws.draft_dst_rows.ptr,
+                    ws.draft_dst_rows.ptr,
+                    ws.draft_residuals.ptr,
+                    ws.argmax_ids.ptr + (sample_out_off * 4) as u64,
+                    bs,
+                )?;
+            }
+            // One D2H per depth covers greedy argmax + sampled rows.
+            let mut host = vec![0i32; MAX_SLOT_ROWS];
+            self.gpu.dtoh_at::<i32>(self.ws.argmax_ids.ptr, &mut host)?;
+            let mut sidx = 0usize;
+            for (i, &j) in active.iter().enumerate() {
+                let tok = if jobs[j].stochastic {
+                    let v = host[sample_out_off + sidx];
+                    sidx += 1;
+                    v as u32
+                } else {
+                    host[i] as u32
+                };
+                out[j].push(tok);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Batched MTP draft lm_head over `rows` hidden rows packed in `ws.hidden`
+    /// (rows `0..rows`), writing full f32 logits rows into `ws.logits_all`
+    /// rows `0..rows`. Under TP2 the draft vocab is sharded exactly like the
+    /// trunk lm_head: both ranks exchange the `rows` hidden rows, compute
+    /// their local NVFP4 half, and FP32-all-reduce all logits rows in one
+    /// collective. The node mirrors this with [`Self::tp_node_draft`].
+    fn draft_lm_head_batch(&mut self, rows: usize) -> Result<()> {
+        ensure!(
+            rows >= 1 && rows <= MAX_BATCH_SLOTS,
+            "draft_lm_head_batch rows {rows} outside 1..={MAX_BATCH_SLOTS}"
+        );
         let ws = &self.ws;
         if self.geom.is_tp() {
             let half = VOCAB / 2;
             let tp = self
                 .tp
                 .as_ref()
-                .ok_or_else(|| anyhow!("draft_lm_head_head: TP geometry without TpRank"))?;
-            ensure!(tp.is_head, "draft_lm_head_head called on a node");
-            self.gpu.d2d_copy(ws.out_a.ptr, ws.hidden.ptr, HIDDEN * 2)?;
-            tp.broadcast_op(&super::tp::Op::Draft { step })?;
-            tp.all_reduce_bf16(self.gpu.stream, ws.out_a.ptr, HIDDEN)?;
+                .ok_or_else(|| anyhow!("draft_lm_head_batch: TP geometry without TpRank"))?;
+            ensure!(tp.is_head, "draft_lm_head_batch called on a node");
+            self.gpu.d2d_copy(ws.out_a.ptr, ws.hidden.ptr, rows * HIDDEN * 2)?;
+            tp.broadcast_op(&super::tp::Op::Draft { rows })?;
+            tp.all_reduce_bf16(self.gpu.stream, ws.out_a.ptr, rows * HIDDEN)?;
             self.tp_check_abort()?;
-            self.gpu.memset_zero_async(ws.logits_all.ptr, VOCAB * 4)?;
+            self.gpu.memset_zero_async(ws.logits_all.ptr, rows * VOCAB * 4)?;
             let q = self
                 .weights
                 .lm_head_draft
                 .as_ref()
-                .ok_or_else(|| anyhow!("draft_lm_head_head: lm_head_draft missing"))?;
+                .ok_or_else(|| anyhow!("draft_lm_head_batch: lm_head_draft missing"))?;
             ensure!(
                 q.n == half && q.k == HIDDEN,
-                "draft_lm_head_head: local draft shape {}x{} != expected {half}x{HIDDEN}",
+                "draft_lm_head_batch: local draft shape {}x{} != expected {half}x{HIDDEN}",
                 q.n,
                 q.k
             );
@@ -3881,41 +4364,44 @@ impl Mistral5Model {
                 ws.logits_all.ptr,
                 q.n,
                 q.k,
-                1,
+                rows,
                 VOCAB,
                 off,
                 0,
                 -1,
             )?;
-            tp.all_reduce_f32(self.gpu.stream, ws.logits_all.ptr, VOCAB)?;
+            tp.all_reduce_f32(self.gpu.stream, ws.logits_all.ptr, rows * VOCAB)?;
             self.tp_check_abort()?;
             Ok(())
+        } else if let Some(q) = &self.weights.lm_head_draft {
+            let n = q.n;
+            self.gpu.nvfp4_gemv(
+                q.codes_ptr(),
+                q.scales_ptr(),
+                q.s2_ptr(),
+                ws.hidden.ptr,
+                ws.logits_all.ptr,
+                q.n,
+                q.k,
+                rows,
+                n,
+                0,
+                0,
+                -1,
+            )
         } else {
-            if let Some(q) = &self.weights.lm_head_draft {
-                let n = q.n;
-                self.gpu.nvfp4_gemv(
-                    q.codes_ptr(),
-                    q.scales_ptr(),
-                    q.s2_ptr(),
-                    ws.hidden.ptr,
-                    ws.logits_all.ptr,
-                    q.n,
-                    q.k,
-                    1,
-                    n,
-                    0,
-                    0,
-                    -1,
-                )
-            } else {
-                self.matmul_f32(&self.weights.lm_head, ws.hidden.ptr, 1, ws.logits_all.ptr)
-            }
+            self.matmul_f32(&self.weights.lm_head, ws.hidden.ptr, rows, ws.logits_all.ptr)
         }
     }
 
-    /// Node side of the draft step: mirror `draft_lm_head_head`'s collectives.
-    pub fn tp_node_draft(&mut self) -> Result<()> {
+    /// Node side of the batched draft step: mirror `draft_lm_head_batch`'s
+    /// collectives for `rows` hidden rows.
+    pub fn tp_node_draft(&mut self, rows: usize) -> Result<()> {
         ensure!(self.geom.is_tp(), "tp_node_draft requires TP geometry");
+        ensure!(
+            rows >= 1 && rows <= MAX_BATCH_SLOTS,
+            "tp_node_draft rows {rows} outside 1..={MAX_BATCH_SLOTS}"
+        );
         let half = VOCAB / 2;
         let tp = self
             .tp
@@ -3923,10 +4409,10 @@ impl Mistral5Model {
             .ok_or_else(|| anyhow!("tp_node_draft: TpRank missing"))?;
         ensure!(!tp.is_head, "tp_node_draft called on the head");
         let ws = &self.ws;
-        self.gpu.memset_zero_async(ws.out_a.ptr, HIDDEN * 2)?;
-        tp.all_reduce_bf16(self.gpu.stream, ws.out_a.ptr, HIDDEN)?;
+        self.gpu.memset_zero_async(ws.out_a.ptr, rows * HIDDEN * 2)?;
+        tp.all_reduce_bf16(self.gpu.stream, ws.out_a.ptr, rows * HIDDEN)?;
         self.tp_check_abort()?;
-        self.gpu.memset_zero_async(ws.logits_all.ptr, VOCAB * 4)?;
+        self.gpu.memset_zero_async(ws.logits_all.ptr, rows * VOCAB * 4)?;
         let q = self
             .weights
             .lm_head_draft
@@ -3947,13 +4433,13 @@ impl Mistral5Model {
             ws.logits_all.ptr,
             q.n,
             q.k,
-            1,
+            rows,
             VOCAB,
             off,
             0,
             -1,
         )?;
-        tp.all_reduce_f32(self.gpu.stream, ws.logits_all.ptr, VOCAB)?;
+        tp.all_reduce_f32(self.gpu.stream, ws.logits_all.ptr, rows * VOCAB)?;
         self.tp_check_abort()?;
         Ok(())
     }

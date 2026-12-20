@@ -22,6 +22,7 @@ pub const FNS: &[&str] = &[
     "m5_gdp_conv",
     "m5_gdp_recurrent",
     "m5_gdp_out_norm",
+    "m5_gdp_ckpt_restore",
     "m5_dsa_ln3072",
     "m5_dsa_kv_append",
     "m5_dsa_indexer_prepare",
@@ -40,14 +41,18 @@ pub const FNS: &[&str] = &[
     "m5_bf16_gemv",
     "m5_bf16_gemv32",
     "m5_softmax_minp",
+    "m5_softmax_minp_rows",
     "m5_sample_dense",
     "m5_sample_residual",
     "m5_softmax_minp_sample",
     "m5_gather_pq",
+    "m5_gather_pq_rows",
     "m5_nvfp4_gemv_r2",
     "m5_bf16_gemv_r2",
     "m5_sample_part",
+    "m5_sample_part_rows",
     "m5_sample_finish",
+    "m5_sample_finish_rows",
     "m5_moe_up_nv4f",
     "m5_moe_down_nv4f",
     "m5_route_top10",
@@ -982,6 +987,25 @@ impl Gpu {
         self.launch("m5_softmax_minp", (rows as u32, 1, 1), (1024, 1, 1), 0, &mut a)
     }
 
+    /// Batched softmax over independent rows with per-row source/destination
+    /// rows, temperature and min_p. One launch for all rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn softmax_minp_rows(
+        &self,
+        logits: u64,
+        probs: u64,
+        src_rows: u64,
+        dst_rows: u64,
+        inv_temps: u64,
+        min_ps: u64,
+        rows: usize,
+        v: usize,
+    ) -> Result<()> {
+        let mut a = KArgs::new();
+        a.v(logits).v(probs).v(src_rows).v(dst_rows).v(inv_temps).v(min_ps).v(v as i32);
+        self.launch("m5_softmax_minp_rows", (rows as u32, 1, 1), (1024, 1, 1), 0, &mut a)
+    }
+
     pub fn softmax_minp_sample(
         &self,
         logits: u64,
@@ -1028,6 +1052,96 @@ impl Gpu {
         a.v(p).v(q).v(residual).v(v as i32).v(chunk as i32).v(partials)
             .v(nblocks as i32).v(u).v(out_tok);
         self.launch("m5_sample_finish", (1, 1, 1), (1, 1, 1), 0, &mut a)
+    }
+
+    /// Batched `sample_part` over `rows` independent rows (p_rows/q_rows
+    /// select probability rows; residuals[r] chooses residual vs plain).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_part_rows(
+        &self,
+        p: u64,
+        q: u64,
+        v: usize,
+        chunk: usize,
+        partials: u64,
+        p_rows: u64,
+        q_rows: u64,
+        residuals: u64,
+        nblocks: usize,
+        rows: usize,
+    ) -> Result<()> {
+        let mut a = KArgs::new();
+        a.v(p).v(q).v(v as i32).v(chunk as i32).v(partials)
+            .v(p_rows).v(q_rows).v(residuals).v(nblocks as i32);
+        self.launch(
+            "m5_sample_part_rows",
+            (nblocks as u32, rows as u32, 1),
+            (1024, 1, 1),
+            0,
+            &mut a,
+        )
+    }
+
+    /// Batched `sample_finish` over `rows` independent rows (one block per row).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_finish_rows(
+        &self,
+        p: u64,
+        q: u64,
+        v: usize,
+        chunk: usize,
+        partials: u64,
+        nblocks: usize,
+        us: u64,
+        p_rows: u64,
+        q_rows: u64,
+        residuals: u64,
+        out_tok: u64,
+        rows: usize,
+    ) -> Result<()> {
+        let mut a = KArgs::new();
+        a.v(p).v(q).v(v as i32).v(chunk as i32).v(partials)
+            .v(nblocks as i32).v(us).v(p_rows).v(q_rows).v(residuals).v(out_tok);
+        self.launch("m5_sample_finish_rows", (rows as u32, 1, 1), (1, 1, 1), 0, &mut a)
+    }
+
+    /// Batched `gather_pq` over `total` (p_row, q_row, token) triples.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gather_pq_rows(
+        &self,
+        p: u64,
+        q: u64,
+        p_rows: u64,
+        q_rows: u64,
+        toks: u64,
+        total: usize,
+        v: usize,
+        out: u64,
+    ) -> Result<()> {
+        let mut a = KArgs::new();
+        a.v(p).v(q).v(p_rows).v(q_rows).v(toks).v(total as i32).v(v as i32).v(out);
+        let grid = ((total as u32).div_ceil(128).max(1), 1, 1);
+        self.launch("m5_gather_pq_rows", grid, (128, 1, 1), 0, &mut a)
+    }
+
+    /// Restore GDP checkpoint `acc` for every layer in one kernel launch.
+    pub fn gdp_ckpt_restore(
+        &self,
+        rec_dst: u64,
+        rec_src: u64,
+        conv_dst: u64,
+        conv_src: u64,
+        layers: usize,
+        rec_elems: usize,
+        conv_elems: usize,
+        acc: usize,
+    ) -> Result<()> {
+        let total = layers * rec_elems + layers * conv_elems;
+        let grid = (total.div_ceil(256).max(1) as u32, 1, 1);
+        let mut a = KArgs::new();
+        a.v(rec_dst).v(rec_src).v(conv_dst).v(conv_src)
+            .v(layers as i32).v(rec_elems as i32).v(conv_elems as i32).v(acc as i32);
+        self.launch("m5_gdp_ckpt_restore", grid, (256, 1, 1), 0, &mut a)
     }
 
     pub fn gather_pq(
