@@ -353,3 +353,23 @@ Kernel priorities:
 - Unit files set `MISTRAL5_LBF12=1` and `MISTRAL5_SPARSE_W2=1` on BOTH head and node — the flags
   choose weights/kernels and must match or the TP2 ranks desync.
 - Production 32K cold prefill TTFT is ~10.5 s (~3,050 tok/s) after the GDP pipeline.
+
+### Per-request dynamic MTP depth (2026-12-20)
+
+- Previously "adaptive" MTP only meant `greedy_mtp_depth_for_slots` (drops greedy
+  depth 3 -> 1 when >= 2 MTP slots are active); stochastic stayed at fixed depth 2.
+- Added a ChonkEngine patch-2-style acceptance EMA per request (`MISTRAL5_DYN_MTP`,
+  default ON; `0` restores fixed stochastic depth / slot-adaptive greedy). Each
+  verify round updates `p_ema = 0.85*p_ema + 0.15 * acc/min(acc+1, k)` (start 0.5)
+  and moves depth 1..3 with thresholds `drop1=0.44`, `rise2=0.50`, `rise3=0.68`,
+  `drop2=0.60` (env overrides `MISTRAL5_DYN_DROP1/RISE2/RISE3/DROP2`). Stochastic
+  starts at depth 2, greedy at `mtp_depth()` (3, capped to 1 for multi-slot).
+  `MISTRAL5_SPEC_LOG=1` prints per-round `[spec] dt_ms=... k=... acc=... depth=... p=...`.
+- Measured on the same ChonkEngine ab_bench prompts (code/math/prose, effort=max,
+  temp=1, min_p=0.005): stochastic avg 78.6 -> 78.8 tok/s (flat: code 74.8 -> 75.7,
+  math 95.9 -> 92.7, prose 65.3 -> 67.8); greedy avg 82.5 -> 85.2 (+3.2%: code
+  68.1 -> 71.9, math 96.9 -> 98.5). SPEC_LOG showed stochastic rounds averaging
+  k=1.94, acc=1.03, p=0.54 and `dt_ms=24.6` — so the remaining decode gap is
+  per-round latency (our ~24.6 ms vs ChonkEngine's ~16 ms fused/graphed step),
+  not acceptance alone. Next levers: fused TP2 allreduce+wideres/norm and fused
+  MoE mixer+latent allreduce, then CUDA graphs for the decode round.

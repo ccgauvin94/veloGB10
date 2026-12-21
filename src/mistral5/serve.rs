@@ -2578,6 +2578,41 @@ fn draft_temp_factor() -> f32 {
         .unwrap_or(0.7)
 }
 
+/// Per-request dynamic MTP draft depth (ChonkEngine patch-2 thresholds).
+/// Keeps an EMA of accepted/(accepted+1) draft trials and moves depth 1..3:
+/// starts at stochastic_mtp_depth()/greedy depth, drops to 1 when prose-like
+/// acceptance is low, rises to 2/3 when acceptance is high. Disable with
+/// `MISTRAL5_DYN_MTP=0` (fixed depth / greedy slot policy).
+fn dyn_mtp_enabled() -> bool {
+    env_flag_enabled("MISTRAL5_DYN_MTP")
+}
+
+fn dyn_mtp_threshold(name: &str, default: f32) -> f32 {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(default)
+}
+
+fn next_dynamic_mtp_depth(cur: usize, p_ema: f32) -> usize {
+    let drop1 = dyn_mtp_threshold("MISTRAL5_DYN_DROP1", 0.44);
+    let rise2 = dyn_mtp_threshold("MISTRAL5_DYN_RISE2", 0.50);
+    let rise3 = dyn_mtp_threshold("MISTRAL5_DYN_RISE3", 0.68);
+    let drop2 = dyn_mtp_threshold("MISTRAL5_DYN_DROP2", 0.60);
+    let mut d = cur.clamp(1, 3);
+    if d == 1 && p_ema > rise2 {
+        d = 2;
+    } else if d == 2 && p_ema < drop1 {
+        d = 1;
+    } else if d == 2 && p_ema > rise3 {
+        d = 3;
+    } else if d == 3 && p_ema < drop2 {
+        d = 2;
+    }
+    d
+}
+
 // ---------------------------------------------------------------------------
 // Scheduler worker + request submission helpers
 // ---------------------------------------------------------------------------
@@ -3030,6 +3065,8 @@ struct SlotMtpState {
     drafts: Vec<u32>,
     depth: usize,
     stochastic: bool,
+    /// Rolling per-request draft acceptance estimate for dynamic MTP depth.
+    p_ema: f32,
     /// Current verify base position (next unprocessed token = slot cur_pos).
     base: usize,
 }
@@ -3196,6 +3233,7 @@ fn run_batched_jobs(
                         drafts,
                         depth,
                         stochastic,
+                        p_ema: 0.5,
                         base,
                     });
                 }
@@ -3258,6 +3296,10 @@ fn run_batched_jobs(
         if active.is_empty() {
             break;
         }
+
+        let round_t0 = std::time::Instant::now();
+        let spec_log = std::env::var("MISTRAL5_SPEC_LOG").is_ok();
+        let mut round_stats: Vec<(usize, usize, usize, usize, bool, f32)> = Vec::new();
 
         // Build one packed round: plain steps for non-MTP slots and verify groups
         // (anchor + drafts) for MTP slots; both can coexist in the same forward.
@@ -3512,7 +3554,21 @@ fn run_batched_jobs(
                     finish_batch_job(model, job, Ok(summary));
                     continue;
                 }
+                let (k_try, stochastic_try) = job
+                    .mtp
+                    .as_ref()
+                    .map(|st| (st.drafts.len(), st.stochastic))
+                    .unwrap_or((0, false));
                 if let Some(st) = job.mtp.as_mut() {
+                    if dyn_mtp_enabled() && k_try > 0 {
+                        let trials = (acc + 1).min(k_try) as f32;
+                        let p_hat = acc as f32 / trials;
+                        st.p_ema = 0.85 * st.p_ema + 0.15 * p_hat;
+                        st.depth = next_dynamic_mtp_depth(st.depth, st.p_ema);
+                    }
+                    if spec_log {
+                        round_stats.push((job.slot, k_try, acc, st.depth, st.stochastic, st.p_ema));
+                    }
                     st.anchor = *licensed.last().expect("licensed tokens non-empty");
                     st.base = old_base + 1 + acc;
                     st.drafts.clear();
@@ -3574,7 +3630,13 @@ fn run_batched_jobs(
                             .ok_or_else(|| "batch draft: missing mtp state".to_string())?;
                         let s = st.stochastic;
                         let d = if s {
-                            stochastic_mtp_depth()
+                            if dyn_mtp_enabled() {
+                                st.depth
+                            } else {
+                                stochastic_mtp_depth()
+                            }
+                        } else if dyn_mtp_enabled() {
+                            greedy_mtp_depth_for_slots(mtp_slots).min(st.depth)
                         } else {
                             greedy_mtp_depth_for_slots(mtp_slots)
                         };
@@ -3619,6 +3681,15 @@ fn run_batched_jobs(
                     finish_batch_job(model, job, Err(GenFailure::Error(msg.clone())));
                 }
                 break 'batch;
+            }
+        }
+        if spec_log && !round_stats.is_empty() {
+            let dt_ms = round_t0.elapsed().as_secs_f64() * 1000.0;
+            for (slot, k, acc, depth, stoch, p) in &round_stats {
+                eprintln!(
+                    "[spec] dt_ms={:.2} slot={} stoch={} k={} acc={} depth={} p={:.3}",
+                    dt_ms, slot, stoch, k, acc, depth, p
+                );
             }
         }
         active = next_active;
