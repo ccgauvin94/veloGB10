@@ -344,6 +344,13 @@ fn run_cluster_node_once(port: u16, udp: u16) {
         }
         return;
     }
+    if tpc.exl3_mode.starts_with("mistral5-") {
+        if let Err(e) = gb10_inference::mistral5::tp::launch::run_node(&tpc, &dir, head_ip, stream) {
+            gb10_inference::boot_report::error(&format!("node mistral5 tp error: {e:#}"));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+        }
+        return;
+    }
     if tpc.exl3_mode.starts_with("inkling2-") {
         // S-INK2-TP2: the Inkling-2 TP serve program on the shipped pack
         if let Err(e) = gb10_inference::inkling2::tp::launch::run_node(&tpc, &dir, head_ip, stream) {

@@ -20,7 +20,7 @@ pub const PLAN_VERSION: u32 = 1;
 pub const SHARD_FILE: &str = "gb10_shard.json";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ShardFormat { Exl3, Nvfp4, Naive, Fp4l, Dsv41, Gemma4, Inkling2, Ling32, Ergo, MiniCpm5, Flint, Kimi31 }
+pub enum ShardFormat { Exl3, Nvfp4, Naive, Fp4l, Dsv41, Gemma4, Inkling2, Ling32, Ergo, MiniCpm5, Flint, Kimi31, Mistral5 }
 
 impl ShardFormat {
     pub fn name(self) -> &'static str {
@@ -37,6 +37,7 @@ impl ShardFormat {
             ShardFormat::MiniCpm5 => "minicpm5",
             ShardFormat::Flint => "flint",
             ShardFormat::Kimi31 => "kimi31",
+            ShardFormat::Mistral5 => "mistral5",
         }
     }
 }
@@ -533,6 +534,8 @@ pub fn segment_recipe(pieces: &[Piece]) -> Result<String> {
 
 /// Which format a model dir is (None = neither shard-plannable format).
 pub fn detect_format(dir: &Path) -> Option<ShardFormat> {
+    // MISTRAL5: Mistral 5 Nano consolidated pack (params.json + 4 consolidated safetensors + tekken.json)
+    if crate::mistral5::tp::ship::is_pack(dir) { return Some(ShardFormat::Mistral5); }
     // MINICPM5: openbmb/MiniCPM5-15B-A2.5B (Asym-TFQ5 + Raw BF16)
     if crate::minicpm5::config::is_minicpm5_dir(dir) { return Some(ShardFormat::MiniCpm5); }
     // ERGO: Amazon-FMR/Ergo (1.1T / 55B MXFP4 MoE)
@@ -566,6 +569,7 @@ pub fn detect_format(dir: &Path) -> Option<ShardFormat> {
 pub fn applies(dir: &Path, world: usize) -> Option<ShardFormat> {
     let fmt = detect_format(dir)?;
     if fmt == ShardFormat::MiniCpm5 { return crate::minicpm5::tp::ship::applies(dir, world).then_some(fmt); }
+    if fmt == ShardFormat::Mistral5 { return crate::mistral5::tp::ship::applies(dir, world).then_some(fmt); }
     if fmt == ShardFormat::Ergo { return crate::ergo::tp::ship::applies(dir, world).then_some(fmt); }
     if fmt == ShardFormat::Gemma4 { return crate::gemma4::tp::ship::applies(dir, world).then_some(fmt); }
     if fmt == ShardFormat::Ling32 { return crate::ling32::tp::ship::applies(dir, world).then_some(fmt); }
@@ -707,6 +711,7 @@ pub fn shard_plan(dir: &Path, fmt: ShardFormat, world: usize, rank: usize, deal:
         }
         ShardFormat::Flint => crate::flint::tp::ship::plan_rank(dir, world, rank, deal),
         ShardFormat::Kimi31 => crate::kimi31::tp::ship::plan_rank(dir, world, rank, deal),
+        ShardFormat::Mistral5 => crate::mistral5::tp::ship::plan_rank(dir, world, rank),
     }
 }
 
@@ -1411,6 +1416,7 @@ pub fn probe(dir: &Path, worlds: &[usize], deals: &[String], tmp: &Path) -> Resu
     if fmt == ShardFormat::Flint { bail!("probe-shard-plan covers the Flash-Next plans; a Flint pack is checked with --probe-flint-shard-plan"); }
     if fmt == ShardFormat::Kimi31 { bail!("probe-shard-plan covers the Flash-Next plans; a Kimi-K3.1 pack is checked with --probe-kimi31-shard-plan"); }
     if fmt == ShardFormat::Dsv41 { bail!("probe-shard-plan covers the Flash-Next plans; a DeepSeek-V4.1 pack is checked with --dsv41-shard-plan"); }
+    if fmt == ShardFormat::Mistral5 { bail!("probe-shard-plan covers the Flash-Next plans; a Mistral 5 pack is planned by mistral5::tp::ship (see its unit tests)"); }
     if fmt == ShardFormat::Inkling2 {
         let cfg = crate::inkling2::config::Inkling2Config::load(dir)?;
         let deal = inkling2_deal(dir)?;
@@ -1497,7 +1503,7 @@ pub fn probe(dir: &Path, worlds: &[usize], deals: &[String], tmp: &Path) -> Resu
                             (0..world).collect()
                         }
                     }
-                    ShardFormat::Dsv41 | ShardFormat::Gemma4 | ShardFormat::Inkling2 | ShardFormat::Ling32 | ShardFormat::Ergo | ShardFormat::MiniCpm5 | ShardFormat::Flint | ShardFormat::Kimi31 => (0..world).collect(), // bands: every rank holds its own slice
+                    ShardFormat::Dsv41 | ShardFormat::Gemma4 | ShardFormat::Inkling2 | ShardFormat::Ling32 | ShardFormat::Ergo | ShardFormat::MiniCpm5 | ShardFormat::Flint | ShardFormat::Kimi31 | ShardFormat::Mistral5 => (0..world).collect(), // bands: every rank holds its own slice
                     ShardFormat::Naive => match crate::naive::shipplan::expert_of(n) {
                         // expert TP: every rank holds a slice of every expert
                         Some((_, e)) if deal != crate::naive::shipplan::DEAL_TP => vec![e % world],
@@ -1526,7 +1532,7 @@ pub fn probe(dir: &Path, worlds: &[usize], deals: &[String], tmp: &Path) -> Resu
                     }
                 }
                 match fmt {
-                    ShardFormat::Dsv41 | ShardFormat::Gemma4 | ShardFormat::Inkling2 | ShardFormat::Ling32 | ShardFormat::Ergo | ShardFormat::MiniCpm5 | ShardFormat::Flint | ShardFormat::Kimi31 => {}
+                    ShardFormat::Dsv41 | ShardFormat::Gemma4 | ShardFormat::Inkling2 | ShardFormat::Ling32 | ShardFormat::Ergo | ShardFormat::MiniCpm5 | ShardFormat::Flint | ShardFormat::Kimi31 | ShardFormat::Mistral5 => {}
                     ShardFormat::Fp4l => {
                         // FP4L: the sparse shard dir opens as an FP4-Local pack holding exactly this rank's experts
                         let pk = crate::fp4l::pack::Fp4lPack::open(&d)?;

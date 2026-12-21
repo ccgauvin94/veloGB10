@@ -978,6 +978,8 @@ pub enum TpBranch {
     Flint,
     /// Kimi-K3.1-Pro: the Kimi-K3.1 Velo-Fabric TP serve program (`kimi31::tp`).
     Kimi31,
+    /// Mistral 5 Nano: the Mistral 5 Velo-Fabric TP serve program (`mistral5::tp`).
+    Mistral5,
 }
 
 impl TpBranch {
@@ -1004,6 +1006,7 @@ impl TpBranch {
             TpBranch::MiniCpm5 => 0xC5,
             TpBranch::Flint => 0xF0,
             TpBranch::Kimi31 => 0xD1,
+            TpBranch::Mistral5 => 0xE1,
         }
     }
 }

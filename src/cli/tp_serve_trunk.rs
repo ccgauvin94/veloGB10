@@ -299,6 +299,7 @@ pub(super) fn tp_serve(model_dir: &str, ctx: anyhow::Result<gb10_inference::tp::
         TpBranch::MiniCpm5 => anyhow::bail!("the MiniCPM5 TP program runs through minicpm5::tp, never tp_serve"),
         TpBranch::Flint => anyhow::bail!("the Flint TP program runs through flint::tp, never tp_serve"),
         TpBranch::Kimi31 => anyhow::bail!("the Kimi-K3.1 TP program runs through kimi31::tp, never tp_serve"),
+        TpBranch::Mistral5 => anyhow::bail!("the Mistral 5 Nano TP program runs through mistral5::tp, never tp_serve"),
     }
     let t0 = std::time::Instant::now();
     // E29-B2: the capture sink accumulates MTP-calibration steps at load (batch==1 too) — reset
