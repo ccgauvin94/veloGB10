@@ -63,6 +63,26 @@ pub const FNS: &[&str] = &[
     "m5_quant_mxfp8_auto",
     "m5_mxfp8_gemv",
     "m5_mxfp8_gemv32",
+    "m5_mxfp8_gemv_c0_t1",
+    "m5_mxfp8_gemv_c0_t2",
+    "m5_mxfp8_gemv_c0_t3",
+    "m5_mxfp8_gemv_c0_t4",
+    "m5_mxfp8_gemv_c0_t8",
+    "m5_mxfp8_gemv_c1_t1",
+    "m5_mxfp8_gemv_c1_t2",
+    "m5_mxfp8_gemv_c1_t3",
+    "m5_mxfp8_gemv_c1_t4",
+    "m5_mxfp8_gemv_c1_t8",
+    "m5_mxfp8_gemv_c2_t1",
+    "m5_mxfp8_gemv_c2_t2",
+    "m5_mxfp8_gemv_c2_t3",
+    "m5_mxfp8_gemv_c2_t4",
+    "m5_mxfp8_gemv_c2_t8",
+    "m5_mxfp8_gemv_c3_t1",
+    "m5_mxfp8_gemv_c3_t2",
+    "m5_mxfp8_gemv_c3_t3",
+    "m5_mxfp8_gemv_c3_t4",
+    "m5_mxfp8_gemv_c3_t8",
     "m5_bf16_gemv",
     "m5_bf16_gemv32",
     "m5_bf16_gemv_lbf12",
@@ -1459,6 +1479,57 @@ impl Gpu {
         ybf: u64,
         mode: i32,
     ) -> Result<()> {
+        if t <= 8 && k % 32 == 0 {
+            // Specialized decode configs (ChonkEngine dispatch):
+            //   c0: K<=1024            R=2 RW=8 KS=1 (16 rows/CTA, 256t)
+            //   c1: N<=512             R=2 RW=2 KS=4 ( 4 rows/CTA, 256t)
+            //   c2: N<=4096            R=2 RW=2 KS=2 ( 4 rows/CTA, 128t)
+            //   c3: otherwise          R=2 RW=4 KS=2 ( 8 rows/CTA, 256t)
+            let (cfg, rows_per_cta, threads): (u8, usize, u32) = if k <= 1024 {
+                (0, 16, 256)
+            } else if n <= 512 {
+                (1, 4, 256)
+            } else if n <= 4096 {
+                (2, 4, 128)
+            } else {
+                (3, 8, 256)
+            };
+            let tk = match t {
+                1 => 1,
+                2 => 2,
+                3 => 3,
+                4 => 4,
+                _ => 8,
+            };
+            let name: &'static str = match (cfg, tk) {
+                (0, 1) => "m5_mxfp8_gemv_c0_t1",
+                (0, 2) => "m5_mxfp8_gemv_c0_t2",
+                (0, 3) => "m5_mxfp8_gemv_c0_t3",
+                (0, 4) => "m5_mxfp8_gemv_c0_t4",
+                (0, 8) => "m5_mxfp8_gemv_c0_t8",
+                (1, 1) => "m5_mxfp8_gemv_c1_t1",
+                (1, 2) => "m5_mxfp8_gemv_c1_t2",
+                (1, 3) => "m5_mxfp8_gemv_c1_t3",
+                (1, 4) => "m5_mxfp8_gemv_c1_t4",
+                (1, 8) => "m5_mxfp8_gemv_c1_t8",
+                (2, 1) => "m5_mxfp8_gemv_c2_t1",
+                (2, 2) => "m5_mxfp8_gemv_c2_t2",
+                (2, 3) => "m5_mxfp8_gemv_c2_t3",
+                (2, 4) => "m5_mxfp8_gemv_c2_t4",
+                (2, 8) => "m5_mxfp8_gemv_c2_t8",
+                (3, 1) => "m5_mxfp8_gemv_c3_t1",
+                (3, 2) => "m5_mxfp8_gemv_c3_t2",
+                (3, 3) => "m5_mxfp8_gemv_c3_t3",
+                (3, 4) => "m5_mxfp8_gemv_c3_t4",
+                (3, 8) => "m5_mxfp8_gemv_c3_t8",
+                _ => unreachable!(),
+            };
+            let grid = (n.div_ceil(rows_per_cta) as u32, 1, 1);
+            let mut a = KArgs::new();
+            a.v(w).v(ws).v(x).v(y).v(n as i32).v(k as i32).v(t as i32)
+                .v(out_stride as i32).v(out_off as i32).v(ybf).v(mode);
+            return self.launch(name, grid, (threads, 1, 1), 0, &mut a);
+        }
         let grid = (n.div_ceil(8) as u32, 1, 1);
         let mut a = KArgs::new();
         a.v(w).v(ws).v(x).v(y).v(n as i32).v(k as i32).v(t as i32)

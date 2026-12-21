@@ -403,3 +403,37 @@ Kernel priorities:
     78.2 -> **91.5 tok/s** (+17.0%), both greedy output hashes byte-identical
     (`cf993766…`, `f2ec6c89…`); temp=1 essay content 75.3 -> ~96 (noisy: 86.5/84.3/117.0)
   - prefill unchanged (~3.4k tok/s on the 3.9K needle prompt).
+
+### Specialized MXFP8 decode GEMV (2026-12-21)
+
+- Ported ChonkEngine's decode MXFP8 GEMV shape/config idea (`mxfp8_kernels.cu`):
+  templated `m5_mxfp8_gemv_impl<Tokens, R, RW, KS>` with RNG=2 rows/warp,
+  KSplit K-warps per row (shared-memory partial reduction when KS>1), 2 lanes per
+  32-element MXFP8 block (16-byte coalesced loads), software-pipelined next-block
+  weight prefetch, dual accumulator FMA chains (even/odd weights), and
+  `ld.global.nc.L1::no_allocate.L2::256B` weight loads. 20 `extern "C"` wrappers
+  (`m5_mxfp8_gemv_c{0..3}_t{1,2,3,4,8}`) for Tokens in {1,2,3,4,8} (t 5..7 reuse
+  the t8 instantiation with runtime T); t 9..32 and K%32!=0 fall back to the old
+  kernels. Config dispatch (N,K):
+  - K <= 1024 : R=2 RW=8 KS=1 (16 rows/CTA, 256 thr) — e.g. GDP wo (N=3072, K=768)
+  - N <= 512  : R=2 RW=2 KS=4 ( 4 rows/CTA, 256 thr) — idx_wq_b (512x3072)
+  - N <= 4096 : R=2 RW=2 KS=2 ( 4 rows/CTA, 128 thr) — shared_w1 (2048x3072),
+    DSA qkv/wo, shared_w2, dense w2
+  - else      : R=2 RW=4 KS=2 ( 8 rows/CTA, 256 thr) — GDP wqkv (9216x3072),
+    dense w1 (6144x3072), lm_head
+- Clean A/B with MISTRAL5_SPEC_LOG on the identical greedy "count 1..100" 256-token
+  output (both hashes `2f865ac6…`): mean round dt 24.695 -> 23.94 ms (−3.0%;
+  k=3 25.07 -> 24.31, k=2 22.62 -> 21.91), same 72 rounds/252 tokens, 144.6 -> 149.2
+  tok/s. `shortlist_ab`: greedy count 123.0 -> 127.3 (+3.5%), greedy 32K needle
+  93.1 -> 95.2 (+2.3%, same hashes `cf993766…`, `f2ec6c89…`).
+- Note: the FP32 reduction order differs from the old kernel, so long deterministic
+  greedy outputs on some prompts can pick a different near-tie token (hashes changed
+  on 2 of 4 256-token prompts); it is not quantization loss. Plain decode (MTP=0,
+  T=1) is bandwidth-bound and flat (62.75 vs 62.70 tok/s).
+- Abandoned: TP-balanced 32K/32K MTP draft shortlist split. The node loads a
+  presliced per-rank shard (`gb10_shard.json`); rank 1's `output.weight` holds
+  rows 131072..262143, not 32768..65535, so `lm_head_draft_short` was None on the
+  node while Some on the head — the head computed only ids 0..32767 and the upper
+  half of the 64K shortlist stayed at logit 0.0 (lossless but degraded proposals,
+  and deterministic temp1 hashes changed). Reverted to rank-0-only 64K shortlist;
+  splitting it would require shipping the extra 32K rows to the node.

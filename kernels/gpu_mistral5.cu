@@ -3405,6 +3405,260 @@ extern "C" __global__ __launch_bounds__(256) void m5_mxfp8_gemv32(
     }
 }
 
+
+// -----------------------------------------------------------------------------
+// Chonk-style specialized MXFP8 decode GEMV (T <= 8): 2 rows/warp, KSplit K
+// warps cooperating per row, 2 lanes per 32-element MXFP8 block (coalesced
+// 16-byte loads), software-pipelined next-block weight prefetch, dual
+// accumulator FMA chains, and L1-bypass / L2-256B-prefetch weight loads.
+// Dispatch configs (mirroring ChonkEngine):
+//   K <= 1024            : R=2 RW=8 KS=1  (16 rows/CTA, 256 thr, no sync)
+//   N <= 512             : R=2 RW=2 KS=4  ( 4 rows/CTA, 256 thr)
+//   N <= 4096            : R=2 RW=2 KS=2  ( 4 rows/CTA, 128 thr)
+//   otherwise            : R=2 RW=4 KS=2  ( 8 rows/CTA, 256 thr)
+// -----------------------------------------------------------------------------
+__device__ __forceinline__ uint4 m5_ld_stream_u4(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+
+template <int R>
+__device__ __forceinline__ void m5_mx_load_tile(
+    const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
+    int N, int K, int k_blocks, int row_base, int kb, int half,
+    uint4* wv, float* sv) {
+    if (kb < k_blocks) {
+        const long long k_off = static_cast<long long>(kb) * 32 + half * 16;
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int row = row_base + r;
+            if (row < N) {
+                wv[r] = m5_ld_stream_u4(codes + static_cast<long long>(row) * K + k_off);
+                sv[r] = ue8m0_to_f32(scales[static_cast<long long>(row) * k_blocks + kb]);
+            } else {
+                wv[r] = make_uint4(0u, 0u, 0u, 0u);
+                sv[r] = 0.0f;
+            }
+        }
+    } else {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            wv[r] = make_uint4(0u, 0u, 0u, 0u);
+            sv[r] = 0.0f;
+        }
+    }
+}
+
+template <int Tokens, int R, int RW, int KS>
+__device__ __forceinline__ void m5_mxfp8_gemv_impl(
+    const uint8_t* __restrict__ w, const uint8_t* __restrict__ ws,
+    const __nv_bfloat16* __restrict__ x, float* __restrict__ y,
+    int N, int K, int T, int out_stride, int out_off,
+    __nv_bfloat16* __restrict__ ybf, int mode) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row_warp = warp / KS;
+    const int k_slice = warp % KS;
+    const int row_base = (static_cast<int>(blockIdx.x) * RW + row_warp) * R;
+    const int k_blocks = K >> 5;
+    const int blk_in_warp = lane >> 1;
+    const int half = lane & 1;
+    const int kb_step = KS * 16;
+
+    const int kb_cur = k_slice * 16 + blk_in_warp;
+    uint4 w_cur[R];
+    float sc_cur[R];
+    m5_mx_load_tile<R>(w, ws, N, K, k_blocks, row_base, kb_cur, half, w_cur, sc_cur);
+
+    float acc[R][Tokens];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) acc[r][t] = 0.0f;
+    }
+
+    for (int kb = kb_cur; kb < k_blocks; kb += kb_step) {
+        uint4 w_next[R];
+        float sc_next[R];
+        const int kb_nx = kb + kb_step;
+        m5_mx_load_tile<R>(w, ws, N, K, k_blocks, row_base, kb_nx, half, w_next, sc_next);
+
+        const int xoff = kb * 32 + half * 16;
+        if constexpr (Tokens <= 4) {
+            uint4 x_raw[Tokens][2];
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) {
+                if (t < T) {
+                    const __nv_bfloat16* xp = x + static_cast<long long>(t) * K + xoff;
+                    x_raw[t][0] = *reinterpret_cast<const uint4*>(xp);
+                    x_raw[t][1] = *reinterpret_cast<const uint4*>(xp + 8);
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const int row = row_base + r;
+                if (row >= N) continue;
+                float dot0[Tokens];
+                float dot1[Tokens];
+#pragma unroll
+                for (int t = 0; t < Tokens; ++t) {
+                    dot0[t] = 0.0f;
+                    dot1[t] = 0.0f;
+                }
+                const uint16_t* h16 = reinterpret_cast<const uint16_t*>(&w_cur[r]);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float2 wf = e4m3x2_to_f32x2(h16[j]);
+#pragma unroll
+                    for (int t = 0; t < Tokens; ++t) {
+                        if (t < T) {
+                            const __nv_bfloat162* xp2 =
+                                reinterpret_cast<const __nv_bfloat162*>(&x_raw[t][j >> 2]);
+                            const float2 xf = __bfloat1622float2(xp2[j & 3]);
+                            dot0[t] = fmaf(xf.x, wf.x, dot0[t]);
+                            dot1[t] = fmaf(xf.y, wf.y, dot1[t]);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int t = 0; t < Tokens; ++t) {
+                    if (t < T) acc[r][t] = fmaf(dot0[t] + dot1[t], sc_cur[r], acc[r][t]);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int t0 = 0; t0 < Tokens; t0 += 4) {
+                uint4 x_raw[4][2];
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const int t = t0 + c;
+                    if (t < Tokens && t < T) {
+                        const __nv_bfloat16* xp = x + static_cast<long long>(t) * K + xoff;
+                        x_raw[c][0] = *reinterpret_cast<const uint4*>(xp);
+                        x_raw[c][1] = *reinterpret_cast<const uint4*>(xp + 8);
+                    }
+                }
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const int row = row_base + r;
+                    if (row >= N) continue;
+                    float dot0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    float dot1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    const uint16_t* h16 = reinterpret_cast<const uint16_t*>(&w_cur[r]);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const float2 wf = e4m3x2_to_f32x2(h16[j]);
+#pragma unroll
+                        for (int c = 0; c < 4; ++c) {
+                            const int t = t0 + c;
+                            if (t < Tokens && t < T) {
+                                const __nv_bfloat162* xp2 =
+                                    reinterpret_cast<const __nv_bfloat162*>(&x_raw[c][j >> 2]);
+                                const float2 xf = __bfloat1622float2(xp2[j & 3]);
+                                dot0[c] = fmaf(xf.x, wf.x, dot0[c]);
+                                dot1[c] = fmaf(xf.y, wf.y, dot1[c]);
+                            }
+                        }
+                    }
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        const int t = t0 + c;
+                        if (t < Tokens && t < T) {
+                            acc[r][t] = fmaf(dot0[c] + dot1[c], sc_cur[r], acc[r][t]);
+                        }
+                    }
+                }
+            }
+        }
+
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            w_cur[r] = w_next[r];
+            sc_cur[r] = sc_next[r];
+        }
+    }
+
+    if constexpr (KS == 1) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int row = row_base + r;
+            if (row >= N) continue;
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) {
+                if (t < T) {
+                    const float s = warp_sum(acc[r][t]);
+                    if (lane == 0) {
+                        m5_out_store(s, static_cast<long long>(t) * out_stride + out_off + row, y, ybf, mode);
+                    }
+                }
+            }
+        }
+    } else {
+        __shared__ float smem[RW][KS][R][Tokens];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) {
+                if (t < T) {
+                    const float s = warp_sum(acc[r][t]);
+                    if (lane == 0) smem[row_warp][k_slice][r][t] = s;
+                }
+            }
+        }
+        __syncthreads();
+        if (k_slice == 0 && lane < R) {
+            const int row = row_base + lane;
+            if (row < N) {
+#pragma unroll
+                for (int t = 0; t < Tokens; ++t) {
+                    if (t < T) {
+                        float total = smem[row_warp][0][lane][t];
+#pragma unroll
+                        for (int ks = 1; ks < KS; ++ks) total += smem[row_warp][ks][lane][t];
+                        m5_out_store(
+                            total,
+                            static_cast<long long>(t) * out_stride + out_off + row,
+                            y, ybf, mode);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#define M5_MXFP8_GEMV_KERNEL(NAME, TOK, R, RW, KS)                                      \
+extern "C" __global__ __launch_bounds__((RW) * (KS) * 32) void NAME(                    \
+    const uint8_t* __restrict__ w, const uint8_t* __restrict__ ws,                      \
+    const __nv_bfloat16* __restrict__ x, float* __restrict__ y,                         \
+    int N, int K, int T, int out_stride, int out_off,                                   \
+    __nv_bfloat16* __restrict__ ybf, int mode) {                                        \
+    m5_mxfp8_gemv_impl<TOK, R, RW, KS>(w, ws, x, y, N, K, T, out_stride, out_off, ybf, mode); \
+}
+
+M5_MXFP8_GEMV_KERNEL(m5_mxfp8_gemv_c0_t1, 1, 2, 8, 1)
+M5_MXFP8_GEMV_KERNEL(m5_mxfp8_gemv_c0_t2, 2, 2, 8, 1)
+M5_MXFP8_GEMV_KERNEL(m5_mxfp8_gemv_c0_t3, 3, 2, 8, 1)
+M5_MXFP8_GEMV_KERNEL(m5_mxfp8_gemv_c0_t4, 4, 2, 8, 1)
+M5_MXFP8_GEMV_KERNEL(m5_mxfp8_gemv_c0_t8, 8, 2, 8, 1)
+M5_MXFP8_GEMV_KERNEL(m5_mxfp8_gemv_c1_t1, 1, 2, 2, 4)
+M5_MXFP8_GEMV_KERNEL(m5_mxfp8_gemv_c1_t2, 2, 2, 2, 4)
+M5_MXFP8_GEMV_KERNEL(m5_mxfp8_gemv_c1_t3, 3, 2, 2, 4)
+M5_MXFP8_GEMV_KERNEL(m5_mxfp8_gemv_c1_t4, 4, 2, 2, 4)
+M5_MXFP8_GEMV_KERNEL(m5_mxfp8_gemv_c1_t8, 8, 2, 2, 4)
+M5_MXFP8_GEMV_KERNEL(m5_mxfp8_gemv_c2_t1, 1, 2, 2, 2)
+M5_MXFP8_GEMV_KERNEL(m5_mxfp8_gemv_c2_t2, 2, 2, 2, 2)
+M5_MXFP8_GEMV_KERNEL(m5_mxfp8_gemv_c2_t3, 3, 2, 2, 2)
+M5_MXFP8_GEMV_KERNEL(m5_mxfp8_gemv_c2_t4, 4, 2, 2, 2)
+M5_MXFP8_GEMV_KERNEL(m5_mxfp8_gemv_c2_t8, 8, 2, 2, 2)
+M5_MXFP8_GEMV_KERNEL(m5_mxfp8_gemv_c3_t1, 1, 2, 4, 2)
+M5_MXFP8_GEMV_KERNEL(m5_mxfp8_gemv_c3_t2, 2, 2, 4, 2)
+M5_MXFP8_GEMV_KERNEL(m5_mxfp8_gemv_c3_t3, 3, 2, 4, 2)
+M5_MXFP8_GEMV_KERNEL(m5_mxfp8_gemv_c3_t4, 4, 2, 4, 2)
+M5_MXFP8_GEMV_KERNEL(m5_mxfp8_gemv_c3_t8, 8, 2, 4, 2)
+
 // Small-T BF16 GEMM/GEMV: Y[T][N] f32 = X[T][K] bf16 @ W[N][K]^T, T <= 32.
 // One CTA per output row; 4 warps split K (coalesced 16 B = 8 bf16 per lane) and
 // reduce their partial sums in shared memory. Replaces 124 tiny cuBLAS calls per
