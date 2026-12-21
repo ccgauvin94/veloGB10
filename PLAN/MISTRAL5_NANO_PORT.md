@@ -437,3 +437,23 @@ Kernel priorities:
   half of the 64K shortlist stayed at logit 0.0 (lossless but degraded proposals,
   and deterministic temp1 hashes changed). Reverted to rank-0-only 64K shortlist;
   splitting it would require shipping the extra 32K rows to the node.
+
+### Tensor-core DSA indexer scores for long-context prefill (2026-12-21)
+
+- New `m5_dsa_indexer_score_range_tc`: 16 query rows x 64 keys per CTA (8 warps,
+  each warp one m16n8k32 `mma.sync...f32.e4m3.e4m3.f32` tile of 8 keys), with the
+  four indexer heads kept as four separate 128-d FP32 accumulators and recombined
+  in the epilogue with the same per-head ReLU-then-weight sum and key-scale
+  multiply. Q is staged once per CTA in shared (16 x 512 B, row stride 528 B for
+  conflict-free 4-byte fragment loads); K fragments load directly from the FP8
+  indexer cache (4 k-steps, reused across all 4 heads); grid =
+  (ceil((pos0+T)/64), ceil(T/16)), block 256. Replaces the scalar
+  `m5_dsa_indexer_score_range` call in the contiguous tiled prefill path
+  (`run_dsa_kv`); scalar and row-batched paths untouched.
+- Cold 32K prefill (cleared disk prefix cache, exact prompt32k_greedy): TTFT
+  10.652 -> **9.973 s**, 3010 -> **3215 tok/s** (+6.8% prefill; wall 10.59 -> 9.97
+  with unique-prefix cold run = 3029 -> 3216), greedy output hash unchanged
+  (`f2ec6c89b7d500a8`). Profile: `score_range_tc` ~17-21 ms per captured 732-call
+  slice vs scalar 29 -> 115 ms (growing with context) across the seven later
+  chunks; `select_from_scores` is now the remaining indexer cost (~59-64 ms per
+  slice).

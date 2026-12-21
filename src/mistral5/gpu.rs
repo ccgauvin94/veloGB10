@@ -33,6 +33,7 @@ pub const FNS: &[&str] = &[
     "m5_dsa_indexer_prepare_rows",
     "m5_dsa_indexer_score",
     "m5_dsa_indexer_score_range",
+    "m5_dsa_indexer_score_range_tc",
     "m5_dsa_indexer_score_rows",
     "m5_dsa_indexer_select",
     "m5_dsa_indexer_select_rows",
@@ -1003,11 +1004,34 @@ impl Gpu {
         )
     }
 
+    /// Tensor-core long-context indexer score cache: 16 query rows x 64 keys
+    /// per CTA (8 warps, one m16n8k32 FP8 tile per warp), grid=(key tiles,
+    /// query tiles). Same ordered-score layout as `dsa_indexer_score_range`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_indexer_score_range_tc(
+        &self,
+        qfp8: u64,
+        weff: u64,
+        kcache: u64,
+        kscache: u64,
+        scores: u64,
+        pos0: usize,
+        t: usize,
+        stride: usize,
+    ) -> Result<()> {
+        let max_n = pos0 + t;
+        let gx = max_n.div_ceil(64) as u32;
+        let gy = t.div_ceil(16) as u32;
+        let mut a = KArgs::new();
+        a.v(qfp8).v(weff).v(kcache).v(kscache).v(scores)
+            .v(pos0 as i32).v(t as i32).v(stride as i32);
+        self.launch("m5_dsa_indexer_score_range_tc", (gx, gy, 1), (256, 1, 1), 0, &mut a)
+    }
+
     /// Long-context contiguous indexer score cache: computes ordered scores for
     /// rows [0, T) at positions pos0+t over keys [0, pos0+t] into
     /// `scores[t * stride + s]`, grid=(key blocks of 8, T). Dense rows
     /// (pos < 2048) are skipped.
-    #[allow(clippy::too_many_arguments)]
     pub fn dsa_indexer_score_range(
         &self,
         qfp8: u64,

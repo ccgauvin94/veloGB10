@@ -3002,7 +3002,7 @@ impl Mistral5Model {
                     let selected = ws.selected.ptr + (row * INDEXER_TOPK * 4) as u64;
                     let counts = ws.counts.ptr + (row * 4) as u64;
                     if tile_max_pos >= INDEXER_TOPK {
-                        self.gpu.dsa_indexer_score_range(
+                        self.gpu.dsa_indexer_score_range_tc(
                             qfp8,
                             weff,
                             kv.idx_k,

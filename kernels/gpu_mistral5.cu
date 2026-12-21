@@ -2093,6 +2093,125 @@ extern "C" __global__ __launch_bounds__(256) void m5_dsa_indexer_score_range(
     }
 }
 
+
+// -----------------------------------------------------------------------------
+// Tensor-core DSA indexer scores: 16 query rows x 64 keys per CTA (8 warps,
+// one m16n8k32 e4m3 tile of 8 keys per warp). Four indexer heads are four
+// separate 128-d FP8 MMA accumulators, combined in the epilogue with the same
+// per-head ReLU-then-weight formula and key-scale multiply as the scalar
+// score kernel. Same FP8 q/k inputs and FP32 accumulation; only the summation
+// order differs (tensor-core 32-wide k steps vs warp-shuffle scalar dots).
+// Grid: x = ceil(max_n / 64), y = ceil(T / 16); block 256.
+// -----------------------------------------------------------------------------
+__device__ __forceinline__ void m5_mma_fp8_e4m3_k32(
+    float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+extern "C" __global__ __launch_bounds__(256) void m5_dsa_indexer_score_range_tc(
+    const uint8_t* __restrict__ qfp8, const float* __restrict__ weff,
+    const uint8_t* __restrict__ kcache, const float* __restrict__ kscache,
+    uint32_t* __restrict__ scores, int pos0, int T, int stride) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int row_base = static_cast<int>(blockIdx.y) * 16;
+    const int nrows = min(16, T - row_base);
+    const int max_n = pos0 + T;
+    constexpr int kQStride = 528;  // 512 B + 16 pad: row stride 132 words => conflict-free 4B reads
+    __shared__ __align__(16) uint8_t sQ[16 * kQStride];
+    __shared__ float sW[16 * 4];
+    for (int idx = tid; idx < 16 * 32; idx += 256) {
+        const int r = idx >> 5;
+        const int c = idx & 31;
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if (r < nrows) {
+            v = *reinterpret_cast<const uint4*>(
+                qfp8 + static_cast<long long>(row_base + r) * 512 + c * 16);
+        }
+        *reinterpret_cast<uint4*>(sQ + r * kQStride + c * 16) = v;
+    }
+    if (tid < 64) {
+        const int r = tid >> 2;
+        const int h = tid & 3;
+        sW[tid] = (r < nrows)
+            ? weff[static_cast<long long>(row_base + r) * 4 + h]
+            : 0.0f;
+    }
+    __syncthreads();
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int key_tile = static_cast<int>(blockIdx.x) * 64 + warp * 8;
+    if (key_tile >= max_n) return;
+
+    const int bkey = key_tile + g;
+    uint32_t b[4][2];
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk) {
+        if (bkey < max_n) {
+            const uint8_t* kp = kcache + static_cast<long long>(bkey) * 128 + kk * 32;
+            b[kk][0] = *reinterpret_cast<const uint32_t*>(kp + 4 * t);
+            b[kk][1] = *reinterpret_cast<const uint32_t*>(kp + 16 + 4 * t);
+        } else {
+            b[kk][0] = 0u;
+            b[kk][1] = 0u;
+        }
+    }
+
+    const int rlo = g;
+    const int rhi = g + 8;
+    float acc[4][4];
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[h][i] = 0.0f;
+    }
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        const int hb = h * 128;
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            const int off = hb + kk * 32;
+            const uint32_t a0 =
+                *reinterpret_cast<const uint32_t*>(sQ + rlo * kQStride + off + 4 * t);
+            const uint32_t a1 =
+                *reinterpret_cast<const uint32_t*>(sQ + rhi * kQStride + off + 4 * t);
+            const uint32_t a2 =
+                *reinterpret_cast<const uint32_t*>(sQ + rlo * kQStride + off + 16 + 4 * t);
+            const uint32_t a3 =
+                *reinterpret_cast<const uint32_t*>(sQ + rhi * kQStride + off + 16 + 4 * t);
+            m5_mma_fp8_e4m3_k32(acc[h], a0, a1, a2, a3, b[kk][0], b[kk][1]);
+        }
+    }
+
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int m = g + ((i >= 2) ? 8 : 0);
+        const int lrow = row_base + m;
+        const int keyc = key_tile + 2 * t + (i & 1);
+        if (lrow < T && keyc < max_n) {
+            const int pos = pos0 + lrow;
+            if (pos >= kDsaSelTopK && keyc < pos + 1) {
+                float sc = 0.0f;
+#pragma unroll
+                for (int h = 0; h < 4; ++h) {
+                    const float d = acc[h][i];
+                    if (d > 0.0f) sc = fmaf(sW[m * 4 + h], d, sc);
+                }
+                const float ks = kscache[keyc];
+                scores[static_cast<long long>(lrow) * stride + keyc] =
+                    dsa_order_f32(sc * ks);
+            }
+        }
+    }
+}
+
 // Row-batched tiled score kernel for packed slot/MTP rows. Rows are grouped by
 // slot via the descriptor's order/group_start (rows in one group share the
 // indexer cache and are scored in one K pass). When n_groups == 0 each row is
