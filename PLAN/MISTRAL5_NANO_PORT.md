@@ -306,3 +306,22 @@ Kernel priorities:
   shortlist A/B suite (greedy count + greedy 32K sha, 3 seeded temp=1 essays); timings
   flat (the removed syncs were already overlapped with GPU work) — kept as structural
   cleanup and as a prerequisite for keeping the whole draft loop device-side.
+
+### Software-pipelined GDP recurrence (2026-12-20)
+
+- `m5_gdp_recurrent` (contiguous prefill) now software-pipelines across tokens:
+  the four 128-d vectors for token t+1 are L2-normalized into the alternate
+  shared-memory buffer while token t's recurrence runs, and raw q/k plus
+  g/beta/v for t+1 are prefetched a full token ahead. Per-token state layout
+  and arithmetic order are unchanged — standalone T=4096 A/B is byte-identical
+  (`out` and final state diff = 0).
+- Standalone one-layer timing (H=12 TP2, T=4096): 6.02 → 4.98 ms (−17%).
+  Production 32K cold prefill TTFT 10.96 → 10.52 s (−0.44 s, ~2925 → ~3050
+  tok/s); greedy 32K output hash unchanged (`f2ec6c89…`), short decode unchanged.
+- Tried and rejected: MoE TC route tiles of 128 pairs (halving tile count,
+  `acc[16][4]`, 41 KB shared). It *slowed* `m5_moe_up_mx4_tc_q` 104 → 143 ms
+  and `m5_moe_down_mx4_tc` 109 → 134 ms per chunk (register pressure 61 → 99
+  cuts occupancy; duplicated-expert tile pairs were already hitting L2), so
+  tile size stays 64. (Also confirmed: bumping tile capacity in the kernel
+  without the matching `tc_tile_cap`/`max_tiles` in model.rs overruns the tile
+  arrays and traps — keep the two in sync in the same commit.)

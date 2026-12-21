@@ -667,10 +667,11 @@ __device__ __forceinline__ void load_norm_perm(
 }  // namespace gdp
 
 // GDP recurrence: one warp per 8 v-rows of one head (96 warps on TP2).
-// The four 128-d vectors (q, k0, k1, k2) are loaded and L2-normalized in
-// parallel (four interleaved warp reductions instead of four serial ones) into
-// shared memory, while the NEXT token's raw bf16 loads are already in flight.
-// State layout and arithmetic order match the original reference kernel.
+// Software-pipelined: the four 128-d vectors (q, k0, k1, k2) for token t+1
+// are L2-normalized into the alternate shared buffer while token t's
+// recurrence runs, and raw q/k plus g/beta/v for t+1 are prefetched a full
+// token ahead. Per-token state layout and arithmetic order match the
+// original reference kernel bit-for-bit.
 extern "C" __global__ __launch_bounds__(32) void m5_gdp_recurrent(
     const __nv_bfloat16* __restrict__ conv_out, const float* __restrict__ g,
     const float* __restrict__ beta, float* __restrict__ state_rec,
@@ -699,7 +700,7 @@ extern "C" __global__ __launch_bounds__(32) void m5_gdp_recurrent(
             S_reg[i * 4 + 3] = f.w;
         }
     }
-    __shared__ alignas(16) float4 s4[4][32];
+    __shared__ alignas(16) float4 s4[2][4][32];
 
     auto load_raw = [&](int tt, uint2 (&raw)[4]) {
         const __nv_bfloat16* row = conv_out + static_cast<long long>(tt) * C;
@@ -711,13 +712,18 @@ extern "C" __global__ __launch_bounds__(32) void m5_gdp_recurrent(
             raw[u] = *reinterpret_cast<const uint2*>(k_p + u * gdp::kDKey + lane * 4);
         }
     };
-    uint2 raw[4];
-    if (T > 0) load_raw(0, raw);
-
-    for (int t = 0; t < T; ++t) {
-        uint2 nxt[4];
-        if (t + 1 < T) load_raw(t + 1, nxt);
-
+    auto load_aux = [&](int tt, float& gv, float (&bv)[3], float (&vv)[3]) {
+        const __nv_bfloat16* row = conv_out + static_cast<long long>(tt) * C;
+        const __nv_bfloat16* v_p = row + q_dim + k_dim + h * (gdp::kNH * gdp::kDVal);
+        gv = g[static_cast<long long>(tt) * H + h];
+        const float* b3 = beta + static_cast<long long>(tt) * (H * gdp::kNH) + h * gdp::kNH;
+#pragma unroll
+        for (int u = 0; u < gdp::kNH; ++u) {
+            bv[u] = b3[u];
+            vv[u] = __bfloat162float(v_p[u * gdp::kDVal + v_row]);
+        }
+    };
+    auto norm_store = [&](const uint2 (&raw)[4], int buf) {
         float fv[4][4];
         float sq[4];
 #pragma unroll
@@ -737,24 +743,39 @@ extern "C" __global__ __launch_bounds__(32) void m5_gdp_recurrent(
 #pragma unroll
         for (int u = 0; u < 4; ++u) {
             const float inv = rsqrtf(sq[u] + gdp::kL2Eps);
-            s4[u][slot] = make_float4(fv[u][0] * inv, fv[u][1] * inv, fv[u][2] * inv, fv[u][3] * inv);
+            s4[buf][u][slot] =
+                make_float4(fv[u][0] * inv, fv[u][1] * inv, fv[u][2] * inv, fv[u][3] * inv);
         }
-        __syncwarp();
+    };
 
-        const __nv_bfloat16* row = conv_out + static_cast<long long>(t) * C;
-        const __nv_bfloat16* v_p = row + q_dim + k_dim + h * (gdp::kNH * gdp::kDVal);
-        const float g_log = g[static_cast<long long>(t) * H + h];
-        const float decay = __expf(g_log);
+    if (T <= 0) return;
+    uint2 raw_n[4], raw_nn[4];
+    float gc, gn, gnn;
+    float bc[3], bn[3], bnn[3];
+    float vc[3], vn[3], vnn[3];
+    load_raw(0, raw_n);
+    load_aux(0, gc, bc, vc);
+    norm_store(raw_n, 0);
+    __syncwarp();
+    if (T > 1) { load_raw(1, raw_n); load_aux(1, gn, bn, vn); }
+
+    int cur = 0;
+    for (int t = 0; t < T; ++t) {
+        const int nxt = cur ^ 1;
+        const bool has1 = (t + 1 < T);
+        if (t + 2 < T) { load_raw(t + 2, raw_nn); load_aux(t + 2, gnn, bnn, vnn); }
+        if (has1) norm_store(raw_n, nxt);
+
+        const float decay = __expf(gc);
 #pragma unroll
         for (int j = 0; j < 32; ++j) S_reg[j] *= decay;
-        const float* b3 = beta + static_cast<long long>(t) * (H * gdp::kNH) + h * gdp::kNH;
 #pragma unroll
         for (int u = 0; u < gdp::kNH; ++u) {
             float4 kv[8];
-                float dot = 0.0f;
+            float dot = 0.0f;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                kv[i] = s4[u][gdp::qk_vec_idx(k_lane * 8 + i)];
+                kv[i] = s4[cur][u][gdp::qk_vec_idx(k_lane * 8 + i)];
                 dot = fmaf(S_reg[i * 4 + 0], kv[i].x, dot);
                 dot = fmaf(S_reg[i * 4 + 1], kv[i].y, dot);
                 dot = fmaf(S_reg[i * 4 + 2], kv[i].z, dot);
@@ -762,8 +783,7 @@ extern "C" __global__ __launch_bounds__(32) void m5_gdp_recurrent(
             }
             dot += __shfl_xor_sync(0xffffffffu, dot, 1);
             dot += __shfl_xor_sync(0xffffffffu, dot, 2);
-            const float v_val = __bfloat162float(v_p[u * gdp::kDVal + v_row]);
-            const float delta = b3[u] * (v_val - dot);
+            const float delta = bc[u] * (vc[u] - dot);
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 S_reg[i * 4 + 0] = fmaf(delta, kv[i].x, S_reg[i * 4 + 0]);
@@ -775,7 +795,7 @@ extern "C" __global__ __launch_bounds__(32) void m5_gdp_recurrent(
         float out_dot = 0.0f;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const float4 qv = s4[3][gdp::qk_vec_idx(k_lane * 8 + i)];
+            const float4 qv = s4[cur][3][gdp::qk_vec_idx(k_lane * 8 + i)];
             out_dot = fmaf(S_reg[i * 4 + 0], qv.x, out_dot);
             out_dot = fmaf(S_reg[i * 4 + 1], qv.y, out_dot);
             out_dot = fmaf(S_reg[i * 4 + 2], qv.z, out_dot);
@@ -798,8 +818,12 @@ extern "C" __global__ __launch_bounds__(32) void m5_gdp_recurrent(
             }
         }
         __syncwarp();
+        gc = gn; gn = gnn;
 #pragma unroll
-        for (int u = 0; u < 4; ++u) raw[u] = nxt[u];
+        for (int u = 0; u < 3; ++u) { bc[u] = bn[u]; bn[u] = bnn[u]; vc[u] = vn[u]; vn[u] = vnn[u]; }
+#pragma unroll
+        for (int u = 0; u < 4; ++u) raw_n[u] = raw_nn[u];
+        cur = nxt;
     }
     {
         float4* dp = reinterpret_cast<float4*>(state_rec + head_off);
@@ -5294,35 +5318,6 @@ extern "C" __global__ __launch_bounds__(256) void m5_act_quant_mxf8(
             const int sw_kb = static_cast<int>(sw_group - sw_row * kb_row);
             s[sw_row * kb_row + sw_kb] = static_cast<uint8_t>(gathered);
         }
-    }
-}
-
-// Stage 128 activations for one 128-K quad (4 block-32s) into shared with
-// stride 144 bytes: 36 words per row makes the B-fragment loads for g=0..7,
-// t=0..3 map one-to-one onto the 32 banks (conflict-free).
-__device__ __forceinline__ void m5_tc_stage128(
-    uint8_t* __restrict__ sq, uint32_t* __restrict__ ss,
-    const uint8_t* __restrict__ q, const uint8_t* __restrict__ qs,
-    const int* __restrict__ srow, int cnt, int kq, int K, int nkb, int tid) {
-    const int nblocks = min(4, nkb - 4 * kq);
-    const int valid_bytes = nblocks * 32;
-    for (int idx = tid; idx < 128 * 8; idx += 512) {
-        const int s = idx >> 3;
-        const int ch = idx & 7;
-        uint4 val = make_uint4(0u, 0u, 0u, 0u);
-        if (s < cnt && ch * 16 < valid_bytes) {
-            const uint8_t* src = q + static_cast<long long>(srow[s]) * K + kq * 128 + ch * 16;
-            val = *reinterpret_cast<const uint4*>(src);
-        }
-        *reinterpret_cast<uint4*>(sq + s * 144 + ch * 16) = val;
-    }
-    if (tid < 128) {
-        uint32_t sc = 0u;
-        if (tid < cnt) {
-            sc = *reinterpret_cast<const uint32_t*>(
-                qs + static_cast<long long>(srow[tid]) * nkb + kq * 4);
-        }
-        ss[tid] = sc;
     }
 }
 
