@@ -284,3 +284,14 @@ Kernel priorities:
   (short content 64.2 vs 61.8, 32K overall 58.4 vs 64.2); keep 0.7.
 - `MISTRAL5_MOE_OVERLAP_DECODE=1` (enable alt-stream routed-MoE overlap at t<=8) matched
   outputs exactly but was ~2% slower on all three probes; opt-in, default off.
+- **Lossless 64K MTP draft-lm_head shortlist** (`DRAFT_VOCAB=65536` in config.rs, kernel
+  `m5_fill_neg_inf_rows`). Tekken ids 0..65535 are specials + raw bytes + the 64,280 most
+  frequent BPE merges. Rank 0 (whose vocab half starts at id 0) computes only those rows of its
+  NVFP4 draft head; node skips its draft gemv; both ranks fill logits[65536..VOCAB) with -inf
+  and keep the existing full-vocab logits all-reduce/softmax/sampling, so target verification
+  stays full-vocab and rejection sampling remains exact (any proposal q is valid). Same-output
+  A/B vs previous build: greedy count 104.7 -> 109.5 tok/s (+4.6%), greedy 32K needle 74.2 ->
+  76.6 (+3.2%), outputs byte-identical (`cf993766…`, `f2ec6c89…`); temp=1 essay 3-seed content
+  average 72.3 -> 71.6 (flat/noise; draft RNG stream differs so texts differ).
+  Per-depth draft lm_head work is still asymmetric (rank 0 does 65K rows, rank 1 none) — a
+  future split 32K/32K would need the node to hold shortlist rows 32768..65535.

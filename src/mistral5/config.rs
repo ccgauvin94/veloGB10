@@ -13,6 +13,10 @@ pub const WIDE_RES_MAX_FORGET: f32 = 0.1;
 pub const SUBLAYERS: usize = 72;
 pub const LAYERS: usize = 40;
 pub const VOCAB: usize = 262_144;
+/// MTP draft lm_head shortlist: Tekken ids 0..65535 hold the specials, raw bytes
+/// and the most frequent BPE merges (chonkengine patch 5's lossless shortlist).
+/// Draft proposals only come from this range; target verification stays full-vocab.
+pub const DRAFT_VOCAB: usize = 65_536;
 pub const MAX_POS: usize = 1_048_576;
 pub const RMS_EPS: f32 = 1e-5;
 pub const INDEXER_NORM_EPS: f32 = 1e-6;

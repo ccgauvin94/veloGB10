@@ -3879,6 +3879,18 @@ extern "C" __global__ __launch_bounds__(384) void m5_mtp_prepare_one(
 }
 
 // Greedy argmax over logits[T][262144]; ties pick the lower id (matches host greedy).
+// Fill the logits tail [from, V) of each of `rows` rows with -INFINITY.
+// Used by the MTP draft lm_head shortlist so softmax/sampling see zero mass
+// outside the computed prefix while the target verifies the full vocabulary.
+extern "C" __global__ __launch_bounds__(256) void m5_fill_neg_inf_rows(
+    float* __restrict__ y, int rows, int V, int from) {
+    const int r = static_cast<int>(blockIdx.y);
+    const int c = from + static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (r < rows && c < V) {
+        y[static_cast<long long>(r) * V + c] = -__int_as_float(0x7f800000);
+    }
+}
+
 extern "C" __global__ __launch_bounds__(256) void m5_argmax_rows(
     const float* __restrict__ logits, int* __restrict__ out, int T) {
     const int t = static_cast<int>(blockIdx.x);

@@ -83,6 +83,7 @@ pub const FNS: &[&str] = &[
     "m5_mtp_prepare_batch",
     "m5_mtp_prepare_one",
     "m5_argmax_rows",
+    "m5_fill_neg_inf_rows",
     "m5_quant_nvfp4",
     "m5_nvfp4_gemv",
     "m5_nvfp4_gemv32",
@@ -1666,6 +1667,19 @@ impl Gpu {
         let mut a = KArgs::new();
         a.v(logits).v(out).v(t as i32);
         self.launch("m5_argmax_rows", (t as u32, 1, 1), (256, 1, 1), 0, &mut a)
+    }
+
+    /// Fill columns `[from, v)` of each of `rows` f32 rows (row stride `v`)
+    /// with `-INFINITY`.
+    pub fn fill_neg_inf_rows(&self, y: u64, rows: usize, v: usize, from: usize) -> Result<()> {
+        if rows == 0 || from >= v {
+            return Ok(());
+        }
+        let cols = v - from;
+        let grid = ((cols + 255) / 256) as u32;
+        let mut a = KArgs::new();
+        a.v(y).v(rows as i32).v(v as i32).v(from as i32);
+        self.launch("m5_fill_neg_inf_rows", (grid, rows as u32, 1), (256, 1, 1), 0, &mut a)
     }
 
     /// Quantize BF16 `[n, k]` to NVFP4. If `s2_in` is nonzero it points to a

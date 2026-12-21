@@ -4733,47 +4733,61 @@ impl Mistral5Model {
                 .as_ref()
                 .ok_or_else(|| anyhow!("draft_lm_head_batch: lm_head_draft missing"))?;
             ensure!(
-                q.n == half && q.k == HIDDEN,
-                "draft_lm_head_batch: local draft shape {}x{} != expected {half}x{HIDDEN}",
+                q.n >= DRAFT_VOCAB && q.k == HIDDEN,
+                "draft_lm_head_batch: local draft shape {}x{} < {DRAFT_VOCAB}x{HIDDEN}",
                 q.n,
                 q.k
             );
-            let off = self.geom.rank * half;
-            self.gpu.nvfp4_gemv(
-                q.codes_ptr(),
-                q.scales_ptr(),
-                q.s2_ptr(),
-                ws.out_a.ptr,
-                ws.logits_all.ptr,
-                q.n,
-                q.k,
-                rows,
-                VOCAB,
-                off,
-                0,
-                -1,
-            )?;
+            // Shortlist: ids 0..DRAFT_VOCAB live in rank 0's half (row 0..).
+            // Node skips its gemv; both fill the tail with -inf and all-reduce
+            // so the head samples/probes only shortlist tokens. Target verify
+            // remains full-vocab (lossless: any proposal distribution is valid).
+            if self.geom.rank == 0 {
+                self.gpu.nvfp4_gemv(
+                    q.codes_ptr(),
+                    q.scales_ptr(),
+                    q.s2_ptr(),
+                    ws.out_a.ptr,
+                    ws.logits_all.ptr,
+                    DRAFT_VOCAB,
+                    q.k,
+                    rows,
+                    VOCAB,
+                    0,
+                    0,
+                    -1,
+                )?;
+            }
+            self.gpu.fill_neg_inf_rows(ws.logits_all.ptr, rows, VOCAB, DRAFT_VOCAB)?;
             tp.all_reduce_f32(self.gpu.stream, ws.logits_all.ptr, rows * VOCAB)?;
             self.tp_check_abort()?;
             Ok(())
         } else if let Some(q) = &self.weights.lm_head_draft {
-            let n = q.n;
+            ensure!(
+                q.n >= DRAFT_VOCAB && q.k == HIDDEN,
+                "draft_lm_head_batch: local draft shape {}x{} < {DRAFT_VOCAB}x{HIDDEN}",
+                q.n,
+                q.k
+            );
+            self.gpu.memset_zero_async(ws.logits_all.ptr, rows * VOCAB * 4)?;
             self.gpu.nvfp4_gemv(
                 q.codes_ptr(),
                 q.scales_ptr(),
                 q.s2_ptr(),
                 ws.hidden.ptr,
                 ws.logits_all.ptr,
-                q.n,
+                DRAFT_VOCAB,
                 q.k,
                 rows,
-                n,
+                VOCAB,
                 0,
                 0,
                 -1,
-            )
+            )?;
+            self.gpu.fill_neg_inf_rows(ws.logits_all.ptr, rows, VOCAB, DRAFT_VOCAB)
         } else {
-            self.matmul_f32(&self.weights.lm_head, ws.hidden.ptr, rows, ws.logits_all.ptr)
+            self.matmul_f32(&self.weights.lm_head, ws.hidden.ptr, rows, ws.logits_all.ptr)?;
+            self.gpu.fill_neg_inf_rows(ws.logits_all.ptr, rows, VOCAB, DRAFT_VOCAB)
         }
     }
 
@@ -4802,26 +4816,14 @@ impl Mistral5Model {
             .as_ref()
             .ok_or_else(|| anyhow!("tp_node_draft: lm_head_draft missing"))?;
         ensure!(
-            q.n == half && q.k == HIDDEN,
-            "tp_node_draft: local draft shape {}x{} != expected {half}x{HIDDEN}",
+            q.n >= DRAFT_VOCAB && q.k == HIDDEN,
+            "tp_node_draft: local draft shape {}x{} < {DRAFT_VOCAB}x{HIDDEN}",
             q.n,
             q.k
         );
-        let off = self.geom.rank * half;
-        self.gpu.nvfp4_gemv(
-            q.codes_ptr(),
-            q.scales_ptr(),
-            q.s2_ptr(),
-            ws.out_a.ptr,
-            ws.logits_all.ptr,
-            q.n,
-            q.k,
-            rows,
-            VOCAB,
-            off,
-            0,
-            -1,
-        )?;
+        // Shortlist gemv runs on rank 0 only; node contributes zeros in the
+        // shortlist range and -inf in the tail (see draft_lm_head_batch).
+        self.gpu.fill_neg_inf_rows(ws.logits_all.ptr, rows, VOCAB, DRAFT_VOCAB)?;
         tp.all_reduce_f32(self.gpu.stream, ws.logits_all.ptr, rows * VOCAB)?;
         self.tp_check_abort()?;
         Ok(())
