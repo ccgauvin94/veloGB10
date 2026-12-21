@@ -517,3 +517,92 @@ Kernel priorities:
   round is ~240 GB/s). Remaining cap is aggregate bandwidth efficiency +
   ~1.8 ms collectives + ~2.5-3.5 ms draft phase (currently head-only) +
   launch/dependency gaps, not any single kernel.
+
+### Long-context decode fix: 512-thread DSA attention + tiled indexer from 2K (2026-12-21)
+
+- `m5_dsa_attention_body` rewritten for 512 threads (launch_bounds 512 on
+  `m5_dsa_attention` and `m5_dsa_attention_rows`):
+  - Pass 1 scoring: 16 warps x 8 keys per iteration (same per-key arithmetic and
+    warp-reduction order as the old 8-warp kernel).
+  - Softmax kept on the first 256 threads with the original `k += 256` stride and
+    reduction tree, so `gmax`, `lsum` and the probabilities are bit-identical.
+  - Pass 3 output: 8 key-groups x 64 threads; each thread owns 4 adjacent dims,
+    loads V with a 4-byte vector (`uint32` + `m5_fast_e4m3x4`), accumulates 8
+    interleaved key chains, then reduces the 8 groups through `s_part[8][256]`.
+    This halves the round latency vs the old 256-thread single ascending chain.
+- Decode rows in the 2K-4K key range now use the tiled indexer score/select path:
+  the two decode thresholds changed from `> DSA_SEL_SCORE_CACHE` (4096) to
+  `> INDEXER_TOPK` (2048) in `run_dsa_batch` and `run_dsa_mtp_rows`; the
+  contiguous prefill threshold stays 4096.
+
+Measured (production lossless config, TP2, cold prefill / stochastic temp=1):
+- 3K prose 59.0 -> **72.85** tok/s, 32K prose 63.3 -> **72.75**, 128K prose
+  63.5 -> **69.21** (the first two cells had used the slower fused select path
+  at 2K-4K; all three regained the ~10 tok/s DSA attention/indexer tax).
+- Prefill unchanged: 3K 782 ms / 3836 tok/s, 32K 8677 ms / 3688 tok/s, 128K
+  40135 ms / 3189 tok/s.
+- Correctness: 32K greedy needle hash unchanged (`f2ec6c89b7d500a8`). The pass-3
+  key-group reduction is an FP32 reassociation (no precision reduction), so
+  seeded temp=1 trajectories shift on every prompt and greedy can flip a near-tie
+  token (short count-256 hash `2f865ac6edcec82b` -> `83f91976e7c3d7fe`).
+
+### Full benchmark matrix: TP2 and TP1 (2026-12-21, fixed build `1ab0c8e1`)
+
+Harness `/tmp/bench_matrix.py` (same prompts for TP2/TP1): cold prefill once per
+context with a unique-nonce prompt and max_tokens=1; 5 stochastic repeats per
+context/task (`temp=1, top_p=1, min_p=0.005, seed=123, reasoning_effort=max,
+max_tokens=768`, context = repeated filler sentence + ab_bench task prompt) -
+each repeat uses the same seed, so the ±sd is timing variance on one deterministic
+trajectory; concurrency = short task prompts, `max_tokens=512`, seeds 123+i,
+B=1/2/4/8. TP2 results saved at `~/bench_results_tp2_fixed_2026-12-21.json`, TP1
+at `~/bench_results_tp1_2026-12-21.json`.
+
+TP2 (production, `--tp 2`):
+
+| context | prompt tokens | prefill TTFT | prefill tok/s | prose_max | code_max | math_max |
+|---|---:|---:|---:|---|---|---|
+| 3K | 3,002 | 782 ms | 3,836 | **72.71 ± 0.04** | **81.18 ± 0.05** | **100.99 ± 0.26** |
+| 32K | 32,004 | 8,677 ms | 3,688 | **72.75 ± 0.11** | **77.57 ± 0.08** | **102.92 ± 0.09** |
+| 128K | 128,005 | 40,135 ms | 3,189 | **68.94 ± 0.52** | **71.41 ± 0.04** | **88.84 ± 0.05** |
+
+TP2 concurrency (aggregate tok/s, per-stream in parentheses):
+
+| task | B=1 | B=2 | B=4 | B=8 |
+|---|---:|---:|---:|---:|
+| prose_max | 78.8 (80.5) | 130.5 (67.4) | 146.8 (38.2) | 149.4 (19.5) |
+| code_max | 83.6 (85.3) | 134.9 (69.5) | 142.3 (37.2) | 154.8 (20.3) |
+| math_max | 113.2 (116.6) | 174.4 (90.8) | 164.5 (43.7) | 180.5 (24.2) |
+
+Mean TTFT at B=1/2/4/8: ~125-135 / 224-247 / 455-480 / 891-934 ms. Cached
+repeats: ~52-54 ms at 3K and ~130-135 ms at 32K; 128K repeats all cold (~40.4 s)
+because the default prefix budgets skip the ~1.5 GB/rank snapshot.
+
+TP1 (single eous, `--max-batch 8`, same env without `--tp`):
+
+| context | prompt tokens | prefill TTFT | prefill tok/s | prose_max | code_max | math_max |
+|---|---:|---:|---:|---|---|---|
+| 3K | 3,001 | 1,090 ms | 2,752 | **43.30 ± 0.01** | **44.02 ± 0.02** | **54.50 ± 0.06** |
+| 32K | 32,004 | 11,842 ms | 2,702 | **42.29 ± 0.01** | **42.67 ± 0.02** | **54.16 ± 0.07** |
+| 128K | 128,005 | 52,774 ms | 2,426 | **40.29 ± 0.01** | **44.50 ± 0.02** | **52.15 ± 0.04** |
+
+TP1 concurrency (aggregate tok/s, per-stream):
+
+| task | B=1 | B=2 | B=4 | B=8 |
+|---|---:|---:|---:|---:|
+| prose_max | 43.0 (43.8) | 72.7 (37.4) | 85.1 (22.2) | 88.4 (11.6) |
+| code_max | 45.8 (46.7) | 76.4 (39.3) | 84.3 (21.9) | 90.5 (12.1) |
+| math_max | 58.5 (60.0) | 94.0 (48.8) | 96.9 (25.4) | 107.3 (14.4) |
+
+TP1 mean TTFT at B=1/2/4/8: ~204-219 / 374-408 / 732-805 / 1,440-1,580 ms; cached
+repeats ~69-71 ms (3K) and ~131-136 ms (32K); 128K repeats all cold (~53.1 s).
+
+TP1 is ~0.70-0.76x TP2 per token prefill and ~0.57-0.60x decode throughput
+(weight bandwidth), and ~0.58-0.59x aggregate concurrency. TP1 long-context
+decode stays flat across 3K-128K (prose 43.3 -> 40.3, -7%), the same shape as
+TP2 after the fix. TP1 quick parity suite: all 10 cases captured, deterministic
+repeat cases pass; TP1-vs-TP2 quick-suite outputs differ on 4/10 cases (greedy
+near-ties from TP arithmetic order), and the concurrency harness parity/mixed
+suites show the same zero-vs-multi-slot greedy near-tie differences on both TP1
+and TP2 (temp1 seeded, cancel and stress pass on both). Production was restored
+to the fixed TP2 binary (`1ab0c8e1`, `.prev=4bd92e11`) on eous+pyrois after the
+TP1 run.
