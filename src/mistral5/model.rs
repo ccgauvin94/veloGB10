@@ -3187,9 +3187,11 @@ impl Mistral5Model {
         )?;
         if any_sparse {
             let max_pos = rows.iter().map(|r| r.pos).max().unwrap_or(0);
-            if max_pos + 1 > DSA_SEL_SCORE_CACHE {
-                // Long context: score all sparse rows once into the global
-                // workspace, then select each row from the cached scores.
+            if max_pos + 1 > INDEXER_TOPK {
+                // Sparse context (>= 2K keys): score all sparse rows once into the
+                // global workspace, then select each row from the cached scores.
+                // The tiled path is faster than the fused shared-cache kernel even
+                // in the 2K-4K range (former DSA_SEL_SCORE_CACHE=4096 threshold).
                 let stride = self.max_seq;
                 let max_n_keys = max_pos + 1;
                 self.gpu.dsa_indexer_score_rows(
@@ -4375,7 +4377,7 @@ impl Mistral5Model {
             t,
         )?;
         let max_pos = rows.iter().map(|(_, pos)| *pos).max().unwrap_or(0);
-        if any_sparse && max_pos + 1 > DSA_SEL_SCORE_CACHE {
+        if any_sparse && max_pos + 1 > INDEXER_TOPK {
             let stride = self.max_seq;
             self.gpu.dsa_indexer_score_rows(
                 desc,
