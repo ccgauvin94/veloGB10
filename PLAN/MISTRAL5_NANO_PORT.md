@@ -479,3 +479,19 @@ Kernel priorities:
   9.805 -> **8.830 s**, 3270 -> **3631 tok/s** (+11.1%; cumulative from the
   pre-TC 10.652 s = **+20.6%**), greedy output hash still
   `f2ec6c89b7d500a8`. Decode unchanged (~93 tok/s on the 26-token continuation).
+
+### Long-context decode measurements + rejected row-batch TC indexer attempt (2026-12-21)
+
+- Clean measurements on the committed build (`4bd92e11`): 32K cold prefill
+  8.83 s / 3631 tok/s; 128K cold prefill 40.17 s / 3191 tok/s; 256-token greedy
+  continuation decode 66.7 tok/s at 32K context and 61.1 tok/s at 128K context.
+- Tried a tensor-core row-batched indexer score kernel (`m5_dsa_indexer_score_rows_tc`,
+  16 query rows x 64 keys, group-aware descriptor tiles) and a head-packed
+  variant (`_tc_h4`): M rows = 4 query rows x 4 indexer heads, heads combined
+  with one shfl_xor 16, 4x fewer MMA ops for T<=4. Both produced identical
+  output hashes (`f2ec6c89…`, `319ea8c1…`) but were speed-neutral: at 32K
+  context the 8-layer score_rows cost was ~0.38 ms (h4) / ~0.32-0.76 ms (16-row)
+  vs ~0.41 ms scalar; at 128K decode tps 60.9 vs 61.1. That path is bound by
+  K-cache streaming/latency, not MMA. Reverted; the scalar row-batched kernel
+  stays. Next long-context decode levers: `m5_dsa_attention_rows` (2.5 ms/round
+  at sparse contexts) and `select_rows_from_scores` (0.8-1.0 ms/round at 32K).
