@@ -495,3 +495,25 @@ Kernel priorities:
   K-cache streaming/latency, not MMA. Reverted; the scalar row-batched kernel
   stays. Next long-context decode levers: `m5_dsa_attention_rows` (2.5 ms/round
   at sparse contexts) and `select_rows_from_scores` (0.8-1.0 ms/round at 32K).
+
+### Decode cap probes (2026-12-21, all reverted / instrumentation only)
+
+- MXFP8 RowsPerWarp=1 variants for the small configs (c4 for K<=1024,
+  c5 for N<=4096) were speed-neutral/slightly worse: c2_t3 3.74 -> 3.88 ms,
+  c0_t3 0.85 -> 0.80 ms; reverted.
+- Warp-per-row templated LBF12 GEMV (one warp/row, KS=2 for gate/down,
+  KS=1 for up) was also neutral in the overlapped round: new c1 (gate+down)
+  4.13 ms + c0 (up) 0.67 ms = 4.80 ms vs old 4.73 ms. The alt-stream MoE
+  path is sharing DRAM bandwidth with the main mixer, so per-kernel speed
+  does not move the round. Reverted.
+- Instrumented the `tp_allreduce_bf16` / `tp_allreduce_y_lat` collectives:
+  1.42 ms x72 + 0.40 ms x28 = **1.82 ms per verify round**. With those
+  labelled, the verify-round profiled total is 27.84 ms (events 737):
+  mxfp8 c3 6.41, lbf12 4.74 (alt), mxfp8 c2 3.81, moe_up 3.20 (alt),
+  gdp_out_norm 1.70, allreduce 1.82, down_sparse 1.36 (alt), c0 0.87,
+  gdp_recurrent 0.80, wr_write_norm 0.64, etc.
+- Estimate of per-rank verify-round DRAM traffic is ~3.4 GB, so the ~24 ms
+  round is at ~160 GB/s effective vs 273 GB/s peak (ChonkEngine's ~16 ms
+  round is ~240 GB/s). Remaining cap is aggregate bandwidth efficiency +
+  ~1.8 ms collectives + ~2.5-3.5 ms draft phase (currently head-only) +
+  launch/dependency gaps, not any single kernel.
