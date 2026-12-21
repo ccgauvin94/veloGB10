@@ -606,3 +606,41 @@ suites show the same zero-vs-multi-slot greedy near-tie differences on both TP1
 and TP2 (temp1 seeded, cancel and stress pass on both). Production was restored
 to the fixed TP2 binary (`1ab0c8e1`, `.prev=4bd92e11`) on eous+pyrois after the
 TP1 run.
+
+### Fused allreduce+wide-res and CUDA-graphed decode verify round (2026-12-21)
+
+- `m5_collect_wr_norm` (gpu_mistral5.cu): consumer-fused world-2 Velo-Fabric
+  BF16 allreduce + 3-stream wide-res write + one/two read+RMSNorm outputs.
+  `RdmaXport::m5_stage_plan` launches the existing raw-bytes stage kernel
+  (same ring/epoch/doorbell protocol) and returns the rail plan; the fused
+  kernel gates on the peer tail (GPU-validated world-2 gate, same
+  `ld.global.cv` peer reads), sums rank0+rank1 in FP32 and rounds once to
+  BF16 exactly like `d41x_xc_collect_bf16_io`, then applies the wide-res
+  write and norm arithmetic with the same 384-thread 8-element/thread
+  ownership as `m5_wr_write_norm`. Fuses all decode wide-res boundaries
+  (prefill chunks larger than one exchange slot fall back to chunked
+  allreduce + wr_write_norm).
+- CUDA graphs for the packed slot verify round (`execute_slot_round`):
+  capture/replay `forward_core(Rows, logits_rows=3)` keyed by
+  `(t, n_groups, any_sparse, parallel_select, DSA score bucket,
+  any_hidden_dst)`. Tokens and the row-batch descriptor are uploaded on the
+  main stream before capture/replay, so per-row slot pointers / positions /
+  tokens stay dynamic; DSA score grid uses a power-of-two key-count bucket
+  (kernel early-exits blocks past each group's max_n) and parallel select
+  uses chunks from the bucket, so one graph survives context growth and only
+  recaptures at bucket/threshold crossings. First sight runs eager (same
+  launch shape), second sight captures, later rounds replay. `MISTRAL5_GRAPH=0`
+  disables; capture failure logs and falls back to eager with the same
+  launch sequence so TP ranks stay collective-synchronized.
+- Measured A/B on the same quick bench (lossless production config, TP2):
+  - short ab_bench prose 80.29 -> **84.18** tok/s (+4.8%), code 86.96 ->
+    **90.95** (+4.6%), math 115.57 -> **120.09** (+3.9%)
+  - 3K filler prose 73.69 -> **77.13** (+4.7%), 32K filler prose 73.49 ->
+    **76.84** (+4.6%)
+  - prose concurrency B=1/4/8 aggregate: 78.8/146.8/149.4 (pre-fusion fixed
+    matrix) -> **84.0/154.2/153.7** tok/s (graph + fusion).
+- Output hashes unchanged: quick parity 10/10 PASS against the pre-graph
+  reference, and all quick-bench prompt hashes are identical. Captured graphs
+  observed mirror-identical keys on head and node (t=1..4 single-slot dense and
+  sparse through bucket 131072 parallel-select; multi-group t=2..30). Bucket
+  recapture verified mid-decode crossing 4096 -> 8192.
