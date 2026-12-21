@@ -316,23 +316,47 @@ struct SlotGraphKey {
     any_hidden_dst: bool,
 }
 
+/// Capture shape of one MTP draft-layer forward (head-only, no collectives).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct MtpGraphKey {
+    rows: usize,
+    any_sparse: bool,
+    parallel_select: bool,
+    score_bucket: usize,
+}
+
+/// Capture shape of one draft lm_head (TP2 head/node or TP1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct DraftLmGraphKey {
+    rows: usize,
+    tp_node: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum MistralGraphKey {
+    Verify(SlotGraphKey),
+    Mtp(MtpGraphKey),
+    DraftLm(DraftLmGraphKey),
+}
+
 struct SlotGraphEntry {
     exec: GraphExec,
     last_used: u64,
 }
 
-/// Bounded LRU cache of captured slot verify-round CUDA graphs.
+/// Bounded LRU cache of captured decode CUDA graphs (verify round, MTP draft
+/// layer, draft lm_head).
 struct SlotGraphCache {
     enabled: bool,
-    seen: std::collections::HashSet<SlotGraphKey>,
-    entries: std::collections::HashMap<SlotGraphKey, SlotGraphEntry>,
+    seen: std::collections::HashSet<MistralGraphKey>,
+    entries: std::collections::HashMap<MistralGraphKey, SlotGraphEntry>,
     clock: u64,
     failed: Option<String>,
     captures: u64,
     replays: u64,
 }
 
-const SLOT_GRAPH_CAP: usize = 64;
+const SLOT_GRAPH_CAP: usize = 128;
 
 enum SlotGraphAction {
     Disabled,
@@ -358,7 +382,7 @@ impl SlotGraphCache {
         self.enabled && self.failed.is_none()
     }
 
-    fn plan(&mut self, key: SlotGraphKey) -> SlotGraphAction {
+    fn plan(&mut self, key: MistralGraphKey) -> SlotGraphAction {
         if !self.is_active() {
             return SlotGraphAction::Disabled;
         }
@@ -377,7 +401,7 @@ impl SlotGraphCache {
         }
     }
 
-    fn insert(&mut self, key: SlotGraphKey, exec: GraphExec) {
+    fn insert(&mut self, key: MistralGraphKey, exec: GraphExec) {
         while self.entries.len() >= SLOT_GRAPH_CAP {
             let Some((&old_k, _)) = self
                 .entries
@@ -429,6 +453,71 @@ fn dsa_score_bucket(n_keys: usize) -> usize {
         b = b.saturating_mul(2);
     }
     b.max(2048)
+}
+
+/// Execute `body` eagerly the first time `key` is seen, capture it into `cache`
+/// the second time (and launch the newly captured graph), and replay the graph
+/// thereafter. Capture failures disable graphs and fall back to eager `body`
+/// (same launch sequence, so TP ranks stay collective-synchronized).
+fn run_graph_or_eager(
+    cache: &mut SlotGraphCache,
+    gpu: &Gpu,
+    key: MistralGraphKey,
+    body: impl Fn() -> Result<()>,
+) -> Result<()> {
+    match cache.plan(key) {
+        SlotGraphAction::Disabled | SlotGraphAction::Eager => body(),
+        SlotGraphAction::Replay => {
+            {
+                let ent = cache.entries.get(&key).expect("graph entry missing");
+                gpu.graph_launch(&ent.exec)?;
+            }
+            cache.replays += 1;
+            Ok(())
+        }
+        SlotGraphAction::Capture => {
+            gpu.sync()?;
+            match gpu.begin_capture() {
+                Ok(()) => {
+                    let fwd = body();
+                    match fwd {
+                        Ok(()) => match gpu.end_capture() {
+                            Ok(exec) => {
+                                cache.insert(key, exec);
+                                eprintln!("[mistral5-graph] captured {key:?}");
+                                {
+                                    let ent = cache.entries.get(&key).expect("just-inserted graph missing");
+                                    gpu.graph_launch(&ent.exec)?;
+                                }
+                                cache.replays += 1;
+                                Ok(())
+                            }
+                            Err(e) => {
+                                cache.mark_failed(format!("{e:#}"));
+                                if gpu.alt_active() {
+                                    gpu.set_alt_stream(false);
+                                }
+                                let _ = gpu.sync();
+                                body()
+                            }
+                        },
+                        Err(e) => {
+                            let _ = gpu.cancel_capture();
+                            if gpu.alt_active() {
+                                gpu.set_alt_stream(false);
+                            }
+                            cache.mark_failed(format!("{e:#}"));
+                            Err(e)
+                        }
+                    }
+                }
+                Err(e) => {
+                    cache.mark_failed(format!("{e:#}"));
+                    body()
+                }
+            }
+        }
+    }
 }
 
 /// Group row indices into independent GDP state chains keyed by the slot's
@@ -2019,102 +2108,34 @@ impl Mistral5Model {
             rows.len() == plan.layout.total_rows && !rows.is_empty(),
             "slot round row layout mismatch"
         );
-        let graph_active = self.graphs.is_active();
-        if graph_active {
-            let t = rows.len();
-            let any_sparse = rows.iter().any(|r| r.pos >= INDEXER_TOPK);
-            let max_pos = rows.iter().map(|r| r.pos).max().unwrap_or(0);
-            let parallel_select = any_sparse && max_pos + 1 >= DSA_PAR_SELECT_MIN;
-            let score_bucket = if any_sparse { dsa_score_bucket(max_pos + 1) } else { 0 };
-            let any_hidden_dst = rows.iter().any(|r| r.hidden_dst != 0);
-            let row_batch = self.upload_row_batch(&rows)?;
-            let tok_i32: Vec<i32> = tokens.iter().map(|&x| x as i32).collect();
-            self.gpu.htod_i32(self.ws.tokens.ptr, &tok_i32)?;
-            let key = SlotGraphKey {
-                t,
-                n_groups: row_batch.n_groups,
-                any_sparse,
-                parallel_select,
-                score_bucket,
-                any_hidden_dst,
-            };
-            let gargs = ForwardGraphArgs {
-                row_batch,
-                dsa_grid_keys: if any_sparse { score_bucket } else { 0 },
-            };
-            let state = FwdState::Rows(rows);
-            match self.graphs.plan(key) {
-                SlotGraphAction::Replay => {
-                    {
-                        let ent = self
-                            .graphs
-                            .entries
-                            .get(&key)
-                            .expect("replay graph entry missing");
-                        self.gpu.graph_launch(&ent.exec)?;
-                    }
-                    self.graphs.replays += 1;
-                }
-                SlotGraphAction::Eager => {
-                    self.forward_core(&tokens, 3, None, &state, Some(&gargs))?;
-                }
-                SlotGraphAction::Capture => {
-                    self.gpu.sync()?;
-                    match self.gpu.begin_capture() {
-                        Ok(()) => {
-                            let fwd = self.forward_core(&tokens, 3, None, &state, Some(&gargs));
-                            match fwd {
-                                Ok(()) => match self.gpu.end_capture() {
-                                    Ok(exec) => {
-                                        self.graphs.insert(key, exec);
-                                        eprintln!(
-                                            "[mistral5-graph] captured t={} groups={} sparse={} bucket={} parallel={} hidden={}",
-                                            key.t, key.n_groups, key.any_sparse, key.score_bucket,
-                                            key.parallel_select, key.any_hidden_dst
-                                        );
-                                        {
-                                            let ent = self
-                                                .graphs
-                                                .entries
-                                                .get(&key)
-                                                .expect("just-inserted graph missing");
-                                            self.gpu.graph_launch(&ent.exec)?;
-                                        }
-                                        self.graphs.replays += 1;
-                                    }
-                                    Err(e) => {
-                                        let msg = format!("{e:#}");
-                                        self.graphs.mark_failed(msg);
-                                        if self.gpu.alt_active() {
-                                            self.gpu.set_alt_stream(false);
-                                        }
-                                        let _ = self.gpu.sync();
-                                        self.forward_core(&tokens, 3, None, &state, Some(&gargs))?;
-                                    }
-                                },
-                                Err(e) => {
-                                    let _ = self.gpu.cancel_capture();
-                                    if self.gpu.alt_active() {
-                                        self.gpu.set_alt_stream(false);
-                                    }
-                                    self.graphs.mark_failed(format!("{e:#}"));
-                                    return Err(e);
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            self.graphs.mark_failed(format!("{e:#}"));
-                            self.forward_core(&tokens, 3, None, &state, Some(&gargs))?;
-                        }
-                    }
-                }
-                SlotGraphAction::Disabled => {
-                    self.forward_core(&tokens, 3, None, &state, Some(&gargs))?;
-                }
-            }
-        } else {
-            self.forward_core(&tokens, 3, None, &FwdState::Rows(rows), None)?;
-        }
+        let t = rows.len();
+        let any_sparse = rows.iter().any(|r| r.pos >= INDEXER_TOPK);
+        let max_pos = rows.iter().map(|r| r.pos).max().unwrap_or(0);
+        let parallel_select = any_sparse && max_pos + 1 >= DSA_PAR_SELECT_MIN;
+        let score_bucket = if any_sparse { dsa_score_bucket(max_pos + 1) } else { 0 };
+        let any_hidden_dst = rows.iter().any(|r| r.hidden_dst != 0);
+        let row_batch = self.upload_row_batch(&rows)?;
+        let tok_i32: Vec<i32> = tokens.iter().map(|&x| x as i32).collect();
+        self.gpu.htod_i32(self.ws.tokens.ptr, &tok_i32)?;
+        let key = MistralGraphKey::Verify(SlotGraphKey {
+            t,
+            n_groups: row_batch.n_groups,
+            any_sparse,
+            parallel_select,
+            score_bucket,
+            any_hidden_dst,
+        });
+        let gargs = ForwardGraphArgs {
+            row_batch,
+            dsa_grid_keys: if any_sparse { score_bucket } else { 0 },
+        };
+        let state = FwdState::Rows(rows);
+        let mut cache = std::mem::replace(&mut self.graphs, SlotGraphCache::new(false));
+        let res = run_graph_or_eager(&mut cache, &self.gpu, key, || {
+            self.forward_core(&tokens, 3, None, &state, Some(&gargs))
+        });
+        self.graphs = cache;
+        res?;
         for p in &plan.plain {
             if let Some(s) = self.slots[p.slot].as_mut() {
                 ensure!(
@@ -4519,6 +4540,51 @@ impl Mistral5Model {
         if !tokens_ready {
             self.gpu.htod_i32(self.ws.tokens.ptr, &toks_i32)?;
         }
+        let mut kv_rows = Vec::with_capacity(t);
+        for row in rows {
+            let s = self
+                .slots
+                .get(row.slot)
+                .and_then(|x| x.as_ref())
+                .ok_or_else(|| anyhow!("slot {} is not allocated", row.slot))?;
+            kv_rows.push((s.mtp_kv.ptrs(), row.pos));
+        }
+        let desc = self.upload_dsa_mtp_row_batch(&kv_rows)?;
+        let any_sparse = kv_rows.iter().any(|(_, pos)| *pos >= INDEXER_TOPK);
+        let max_pos = kv_rows.iter().map(|(_, pos)| *pos).max().unwrap_or(0);
+        let parallel_select = any_sparse && max_pos + 1 >= DSA_PAR_SELECT_MIN;
+        let score_bucket = if any_sparse { dsa_score_bucket(max_pos + 1) } else { 0 };
+        let key = MistralGraphKey::Mtp(MtpGraphKey {
+            rows: t,
+            any_sparse,
+            parallel_select,
+            score_bucket,
+        });
+        let mut cache = std::mem::replace(&mut self.graphs, SlotGraphCache::new(false));
+        let res = run_graph_or_eager(&mut cache, &self.gpu, key, || {
+            self.mtp_layer_forward_body(
+                t,
+                desc,
+                any_sparse,
+                parallel_select,
+                if any_sparse { score_bucket } else { 0 },
+            )
+        });
+        self.graphs = cache;
+        res
+    }
+
+    /// GPU body of one MTP draft-layer forward over `t` packed rows. All
+    /// inputs (hidden rows, tokens, DSA row-batch descriptor) are prepared by
+    /// the caller, so this is capture-safe (no host uploads, no collectives).
+    fn mtp_layer_forward_body(
+        &self,
+        t: usize,
+        desc: u64,
+        any_sparse: bool,
+        parallel_select: bool,
+        grid_n_keys: usize,
+    ) -> Result<()> {
         let mtp = self
             .weights
             .mtp
@@ -4542,16 +4608,14 @@ impl Mistral5Model {
             ws.norm_b.ptr,
             t,
         )?;
-        let mut kv_rows = Vec::with_capacity(t);
-        for row in rows {
-            let s = self
-                .slots
-                .get(row.slot)
-                .and_then(|x| x.as_ref())
-                .ok_or_else(|| anyhow!("slot {} is not allocated", row.slot))?;
-            kv_rows.push((s.mtp_kv.ptrs(), row.pos));
-        }
-        self.run_dsa_mtp_rows(&mtp.dsa, &kv_rows)?;
+        self.run_dsa_mtp_rows(
+            &mtp.dsa,
+            t,
+            desc,
+            any_sparse,
+            parallel_select,
+            grid_n_keys,
+        )?;
         // The MTP draft MoE layer always keeps all 10 experts.
         self.run_moe_routed_partial(&mtp.moe, t, EXPERT_INTER, EXPERT_INTER, false, true)?;
         self.gpu.mtp_add_rms_norm(
@@ -4575,14 +4639,22 @@ impl Mistral5Model {
         Ok(())
     }
 
-    /// Batched MTP draft DSA mixer: dense projections run packed across rows,
-    /// while per-slot MTP KV append/indexer/attention launch per row against
-    /// that row's slot MTP cache pointers and position. Mirrors
-    /// [`Self::run_dsa_kv`] with the MTP layout (16 heads, 4096 out dim, no
-    /// TP all-reduce; MTP weights are replicated).
-    fn run_dsa_mtp_rows(&self, w: &DsaW, rows: &[(KvPtrs, usize)]) -> Result<()> {
+    /// Batched MTP draft DSA mixer over `t` rows described by the uploaded
+    /// `desc` (per-row MTP KV cache pointers + positions). Dense projections
+    /// run packed; KV append and indexer/attention use the row-batch kernel
+    /// with the same descriptor. Mirrors [`Self::run_dsa_kv`] with the MTP
+    /// layout (16 heads, 4096 out dim, no TP all-reduce; MTP weights are
+    /// replicated). `grid_n_keys` is the (bucket-rounded) DSA score grid width.
+    fn run_dsa_mtp_rows(
+        &self,
+        w: &DsaW,
+        t: usize,
+        desc: u64,
+        any_sparse: bool,
+        parallel_select: bool,
+        grid_n_keys: usize,
+    ) -> Result<()> {
         let ws = &self.ws;
-        let t = rows.len();
         ensure!(
             t > 0 && t <= MAX_BATCH_SLOTS,
             "run_dsa_mtp_rows t={t} outside 1..={MAX_BATCH_SLOTS}"
@@ -4592,20 +4664,8 @@ impl Mistral5Model {
         let qkv_rows = DSA_ATTN_OUT + 2 * DSA_KV_DIM;
         let out_stride = DSA_ATTN_OUT;
         self.linear(&w.qkv, ws.norm_a.ptr, t, ws.dsa_qkv.ptr, 0)?;
-        for (i, (kv, pos)) in rows.iter().enumerate() {
-            self.gpu.dsa_kv_append(
-                ws.dsa_qkv.ptr + (i * qkv_rows * 2) as u64,
-                kv.kc,
-                kv.vc,
-                kv.ks,
-                kv.vs,
-                *pos,
-                1,
-                qdim,
-            )?;
-        }
+        self.gpu.dsa_kv_append_rows(desc, ws.dsa_qkv.ptr, 0, t, qdim)?;
         self.linear_bf16(&w.idx_kw, ws.norm_a.ptr, t, ws.idx_kw.ptr, 0)?;
-        let any_sparse = rows.iter().any(|(_, pos)| *pos >= INDEXER_TOPK);
         if any_sparse {
             self.gpu.dsa_ln3072(
                 ws.norm_a.ptr,
@@ -4616,7 +4676,6 @@ impl Mistral5Model {
             )?;
             self.linear(&w.idx_wq_b, ws.idx_q_in.ptr, t, ws.idx_q.ptr, 0)?;
         }
-        let desc = self.upload_dsa_mtp_row_batch(rows)?;
         self.gpu.dsa_indexer_prepare_rows(
             desc,
             ws.idx_kw.ptr,
@@ -4628,8 +4687,7 @@ impl Mistral5Model {
             0,
             t,
         )?;
-        let max_pos = rows.iter().map(|(_, pos)| *pos).max().unwrap_or(0);
-        if any_sparse && max_pos + 1 > INDEXER_TOPK {
+        if any_sparse {
             let stride = self.max_seq;
             self.gpu.dsa_indexer_score_rows(
                 desc,
@@ -4639,9 +4697,9 @@ impl Mistral5Model {
                 0,
                 t,
                 stride,
-                max_pos + 1,
+                grid_n_keys,
             )?;
-            if max_pos + 1 >= DSA_PAR_SELECT_MIN {
+            if parallel_select {
                 self.dsa_select_parallel(
                     desc,
                     ws.dsa_scores.ptr,
@@ -4650,7 +4708,7 @@ impl Mistral5Model {
                     0,
                     t,
                     stride,
-                    max_pos + 1,
+                    grid_n_keys,
                     false,
                 )?;
             } else {
@@ -4661,26 +4719,6 @@ impl Mistral5Model {
                     ws.counts.ptr,
                     t,
                     stride,
-                )?;
-            }
-        } else if any_sparse {
-            // Short context (all sparse rows n_keys <= 4096): fused
-            // shared-memory score + select path.
-            for (i, (kv, pos)) in rows.iter().enumerate() {
-                if *pos < INDEXER_TOPK {
-                    continue;
-                }
-                let qfp8_row = ws.idx_q_fp8.ptr + (i * INDEXER_Q_ROWS) as u64;
-                let weff_row = ws.idx_weff.ptr + (i * 4 * 4) as u64;
-                self.gpu.dsa_indexer_select(
-                    qfp8_row,
-                    weff_row,
-                    kv.idx_k,
-                    kv.idx_ks,
-                    ws.selected.ptr + (i * INDEXER_TOPK * 4) as u64,
-                    ws.counts.ptr + (i * 4) as u64,
-                    *pos,
-                    1,
                 )?;
             }
         }
@@ -5044,55 +5082,156 @@ impl Mistral5Model {
             rows >= 1 && rows <= MAX_BATCH_SLOTS,
             "draft_lm_head_batch rows {rows} outside 1..={MAX_BATCH_SLOTS}"
         );
-        let ws = &self.ws;
+        let key = MistralGraphKey::DraftLm(DraftLmGraphKey {
+            rows,
+            tp_node: false,
+        });
         if self.geom.is_tp() {
-            let half = VOCAB / 2;
-            let tp = self
-                .tp
-                .as_ref()
-                .ok_or_else(|| anyhow!("draft_lm_head_batch: TP geometry without TpRank"))?;
-            ensure!(tp.is_head, "draft_lm_head_batch called on a node");
-            self.gpu.d2d_copy(ws.out_a.ptr, ws.hidden.ptr, rows * HIDDEN * 2)?;
-            tp.broadcast_op(&super::tp::Op::Draft { rows })?;
-            tp.all_reduce_bf16(self.gpu.stream, ws.out_a.ptr, rows * HIDDEN)?;
-            self.tp_check_abort()?;
-            self.gpu.memset_zero_async(ws.logits_all.ptr, rows * VOCAB * 4)?;
-            let q = self
-                .weights
-                .lm_head_draft
-                .as_ref()
-                .ok_or_else(|| anyhow!("draft_lm_head_batch: lm_head_draft missing"))?;
             ensure!(
-                q.n >= DRAFT_VOCAB && q.k == HIDDEN,
-                "draft_lm_head_batch: local draft shape {}x{} < {DRAFT_VOCAB}x{HIDDEN}",
-                q.n,
-                q.k
+                self.tp.as_ref().is_some_and(|t| t.is_head),
+                "draft_lm_head_batch called on a node"
             );
-            // Shortlist: ids 0..DRAFT_VOCAB live in rank 0's half (row 0..).
-            // Node skips its gemv; both fill the tail with -inf and all-reduce
-            // so the head samples/probes only shortlist tokens. Target verify
-            // remains full-vocab (lossless: any proposal distribution is valid).
-            if self.geom.rank == 0 {
-                self.gpu.nvfp4_gemv(
-                    q.codes_ptr(),
-                    q.scales_ptr(),
-                    q.s2_ptr(),
-                    ws.out_a.ptr,
-                    ws.logits_all.ptr,
-                    DRAFT_VOCAB,
-                    q.k,
-                    rows,
-                    VOCAB,
-                    0,
-                    0,
-                    -1,
-                )?;
+            if !self.graphs.is_active() {
+                self.tp.as_ref().unwrap().broadcast_op(&super::tp::Op::Draft { rows })?;
+                return self.draft_lm_head_gpu_body(rows);
             }
-            self.gpu.fill_neg_inf_rows(ws.logits_all.ptr, rows, VOCAB, DRAFT_VOCAB)?;
-            tp.all_reduce_f32(self.gpu.stream, ws.logits_all.ptr, rows * VOCAB)?;
-            self.tp_check_abort()?;
-            Ok(())
-        } else if let Some(q) = &self.weights.lm_head_draft {
+            match self.graphs.plan(key) {
+                SlotGraphAction::Disabled | SlotGraphAction::Eager => {
+                    self.tp.as_ref().unwrap().broadcast_op(&super::tp::Op::Draft { rows })?;
+                    self.draft_lm_head_gpu_body(rows)
+                }
+                SlotGraphAction::Replay => {
+                    self.tp.as_ref().unwrap().broadcast_op(&super::tp::Op::Draft { rows })?;
+                    {
+                        let ent = self.graphs.entries.get(&key).expect("graph entry missing");
+                        self.gpu.graph_launch(&ent.exec)?;
+                    }
+                    self.graphs.replays += 1;
+                    Ok(())
+                }
+                SlotGraphAction::Capture => {
+                    self.gpu.sync()?;
+                    match self.gpu.begin_capture() {
+                        Ok(()) => {
+                            let r = self.draft_lm_head_gpu_body(rows);
+                            match r {
+                                Ok(()) => match self.gpu.end_capture() {
+                                    Ok(exec) => {
+                                        self.graphs.insert(key, exec);
+                                        eprintln!("[mistral5-graph] captured {key:?}");
+                                        self.tp
+                                            .as_ref()
+                                            .unwrap()
+                                            .broadcast_op(&super::tp::Op::Draft { rows })?;
+                                        {
+                                            let ent = self
+                                                .graphs
+                                                .entries
+                                                .get(&key)
+                                                .expect("just-inserted graph missing");
+                                            self.gpu.graph_launch(&ent.exec)?;
+                                        }
+                                        self.graphs.replays += 1;
+                                        Ok(())
+                                    }
+                                    Err(e) => {
+                                        self.graphs.mark_failed(format!("{e:#}"));
+                                        if self.gpu.alt_active() {
+                                            self.gpu.set_alt_stream(false);
+                                        }
+                                        let _ = self.gpu.sync();
+                                        self.tp
+                                            .as_ref()
+                                            .unwrap()
+                                            .broadcast_op(&super::tp::Op::Draft { rows })?;
+                                        self.draft_lm_head_gpu_body(rows)
+                                    }
+                                },
+                                Err(e) => {
+                                    let _ = self.gpu.cancel_capture();
+                                    if self.gpu.alt_active() {
+                                        self.gpu.set_alt_stream(false);
+                                    }
+                                    self.graphs.mark_failed(format!("{e:#}"));
+                                    Err(e)
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            self.graphs.mark_failed(format!("{e:#}"));
+                            self.tp
+                                .as_ref()
+                                .unwrap()
+                                .broadcast_op(&super::tp::Op::Draft { rows })?;
+                            self.draft_lm_head_gpu_body(rows)
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut cache = std::mem::replace(&mut self.graphs, SlotGraphCache::new(false));
+            let res = run_graph_or_eager(&mut cache, &self.gpu, key, || {
+                self.draft_lm_head_local_body(rows)
+            });
+            self.graphs = cache;
+            res
+        }
+    }
+
+    /// TP2 head GPU body of one draft lm_head step (the `Op::Draft` handshake
+    /// is sent by the caller outside the captured graph).
+    fn draft_lm_head_gpu_body(&self, rows: usize) -> Result<()> {
+        let ws = &self.ws;
+        let tp = self
+            .tp
+            .as_ref()
+            .ok_or_else(|| anyhow!("draft_lm_head_batch: TP geometry without TpRank"))?;
+        ensure!(tp.is_head, "draft_lm_head_batch called on a node");
+        self.gpu.d2d_copy(ws.out_a.ptr, ws.hidden.ptr, rows * HIDDEN * 2)?;
+        tp.all_reduce_bf16(self.gpu.stream, ws.out_a.ptr, rows * HIDDEN)?;
+        self.tp_check_abort()?;
+        self.gpu.memset_zero_async(ws.logits_all.ptr, rows * VOCAB * 4)?;
+        let q = self
+            .weights
+            .lm_head_draft
+            .as_ref()
+            .ok_or_else(|| anyhow!("draft_lm_head_batch: lm_head_draft missing"))?;
+        ensure!(
+            q.n >= DRAFT_VOCAB && q.k == HIDDEN,
+            "draft_lm_head_batch: local draft shape {}x{} < {DRAFT_VOCAB}x{HIDDEN}",
+            q.n,
+            q.k
+        );
+        // Shortlist: ids 0..DRAFT_VOCAB live in rank 0's half (row 0..).
+        // Node skips its gemv; both fill the tail with -inf and all-reduce
+        // so the head samples/probes only shortlist tokens. Target verify
+        // remains full-vocab (lossless: any proposal distribution is valid).
+        if self.geom.rank == 0 {
+            self.gpu.nvfp4_gemv(
+                q.codes_ptr(),
+                q.scales_ptr(),
+                q.s2_ptr(),
+                ws.out_a.ptr,
+                ws.logits_all.ptr,
+                DRAFT_VOCAB,
+                q.k,
+                rows,
+                VOCAB,
+                0,
+                0,
+                -1,
+            )?;
+        }
+        self.gpu.fill_neg_inf_rows(ws.logits_all.ptr, rows, VOCAB, DRAFT_VOCAB)?;
+        tp.all_reduce_f32(self.gpu.stream, ws.logits_all.ptr, rows * VOCAB)?;
+        self.tp_check_abort()?;
+        Ok(())
+    }
+
+    /// TP1 local GPU body of one draft lm_head step.
+    fn draft_lm_head_local_body(&self, rows: usize) -> Result<()> {
+        let ws = &self.ws;
+        if let Some(q) = &self.weights.lm_head_draft {
             ensure!(
                 q.n >= DRAFT_VOCAB && q.k == HIDDEN,
                 "draft_lm_head_batch: local draft shape {}x{} < {DRAFT_VOCAB}x{HIDDEN}",
@@ -5129,7 +5268,19 @@ impl Mistral5Model {
             rows >= 1 && rows <= MAX_BATCH_SLOTS,
             "tp_node_draft rows {rows} outside 1..={MAX_BATCH_SLOTS}"
         );
-        let half = VOCAB / 2;
+        let key = MistralGraphKey::DraftLm(DraftLmGraphKey {
+            rows,
+            tp_node: true,
+        });
+        let mut cache = std::mem::replace(&mut self.graphs, SlotGraphCache::new(false));
+        let res = run_graph_or_eager(&mut cache, &self.gpu, key, || {
+            self.tp_node_draft_body(rows)
+        });
+        self.graphs = cache;
+        res
+    }
+
+    fn tp_node_draft_body(&self, rows: usize) -> Result<()> {
         let tp = self
             .tp
             .as_ref()
