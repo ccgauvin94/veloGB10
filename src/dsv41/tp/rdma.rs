@@ -193,6 +193,17 @@ struct Single {
     gpu: bool,
 }
 
+/// Plan returned by `m5_stage_plan` for the Mistral5 fused wide-res collect kernel.
+#[derive(Clone, Copy, Debug)]
+pub struct M5StagePlan {
+    pub c1: u64,
+    pub c2: u64,
+    pub ha: usize,
+    pub hb: usize,
+    pub gpu_recv: bool,
+    pub rel: u64,
+}
+
 pub struct RdmaXport {
     pub rank: usize,
     pub world: usize,
@@ -719,6 +730,30 @@ impl RdmaXport {
         let x = self.xchg.as_ref().unwrap();
         x.stage_only_raw_bytes(raw_stream as u64, ctx1, ctx2, local_ptr, ha * eb, hb * eb)?;
         Ok(true)
+    }
+
+    /// Mistral5 fused wide-res: stage the local BF16 partial and return the plan
+    /// (ctx pointers / rail split / release word) for `m5_collect_wr_norm`.
+    /// None when the frame does not fit a single exchange slot or the pair is off.
+    pub fn m5_stage_plan(
+        &self,
+        raw_stream: cudarc::driver::sys::CUstream,
+        local_ptr: u64,
+        n: usize,
+        is_fp32: bool,
+    ) -> Result<Option<M5StagePlan>> {
+        let eb = if is_fp32 { 4 } else { 2 };
+        let Some((ctx1, ctx2, ha, hb)) = self.single_or_dual_plan(n, eb) else { return Ok(None); };
+        let Some(x) = self.xchg.as_ref() else { return Ok(None); };
+        x.stage_only_raw_bytes(raw_stream as u64, ctx1, ctx2, local_ptr, ha * eb, hb * eb)?;
+        Ok(Some(M5StagePlan {
+            c1: ctx1,
+            c2: ctx2.unwrap_or(0),
+            ha,
+            hb,
+            gpu_recv: x.gpu_recv,
+            rel: x.rel_ptr(),
+        }))
     }
 
     /// Phase 1b (#9): launch consumer-fused Collect + ResidualAdd + RMSNorm matching `stage_only_raw`.

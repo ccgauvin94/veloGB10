@@ -16,6 +16,7 @@ pub const FNS: &[&str] = &[
     "m5_wr_write",
     "m5_wr_read",
     "m5_wr_write_norm",
+    "m5_collect_wr_norm",
     "m5_epilogue",
     "m5_latent_rmsnorm",
     "m5_gdp_gating",
@@ -212,6 +213,26 @@ struct Prof {
     start_ev: sys::CUevent,
 }
 
+/// Instantiated CUDA graph executable (RAII). Replays the captured decode round
+/// on the main stream via [`Gpu::graph_launch`].
+pub struct GraphExec {
+    exec: sys::CUgraphExec,
+}
+
+// Safe: used only from the single scheduler thread that owns the model.
+unsafe impl Send for GraphExec {}
+unsafe impl Sync for GraphExec {}
+
+impl Drop for GraphExec {
+    fn drop(&mut self) {
+        if !self.exec.is_null() {
+            unsafe {
+                let _ = sys::cuGraphExecDestroy(self.exec);
+            }
+        }
+    }
+}
+
 pub struct Gpu {
     pub dev: Arc<CudaDevice>,
     ctx: sys::CUcontext,
@@ -220,6 +241,7 @@ pub struct Gpu {
     alt_ev: sys::CUevent,
     alt_start_ev: sys::CUevent,
     alt: std::sync::atomic::AtomicBool,
+    capturing: std::sync::atomic::AtomicBool,
     pub blas: blsys::cublasHandle_t,
     funcs: HashMap<&'static str, sys::CUfunction>,
     prof: Option<std::sync::Mutex<Prof>>,
@@ -261,10 +283,17 @@ impl Gpu {
         let r = unsafe { sys::cuStreamCreate(&mut stream2, 0) };
         ensure!(r == sys::CUresult::CUDA_SUCCESS && !stream2.is_null(), "cuStreamCreate(2) failed: {r:?}");
         let mut alt_ev: sys::CUevent = std::ptr::null_mut();
-        let r = unsafe { sys::cuEventCreate(&mut alt_ev, 0) };
+        let r = unsafe {
+            sys::cuEventCreate(&mut alt_ev, sys::CUevent_flags::CU_EVENT_DISABLE_TIMING as u32)
+        };
         ensure!(r == sys::CUresult::CUDA_SUCCESS && !alt_ev.is_null(), "cuEventCreate(alt) failed: {r:?}");
         let mut alt_start_ev: sys::CUevent = std::ptr::null_mut();
-        let r = unsafe { sys::cuEventCreate(&mut alt_start_ev, 0) };
+        let r = unsafe {
+            sys::cuEventCreate(
+                &mut alt_start_ev,
+                sys::CUevent_flags::CU_EVENT_DISABLE_TIMING as u32,
+            )
+        };
         ensure!(r == sys::CUresult::CUDA_SUCCESS && !alt_start_ev.is_null(), "cuEventCreate(alt start) failed: {r:?}");
         let handle = cudarc::cublas::result::create_handle()
             .map_err(|e| anyhow!("cublasCreate: {e:?}"))?;
@@ -290,6 +319,7 @@ impl Gpu {
         let gpu = Self {
             dev, ctx, stream, stream2, alt_ev, alt_start_ev,
             alt: std::sync::atomic::AtomicBool::new(false),
+            capturing: std::sync::atomic::AtomicBool::new(false),
             blas: handle, funcs, prof,
         };
         // Handshake the embedded PTX build id with the binary.
@@ -368,6 +398,69 @@ impl Gpu {
         Ok(())
     }
 
+    // ---- CUDA graph capture (Mistral5 decode verify round) -----------------
+
+    /// Begin capturing the main stream (thread-local capture; the alternate
+    /// stream joins through the alt start/join events recorded on this stream).
+    pub fn begin_capture(&self) -> Result<()> {
+        self.bind()?;
+        ensure!(!self.alt_active(), "begin_capture: alternate stream must be joined first");
+        let r = unsafe {
+            sys::cuStreamBeginCapture_v2(
+                self.stream,
+                sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+            )
+        };
+        ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuStreamBeginCapture_v2: {r:?}");
+        self.capturing.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// End capture on the main stream and instantiate a replayable graph exec.
+    pub fn end_capture(&self) -> Result<GraphExec> {
+        let mut graph: sys::CUgraph = std::ptr::null_mut();
+        let r = unsafe { sys::cuStreamEndCapture(self.stream, &mut graph) };
+        self.capturing.store(false, std::sync::atomic::Ordering::SeqCst);
+        ensure!(
+            r == sys::CUresult::CUDA_SUCCESS && !graph.is_null(),
+            "cuStreamEndCapture: {r:?}"
+        );
+        let mut exec: sys::CUgraphExec = std::ptr::null_mut();
+        let ri = unsafe { sys::cuGraphInstantiateWithFlags(&mut exec, graph, 0) };
+        unsafe {
+            let _ = sys::cuGraphDestroy(graph);
+        }
+        ensure!(
+            ri == sys::CUresult::CUDA_SUCCESS && !exec.is_null(),
+            "cuGraphInstantiateWithFlags: {ri:?}"
+        );
+        Ok(GraphExec { exec })
+    }
+
+    /// Abort an open capture without instantiating it (drains the capture on
+    /// the main stream; any partial graph is destroyed).
+    pub fn cancel_capture(&self) -> Result<()> {
+        let mut graph: sys::CUgraph = std::ptr::null_mut();
+        let r = unsafe { sys::cuStreamEndCapture(self.stream, &mut graph) };
+        self.capturing.store(false, std::sync::atomic::Ordering::SeqCst);
+        if !graph.is_null() {
+            unsafe {
+                let _ = sys::cuGraphDestroy(graph);
+            }
+        }
+        if r != sys::CUresult::CUDA_SUCCESS && r != sys::CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED {
+            ensure!(false, "cuStreamEndCapture (cancel): {r:?}");
+        }
+        Ok(())
+    }
+
+    pub fn graph_launch(&self, g: &GraphExec) -> Result<()> {
+        self.bind()?;
+        let r = unsafe { sys::cuGraphLaunch(g.exec, self.stream) };
+        ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuGraphLaunch: {r:?}");
+        Ok(())
+    }
+
     pub fn bind(&self) -> Result<()> {
         unsafe { cudarc::driver::result::ctx::set_current(self.ctx) }
             .map_err(|e| anyhow!("set_current ctx: {e}"))
@@ -417,7 +510,10 @@ impl Gpu {
         let f = *self.funcs.get(name).ok_or_else(|| anyhow!("unknown kernel {name}"))?;
         let mut ptrs = args.ptrs();
         let st = self.active_stream();
-        self.prof_begin();
+        let prof_on = !self.capturing.load(std::sync::atomic::Ordering::Relaxed);
+        if prof_on {
+            self.prof_begin();
+        }
         let r = unsafe {
             sys::cuLaunchKernel(
                 f,
@@ -434,7 +530,9 @@ impl Gpu {
             )
         };
         ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuLaunchKernel({name}, {grid:?}): {r:?}");
-        self.prof_end(name);
+        if prof_on {
+            self.prof_end(name);
+        }
         Ok(())
     }
 
@@ -663,6 +761,32 @@ impl Gpu {
             .v(read_logit_a).v(norm_w_a).v(out_a)
             .v(read_logit_b).v(norm_w_b).v(out_b);
         self.launch("m5_wr_write_norm", (t as u32, 1, 1), (384, 1, 1), 0, &mut a)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn collect_wr_norm(
+        &self,
+        plan: &crate::dsv41::tp::rdma::M5StagePlan,
+        x: u64,
+        local: u64,
+        t: usize,
+        write_logit: u64,
+        retention_logit: u64,
+        read_logit_a: u64,
+        norm_w_a: u64,
+        out_a: u64,
+        read_logit_b: u64,
+        norm_w_b: u64,
+        out_b: u64,
+    ) -> Result<()> {
+        let mut a = KArgs::new();
+        a.v(plan.c1).v(plan.c2).v(plan.ha as i32).v(plan.hb as i32)
+            .v(x).v(local).v(t as i32)
+            .v(write_logit).v(retention_logit).v(0.1f32)
+            .v(read_logit_a).v(norm_w_a).v(out_a)
+            .v(read_logit_b).v(norm_w_b).v(out_b)
+            .v(i32::from(plan.gpu_recv)).v(plan.rel);
+        self.launch("m5_collect_wr_norm", (t as u32, 1, 1), (384, 1, 1), 0, &mut a)
     }
 
     pub fn wr_read(

@@ -15,6 +15,8 @@
 #include <cmath>
 #include <cstring>
 
+#include "../native/tp_doorbell.h"
+
 #ifndef KERNEL_BUILD_ID
 #define KERNEL_BUILD_ID 0ULL
 #endif
@@ -308,6 +310,275 @@ extern "C" __global__ __launch_bounds__(384) void m5_wr_write_norm(
                 upd[2 * i + 1] += f.y;
             }
         }
+    }
+    __nv_bfloat16 xn[3][8];
+    float wr[3], ret[3];
+#pragma unroll
+    for (int s = 0; s < 3; ++s) {
+        wr[s] = sigmoid_f32(write_logit[s]) * 2.0f;
+        ret[s] = fmaf(sigmoid_f32(-retention_logit[s]), -max_forget, 1.0f);
+    }
+#pragma unroll
+    for (int s = 0; s < 3; ++s) {
+        __nv_bfloat16* x_ptr = X + (static_cast<long long>(t) * kS + s) * kH + col_base;
+        const uint4 x_raw = *reinterpret_cast<const uint4*>(x_ptr);
+        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&x_raw);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 f = __bfloat1622float2(x2[i]);
+            xn[s][2 * i] = __float2bfloat16_rn(fmaf(upd[2 * i], wr[s], f.x * ret[s]));
+            xn[s][2 * i + 1] = __float2bfloat16_rn(fmaf(upd[2 * i + 1], wr[s], f.y * ret[s]));
+        }
+        *reinterpret_cast<uint4*>(x_ptr) = *reinterpret_cast<const uint4*>(&xn[s][0]);
+    }
+    __shared__ float smemA[12];
+    __shared__ float smemB[12];
+    float mixA[8], mixB[8];
+    float sqA = 0.0f, sqB = 0.0f;
+    const bool doA = (out_a != nullptr);
+    const bool doB = (out_b != nullptr);
+    if (doA) {
+        float fac[3];
+#pragma unroll
+        for (int s = 0; s < 3; ++s)
+            fac[s] = __bfloat162float(__float2bfloat16_rn(sigmoid_f32(read_logit_a[s])));
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float m = 0.0f;
+#pragma unroll
+            for (int s = 0; s < 3; ++s)
+                m = fmaf(fac[s], __bfloat162float(xn[s][i]), m);
+            const float xv = __bfloat162float(__float2bfloat16_rn(m));
+            mixA[i] = xv;
+            sqA += xv * xv;
+        }
+        sqA = warp_sum(sqA);
+        if (lane == 0) smemA[warp] = sqA;
+    }
+    if (doB) {
+        float fac[3];
+#pragma unroll
+        for (int s = 0; s < 3; ++s)
+            fac[s] = __bfloat162float(__float2bfloat16_rn(sigmoid_f32(read_logit_b[s])));
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float m = 0.0f;
+#pragma unroll
+            for (int s = 0; s < 3; ++s)
+                m = fmaf(fac[s], __bfloat162float(xn[s][i]), m);
+            const float xv = __bfloat162float(__float2bfloat16_rn(m));
+            mixB[i] = xv;
+            sqB += xv * xv;
+        }
+        sqB = warp_sum(sqB);
+        if (lane == 0) smemB[warp] = sqB;
+    }
+    if (doA || doB) __syncthreads();
+    if (doA) {
+        float total = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 12; ++w) total += smemA[w];
+        const float inv_rms = rsqrtf(total * (1.0f / static_cast<float>(kH)) + 1e-5f);
+        __nv_bfloat16 ob[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            ob[i] = __float2bfloat16_rn(mixA[i] * inv_rms * norm_w_a[col_base + i]);
+        *reinterpret_cast<uint4*>(out_a + static_cast<long long>(t) * kH + col_base) =
+            *reinterpret_cast<const uint4*>(ob);
+    }
+    if (doB) {
+        float total = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 12; ++w) total += smemB[w];
+        const float inv_rms = rsqrtf(total * (1.0f / static_cast<float>(kH)) + 1e-5f);
+        __nv_bfloat16 ob[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            ob[i] = __float2bfloat16_rn(mixB[i] * inv_rms * norm_w_b[col_base + i]);
+        *reinterpret_cast<uint4*>(out_b + static_cast<long long>(t) * kH + col_base) =
+            *reinterpret_cast<const uint4*>(ob);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Fused Velo-Fabric world-2 BF16 all-reduce + wide-residual write + read/norm.
+// One block per token row (384 threads, 8 elements/thread — same ownership and
+// arithmetic as m5_wr_write_norm); stage_only_raw has already copied the local
+// partial into the send ring and rung the doorbell. The collect half gates on
+// the peer tail, sums rank0+rank1 in FP32 and rounds once to BF16 (identical
+// to the separate collect kernel), applies the wide-residual write to all 3
+// streams, and writes the one or two read+RMSNorm consumers from the freshly
+// written (BF16-rounded) X. This removes one kernel launch and a 6 KB/token
+// DRAM round-trip per boundary vs allreduce + m5_wr_write_norm.
+// -----------------------------------------------------------------------------
+static __device__ __forceinline__ unsigned long long m5x_xc_ld(const unsigned long long* p) {
+    unsigned long long v;
+    asm volatile("ld.relaxed.sys.b64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+    return v;
+}
+static __device__ __forceinline__ void m5x_xc_st_rel(unsigned long long* p, unsigned long long v) {
+    asm volatile("st.release.sys.b64 [%0], %1;" :: "l"(p), "l"(v) : "memory");
+}
+static __device__ __forceinline__ unsigned long long m5x_xc_ld_gpu(const unsigned long long* p) {
+    unsigned long long v;
+    asm volatile("ld.relaxed.gpu.b64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+    return v;
+}
+static __device__ __forceinline__ void m5x_xc_st_rel_gpu(unsigned long long* p, unsigned long long v) {
+    asm volatile("st.release.gpu.b64 [%0], %1;" :: "l"(p), "l"(v) : "memory");
+}
+static __device__ __forceinline__ unsigned long long m5x_xc_now() {
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+}
+static __device__ __forceinline__ unsigned long long* m5x_xc_flag(tp_dev_ctx* c, int off) {
+    return (unsigned long long*)((char*)c->flags + off);
+}
+static __device__ __forceinline__ int m5x_xc_poll_abort(tp_dev_ctx* c, const unsigned long long* ab,
+                                                       unsigned& polls, unsigned long long& t0) {
+    if ((++polls & 1023u) != 0) return 0;
+    if (m5x_xc_ld(ab)) return 1;
+    const unsigned long long now = m5x_xc_now();
+    if (t0 == 0ull) { t0 = now; return 0; }
+    if (now - t0 >= K1_GATE_WAIT_NS) {
+        m5x_xc_st_rel(m5x_xc_flag(c, TP_F_ABORT), 11ull);
+        return 1;
+    }
+    return 0;
+}
+static __device__ __forceinline__ int m5x_xc_gate_single(tp_dev_ctx* c, unsigned long long e) {
+    const unsigned long long* ab = m5x_xc_flag(c, TP_F_ABORT);
+    const unsigned long long* done = m5x_xc_flag(c, TP_F_CPU_DONE);
+    unsigned polls = 0;
+    unsigned long long t0 = 0ull;
+    while (m5x_xc_ld(done) < e) {
+        if (m5x_xc_poll_abort(c, ab, polls, t0)) return 1;
+    }
+    asm volatile("fence.acquire.sys;" ::: "memory");
+    return 0;
+}
+static __device__ __forceinline__ int m5x_xc_gate_gpu_w2(tp_dev_ctx* c, unsigned long long e, unsigned wire) {
+    const unsigned long long* ab = m5x_xc_flag(c, TP_F_ABORT);
+    const unsigned char* slot = c->recv_ring + (size_t)(e & (TP_RING_SLOTS - 1)) * c->slot_stride;
+    const unsigned long long* tail = (const unsigned long long*)(slot + wire);
+    unsigned polls = 0;
+    unsigned long long t0 = 0ull;
+    while (m5x_xc_ld(tail) != e) {
+        if (m5x_xc_poll_abort(c, ab, polls, t0)) return 1;
+    }
+    asm volatile("fence.acquire.sys;" ::: "memory");
+    m5x_xc_st_rel(m5x_xc_flag(c, TP_F_RX_DONE), e);
+    return 0;
+}
+static __device__ __forceinline__ uint2 m5x_xc_ldcv2_u32(const uint2* p) {
+    uint2 v;
+    asm volatile("ld.global.cv.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+    return v;
+}
+static __device__ __forceinline__ float4 m5x_b16x4_to_f4(uint2 u) {
+    __nv_bfloat162 a = *reinterpret_cast<const __nv_bfloat162*>(&u.x);
+    __nv_bfloat162 b = *reinterpret_cast<const __nv_bfloat162*>(&u.y);
+    const float2 fa = __bfloat1622float2(a);
+    const float2 fb = __bfloat1622float2(b);
+    return make_float4(fa.x, fa.y, fb.x, fb.y);
+}
+static __device__ __forceinline__ float4 m5x_add_f4(float4 a, float4 b) {
+    return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+}
+static __device__ __forceinline__ uint2 m5x_f4_to_b16x4(float4 v) {
+    __nv_bfloat162 a = __float22bfloat162_rn(make_float2(v.x, v.y));
+    __nv_bfloat162 b = __float22bfloat162_rn(make_float2(v.z, v.w));
+    uint2 u;
+    u.x = *reinterpret_cast<unsigned*>(&a);
+    u.y = *reinterpret_cast<unsigned*>(&b);
+    return u;
+}
+
+extern "C" __global__ __launch_bounds__(384) void m5_collect_wr_norm(
+    tp_dev_ctx* c1, tp_dev_ctx* c2, int ha, int hb,
+    __nv_bfloat16* __restrict__ X,
+    const __nv_bfloat16* __restrict__ local,
+    int T,
+    const float* __restrict__ write_logit,
+    const float* __restrict__ retention_logit,
+    float max_forget,
+    const float* __restrict__ read_logit_a, const float* __restrict__ norm_w_a,
+    __nv_bfloat16* __restrict__ out_a,
+    const float* __restrict__ read_logit_b, const float* __restrict__ norm_w_b,
+    __nv_bfloat16* __restrict__ out_b,
+    int gpu_recv, unsigned long long* rel) {
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int col_base = tid * 8;
+    const unsigned long long e1 = c1->epoch;
+    const unsigned long long e2 = c2 ? c2->epoch : 0ull;
+    const unsigned wire1 = ((unsigned)ha * 2u + 7u) & ~7u;
+    const unsigned wire2 = c2 ? (((unsigned)hb * 2u + 7u) & ~7u) : 0u;
+    const int world = (int)c1->world;
+    const int rk = (int)c1->rank;
+    __shared__ int s_ab;
+    __shared__ const unsigned char* s_p1[8];
+    __shared__ const unsigned char* s_p2[8];
+    if (tid == 0) {
+        int ab = 0;
+        if (t == 0) {
+            if (gpu_recv) ab = m5x_xc_gate_gpu_w2(c1, e1, wire1);
+            else ab = m5x_xc_gate_single(c1, e1);
+            if (!ab && c2 != nullptr) {
+                if (gpu_recv) ab = m5x_xc_gate_gpu_w2(c2, e2, wire2);
+                else ab = m5x_xc_gate_single(c2, e2);
+            }
+            if (rel != nullptr && T > 1) {
+                m5x_xc_st_rel_gpu(rel, ab ? (e1 | 0x8000000000000000ull) : e1);
+            }
+        } else {
+            unsigned long long rv;
+            do { rv = m5x_xc_ld_gpu(rel); } while ((rv & 0x7fffffffffffffffull) < e1);
+            ab = (int)(rv >> 63);
+            if (!ab) asm volatile("fence.acquire.sys;" ::: "memory");
+        }
+        s_ab = ab;
+    }
+    if (tid < world) {
+        s_p1[tid] = (tid == rk) ? nullptr : (c1->recv_ring + (size_t)(e1 & (TP_RING_SLOTS - 1)) * c1->slot_stride);
+        if (c2) s_p2[tid] = (tid == rk) ? nullptr : (c2->recv_ring + (size_t)(e2 & (TP_RING_SLOTS - 1)) * c2->slot_stride);
+    }
+    __syncthreads();
+    if (s_ab) return;
+
+    const int h8 = kH >> 3;
+    const int idx8 = t * h8 + tid;
+    const int ha8 = ha >> 3;
+    const bool use2 = (c2 != nullptr) && (idx8 >= ha8);
+    const int oi8 = use2 ? (idx8 - ha8) : idx8;
+    auto load_val8 = [&](int p) -> uint4 {
+        if (p == rk) {
+            return reinterpret_cast<const uint4*>(local)[idx8];
+        }
+        const unsigned char* base = use2 ? s_p2[p] : s_p1[p];
+        const uint2* p2 = reinterpret_cast<const uint2*>(base) + (size_t)oi8 * 2;
+        const uint2 lo = m5x_xc_ldcv2_u32(p2);
+        const uint2 hi = m5x_xc_ldcv2_u32(p2 + 1);
+        uint4 u;
+        u.x = lo.x; u.y = lo.y; u.z = hi.x; u.w = hi.y;
+        return u;
+    };
+    const uint4 v0 = load_val8(0);
+    const uint4 v1 = load_val8(1);
+    const uint2 m_lo = m5x_f4_to_b16x4(m5x_add_f4(
+        m5x_b16x4_to_f4(make_uint2(v0.x, v0.y)), m5x_b16x4_to_f4(make_uint2(v1.x, v1.y))));
+    const uint2 m_hi = m5x_f4_to_b16x4(m5x_add_f4(
+        m5x_b16x4_to_f4(make_uint2(v0.z, v0.w)), m5x_b16x4_to_f4(make_uint2(v1.z, v1.w))));
+    float upd[8];
+    {
+        const float4 lo = m5x_b16x4_to_f4(m_lo);
+        const float4 hi = m5x_b16x4_to_f4(m_hi);
+        upd[0] = lo.x; upd[1] = lo.y; upd[2] = lo.z; upd[3] = lo.w;
+        upd[4] = hi.x; upd[5] = hi.y; upd[6] = hi.z; upd[7] = hi.w;
     }
     __nv_bfloat16 xn[3][8];
     float wr[3], ret[3];
