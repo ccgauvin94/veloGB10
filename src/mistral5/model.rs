@@ -85,7 +85,7 @@ fn moe_decode_overlap_enabled() -> bool {
             v.trim().to_ascii_lowercase().as_str(),
             "0" | "false" | "no" | "off"
         ),
-        Err(_) => false,
+        Err(_) => true,
     })
 }
 
@@ -3485,6 +3485,31 @@ impl Mistral5Model {
         let mut moe_ordinal = 0usize;
         for b in 0..LAYERS {
             let blk = &self.weights.blocks[b];
+            // Shortcut MoE routed partial reads norm_b (pre-mixer shortcut read),
+            // which is ready before this block's mixer runs. On decode (T <= 8)
+            // launch it on the alternate stream forked from main so the routed
+            // MoE experts overlap the mixer on main; both streams are joined
+            // after the shared expert, before y_lat is consumed.
+            let mut moe_job: Option<(bool, Result<()>)> = None;
+            let mut moe_after: Option<(&MoeW, bool)> = None;
+            if let FfnW::Moe(m) = &blk.ffn {
+                let ein = self.geom.expert_inter();
+                let overlap = self.geom.is_tp()
+                    && t <= 8
+                    && moe_decode_overlap_enabled()
+                    && m.experts.mx4
+                    && ein % 128 == 0;
+                let keep_full = moe_layer_keeps_full(moe_ordinal);
+                moe_ordinal += 1;
+                if overlap {
+                    self.gpu.begin_alt_from_main()?;
+                    let res = self.run_moe_routed_partial(m, t, ein, ein, false, keep_full);
+                    self.gpu.set_alt_stream(false);
+                    moe_job = Some((true, res));
+                } else {
+                    moe_after = Some((m, keep_full));
+                }
+            }
             match state {
                 FwdState::Contig(cs) => match &blk.mixer {
                     MixerW::Gdp(g) => self.run_gdp(
@@ -3509,8 +3534,9 @@ impl Mistral5Model {
                         )?
                     }
                     MixerW::Dsa(d) => {
+                        let di = blk.spec.dsa_idx as usize;
                         self.run_dsa_batch(
-                            blk.spec.dsa_idx as usize,
+                            di,
                             d,
                             rows,
                             row_batch.as_ref().unwrap(),
@@ -3518,24 +3544,10 @@ impl Mistral5Model {
                     }
                 },
             }
-            // Shortcut MoE routed partial reads norm_b (pre-mixer shortcut read).
-            // For large TP prefill launch it on the alternate stream and join only
-            // after the main-stream shared expert, overlapping MoE experts with
-            // the attention all-reduce, write+norm and shared-expert GEMMs.
-            let mut moe_job: Option<(bool, Result<()>)> = None;
-            if let FfnW::Moe(m) = &blk.ffn {
+            if let Some((m, keep_full)) = moe_after {
                 let ein = self.geom.expert_inter();
-                let overlap = self.geom.is_tp()
-                    && (t >= prefill_tc_min() || (t <= 8 && moe_decode_overlap_enabled()))
-                    && m.experts.mx4
-                    && ein % 128 == 0;
-                if overlap {
-                    self.gpu.begin_alt_from_main()?;
-                }
-                let keep_full = moe_layer_keeps_full(moe_ordinal);
-                moe_ordinal += 1;
                 let res = self.run_moe_routed_partial(m, t, ein, ein, false, keep_full);
-                moe_job = Some((overlap, res));
+                moe_job = Some((false, res));
             }
             match &blk.ffn {
                 FfnW::None => {
@@ -3585,7 +3597,7 @@ impl Mistral5Model {
                     self.linear(&m.shared_w2, ws.ffn_h.ptr, t, ws.out_a.ptr, 0)?;
                     if let Some((overlap, res)) = moe_job.take() {
                         if overlap {
-                            self.gpu.join_alt_to_main()?;
+                            self.gpu.wait_alt_on_main()?;
                         }
                         res?;
                         if self.geom.is_tp() {

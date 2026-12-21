@@ -2995,7 +2995,7 @@ extern "C" __global__ __launch_bounds__(256) void m5_pack_w2_scale_col(
     }
 }
 
-extern "C" __global__ __launch_bounds__(256) void m5_moe_down_sparse_mx4(
+extern "C" __global__ __launch_bounds__(512) void m5_moe_down_sparse_mx4(
     const __nv_bfloat16* __restrict__ act, const int* __restrict__ idx,
     const float* __restrict__ wts, const uint8_t* __restrict__ w2_col,
     const uint8_t* __restrict__ w2_col_scale, const uint32_t* __restrict__ live_mask,
@@ -3004,7 +3004,7 @@ extern "C" __global__ __launch_bounds__(256) void m5_moe_down_sparse_mx4(
     const int pair = static_cast<int>(blockIdx.y);
     if (pair >= pairs) return;
     const int tid = static_cast<int>(threadIdx.x);
-    const int kw = tid >> 5;                          // 0..7
+    const int kw = tid >> 5;                          // 0..15
     const int lane = tid & 31;
     const int d0 = tile * 256 + lane * 8;
     const int k_blocks = k_local >> 5;
@@ -3024,7 +3024,7 @@ extern "C" __global__ __launch_bounds__(256) void m5_moe_down_sparse_mx4(
     const uint8_t* w_exp = w2_col + static_cast<long long>(e) * k_local * 384 + tile * 128 + lane * 4;
     const uint8_t* s_exp = w2_col_scale + static_cast<long long>(e) * k_blocks * 768 + d0;
     float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    for (int kb = kw; kb < k_blocks; kb += 8) {
+    for (int kb = kw; kb < k_blocks; kb += 16) {
         // Build the 32-bit nonzero-activation mask for this k-block in one warp
         // ballot (lane j reads activation element kb*32+j). AND with the static
         // live-column mask so dead W2 columns are skipped even if act != 0.
@@ -3056,7 +3056,7 @@ extern "C" __global__ __launch_bounds__(256) void m5_moe_down_sparse_mx4(
 #pragma unroll
         for (int i = 0; i < 8; ++i) acc[i] = fmaf(d[i], sc[i], acc[i]);
     }
-    __shared__ float s_red[8][256];
+    __shared__ float s_red[16][256];
 #pragma unroll
     for (int i = 0; i < 8; ++i) s_red[kw][lane * 8 + i] = acc[i];
     __syncthreads();
@@ -3065,7 +3065,7 @@ extern "C" __global__ __launch_bounds__(256) void m5_moe_down_sparse_mx4(
         for (int i = 0; i < 8; ++i) {
             float tot = 0.0f;
 #pragma unroll
-            for (int w = 0; w < 8; ++w) tot += s_red[w][lane * 8 + i];
+            for (int w = 0; w < 16; ++w) tot += s_red[w][lane * 8 + i];
             ytmp[static_cast<long long>(pair) * 768 + d0 + i] = tot * wt;
         }
     }

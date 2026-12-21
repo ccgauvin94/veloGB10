@@ -373,3 +373,33 @@ Kernel priorities:
   per-round latency (our ~24.6 ms vs ChonkEngine's ~16 ms fused/graphed step),
   not acceptance alone. Next levers: fused TP2 allreduce+wideres/norm and fused
   MoE mixer+latent allreduce, then CUDA graphs for the decode round.
+
+### Decode MoE/mixer stream overlap + 16-warp sparse W2 (2026-12-20)
+
+- Fixed the decoder routed-MoE overlap: the old `begin_alt_from_main` -> launch ->
+  `join_alt_to_main` sequence left the active stream on the alternate stream for
+  EVERYTHING launched in between (mixer write/norm + shared expert), so nothing was
+  actually concurrent. Now on decode (T <= 8, `MISTRAL5_MOE_OVERLAP_DECODE`, default
+  ON; `0` disables):
+  1. `begin_alt_from_main()` forks stream2 from main;
+  2. `run_moe_routed_partial` (gate/down bf16 GEMV + route + up/down sparse + combine)
+     launches on stream2 BEFORE the mixer — it reads `norm_b`, which is already ready
+     from the previous block's wide-res write;
+  3. `set_alt_stream(false)` switches launches back to main, which then runs the block's
+     GDP/DSA mixer, attention all-reduce, wide-res write+norm and shared expert GEMMs
+     concurrently with the routed MoE;
+  4. `wait_alt_on_main()` joins stream2 before `tp_allreduce_y_lat` / `latent_rmsnorm`.
+  `Gpu::wait_alt_on_main()` is the new waiter (records alt_ev on stream2 and makes main
+  wait; unlike `join_alt_to_main`, it does not depend on the active stream flag).
+- `m5_moe_down_sparse_mx4` now uses 16 warps/block (512 threads, `kb += 16`,
+  `s_red[16][256]`, 16 KB smem) instead of 8 — doubles occupancy on the 3x30 grid
+  (standalone cached microbench 19 -> 15 us/layer; outputs unchanged up to the expected
+  cross-warp FP32 sum reorder).
+- Same ChonkEngine ab_bench prompts (code/math/prose, effort=max, temp=1, min_p=0.005):
+  - stochastic avg 78.8 -> **92.6 tok/s** (+17.6%: code 75.7->88.2, math 92.7->115.2,
+    prose 67.8->74.3)
+  - greedy avg 85.2 -> **97.4 tok/s** (+14.3%: code 71.9->82.9, math 98.5->111.8)
+  - `shortlist_ab`: greedy count 114.3 -> **123.1 tok/s** (+7.7%), greedy 32K needle
+    78.2 -> **91.5 tok/s** (+17.0%), both greedy output hashes byte-identical
+    (`cf993766…`, `f2ec6c89…`); temp=1 essay content 75.3 -> ~96 (noisy: 86.5/84.3/117.0)
+  - prefill unchanged (~3.4k tok/s on the 3.9K needle prompt).

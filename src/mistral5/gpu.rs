@@ -308,6 +308,18 @@ impl Gpu {
         Ok(())
     }
 
+    /// Make the main stream wait for all work queued on the alternate stream
+    /// without changing the active launch stream (for fork-join overlap where
+    /// launches were switched back to main before the join point).
+    pub fn wait_alt_on_main(&self) -> Result<()> {
+        self.bind()?;
+        let r = unsafe { sys::cuEventRecord(self.alt_ev, self.stream2) };
+        ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuEventRecord(alt): {r:?}");
+        let r = unsafe { sys::cuStreamWaitEvent(self.stream, self.alt_ev, 0) };
+        ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuStreamWaitEvent(alt->main): {r:?}");
+        Ok(())
+    }
+
     /// Make the main stream wait for all work queued on the alternate stream,
     /// then switch launches back to the main stream.
     pub fn join_alt_to_main(&self) -> Result<()> {
@@ -1344,7 +1356,7 @@ impl Gpu {
         let mut a = KArgs::new();
         a.v(act).v(idx).v(wts).v(w2_col).v(w2_col_scale).v(live_mask)
             .v(ytmp).v(pairs as i32).v(k_local as i32);
-        self.launch("m5_moe_down_sparse_mx4", (3, pairs as u32, 1), (256, 1, 1), 0, &mut a)
+        self.launch("m5_moe_down_sparse_mx4", (3, pairs as u32, 1), (512, 1, 1), 0, &mut a)
     }
 
     /// Build the column-major W2 shadow and live-column mask at load time.
