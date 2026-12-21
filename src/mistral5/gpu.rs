@@ -1254,7 +1254,7 @@ impl Gpu {
         let mut a = KArgs::new();
         a.v(kc).v(vc).v(ks).v(vs).v(qkv).v(selected).v(counts).v(out).v(pos0 as i32).v(t as i32)
             .v(q_heads as i32).v(qkv_stride as i32).v(out_stride as i32);
-        self.launch("m5_dsa_attention", (q_heads as u32, t as u32, 1), (256, 1, 1), 0, &mut a)
+        self.launch("m5_dsa_attention", (q_heads as u32, t as u32, 1), (512, 1, 1), 0, &mut a)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1281,7 +1281,7 @@ impl Gpu {
         self.launch(
             "m5_dsa_attention_rows",
             (q_heads as u32, t as u32, 1),
-            (256, 1, 1),
+            (512, 1, 1),
             0,
             &mut a,
         )

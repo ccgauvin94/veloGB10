@@ -2746,10 +2746,10 @@ extern "C" __global__ __launch_bounds__(512) void m5_dsa_sel_sort(
 }
 
 // -----------------------------------------------------------------------------
-// DSA sparse/dense MQA attention. Grid: (Q_HEADS, T rows), block 256 threads.
-// Fast exact implementation: same arithmetic order as the reference scalar
-// kernel, hardware E4M3 conversion, shared selected-index cache, 8-key pass-1
-// batches and 16-key prefetched output accumulation.
+// DSA sparse/dense MQA attention. Grid: (Q_HEADS, T rows), block 512 threads.
+// Score/softmax arithmetic order matches the reference scalar kernel; pass 3
+// uses 8 key-groups x 64 threads with vectorized 4-byte FP8 V loads and one
+// shared-memory reduction (16 warps/block, half the previous round latency).
 // -----------------------------------------------------------------------------
 __device__ __forceinline__ void m5_dsa_attention_body(
     const uint8_t* __restrict__ kc, const uint8_t* __restrict__ vc,
@@ -2758,14 +2758,18 @@ __device__ __forceinline__ void m5_dsa_attention_body(
     int is_sparse, int total_k, int pos, int h,
     __nv_bfloat16* __restrict__ out_row) {
     const int tid = static_cast<int>(threadIdx.x);
+    const int nwarps = static_cast<int>(blockDim.x) >> 5;
     const int warp = tid >> 5;
     const int lane = tid & 31;
     __shared__ float s_scores[2048];
     __shared__ int s_sel[2048];
+    __shared__ float s_red[16];
+    __shared__ float s_sum[16];
+    __shared__ float s_part[8][256];
     if (is_sparse) {
-        for (int i = tid; i < total_k; i += 256) s_sel[i] = selected_row[i];
+        for (int i = tid; i < total_k; i += static_cast<int>(blockDim.x)) s_sel[i] = selected_row[i];
     } else {
-        for (int i = tid; i < total_k; i += 256) s_sel[i] = i;
+        for (int i = tid; i < total_k; i += static_cast<int>(blockDim.x)) s_sel[i] = i;
     }
     const __nv_bfloat16* q_row = qkv_row + h * 256;
     float qreg[8];
@@ -2774,8 +2778,9 @@ __device__ __forceinline__ void m5_dsa_attention_body(
     const float kScaleLog2 = 0.0625f * 1.4426950408889634f;
     const int kscale_idx = (lane >= 16) ? 1 : 0;
     __syncthreads();
-    // Pass 1: scores (each warp handles 8 keys per iteration; warp per key).
-    for (int base = warp * 8; base < total_k; base += 64) {
+    // Pass 1: scores. Each warp handles 8 keys per iteration (same per-key
+    // arithmetic/warp reduction order as the previous 8-warp kernel).
+    for (int base = warp * 8; base < total_k; base += nwarps * 8) {
         uint2 raw[8];
         float ksc[8];
         int ok[8];
@@ -2813,11 +2818,14 @@ __device__ __forceinline__ void m5_dsa_attention_body(
         }
     }
     __syncthreads();
-    float lmax = -INFINITY;
-    for (int k = tid; k < total_k; k += 256) lmax = fmaxf(lmax, s_scores[k]);
-    lmax = warp_max(lmax);
-    __shared__ float s_red[8];
-    if (lane == 0) s_red[warp] = lmax;
+    // Softmax: kept on the first 256 threads with the original stride/order so
+    // gmax, lsum and the probabilities are bit-identical to the old kernel.
+    if (tid < 256) {
+        float lmax = -INFINITY;
+        for (int k = tid; k < total_k; k += 256) lmax = fmaxf(lmax, s_scores[k]);
+        lmax = warp_max(lmax);
+        if (lane == 0) s_red[warp] = lmax;
+    }
     __syncthreads();
     if (warp == 0) {
         float v = (lane < 8) ? s_red[lane] : -INFINITY;
@@ -2826,15 +2834,16 @@ __device__ __forceinline__ void m5_dsa_attention_body(
     }
     __syncthreads();
     const float gmax = s_red[0];
-    float lsum = 0.0f;
-    for (int k = tid; k < total_k; k += 256) {
-        const float p = exp2f(s_scores[k] - gmax);
-        s_scores[k] = p;
-        lsum += p;
+    if (tid < 256) {
+        float lsum = 0.0f;
+        for (int k = tid; k < total_k; k += 256) {
+            const float p = exp2f(s_scores[k] - gmax);
+            s_scores[k] = p;
+            lsum += p;
+        }
+        lsum = warp_sum(lsum);
+        if (lane == 0) s_sum[warp] = lsum;
     }
-    lsum = warp_sum(lsum);
-    __shared__ float s_sum[8];
-    if (lane == 0) s_sum[warp] = lsum;
     __syncthreads();
     if (warp == 0) {
         float v = (lane < 8) ? s_sum[lane] : 0.0f;
@@ -2843,45 +2852,38 @@ __device__ __forceinline__ void m5_dsa_attention_body(
     }
     __syncthreads();
     const float inv_l = (s_sum[0] > 0.0f) ? (1.0f / s_sum[0]) : 0.0f;
-    // Pass 3: output dim d = tid; exact ascending k accumulation, prefetched.
-    const int d = tid;
-    const int grp_d = (d >= 128) ? 1 : 0;
-    float acc = 0.0f;
-    for (int k0 = 0; k0 < total_k; k0 += 16) {
-        uint8_t vb[16];
-        float sc[16];
-        float pv[16];
-        int ok[16];
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            const int k = k0 + j;
-            int o = 0;
-            if (k < total_k) {
-                const int posk = s_sel[k];
-                if (posk >= 0 && posk <= pos) {
-                    vb[j] = vc[static_cast<long long>(posk) * 256 + d];
-                    sc[j] = vs[posk * 2 + grp_d];
-                    pv[j] = s_scores[k] * inv_l;
-                    o = 1;
-                }
-            }
-            ok[j] = o;
-            if (!o) {
-                vb[j] = 0u;
-                sc[j] = 0.0f;
-                pv[j] = 0.0f;
-            }
-        }
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            if (!ok[j]) continue;
-            acc = fmaf(pv[j], m5_fast_e4m3_to_f32(vb[j]) * sc[j], acc);
-        }
+    // Pass 3: 8 key-groups x 64 threads; each thread owns 4 adjacent output
+    // dims (vectorized 4-byte FP8 V loads, 8x shorter accumulation chain).
+    const int grp = tid >> 6;
+    const int d4 = tid & 63;
+    const int dbase = d4 * 4;
+    const int grp_d = (dbase >= 128) ? 1 : 0;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int k = grp; k < total_k; k += 8) {
+        const int posk = s_sel[k];
+        if (posk < 0 || posk > pos) continue;
+        const uint32_t vraw = *reinterpret_cast<const uint32_t*>(
+            vc + static_cast<long long>(posk) * 256 + dbase);
+        const float4 vf = m5_fast_e4m3x4(vraw);
+        const float sc = vs[posk * 2 + grp_d];
+        const float pv = s_scores[k] * inv_l;
+        acc[0] = fmaf(pv, vf.x * sc, acc[0]);
+        acc[1] = fmaf(pv, vf.y * sc, acc[1]);
+        acc[2] = fmaf(pv, vf.z * sc, acc[2]);
+        acc[3] = fmaf(pv, vf.w * sc, acc[3]);
     }
-    out_row[h * 256 + d] = __float2bfloat16_rn(acc);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) s_part[grp][dbase + i] = acc[i];
+    __syncthreads();
+    if (tid < 256) {
+        float total = s_part[0][tid];
+#pragma unroll
+        for (int g = 1; g < 8; ++g) total += s_part[g][tid];
+        out_row[h * 256 + tid] = __float2bfloat16_rn(total);
+    }
 }
 
-extern "C" __global__ __launch_bounds__(256) void m5_dsa_attention(
+extern "C" __global__ __launch_bounds__(512) void m5_dsa_attention(
     const uint8_t* __restrict__ kc, const uint8_t* __restrict__ vc,
     const float* __restrict__ ks, const float* __restrict__ vs,
     const __nv_bfloat16* __restrict__ qkv, const int* __restrict__ selected,
@@ -2905,7 +2907,7 @@ extern "C" __global__ __launch_bounds__(256) void m5_dsa_attention(
 
 // Row-batched DSA attention: grid=(Q_HEADS, T, 1), one block per (head, row),
 // per-row slot KV pointers/position from the descriptor.
-extern "C" __global__ __launch_bounds__(256) void m5_dsa_attention_rows(
+extern "C" __global__ __launch_bounds__(512) void m5_dsa_attention_rows(
     const M5RowBatchDesc* __restrict__ batch,
     const __nv_bfloat16* __restrict__ qkv_base,
     const int* __restrict__ selected, const int* __restrict__ counts,
