@@ -124,6 +124,7 @@ pub const FNS: &[&str] = &[
     "m5_moe_down_mx4_tc",
     "m5_dsa_attention_tc",
     "m5_dsa_attention_tc_sparse",
+    "m5_dsa_attention_tc_sparse_q8",
     "m5_mxf8_gemm_tc",
     "m5_bf16_gemm_tc",
     // Pixtral vision tower (head-only)
@@ -1331,7 +1332,12 @@ impl Gpu {
         a.v(kc).v(vc).v(ks).v(vs).v(qkv).v(selected).v(counts).v(out)
             .v(pos0 as i32).v(t_sparse as i32).v(q_heads as i32)
             .v(qkv_stride as i32).v(out_stride as i32);
-        self.launch("m5_dsa_attention_tc_sparse", (t_sparse as u32, 1, 1), (32, 1, 1), 0, &mut a)
+        let kern = if q_heads == 8 {
+            "m5_dsa_attention_tc_sparse_q8"
+        } else {
+            "m5_dsa_attention_tc_sparse"
+        };
+        self.launch(kern, (t_sparse as u32, 1, 1), (32, 1, 1), 0, &mut a)
     }
 
     #[allow(clippy::too_many_arguments)]

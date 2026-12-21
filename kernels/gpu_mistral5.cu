@@ -6860,6 +6860,209 @@ extern "C" __global__ __launch_bounds__(32) void m5_dsa_attention_tc_sparse(
     }
 }
 
+
+// Q_HEADS=8 specialized sparse DSA attention (TP2): same math and layout as
+// m5_dsa_attention_tc_sparse, but (a) uses BC=16 keys per shared-memory tile
+// (16 KB for Ks+Vs instead of 34.6 KB) and (b) drops the never-used second
+// head group (h+8) from Q registers, FP16 accumulators, softmax and the
+// output array. The m16n8k16 MMA still has 16 rows (rows 8..15 feed zeros),
+// but the persistent register footprint drops from 255 (capped) to ~150, so
+// far more one-warp blocks fit per SM.
+__device__ __forceinline__ void m5_mma_f16_k16_h0(
+    float& c0, float& c1, unsigned a0, unsigned a2, unsigned b0, unsigned b1) {
+    float d0, d1, d2, d3;
+    const unsigned z = 0u;
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};"
+        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+        : "r"(a0), "r"(z), "r"(a2), "r"(z), "r"(b0), "r"(b1),
+          "f"(c0), "f"(c1), "f"(0.0f), "f"(0.0f));
+    c0 = d0;
+    c1 = d1;
+}
+
+extern "C" __global__ __launch_bounds__(32) void m5_dsa_attention_tc_sparse_q8(
+    const uint8_t* __restrict__ kc, const uint8_t* __restrict__ vc,
+    const float* __restrict__ ksc, const float* __restrict__ vsc,
+    const __nv_bfloat16* __restrict__ qkv, const int* __restrict__ selected,
+    const int* __restrict__ counts, __nv_bfloat16* __restrict__ out,
+    int pos0, int Tsparse, int Q_HEADS, int QKV_STRIDE, int OUT_STRIDE) {
+    constexpr int HD = 256;
+    constexpr int BC = 16;
+    (void)Q_HEADS;
+    const int t = static_cast<int>(blockIdx.x);
+    if (t >= Tsparse) return;
+    const int lane = static_cast<int>(threadIdx.x);
+    const int g = lane >> 2;
+    const int tt4 = lane & 3;
+    const int pos = pos0 + t;
+    int total_k = counts[t];
+    if (total_k < 0) total_k = 0;
+    if (total_k > 2048) total_k = 2048;
+    const int* sel = selected + static_cast<long long>(t) * 2048;
+    __shared__ __align__(16) __half Ks[BC * HD];
+    __shared__ __align__(16) __half Vs[BC * HD];
+    __shared__ float sks[BC * 2];
+    __shared__ float svs[BC * 2];
+    __shared__ int svalid[BC];
+    __shared__ int sind[BC];
+    const int h0 = g;
+    const long long qb0 = static_cast<long long>(t) * QKV_STRIDE + h0 * HD;
+    unsigned qf0[HD / 16], qf2[HD / 16];
+#pragma unroll
+    for (int ks = 0; ks < HD / 16; ++ks) {
+        const int doff = 16 * ks + 2 * tt4;
+        const __nv_bfloat16* q0 = qkv + qb0 + doff;
+        qf0[ks] = m5_bf16x2_to_f16x2(*reinterpret_cast<const unsigned*>(q0));
+        qf2[ks] = m5_bf16x2_to_f16x2(*reinterpret_cast<const unsigned*>(q0 + 8));
+    }
+    float o[HD / 8][2];
+#pragma unroll
+    for (int j = 0; j < HD / 8; ++j) { o[j][0] = 0.f; o[j][1] = 0.f; }
+    float m0 = -1e30f, l0 = 0.f;
+    constexpr float rsqrt_hd = 1.0f / 16.0f;
+    for (int s0i = 0; s0i < total_k; s0i += BC) {
+        __syncwarp();
+        if (lane < BC) {
+            const int k = s0i + lane;
+            int p = -1;
+            if (k < total_k) {
+                const int cand = sel[k];
+                if (cand >= 0 && cand <= pos) p = cand;
+            }
+            sind[lane] = p;
+            svalid[lane] = (p >= 0) ? 1 : 0;
+            if (p >= 0) {
+                sks[lane * 2] = ksc[p * 2];
+                sks[lane * 2 + 1] = ksc[p * 2 + 1];
+                svs[lane * 2] = vsc[p * 2];
+                svs[lane * 2 + 1] = vsc[p * 2 + 1];
+            } else {
+                sks[lane * 2] = 0.f; sks[lane * 2 + 1] = 0.f;
+                svs[lane * 2] = 0.f; svs[lane * 2 + 1] = 0.f;
+            }
+        }
+        __syncwarp();
+        for (int c = lane; c < BC * (HD >> 3); c += 32) {
+            const int key = c / (HD >> 3);
+            const int chunk = c % (HD >> 3);
+            const int p = sind[key];
+            uint4 kk = make_uint4(0u, 0u, 0u, 0u);
+            uint4 vv = make_uint4(0u, 0u, 0u, 0u);
+            if (p >= 0) {
+                kk = m5_e4m3x8_to_f16x8(kc + static_cast<long long>(p) * HD + chunk * 8);
+                vv = m5_e4m3x8_to_f16x8(vc + static_cast<long long>(p) * HD + chunk * 8);
+            }
+            const int cs = (chunk & 24) | ((chunk & 7) ^ (key & 7));
+            *reinterpret_cast<uint4*>(Ks + key * HD + (cs << 3)) = kk;
+            *reinterpret_cast<uint4*>(Vs + key * HD + (cs << 3)) = vv;
+        }
+        __syncwarp();
+        float sa[2][2], sb[2][2];
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+#pragma unroll
+            for (int e = 0; e < 2; ++e) { sa[j][e] = 0.f; sb[j][e] = 0.f; }
+        for (int ks = 0; ks < HD / 16; ++ks) {
+            const bool hi = (ks >= 8);
+            int lkey, ldim;
+            if (lane < 8)       { lkey = lane;                 ldim = 16 * ks; }
+            else if (lane < 16) { lkey = lane - 8;             ldim = 16 * ks + 8; }
+            else if (lane < 24) { lkey = 8 + lane - 16;        ldim = 16 * ks; }
+            else                { lkey = 8 + lane - 24;        ldim = 16 * ks + 8; }
+            const int chunk = ldim >> 3;
+            const int cs = (chunk & 24) | ((chunk & 7) ^ (lkey & 7));
+            const unsigned addr =
+                static_cast<unsigned>(__cvta_generic_to_shared(Ks + lkey * HD + (cs << 3)));
+            unsigned r0, r1, r2, r3;
+            m5_ldm_x4(r0, r1, r2, r3, addr);
+            if (hi) {
+                m5_mma_f16_k16_h0(sb[0][0], sb[0][1], qf0[ks], qf2[ks], r0, r1);
+                m5_mma_f16_k16_h0(sb[1][0], sb[1][1], qf0[ks], qf2[ks], r2, r3);
+            } else {
+                m5_mma_f16_k16_h0(sa[0][0], sa[0][1], qf0[ks], qf2[ks], r0, r1);
+                m5_mma_f16_k16_h0(sa[1][0], sa[1][1], qf0[ks], qf2[ks], r2, r3);
+            }
+        }
+        float mx = -1e30f;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const int kl = 8 * j + 2 * tt4 + e;
+                const float v0 = sa[j][e] * sks[kl * 2];
+                const float v1 = sb[j][e] * sks[kl * 2 + 1];
+                float v = (v0 + v1) * rsqrt_hd;
+                if (!svalid[kl]) v = -1e30f;
+                sa[j][e] = v;
+                mx = fmaxf(mx, v);
+            }
+        }
+        mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, 1));
+        mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, 2));
+        const bool any = mx > -1e29f;
+        const float mn = fmaxf(m0, mx);
+        const float al = (any && m0 > -1e29f) ? __expf(m0 - mn) : (any ? 0.f : 1.f);
+        float su = 0.f;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const float p = (sa[j][e] > -1e29f) ? __expf(sa[j][e] - mn) : 0.f;
+                sa[j][e] = p;
+                su += p;
+            }
+        }
+        su += __shfl_xor_sync(~0u, su, 1);
+        su += __shfl_xor_sync(~0u, su, 2);
+        l0 = l0 * al + su;
+        m0 = mn;
+        if (al != 1.0f) {
+#pragma unroll
+            for (int j = 0; j < HD / 8; ++j) { o[j][0] *= al; o[j][1] *= al; }
+        }
+        const int kl0 = 2 * tt4;
+        const int kl1 = 8 + 2 * tt4;
+        unsigned p0_a0, p0_a2, p1_a0, p1_a2;
+        {
+            __half2 a = __floats2half2_rn(sa[0][0] * svs[kl0 * 2], sa[0][1] * svs[(kl0 + 1) * 2]);
+            __half2 c = __floats2half2_rn(sa[1][0] * svs[kl1 * 2], sa[1][1] * svs[(kl1 + 1) * 2]);
+            __half2 b = __floats2half2_rn(sa[0][0] * svs[kl0 * 2 + 1], sa[0][1] * svs[(kl0 + 1) * 2 + 1]);
+            __half2 d = __floats2half2_rn(sa[1][0] * svs[kl1 * 2 + 1], sa[1][1] * svs[(kl1 + 1) * 2 + 1]);
+            p0_a0 = *reinterpret_cast<unsigned*>(&a);
+            p0_a2 = *reinterpret_cast<unsigned*>(&c);
+            p1_a0 = *reinterpret_cast<unsigned*>(&b);
+            p1_a2 = *reinterpret_cast<unsigned*>(&d);
+        }
+#pragma unroll
+        for (int jn = 0; jn < HD / 16; ++jn) {
+            int lkey, ldim;
+            if (lane < 8)       { lkey = lane;            ldim = 16 * jn; }
+            else if (lane < 16) { lkey = lane;            ldim = 16 * jn; }
+            else if (lane < 24) { lkey = lane - 16;       ldim = 16 * jn + 8; }
+            else                { lkey = 8 + lane - 24;   ldim = 16 * jn + 8; }
+            const int chunk = ldim >> 3;
+            const int cs = (chunk & 24) | ((chunk & 7) ^ (lkey & 7));
+            const unsigned addr =
+                static_cast<unsigned>(__cvta_generic_to_shared(Vs + lkey * HD + (cs << 3)));
+            unsigned r0, r1, r2, r3;
+            m5_ldm_x4_trans(r0, r1, r2, r3, addr);
+            const unsigned pa0 = (jn < 8) ? p0_a0 : p1_a0;
+            const unsigned pa2 = (jn < 8) ? p0_a2 : p1_a2;
+            m5_mma_f16_k16_h0(o[2 * jn][0], o[2 * jn][1], pa0, pa2, r0, r1);
+            m5_mma_f16_k16_h0(o[2 * jn + 1][0], o[2 * jn + 1][1], pa0, pa2, r2, r3);
+        }
+    }
+    const float il0 = (l0 > 0.f) ? (1.f / l0) : 0.f;
+    const long long ob = static_cast<long long>(t) * OUT_STRIDE + h0 * HD;
+#pragma unroll
+    for (int j = 0; j < HD / 8; ++j) {
+        __nv_bfloat162 p = __floats2bfloat162_rn(o[j][0] * il0, o[j][1] * il0);
+        *reinterpret_cast<__nv_bfloat162*>(out + ob + 8 * j + 2 * tt4) = p;
+    }
+}
+
 // -----------------------------------------------------------------------------
 // BF16 prefill GEMM for the bf16 latent projections (gate / down_proj / up_proj):
 //   out[token][row] = X[t][K] @ W[N][K]^T, bf16 x bf16 -> f32 accumulate.

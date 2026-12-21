@@ -464,3 +464,18 @@ Kernel priorities:
   blocks per `select_from_scores` launch (64 blocks vs 32 on 48 SMs). Cold 32K
   TTFT 9.973 -> **9.805 s** (3215 -> **3270 tok/s**), same greedy hash
   (`f2ec6c89b7d500a8`).
+
+### Q_HEADS=8 sparse DSA attention specialization (2026-12-21)
+
+- New `m5_dsa_attention_tc_sparse_q8` (used when `q_heads == 8`, i.e. TP2;
+  Q_HEADS=16/TP1 keeps `m5_dsa_attention_tc_sparse`). Two changes at once:
+  BC=16 keys per shared tile (Ks+Vs 16 KB instead of 34.6 KB) and the
+  never-used second head group (h+8) is removed from Q registers, FP16
+  accumulators, softmax and the O array. The m16n8k16 MMA still runs 16 rows
+  (upper 8 rows feed zeros via `m5_mma_f16_k16_h0`), but the persistent
+  register footprint drops from 255 (hard cap) to ~150 and shared halves, so
+  far more of the one-warp query-token blocks are resident per SM.
+- Cold 32K prefill (exact prompt32k_greedy, cleared prefix cache): TTFT
+  9.805 -> **8.830 s**, 3270 -> **3631 tok/s** (+11.1%; cumulative from the
+  pre-TC 10.652 s = **+20.6%**), greedy output hash still
+  `f2ec6c89b7d500a8`. Decode unchanged (~93 tok/s on the 26-token continuation).
