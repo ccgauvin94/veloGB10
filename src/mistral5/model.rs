@@ -30,7 +30,7 @@
 
 use super::config::*;
 use super::tp::shard::TpGeom;
-use super::gpu::{DevBuf, Gpu};
+use super::gpu::{DevBuf, Gpu, GraphExec};
 use super::vision::{self, ImageInput, ImageMeta};
 use super::weights::*;
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -296,9 +296,139 @@ const _: () = assert!(std::mem::size_of::<RowDesc>() == 432);
 const _: () = assert!(std::mem::size_of::<RowBatchDesc>() == 14096);
 
 /// Host-side view of the uploaded per-forward row-batch descriptor.
+#[derive(Clone, Copy)]
 struct RowBatch {
     desc: u64,
     n_groups: usize,
+}
+
+/// Capture-relevant shape of one packed slot verify round (all host-side
+/// branch/grid decisions of `forward_core` for `FwdState::Rows` are a pure
+/// function of this key; per-row pointers/positions/tokens live in the
+/// pre-uploaded row-batch descriptor and token buffer, read on device).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct SlotGraphKey {
+    t: usize,
+    n_groups: usize,
+    any_sparse: bool,
+    parallel_select: bool,
+    score_bucket: usize,
+    any_hidden_dst: bool,
+}
+
+struct SlotGraphEntry {
+    exec: GraphExec,
+    last_used: u64,
+}
+
+/// Bounded LRU cache of captured slot verify-round CUDA graphs.
+struct SlotGraphCache {
+    enabled: bool,
+    seen: std::collections::HashSet<SlotGraphKey>,
+    entries: std::collections::HashMap<SlotGraphKey, SlotGraphEntry>,
+    clock: u64,
+    failed: Option<String>,
+    captures: u64,
+    replays: u64,
+}
+
+const SLOT_GRAPH_CAP: usize = 64;
+
+enum SlotGraphAction {
+    Disabled,
+    Replay,
+    Eager,
+    Capture,
+}
+
+impl SlotGraphCache {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            seen: std::collections::HashSet::new(),
+            entries: std::collections::HashMap::new(),
+            clock: 0,
+            failed: None,
+            captures: 0,
+            replays: 0,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.enabled && self.failed.is_none()
+    }
+
+    fn plan(&mut self, key: SlotGraphKey) -> SlotGraphAction {
+        if !self.is_active() {
+            return SlotGraphAction::Disabled;
+        }
+        if self.entries.contains_key(&key) {
+            self.clock += 1;
+            let clk = self.clock;
+            if let Some(e) = self.entries.get_mut(&key) {
+                e.last_used = clk;
+            }
+            return SlotGraphAction::Replay;
+        }
+        if self.seen.insert(key) {
+            SlotGraphAction::Eager
+        } else {
+            SlotGraphAction::Capture
+        }
+    }
+
+    fn insert(&mut self, key: SlotGraphKey, exec: GraphExec) {
+        while self.entries.len() >= SLOT_GRAPH_CAP {
+            let Some((&old_k, _)) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+            else {
+                break;
+            };
+            self.entries.remove(&old_k);
+        }
+        self.clock += 1;
+        let clk = self.clock;
+        self.entries.insert(key, SlotGraphEntry { exec, last_used: clk });
+        self.captures += 1;
+    }
+
+    fn mark_failed(&mut self, msg: String) {
+        if self.failed.is_none() {
+            eprintln!("[mistral5-graph] disabled after capture failure: {msg}");
+        }
+        self.failed = Some(msg);
+    }
+}
+
+/// Inputs supplied to `forward_core` by the captured/replayed slot-round path:
+/// the row descriptor and token ids were already uploaded to `ws` on the main
+/// stream; the DSA score/select grid uses `dsa_grid_keys` (a power-of-two
+/// bucket >= the round's max key count) so the captured grid stays valid as a
+/// slot's context grows.
+#[derive(Clone, Copy)]
+struct ForwardGraphArgs {
+    row_batch: RowBatch,
+    dsa_grid_keys: usize,
+}
+
+fn slot_graphs_enabled() -> bool {
+    match std::env::var("MISTRAL5_GRAPH") {
+        Ok(v) => {
+            let s = v.trim().to_ascii_lowercase();
+            !(s == "0" || s == "off" || s == "false" || s == "no")
+        }
+        Err(_) => true,
+    }
+}
+
+fn dsa_score_bucket(n_keys: usize) -> usize {
+    let mut b = 2048usize;
+    while b < n_keys {
+        b = b.saturating_mul(2);
+    }
+    b.max(2048)
 }
 
 /// Group row indices into independent GDP state chains keyed by the slot's
@@ -735,6 +865,8 @@ pub struct Mistral5Model {
     /// allowing linear layers to use the 32-row small-GEMM kernels for packed verify.
     /// The contiguous slot-prefill path keeps its original T<=8 gate.
     row_batch_ext: std::sync::atomic::AtomicBool,
+    /// Captured slot verify-round CUDA graphs (decode/MTP round fast path).
+    graphs: SlotGraphCache,
 }
 
 /// Source pointers for one sequence state snapshot (a [`SeqSlot`]'s per-slot
@@ -1057,6 +1189,7 @@ impl Mistral5Model {
             snapshot_stage: Vec::new(),
             prefill_ms_per_tok: 0.0,
             row_batch_ext: std::sync::atomic::AtomicBool::new(false),
+            graphs: SlotGraphCache::new(slot_graphs_enabled()),
         })
     }
 
@@ -1589,6 +1722,7 @@ impl Mistral5Model {
                 if want_logits && last { 1 } else { 0 },
                 vision_chunk.as_ref(),
                 &state,
+                None,
             )?;
             // Persist the chunk's final hidden row for the slot so prefix
             // captures and exact-length hits can run lm_head without forwarding.
@@ -1681,7 +1815,7 @@ impl Mistral5Model {
         }
         let tokens: Vec<u32> = steps.iter().map(|s| s.token).collect();
         let state = FwdState::Rows(rows);
-        self.forward_core(&tokens, 3, None, &state)?;
+        self.forward_core(&tokens, 3, None, &state, None)?;
         for &(slot, base, _) in &plan {
             if let Some(s) = self.slots[slot].as_mut() {
                 s.cur_pos = base + 1;
@@ -1885,7 +2019,102 @@ impl Mistral5Model {
             rows.len() == plan.layout.total_rows && !rows.is_empty(),
             "slot round row layout mismatch"
         );
-        self.forward_core(&tokens, 3, None, &FwdState::Rows(rows))?;
+        let graph_active = self.graphs.is_active();
+        if graph_active {
+            let t = rows.len();
+            let any_sparse = rows.iter().any(|r| r.pos >= INDEXER_TOPK);
+            let max_pos = rows.iter().map(|r| r.pos).max().unwrap_or(0);
+            let parallel_select = any_sparse && max_pos + 1 >= DSA_PAR_SELECT_MIN;
+            let score_bucket = if any_sparse { dsa_score_bucket(max_pos + 1) } else { 0 };
+            let any_hidden_dst = rows.iter().any(|r| r.hidden_dst != 0);
+            let row_batch = self.upload_row_batch(&rows)?;
+            let tok_i32: Vec<i32> = tokens.iter().map(|&x| x as i32).collect();
+            self.gpu.htod_i32(self.ws.tokens.ptr, &tok_i32)?;
+            let key = SlotGraphKey {
+                t,
+                n_groups: row_batch.n_groups,
+                any_sparse,
+                parallel_select,
+                score_bucket,
+                any_hidden_dst,
+            };
+            let gargs = ForwardGraphArgs {
+                row_batch,
+                dsa_grid_keys: if any_sparse { score_bucket } else { 0 },
+            };
+            let state = FwdState::Rows(rows);
+            match self.graphs.plan(key) {
+                SlotGraphAction::Replay => {
+                    {
+                        let ent = self
+                            .graphs
+                            .entries
+                            .get(&key)
+                            .expect("replay graph entry missing");
+                        self.gpu.graph_launch(&ent.exec)?;
+                    }
+                    self.graphs.replays += 1;
+                }
+                SlotGraphAction::Eager => {
+                    self.forward_core(&tokens, 3, None, &state, Some(&gargs))?;
+                }
+                SlotGraphAction::Capture => {
+                    self.gpu.sync()?;
+                    match self.gpu.begin_capture() {
+                        Ok(()) => {
+                            let fwd = self.forward_core(&tokens, 3, None, &state, Some(&gargs));
+                            match fwd {
+                                Ok(()) => match self.gpu.end_capture() {
+                                    Ok(exec) => {
+                                        self.graphs.insert(key, exec);
+                                        eprintln!(
+                                            "[mistral5-graph] captured t={} groups={} sparse={} bucket={} parallel={} hidden={}",
+                                            key.t, key.n_groups, key.any_sparse, key.score_bucket,
+                                            key.parallel_select, key.any_hidden_dst
+                                        );
+                                        {
+                                            let ent = self
+                                                .graphs
+                                                .entries
+                                                .get(&key)
+                                                .expect("just-inserted graph missing");
+                                            self.gpu.graph_launch(&ent.exec)?;
+                                        }
+                                        self.graphs.replays += 1;
+                                    }
+                                    Err(e) => {
+                                        let msg = format!("{e:#}");
+                                        self.graphs.mark_failed(msg);
+                                        if self.gpu.alt_active() {
+                                            self.gpu.set_alt_stream(false);
+                                        }
+                                        let _ = self.gpu.sync();
+                                        self.forward_core(&tokens, 3, None, &state, Some(&gargs))?;
+                                    }
+                                },
+                                Err(e) => {
+                                    let _ = self.gpu.cancel_capture();
+                                    if self.gpu.alt_active() {
+                                        self.gpu.set_alt_stream(false);
+                                    }
+                                    self.graphs.mark_failed(format!("{e:#}"));
+                                    return Err(e);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            self.graphs.mark_failed(format!("{e:#}"));
+                            self.forward_core(&tokens, 3, None, &state, Some(&gargs))?;
+                        }
+                    }
+                }
+                SlotGraphAction::Disabled => {
+                    self.forward_core(&tokens, 3, None, &state, Some(&gargs))?;
+                }
+            }
+        } else {
+            self.forward_core(&tokens, 3, None, &FwdState::Rows(rows), None)?;
+        }
         for p in &plan.plain {
             if let Some(s) = self.slots[p.slot].as_mut() {
                 ensure!(
@@ -2616,6 +2845,28 @@ impl Mistral5Model {
     ) -> Result<()> {
         let (ra, wa, oa) = a.unwrap_or((0, 0, 0));
         let (rb, wb, ob) = b.unwrap_or((0, 0, 0));
+        if let Some(tp) = &self.tp {
+            let n = t * HIDDEN;
+            if let Some(plan) = tp.x.fused_wr_stage(self.gpu.stream, self.ws.out_a.ptr, n)? {
+                self.gpu.collect_wr_norm(
+                    &plan,
+                    self.ws.x_res.ptr,
+                    self.ws.out_a.ptr,
+                    t,
+                    write_logit,
+                    retention_logit,
+                    ra,
+                    wa,
+                    oa,
+                    rb,
+                    wb,
+                    ob,
+                )?;
+                self.tp_check_abort()?;
+                return Ok(());
+            }
+            self.tp_allreduce_bf16(self.ws.out_a.ptr, n)?;
+        }
         self.gpu.wr_write_norm(
             self.ws.x_res.ptr,
             self.ws.out_a.ptr,
@@ -2692,7 +2943,6 @@ impl Mistral5Model {
             ld_local,
         )?;
         self.linear(&w.wo, ws.gdp_normed.ptr, t, ws.out_a.ptr, 0)?;
-        self.tp_allreduce_bf16(ws.out_a.ptr, t * HIDDEN)?;
         Ok(())
     }
 
@@ -2928,7 +3178,6 @@ impl Mistral5Model {
             ld_local,
         )?;
         self.linear(&w.wo, ws.gdp_normed.ptr, t, ws.out_a.ptr, 0)?;
-        self.tp_allreduce_bf16(ws.out_a.ptr, t * HIDDEN)?;
         Ok(())
     }
 
@@ -2943,7 +3192,6 @@ impl Mistral5Model {
             g.dsa_qdim(),
             g.dsa_qkv_rows(),
             g.dsa_qdim(),
-            g.is_tp(),
         )
     }
 
@@ -2958,7 +3206,6 @@ impl Mistral5Model {
         qdim: usize,
         qkv_rows: usize,
         out_stride: usize,
-        do_ar: bool,
     ) -> Result<()> {
         let ws = &self.ws;
         self.linear(&w.qkv, ws.norm_a.ptr, t, ws.dsa_qkv.ptr, 0)?;
@@ -3132,9 +3379,6 @@ impl Mistral5Model {
             }
         }
         self.linear(&w.wo, ws.dsa_attn_out.ptr, t, ws.out_a.ptr, 0)?;
-        if do_ar {
-            self.tp_allreduce_bf16(ws.out_a.ptr, t * HIDDEN)?;
-        }
         Ok(())
     }
 
@@ -3151,6 +3395,7 @@ impl Mistral5Model {
         w: &DsaW,
         rows: &[RowState],
         batch: &RowBatch,
+        dsa_grid_keys: Option<usize>,
     ) -> Result<()> {
         let g = self.geom;
         let ws = &self.ws;
@@ -3159,7 +3404,6 @@ impl Mistral5Model {
         let qdim = g.dsa_qdim();
         let qkv_rows = g.dsa_qkv_rows();
         let out_stride = qdim;
-        let do_ar = g.is_tp();
         self.linear(&w.qkv, ws.norm_a.ptr, t, ws.dsa_qkv.ptr, 0)?;
         self.gpu.dsa_kv_append_rows(batch.desc, ws.dsa_qkv.ptr, di, t, qdim)?;
         self.linear_bf16(&w.idx_kw, ws.norm_a.ptr, t, ws.idx_kw.ptr, 0)?;
@@ -3194,6 +3438,7 @@ impl Mistral5Model {
                 // in the 2K-4K range (former DSA_SEL_SCORE_CACHE=4096 threshold).
                 let stride = self.max_seq;
                 let max_n_keys = max_pos + 1;
+                let grid_n_keys = dsa_grid_keys.unwrap_or(max_n_keys);
                 self.gpu.dsa_indexer_score_rows(
                     batch.desc,
                     ws.idx_q_fp8.ptr,
@@ -3202,7 +3447,7 @@ impl Mistral5Model {
                     di,
                     t,
                     stride,
-                    max_n_keys,
+                    grid_n_keys,
                 )?;
                 if max_pos + 1 >= DSA_PAR_SELECT_MIN {
                     self.dsa_select_parallel(
@@ -3213,7 +3458,7 @@ impl Mistral5Model {
                         0,
                         t,
                         stride,
-                        max_pos + 1,
+                        grid_n_keys,
                         false,
                     )?;
                 } else {
@@ -3253,9 +3498,6 @@ impl Mistral5Model {
             out_stride,
         )?;
         self.linear(&w.wo, ws.dsa_attn_out.ptr, t, ws.out_a.ptr, 0)?;
-        if do_ar {
-            self.tp_allreduce_bf16(ws.out_a.ptr, t * HIDDEN)?;
-        }
         Ok(())
     }
 
@@ -3442,6 +3684,7 @@ impl Mistral5Model {
         logits_rows: u8,
         vision: Option<&VisionChunk>,
         state: &FwdState,
+        graph: Option<&ForwardGraphArgs>,
     ) -> Result<()> {
         let prev_ext = self
             .row_batch_ext
@@ -3459,12 +3702,19 @@ impl Mistral5Model {
         // Build and upload the per-row descriptor once for the whole forward
         // core (packed slot/MTP rows only); kernels in all layers read it.
         let row_batch = match state {
-            FwdState::Rows(rows) => Some(self.upload_row_batch(rows)?),
+            FwdState::Rows(rows) => Some(match graph {
+                Some(g) => g.row_batch,
+                None => self.upload_row_batch(rows)?,
+            }),
             FwdState::Contig(_) => None,
         };
-        // Upload tokens as i32 (on stream)
-        let tok_i32: Vec<i32> = tokens.iter().map(|&x| x as i32).collect();
-        self.gpu.htod_i32(ws.tokens.ptr, &tok_i32)?;
+        // Upload tokens as i32 (on stream). The graphed slot-round path uploads
+        // tokens + row-batch descriptor outside the capture; capture itself
+        // must contain kernel launches only.
+        if graph.is_none() {
+            let tok_i32: Vec<i32> = tokens.iter().map(|&x| x as i32).collect();
+            self.gpu.htod_i32(ws.tokens.ptr, &tok_i32)?;
+        }
         self.gpu.embed_gather(self.weights.embed.ptr(), ws.tokens.ptr, ws.x_res.ptr, t)?;
         // Pixtral image tokens: overwrite the text-token embeddings for `[IMG]` positions in
         // this chunk with the projected vision embeddings (all 3 wide-residual streams).
@@ -3538,11 +3788,15 @@ impl Mistral5Model {
                     }
                     MixerW::Dsa(d) => {
                         let di = blk.spec.dsa_idx as usize;
+                        let dsa_grid = graph.and_then(|g| {
+                            (g.dsa_grid_keys > 0).then_some(g.dsa_grid_keys)
+                        });
                         self.run_dsa_batch(
                             di,
                             d,
                             rows,
                             row_batch.as_ref().unwrap(),
+                            dsa_grid,
                         )?
                     }
                 },
@@ -3579,7 +3833,6 @@ impl Mistral5Model {
                     )?;
                     self.linear(&d.w1, ws.norm_a.ptr, t, ws.ffn_h.ptr, 1)?;
                     self.linear(&d.w2, ws.ffn_h.ptr, t, ws.out_a.ptr, 0)?;
-                    self.tp_allreduce_bf16(ws.out_a.ptr, t * HIDDEN)?;
                 }
                 FfnW::Moe(m) => {
                     let ffn_t = Some((
@@ -3612,7 +3865,6 @@ impl Mistral5Model {
                     if !self.geom.is_tp() || self.geom.rank == 0 {
                         self.linear_bf16(&m.up_proj, ws.y_lat_norm.ptr, t, ws.out_a.ptr, 2)?;
                     }
-                    self.tp_allreduce_bf16(ws.out_a.ptr, t * HIDDEN)?;
                 }
             }
             let (n1, n2) = self.next_norm_targets(b);

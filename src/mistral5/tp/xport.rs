@@ -51,6 +51,23 @@ impl Xport {
         Ok(())
     }
 
+    /// Stage a Mistral5 wide-res BF16 partial for the fused collect+write_norm
+    /// kernel. Returns None when the frame does not fit one exchange (prefill
+    /// chunks above the slot cap) so the caller can fall back to chunked
+    /// all_reduce + wr_write_norm.
+    pub fn fused_wr_stage(
+        &self,
+        compute_stream: sys::CUstream,
+        local_ptr: u64,
+        n: usize,
+    ) -> Result<Option<crate::dsv41::tp::rdma::M5StagePlan>> {
+        if self.world <= 1 {
+            return Ok(None);
+        }
+        ensure!(self.world == 2, "mistral5 TP xport: world {} unsupported", self.world);
+        self.rdma.m5_stage_plan(compute_stream, local_ptr, n, false)
+    }
+
     /// In-place exact FP32 all-reduce on `compute_stream` (chunked to the RDMA slot size).
     pub fn all_reduce_f32(&self, compute_stream: sys::CUstream, f32_ptr: u64, n: usize) -> Result<()> {
         if n == 0 || self.world <= 1 {
