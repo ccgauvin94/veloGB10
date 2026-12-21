@@ -2525,6 +2525,17 @@ fn mtp_depth() -> usize {
         .clamp(1, 3)
 }
 
+/// Stochastic MTP draft depth (temperature > 0). Two drafts is the sweet spot for
+/// low-acceptance prose: the third draft+verify row costs more than its expected
+/// recovery (measured +10-20% temp=1 prose vs depth 3); greedy keeps `mtp_depth()`.
+fn stochastic_mtp_depth() -> usize {
+    std::env::var("MISTRAL5_STOCHASTIC_MTP_DEPTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2)
+        .clamp(1, 3)
+}
+
 fn env_flag_enabled(name: &str) -> bool {
     match std::env::var(name) {
         Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
@@ -3148,7 +3159,7 @@ fn run_batched_jobs(
                         .ok_or_else(|| "batch mtp: sampled token missing".to_string())?;
                     let stochastic = spec.sampling.temperature > 0.0;
                     let depth = if stochastic {
-                        mtp_depth()
+                        stochastic_mtp_depth()
                     } else {
                         greedy_mtp_depth_for_slots(greedy_slots_hint)
                     };
@@ -3562,7 +3573,11 @@ fn run_batched_jobs(
                             .as_ref()
                             .ok_or_else(|| "batch draft: missing mtp state".to_string())?;
                         let s = st.stochastic;
-                        let d = if s { st.depth } else { greedy_mtp_depth_for_slots(mtp_slots) };
+                        let d = if s {
+                            stochastic_mtp_depth()
+                        } else {
+                            greedy_mtp_depth_for_slots(mtp_slots)
+                        };
                         (s, d)
                     };
                     if let Some(st) = next_active[*job_idx].mtp.as_mut() {

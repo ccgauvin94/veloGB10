@@ -266,3 +266,21 @@ Kernel priorities:
   Default adaptive output intentionally differs slightly from full top-10
   because dropped experts contribute zero; use the env opt-out as the exact
   parity/quality escape hatch.
+
+### Lossless production + stochastic MTP depth (2026-12-20)
+
+- Production units are lossless: `MISTRAL5_NV4=0` (GDP/shared keep calibrated MXFP8
+  weights) and `MISTRAL5_TOPK_ADAPTIVE=0` (full top-10 routing). A/B on the 32,065-token
+  essay: prefill unchanged (10.86 s vs 10.84 s), short-context decode ~10–15% lower;
+  at 32K decode was within noise (~63.5 vs 64.2 tok/s overall). The lossy knobs were not
+  what kept temp=1 prose at ~50 tok/s.
+- Stochastic MTP now uses **2 drafts by default** (`stochastic_mtp_depth()`,
+  `MISTRAL5_STOCHASTIC_MTP_DEPTH` override; greedy keeps `MTP_DEPTH`/adaptive slot policy).
+  On lossless: short temp=1 essay 66.8 → 77.9 tok/s overall (content 61.8 → 75.2),
+  32K essay content 58.1 → 64.6 (with same seed). Depth 1 was worse (69.7 short / 61.8
+  content) and depth 3 greedy is better (count 104.5 vs 93.2 at depth 2), so the split is
+  greedy 3 / stochastic 2 — same policy as chonkengine `--spec auto` for temp>0.
+- `MISTRAL5_DRAFT_TEMP_FACTOR=1.0` was slightly worse than the 0.7 default on temp=1
+  (short content 64.2 vs 61.8, 32K overall 58.4 vs 64.2); keep 0.7.
+- `MISTRAL5_MOE_OVERLAP_DECODE=1` (enable alt-stream routed-MoE overlap at t<=8) matched
+  outputs exactly but was ~2% slower on all three probes; opt-in, default off.

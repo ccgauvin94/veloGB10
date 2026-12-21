@@ -75,6 +75,20 @@ fn topk_adaptive_enabled() -> bool {
     })
 }
 
+/// Experimental: overlap the routed MoE partial with the shared expert / WideRes
+/// work on the alternate stream for small-T decode too (currently prefill only).
+fn moe_decode_overlap_enabled() -> bool {
+    use std::sync::OnceLock;
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| match std::env::var("MISTRAL5_MOE_OVERLAP_DECODE") {
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        Err(_) => false,
+    })
+}
+
 fn bf16_cublas_mask() -> u32 {
     use std::sync::OnceLock;
     static MASK: OnceLock<u32> = OnceLock::new();
@@ -3468,7 +3482,7 @@ impl Mistral5Model {
             if let FfnW::Moe(m) = &blk.ffn {
                 let ein = self.geom.expert_inter();
                 let overlap = self.geom.is_tp()
-                    && t >= prefill_tc_min()
+                    && (t >= prefill_tc_min() || (t <= 8 && moe_decode_overlap_enabled()))
                     && m.experts.mx4
                     && ein % 128 == 0;
                 if overlap {
