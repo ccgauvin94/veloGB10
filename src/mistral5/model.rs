@@ -4160,7 +4160,7 @@ impl Mistral5Model {
     /// Every dense/MoE projection runs packed over all rows, so each weight
     /// matrix is read once per depth step instead of once per slot; per-row
     /// arithmetic matches the T = 1 single-slot path bit-for-bit.
-    fn slot_mtp_prepare_batch(&mut self, rows: &[SlotMtpPrepRow]) -> Result<()> {
+    fn slot_mtp_prepare_batch(&mut self, rows: &[SlotMtpPrepRow], tokens_ready: bool) -> Result<()> {
         let t = rows.len();
         ensure!(
             t > 0 && t <= MAX_BATCH_SLOTS,
@@ -4191,7 +4191,7 @@ impl Mistral5Model {
             );
         }
         let hidden_ptr = self.ws.hidden.ptr;
-        let mut toks_i32 = Vec::with_capacity(t);
+        let mut toks_i32 = if tokens_ready { Vec::new() } else { Vec::with_capacity(t) };
         for (j, row) in rows.iter().enumerate() {
             if let Some(off) = row.hist_tok_off {
                 let src = self.slot_hidden_hist_ptr(row.slot, off, 1)?;
@@ -4201,9 +4201,13 @@ impl Mistral5Model {
                     HIDDEN * 2,
                 )?;
             }
-            toks_i32.push(row.token as i32);
+            if !tokens_ready {
+                toks_i32.push(row.token as i32);
+            }
         }
-        self.gpu.htod_i32(self.ws.tokens.ptr, &toks_i32)?;
+        if !tokens_ready {
+            self.gpu.htod_i32(self.ws.tokens.ptr, &toks_i32)?;
+        }
         let mtp = self
             .weights
             .mtp
@@ -4591,6 +4595,12 @@ impl Mistral5Model {
                             HIDDEN * 2,
                         )?;
                     }
+                    // Carry the previous depth's draft token from device scratch
+                    // into ws.tokens (no host D2H roundtrip between depths).
+                    let tok_src =
+                        self.ws.draft_toks.ptr + ((j * MAX_MTP_GROUP_ROWS + d - 1) * 4) as u64;
+                    let tok_dst = self.ws.tokens.ptr + (i * 4) as u64;
+                    self.gpu.d2d_copy(tok_dst, tok_src, 4)?;
                 }
             }
             let mut prep_rows = Vec::with_capacity(b);
@@ -4599,7 +4609,7 @@ impl Mistral5Model {
                 let token = if d == 0 {
                     *job.commit_toks.last().expect("commit_toks non-empty")
                 } else {
-                    *out[j].last().expect("draft token available for deeper step")
+                    0
                 };
                 prep_rows.push(SlotMtpPrepRow {
                     slot: job.slot,
@@ -4609,7 +4619,7 @@ impl Mistral5Model {
                 });
                 hid_row[j] = i;
             }
-            self.slot_mtp_prepare_batch(&prep_rows)?;
+            self.slot_mtp_prepare_batch(&prep_rows, d > 0)?;
             self.draft_lm_head_batch(b)?;
 
             let any_greedy = active.iter().any(|&j| !jobs[j].stochastic);
@@ -4685,19 +4695,28 @@ impl Mistral5Model {
                     bs,
                 )?;
             }
-            // One D2H per depth covers greedy argmax + sampled rows.
-            let mut host = vec![0i32; MAX_SLOT_ROWS];
-            self.gpu.dtoh_at::<i32>(self.ws.argmax_ids.ptr, &mut host)?;
+            // Persist this depth's chosen token on device per job and feed the
+            // next depth without a host sync; one D2H after the loop returns all
+            // drafts to the caller.
             let mut sidx = 0usize;
             for (i, &j) in active.iter().enumerate() {
-                let tok = if jobs[j].stochastic {
-                    let v = host[sample_out_off + sidx];
+                let src = if jobs[j].stochastic {
+                    let p = self.ws.argmax_ids.ptr + ((sample_out_off + sidx) * 4) as u64;
                     sidx += 1;
-                    v as u32
+                    p
                 } else {
-                    host[i] as u32
+                    self.ws.argmax_ids.ptr + (i * 4) as u64
                 };
-                out[j].push(tok);
+                let dst = self.ws.draft_toks.ptr
+                    + ((j * MAX_MTP_GROUP_ROWS + d) * 4) as u64;
+                self.gpu.d2d_copy(dst, src, 4)?;
+            }
+        }
+        let mut host = vec![0i32; MAX_SLOT_ROWS];
+        self.gpu.dtoh_at::<i32>(self.ws.draft_toks.ptr, &mut host)?;
+        for j in 0..n {
+            for d in 0..eff[j] {
+                out[j].push(host[j * MAX_MTP_GROUP_ROWS + d] as u32);
             }
         }
         Ok(out)

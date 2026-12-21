@@ -295,3 +295,14 @@ Kernel priorities:
   average 72.3 -> 71.6 (flat/noise; draft RNG stream differs so texts differ).
   Per-depth draft lm_head work is still asymmetric (rank 0 does 65K rows, rank 1 none) — a
   future split 32K/32K would need the node to hold shortlist rows 32768..65535.
+
+### Draft loop: no host sync between MTP depths (2026-12-20)
+
+- `slot_mtp_draft_batch` no longer round-trips draft tokens through the host between depth
+  steps. Depth 0 writes its chosen tokens to device scratch `ws.draft_toks` with a 4-byte
+  `d2d_copy`; depth d > 0 copies the previous depth's token into `ws.tokens` via D2D and
+  calls `slot_mtp_prepare_batch(..., tokens_ready=true)` (which skips the H2D of tokens);
+  one `dtoh_at` after the loop returns all drafts. Outputs verified byte-identical on the
+  shortlist A/B suite (greedy count + greedy 32K sha, 3 seeded temp=1 essays); timings
+  flat (the removed syncs were already overlapped with GPU work) — kept as structural
+  cleanup and as a prerequisite for keeping the whole draft loop device-side.
