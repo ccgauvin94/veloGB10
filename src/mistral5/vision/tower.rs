@@ -66,7 +66,14 @@ fn upload_bf16(gpu: &Gpu, data: &[u8], n: usize, k: usize, name: &str) -> Result
     let buf = gpu.alloc_named(data.len(), name)?;
     gpu.htod(buf.ptr, data)?;
     gpu.sync()?;
-    Ok(MatBf16 { buf, n, k })
+    Ok(MatBf16 {
+        buf,
+        n,
+        k,
+        lbf12_sm: DevBuf::empty(),
+        lbf12_ec: DevBuf::empty(),
+        lbf12_eb: DevBuf::empty(),
+    })
 }
 
 fn upload_f32(gpu: &Gpu, data: &[f32], name: &str) -> Result<VecF32> {

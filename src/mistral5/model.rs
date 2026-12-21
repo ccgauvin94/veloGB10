@@ -2496,6 +2496,21 @@ impl Mistral5Model {
         let mask = bf16_cublas_mask();
         let small_t = self.small_gemm_limit();
         if t <= small_t && w.k % 8 == 0 && (mask & bit) == 0 {
+            if t <= 8 && w.has_lbf12() {
+                return self.gpu.bf16_gemv_lbf12(
+                    w.lbf12_sm.ptr,
+                    w.lbf12_ec.ptr,
+                    w.lbf12_eb.ptr,
+                    w.ptr(),
+                    x,
+                    out,
+                    w.n,
+                    w.k,
+                    t,
+                    0,
+                    -1,
+                );
+            }
             return self.gpu.bf16_gemv(w.ptr(), x, out, w.n, w.k, t, 0, -1);
         }
         if t > small_t && t >= prefill_tc_min() && w.k % 64 == 0 && (mask & bit) == 0 {
@@ -2512,6 +2527,21 @@ impl Mistral5Model {
         let mask = bf16_cublas_mask();
         let small_t = self.small_gemm_limit();
         if t <= small_t && w.k % 8 == 0 && (mask & 4) == 0 {
+            if t <= 8 && w.has_lbf12() {
+                return self.gpu.bf16_gemv_lbf12(
+                    w.lbf12_sm.ptr,
+                    w.lbf12_ec.ptr,
+                    w.lbf12_eb.ptr,
+                    w.ptr(),
+                    x,
+                    out,
+                    w.n,
+                    w.k,
+                    t,
+                    out,
+                    mode,
+                );
+            }
             return self.gpu.bf16_gemv(w.ptr(), x, out, w.n, w.k, t, out, mode);
         }
         if t > small_t && t >= prefill_tc_min() && w.k % 64 == 0 && (mask & 4) == 0 {
@@ -3366,18 +3396,32 @@ impl Mistral5Model {
                 pairs,
                 inter_local,
             )?;
-            self.gpu.moe_down(
-                mx4,
-                ws.moe_act.ptr,
-                ws.moe_idx.ptr,
-                ws.moe_wts.ptr,
-                m.experts.w2.ptr,
-                m.experts.w2_scale.ptr,
-                m.experts.w2_s2.ptr,
-                ws.moe_ytmp.ptr,
-                pairs,
-                k_local,
-            )?;
+            if mx4 && t <= 8 && m.experts.has_sparse_w2() {
+                self.gpu.moe_down_sparse(
+                    ws.moe_act.ptr,
+                    ws.moe_idx.ptr,
+                    ws.moe_wts.ptr,
+                    m.experts.w2_col.ptr,
+                    m.experts.w2_col_scale.ptr,
+                    m.experts.w2_live.ptr,
+                    ws.moe_ytmp.ptr,
+                    pairs,
+                    k_local,
+                )?;
+            } else {
+                self.gpu.moe_down(
+                    mx4,
+                    ws.moe_act.ptr,
+                    ws.moe_idx.ptr,
+                    ws.moe_wts.ptr,
+                    m.experts.w2.ptr,
+                    m.experts.w2_scale.ptr,
+                    m.experts.w2_s2.ptr,
+                    ws.moe_ytmp.ptr,
+                    pairs,
+                    k_local,
+                )?;
+            }
         }
         self.gpu.moe_combine(ws.moe_ytmp.ptr, ws.y_lat.ptr, t)?;
         let _ = do_ar;

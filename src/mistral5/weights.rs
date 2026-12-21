@@ -207,10 +207,16 @@ pub struct MatBf16 {
     pub buf: DevBuf,
     pub n: usize,
     pub k: usize,
+    pub lbf12_sm: DevBuf,
+    pub lbf12_ec: DevBuf,
+    pub lbf12_eb: DevBuf,
 }
 impl MatBf16 {
     pub fn ptr(&self) -> u64 {
         self.buf.ptr
+    }
+    pub fn has_lbf12(&self) -> bool {
+        self.lbf12_sm.ptr != 0 && self.lbf12_ec.ptr != 0 && self.lbf12_eb.ptr != 0
     }
 }
 
@@ -303,6 +309,15 @@ pub struct ExpertsW {
     pub w2: DevBuf,
     pub w2_scale: DevBuf,
     pub w2_s2: DevBuf,
+    /// Column-major W2 shadow for activation-sparse decode (empty when disabled).
+    pub w2_col: DevBuf,
+    pub w2_col_scale: DevBuf,
+    pub w2_live: DevBuf,
+}
+impl ExpertsW {
+    pub fn has_sparse_w2(&self) -> bool {
+        self.w2_col.ptr != 0 && self.w2_col_scale.ptr != 0 && self.w2_live.ptr != 0
+    }
 }
 
 pub struct MoeW {
@@ -369,7 +384,41 @@ fn upload_mat(gpu: &Gpu, data: &[u8], n: usize, k: usize, name: &str) -> Result<
     let buf = gpu.alloc_named(data.len(), name)?;
     gpu.htod(buf.ptr, data)?;
     gpu.sync()?;
-    Ok(MatBf16 { buf, n, k })
+    Ok(MatBf16 {
+        buf,
+        n,
+        k,
+        lbf12_sm: DevBuf::empty(),
+        lbf12_ec: DevBuf::empty(),
+        lbf12_eb: DevBuf::empty(),
+    })
+}
+
+fn lbf12_enabled() -> bool {
+    std::env::var("MISTRAL5_LBF12").map(|v| v != "0").unwrap_or(true)
+}
+
+/// Upload a BF16 matrix and, when enabled, also build its bit-exact LBF12
+/// packed shadow (used by the T <= 8 decode GEMV path).
+fn upload_mat_lbf12(
+    gpu: &Gpu,
+    data: &[u8],
+    n: usize,
+    k: usize,
+    name: &str,
+) -> Result<MatBf16> {
+    let mut m = upload_mat(gpu, data, n, k, name)?;
+    if lbf12_enabled() && k % 32 == 0 {
+        let sm = gpu.alloc_named(n * k, &format!("{name}_lbf12_sm"))?;
+        let ec = gpu.alloc_named(n * (k / 2), &format!("{name}_lbf12_ec"))?;
+        let eb = gpu.alloc_named(n * (k / 32), &format!("{name}_lbf12_eb"))?;
+        gpu.pack_bf16_lbf12(m.buf.ptr, n, k, sm.ptr, ec.ptr, eb.ptr)?;
+        gpu.sync()?;
+        m.lbf12_sm = sm;
+        m.lbf12_ec = ec;
+        m.lbf12_eb = eb;
+    }
+    Ok(m)
 }
 
 fn mx8_enabled() -> bool {
@@ -1146,6 +1195,10 @@ fn load_dsa(reader: &PackReader, gpu: &Gpu, p: &str, geom: &TpGeom) -> Result<Ds
     })
 }
 
+fn sparse_w2_enabled() -> bool {
+    std::env::var("MISTRAL5_SPARSE_W2").map(|v| v != "0").unwrap_or(true)
+}
+
 fn load_experts(
     reader: &PackReader,
     gpu: &Gpu,
@@ -1279,7 +1332,41 @@ fn load_experts(
         gpu.sync()?;
         (b1, b2)
     };
-    Ok(ExpertsW { mx4, w1, w1_scale, w1_s2, w2, w2_scale, w2_s2 })
+    let (w2_col, w2_col_scale, w2_live) = if mx4 && sparse_w2_enabled() {
+        let k_blocks = local_inter / 32;
+        let col = gpu.alloc_named(EXPERTS * local_inter * (EXPERT_LATENT / 2), &format!("{p}_w2_col"))?;
+        let col_scale = gpu.alloc_named(
+            EXPERTS * k_blocks * EXPERT_LATENT,
+            &format!("{p}_w2_col_scale"),
+        )?;
+        let live = gpu.alloc_named(EXPERTS * k_blocks * 4, &format!("{p}_w2_live"))?;
+        gpu.pack_w2_col(
+            w2.ptr,
+            w2_scale.ptr,
+            local_inter,
+            col.ptr,
+            col_scale.ptr,
+            live.ptr,
+            EXPERTS,
+            EXPERTS * k_blocks * 4,
+        )?;
+        gpu.sync()?;
+        (col, col_scale, live)
+    } else {
+        (DevBuf::empty(), DevBuf::empty(), DevBuf::empty())
+    };
+    Ok(ExpertsW {
+        mx4,
+        w1,
+        w1_scale,
+        w1_s2,
+        w2,
+        w2_scale,
+        w2_s2,
+        w2_col,
+        w2_col_scale,
+        w2_live,
+    })
 }
 
 fn load_moe(reader: &PackReader, gpu: &Gpu, p: &str, mx4: bool, geom: &TpGeom) -> Result<MoeW> {
@@ -1302,15 +1389,15 @@ fn load_moe_inner(
     let shortcut_norm =
         upload_f32(gpu, &reader.read_f32(&format!("{p}.shortcut_moe_pre_norm.weight"))?, "moe_snorm")?;
     let gate_raw = reader.read_bf16_raw(&format!("{p}.gate.weight"))?;
-    let gate = upload_mat(gpu, &gate_raw, EXPERTS, HIDDEN, "moe_gate")?;
+    let gate = upload_mat_lbf12(gpu, &gate_raw, EXPERTS, HIDDEN, "moe_gate")?;
     let router_biases_host = reader.read_f32(&format!("{p}.router_biases"))?;
     let router_biases = upload_f32(gpu, &router_biases_host, "moe_router_bias")?;
     let down_raw = reader.read_bf16_raw(&format!("{p}.routed_expert_down_proj.weight"))?;
-    let down_proj = upload_mat(gpu, &down_raw, EXPERT_LATENT, HIDDEN, "moe_down")?;
+    let down_proj = upload_mat_lbf12(gpu, &down_raw, EXPERT_LATENT, HIDDEN, "moe_down")?;
     let latent_norm =
         upload_f32(gpu, &reader.read_f32(&format!("{p}.routed_expert_norm.weight"))?, "moe_lnorm")?;
     let up_raw = reader.read_bf16_raw(&format!("{p}.routed_expert_up_proj.weight"))?;
-    let up_proj = upload_mat(gpu, &up_raw, HIDDEN, EXPERT_LATENT, "moe_up")?;
+    let up_proj = upload_mat_lbf12(gpu, &up_raw, HIDDEN, EXPERT_LATENT, "moe_up")?;
     let si0 = geom.shared_i0();
     let sin = geom.shared_inter();
     let sw1_n = format!("{p}.shared_experts.w1.weight");

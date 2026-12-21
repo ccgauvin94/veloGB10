@@ -53,6 +53,9 @@ pub const FNS: &[&str] = &[
     "m5_dsa_attention_rows",
     "m5_moe_up_nv4",
     "m5_moe_up_mx4",
+    "m5_moe_down_sparse_mx4",
+    "m5_pack_w2_col",
+    "m5_pack_w2_scale_col",
     "m5_moe_down_nv4",
     "m5_moe_down_mx4",
     "m5_moe_combine",
@@ -62,6 +65,8 @@ pub const FNS: &[&str] = &[
     "m5_mxfp8_gemv32",
     "m5_bf16_gemv",
     "m5_bf16_gemv32",
+    "m5_bf16_gemv_lbf12",
+    "m5_pack_lbf12",
     "m5_softmax_minp",
     "m5_softmax_minp_rows",
     "m5_sample_dense",
@@ -1322,6 +1327,66 @@ impl Gpu {
         }
     }
 
+    /// Activation-sparse MXFP4 W2 down using the column-major shadow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_down_sparse(
+        &self,
+        act: u64,
+        idx: u64,
+        wts: u64,
+        w2_col: u64,
+        w2_col_scale: u64,
+        live_mask: u64,
+        ytmp: u64,
+        pairs: usize,
+        k_local: usize,
+    ) -> Result<()> {
+        let mut a = KArgs::new();
+        a.v(act).v(idx).v(wts).v(w2_col).v(w2_col_scale).v(live_mask)
+            .v(ytmp).v(pairs as i32).v(k_local as i32);
+        self.launch("m5_moe_down_sparse_mx4", (3, pairs as u32, 1), (256, 1, 1), 0, &mut a)
+    }
+
+    /// Build the column-major W2 shadow and live-column mask at load time.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pack_w2_col(
+        &self,
+        w2: u64,
+        w2_scale: u64,
+        inter_dim: usize,
+        w2_col: u64,
+        w2_col_scale: u64,
+        live_mask: u64,
+        experts: usize,
+        live_mask_bytes: usize,
+    ) -> Result<()> {
+        self.memset_zero_async(live_mask, live_mask_bytes)?;
+        let k_blocks = inter_dim >> 5;
+        {
+            let mut a = KArgs::new();
+            a.v(w2).v(inter_dim as i32).v(w2_col).v(live_mask);
+            self.launch(
+                "m5_pack_w2_col",
+                (inter_dim as u32, experts as u32, 1),
+                (384, 1, 1),
+                0,
+                &mut a,
+            )?;
+        }
+        {
+            let mut a = KArgs::new();
+            a.v(w2_scale).v(inter_dim as i32).v(w2_col_scale);
+            self.launch(
+                "m5_pack_w2_scale_col",
+                (k_blocks as u32, experts as u32, 1),
+                (256, 1, 1),
+                0,
+                &mut a,
+            )?;
+        }
+        Ok(())
+    }
+
     /// `keep_full`: keep all 10 experts even if adaptive top-k is enabled
     /// (layers 0, 1, 27 and the MTP draft MoE layer). The model applies the
     /// `MISTRAL5_TOPK_ADAPTIVE` env opt-out before calling.
@@ -1633,6 +1698,53 @@ impl Gpu {
             0,
             &mut a,
         )
+    }
+
+    /// Bit-exact LBF12-packed BF16 decode GEMV (T <= 8).
+    #[allow(clippy::too_many_arguments)]
+    pub fn bf16_gemv_lbf12(
+        &self,
+        sm: u64,
+        ec: u64,
+        eb: u64,
+        w: u64,
+        x: u64,
+        y: u64,
+        n: usize,
+        k: usize,
+        t: usize,
+        ybf: u64,
+        mode: i32,
+    ) -> Result<()> {
+        let k8 = k >> 3;
+        let nwarps = k8.div_ceil(32).clamp(1, 16);
+        let mut a = KArgs::new();
+        a.v(sm).v(ec).v(eb).v(w).v(x).v(y).v(n as i32).v(k as i32).v(t as i32)
+            .v(ybf).v(mode);
+        self.launch(
+            "m5_bf16_gemv_lbf12",
+            (n as u32, 1, 1),
+            ((nwarps * 32) as u32, 1, 1),
+            0,
+            &mut a,
+        )
+    }
+
+    /// Pack BF16 [n][k] weights into bit-exact LBF12 blocks (k % 32 == 0).
+    pub fn pack_bf16_lbf12(
+        &self,
+        src: u64,
+        n: usize,
+        k: usize,
+        sm: u64,
+        ec: u64,
+        eb: u64,
+    ) -> Result<()> {
+        let total = (n * (k >> 5)) as u64;
+        let grid = total.div_ceil(256).max(1) as u32;
+        let mut a = KArgs::new();
+        a.v(src).v(n as i32).v(k as i32).v(sm).v(ec).v(eb);
+        self.launch("m5_pack_lbf12", (grid, 1, 1), (256, 1, 1), 0, &mut a)
     }
 
     pub fn mtp_rms_norm(&self, x: u64, w: u64, out: u64, t: usize) -> Result<()> {

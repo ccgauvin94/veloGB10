@@ -325,3 +325,31 @@ Kernel priorities:
   tile size stays 64. (Also confirmed: bumping tile capacity in the kernel
   without the matching `tc_tile_cap`/`max_tiles` in model.rs overruns the tile
   arrays and traps — keep the two in sync in the same commit.)
+
+### Lossless decode: LBF12 BF16 GEMV + activation-sparse MXFP4 W2 (2026-12-20)
+
+- **LBF12** (`MISTRAL5_LBF12`, default ON; `0` disables): bit-exact packed BF16 shadow for the
+  MoE `gate`, `down_proj` and `up_proj` matrices (28 layers + MTP). Per 32-weight block it stores
+  sign+mant7 (1 B/wt), 4-bit exponent delta from the block e_base (0.5 B/wt) and e_base
+  (1/32 B/wt), with raw-BF16 fallback (e_base=255) for subnormal/Inf/NaN or exponent span >14.
+  `m5_pack_lbf12` builds the shadow at load time; `m5_bf16_gemv_lbf12` (T <= 8) reconstructs the
+  exact BF16→FP32 weight bits and keeps the identical accumulation/reduction order.
+  Verified byte-identical: greedy short/32K shas and all 3 temp=1 essay hashes unchanged.
+  Profile: `m5_bf16_gemv` 2.47 ms → `m5_bf16_gemv_lbf12` (1.95 ms, x84) +
+  `m5_bf16_gemv` (0.31 ms, x40: decay/idx) = 2.26 ms per verify round.
+- **Activation-sparse MXFP4 W2 decode** (`MISTRAL5_SPARSE_W2`, default ON; `0` disables):
+  load-time column-major shadow `w2_col[e][k][384]` + `w2_col_scale[e][k_blocks][768]` + static
+  `w2_live` mask (~12 GB/rank for the 28 MoE layers + ~0.85 GB for the MTP layer). The decode
+  down kernel builds the 32-bit nonzero-activation mask per block with one warp ballot
+  (bf16 bits & 0x7fff), ANDs it with `w2_live`, and reads only active columns (E2M1 nibbles for
+  8 latent rows/lane). Skips exact-zero clamped-ReLU² activations (~85% sparsity), which is
+  mathematically exact; only the cross-block FP32 summation order differs from dense.
+  Profile: `m5_moe_down_mx4` 2.46 ms → `m5_moe_down_sparse_mx4` ~1.44 ms (−1.0 ms/round);
+  verify round total 20.65 → 19.7 ms (with LBF12). Clean A/B (no MISTRAL5_PROF):
+  greedy count 108.2 → 114.3 tok/s (+5.6%), greedy 32K needle 76.7 → 78.2 (+2.0%),
+  temp=1 essay content avg 70.5 → 75.3 tok/s (+6.8%); greedy output hashes byte-identical
+  (`cf993766…`, `f2ec6c89…`), temp=1 hashes differ only from 1-ulp logit reordering.
+  Prefill TTFT unchanged (10.53 → 10.55 s at 32K).
+- Unit files set `MISTRAL5_LBF12=1` and `MISTRAL5_SPARSE_W2=1` on BOTH head and node — the flags
+  choose weights/kernels and must match or the TP2 ranks desync.
+- Production 32K cold prefill TTFT is ~10.5 s (~3,050 tok/s) after the GDP pipeline.
