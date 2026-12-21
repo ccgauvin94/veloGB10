@@ -644,3 +644,28 @@ TP1 run.
   observed mirror-identical keys on head and node (t=1..4 single-slot dense and
   sparse through bucket 131072 parallel-select; multi-group t=2..30). Bucket
   recapture verified mid-decode crossing 4096 -> 8192.
+
+### Graphs extended to the MTP draft layer and draft lm_head (2026-12-21)
+
+- `slot_mtp_prepare_batch` split into host prep (hidden-row d2d copies, token
+  upload, DSA MTP row-batch descriptor upload) plus `mtp_layer_forward_body`
+  (capture-safe, head-only, no TP collectives). `run_dsa_mtp_rows` now takes
+  the uploaded descriptor + DSA score-grid bucket and uses row-batched
+  `dsa_kv_append_rows` instead of a per-row `dsa_kv_append` loop. Graph cache
+  key: `Mtp(rows, any_sparse, parallel_select, score_bucket)`.
+- `draft_lm_head_batch` split into the host `Op::Draft { rows }` handshake
+  (sent outside capture, once per real execution) and `draft_lm_head_gpu_body`
+  (d2d copy, BF16 allreduce, memset, shortlist NVFP4 gemv, -inf fill, FP32
+  logits allreduce). TP2 head captures key `DraftLm(rows, tp_node=false)`;
+  node `tp_node_draft` captures `DraftLm(rows, tp_node=true)` — both ranks
+  execute the identical collective sequence whether eager, capturing, or
+  replaying. TP1 draft lm_head is graphed via its local body.
+- Graph cache generalized to `MistralGraphKey::{Verify,Mtp,DraftLm}` (LRU cap
+  128) with one `run_graph_or_eager` capture/replay/fallback path.
+- Back-to-back A/B against the verify-graph-only binary (same thermal state):
+  short prose 82.40 -> **83.05**, code 89.28 -> **90.01**, math 118.59 ->
+  **119.87**; 3K prose 75.70 -> **76.38**; 32K prose 75.59 -> **76.21** tok/s
+  (+0.8-1.1%). Quick parity 10/10 PASS, all output hashes identical; 4-slot
+  concurrency captured mirrored DraftLm rows=2/4 keys on head+node and
+  returned 200. Remaining un-graphed GPU ops are only the small sampling /
+  commit kernels (~a handful of launches per round).
