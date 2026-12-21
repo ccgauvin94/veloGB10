@@ -457,3 +457,10 @@ Kernel priorities:
   slice vs scalar 29 -> 115 ms (growing with context) across the seven later
   chunks; `select_from_scores` is now the remaining indexer cost (~59-64 ms per
   slice).
+
+- Follow-up: tiled indexer tile rows 32 -> 64 (`DSA_SCORE_TILE_ROWS=64`,
+  `DSA_SCORE_ROWS` sizes `dsa_scores`/parallel-select workspaces to 64 rows;
+  `dsa_scores` 128 -> 256 MB). Halves the tile kernel launches and doubles the
+  blocks per `select_from_scores` launch (64 blocks vs 32 on 48 SMs). Cold 32K
+  TTFT 9.973 -> **9.805 s** (3215 -> **3270 tok/s**), same greedy hash
+  (`f2ec6c89b7d500a8`).

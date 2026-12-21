@@ -120,8 +120,9 @@ pub const MAX_SLOT_ROWS: usize = MAX_BATCH_SLOTS * MAX_MTP_GROUP_ROWS; // 32
 /// to this many keys; sparse rows above it use the global score workspace.
 const DSA_SEL_SCORE_CACHE: usize = 4096;
 /// Query rows per prefill tile for the long-context cached DSA indexer score
-/// workspace (<= MAX_SLOT_ROWS so `ws.dsa_scores` holds a whole tile).
-const DSA_SCORE_TILE_ROWS: usize = 32;
+/// workspace (<= DSA_SCORE_ROWS so `ws.dsa_scores` holds a whole tile).
+const DSA_SCORE_TILE_ROWS: usize = 64;
+const DSA_SCORE_ROWS: usize = if DSA_SCORE_TILE_ROWS > MAX_SLOT_ROWS { DSA_SCORE_TILE_ROWS } else { MAX_SLOT_ROWS };
 /// Minimum context length at which top-2048 selection switches from the
 /// single-block per-row selector to the multi-block parallel radix selector.
 const DSA_PAR_SELECT_MIN: usize = 65536;
@@ -599,12 +600,12 @@ struct Ws {
     idx_q: DevBuf,            // bf16 [MAX_CHUNK][512]
     idx_q_fp8: DevBuf,        // u8 [MAX_CHUNK][512]
     idx_weff: DevBuf,         // f32 [MAX_CHUNK][4]
-    dsa_scores: DevBuf,       // u32 [MAX_SLOT_ROWS][max_seq] ordered indexer scores
-    dsa_sel_hist: DevBuf,     // u32 [MAX_SLOT_ROWS][2048] parallel-select histograms
-    dsa_sel_state: DevBuf,    // M5SelState [MAX_SLOT_ROWS] (opaque 32 B/row)
-    dsa_sel_tie_counts: DevBuf, // i32 [MAX_SLOT_ROWS][64]
-    dsa_sel_tie_prefix: DevBuf, // i32 [MAX_SLOT_ROWS][64]
-    dsa_sel_tmp: DevBuf,      // i32 [MAX_SLOT_ROWS][2048] unsorted gather buffer
+    dsa_scores: DevBuf,       // u32 [DSA_SCORE_ROWS][max_seq] ordered indexer scores
+    dsa_sel_hist: DevBuf,     // u32 [DSA_SCORE_ROWS][2048] parallel-select histograms
+    dsa_sel_state: DevBuf,    // M5SelState [DSA_SCORE_ROWS] (opaque 32 B/row)
+    dsa_sel_tie_counts: DevBuf, // i32 [DSA_SCORE_ROWS][64]
+    dsa_sel_tie_prefix: DevBuf, // i32 [DSA_SCORE_ROWS][64]
+    dsa_sel_tmp: DevBuf,      // i32 [DSA_SCORE_ROWS][2048] unsorted gather buffer
     dsa_attn_out: DevBuf,     // bf16 [MAX_CHUNK][4096]
     router_logits: DevBuf,    // f32 [MAX_CHUNK][512]
     h_lat: DevBuf,            // bf16 [MAX_CHUNK][768]
@@ -976,12 +977,12 @@ impl Mistral5Model {
             idx_q: gpu.alloc_named(mt * 512 * 2, "idx_q")?,
             idx_q_fp8: gpu.alloc_named(mt * 512, "idx_q_fp8")?,
             idx_weff: gpu.alloc_named(mt * 4 * 4, "idx_weff")?,
-            dsa_scores: gpu.alloc_named(MAX_SLOT_ROWS * max_seq * 4, "dsa_scores")?,
-            dsa_sel_hist: gpu.alloc_named(MAX_SLOT_ROWS * 2048 * 4, "dsa_sel_hist")?,
-            dsa_sel_state: gpu.alloc_named(MAX_SLOT_ROWS * 32, "dsa_sel_state")?,
-            dsa_sel_tie_counts: gpu.alloc_named(MAX_SLOT_ROWS * 64 * 4, "dsa_sel_tie_counts")?,
-            dsa_sel_tie_prefix: gpu.alloc_named(MAX_SLOT_ROWS * 64 * 4, "dsa_sel_tie_prefix")?,
-            dsa_sel_tmp: gpu.alloc_named(MAX_SLOT_ROWS * INDEXER_TOPK * 4, "dsa_sel_tmp")?,
+            dsa_scores: gpu.alloc_named(DSA_SCORE_ROWS * max_seq * 4, "dsa_scores")?,
+            dsa_sel_hist: gpu.alloc_named(DSA_SCORE_ROWS * 2048 * 4, "dsa_sel_hist")?,
+            dsa_sel_state: gpu.alloc_named(DSA_SCORE_ROWS * 32, "dsa_sel_state")?,
+            dsa_sel_tie_counts: gpu.alloc_named(DSA_SCORE_ROWS * 64 * 4, "dsa_sel_tie_counts")?,
+            dsa_sel_tie_prefix: gpu.alloc_named(DSA_SCORE_ROWS * 64 * 4, "dsa_sel_tie_prefix")?,
+            dsa_sel_tmp: gpu.alloc_named(DSA_SCORE_ROWS * INDEXER_TOPK * 4, "dsa_sel_tmp")?,
             dsa_attn_out: gpu.alloc_named(mt * 4096 * 2, "dsa_attn_out")?,
             router_logits: gpu.alloc_named(mt * 512 * 4, "router_logits")?,
             h_lat: gpu.alloc_named(mt * 768 * 2, "h_lat")?,
