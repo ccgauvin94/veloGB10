@@ -402,18 +402,19 @@ pub fn classify_hit(tokens_len: usize, prefix_len: usize) -> Option<PrefixHit> {
     })
 }
 
-/// Shared head/node eligibility rule: only fresh (post-reset), non-image,
-/// cache-enabled requests of at least `min_tokens` may consult or populate the
-/// prefix cache. Keeping this in one function ensures both TP ranks make the
-/// same lookup/LRU-bump decision.
+/// Shared head/node eligibility rule: only fresh (post-reset), cache-enabled
+/// requests of at least `min_tokens` may consult or populate the prefix cache.
+/// Image prompts are eligible: their cache tag mixes in the ordered image
+/// content digest (see [`effective_tag`]), so a snapshot can only match a
+/// prompt carrying identical images. Keeping this in one function ensures
+/// both TP ranks make the same lookup/LRU-bump decision.
 pub fn eligible_for_cache(
     fresh: bool,
-    has_media: bool,
     enabled: bool,
     tokens_len: usize,
     min_tokens: usize,
 ) -> bool {
-    fresh && !has_media && enabled && tokens_len >= min_tokens
+    fresh && enabled && tokens_len >= min_tokens
 }
 
 /// Validate the node's local cache lookup against the prefix length announced
@@ -502,6 +503,42 @@ pub fn model_tag(
 
 fn mix_u64(h: u64, v: u64) -> u64 {
     fnv1a_update(h, &v.to_le_bytes())
+}
+
+/// Content identity of the images in a prompt: order-preserving hash over
+/// `(grid_h, grid_w, content_hash)` triples. Returns 0 for text-only prompts.
+pub fn media_digest(images: &[(usize, usize, u64)]) -> u64 {
+    if images.is_empty() {
+        return 0;
+    }
+    let mut h = fnv1a_update(FNV_OFFSET, b"mistral5-media-digest-v1");
+    h = mix_u64(h, images.len() as u64);
+    for &(grid_h, grid_w, content_hash) in images {
+        h = mix_u64(h, grid_h as u64);
+        h = mix_u64(h, grid_w as u64);
+        h = mix_u64(h, content_hash);
+    }
+    if h == 0 {
+        1
+    } else {
+        h
+    }
+}
+
+/// Effective cache tag for a request: text-only prompts keep the base model
+/// tag (existing snapshots stay valid); prompts carrying images mix their
+/// ordered content digest into the tag, so a snapshot is only ever matched by
+/// a request whose images are byte-identical. Placeholder token ids alone are
+/// shared by every image of the same grid, which is why the tag must carry
+/// the content identity.
+pub fn effective_tag(base_tag: u64, media_digest: u64) -> u64 {
+    if media_digest == 0 {
+        return base_tag;
+    }
+    let mut h = fnv1a_update(FNV_OFFSET, b"mistral5-media-tag-v1");
+    h = mix_u64(h, base_tag);
+    h = mix_u64(h, media_digest);
+    h
 }
 
 fn read_up_to_lossy(f: &mut File, buf: &mut [u8]) -> usize {
@@ -1800,11 +1837,27 @@ mod tests {
         assert!(classify_hit(10, 0).is_none());
         assert!(classify_hit(10, 11).is_none());
 
-        assert!(eligible_for_cache(true, false, true, 64, 64));
-        assert!(!eligible_for_cache(true, false, true, 63, 64));
-        assert!(!eligible_for_cache(true, true, true, 128, 64));
-        assert!(!eligible_for_cache(false, false, true, 128, 64));
-        assert!(!eligible_for_cache(true, false, false, 128, 64));
+        assert!(eligible_for_cache(true, true, 64, 64));
+        assert!(!eligible_for_cache(true, true, 63, 64));
+        assert!(!eligible_for_cache(false, true, 128, 64));
+        assert!(!eligible_for_cache(true, false, 128, 64));
+
+        // Media prompts stay eligible; their cache tag carries the image
+        // content digest so text-only and image snapshots never cross-match.
+        let base = 0x1111_2222_3333_4444u64;
+        let d0 = media_digest(&[]);
+        assert_eq!(d0, 0);
+        assert_eq!(effective_tag(base, d0), base);
+        let d1 = media_digest(&[(4, 6, 0xaa)]);
+        let d2 = media_digest(&[(4, 6, 0xbb)]);
+        let d3 = media_digest(&[(6, 4, 0xaa)]);
+        assert_ne!(d1, 0);
+        assert_ne!(d1, d2);
+        assert_ne!(d1, d3);
+        let t1 = effective_tag(base, d1);
+        assert_ne!(t1, base);
+        assert_ne!(t1, effective_tag(base, d2));
+        assert_eq!(t1, effective_tag(base, d1));
 
         let dims = small_dims(1);
         let toks: Vec<u32> = (0..8).collect();

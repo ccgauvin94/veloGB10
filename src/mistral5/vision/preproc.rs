@@ -20,6 +20,7 @@ use anyhow::{anyhow, bail, Result};
 use base64::Engine as _;
 use image::{ImageReader, Limits};
 use std::io::Cursor;
+use std::sync::{Mutex, OnceLock};
 
 /// Maximum encoded image bytes accepted before base64 decode (32 MiB).
 pub const MAX_ENCODED_BYTES: usize = 32 << 20;
@@ -410,6 +411,99 @@ pub fn process_image_url(url: &str, options: &ImageProcessOptions) -> Result<Pro
     bail!("unsupported image URL '{trimmed}': only data:image/...;base64,... URIs are supported");
 }
 
+// ---------------------------------------------------------------------------
+// Process-wide LRU cache for repeated image preprocessing
+// ---------------------------------------------------------------------------
+
+/// Host-memory budget for cached `ProcessedImage` patches.
+const PREPROC_CACHE_MAX_BYTES: usize = 256 << 20;
+
+struct PreprocCacheEntry {
+    key: u64,
+    tick: u64,
+    img: ProcessedImage,
+}
+
+#[derive(Default)]
+struct PreprocCache {
+    entries: Vec<PreprocCacheEntry>,
+    total_bytes: usize,
+    tick: u64,
+}
+
+impl PreprocCache {
+    fn bytes_of(img: &ProcessedImage) -> usize {
+        img.patches_bf16.len().saturating_mul(2)
+    }
+
+    fn get(&mut self, key: u64) -> Option<ProcessedImage> {
+        let pos = self.entries.iter().position(|e| e.key == key)?;
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.entries[pos].tick = tick;
+        Some(self.entries[pos].img.clone())
+    }
+
+    fn insert(&mut self, key: u64, img: ProcessedImage) {
+        let bytes = Self::bytes_of(&img);
+        if bytes > PREPROC_CACHE_MAX_BYTES {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(Self::bytes_of(&self.entries[pos].img));
+            self.entries.remove(pos);
+        }
+        while self.total_bytes + bytes > PREPROC_CACHE_MAX_BYTES && !self.entries.is_empty() {
+            let mut oldest = 0usize;
+            for (i, e) in self.entries.iter().enumerate() {
+                if e.tick < self.entries[oldest].tick {
+                    oldest = i;
+                }
+            }
+            let e = self.entries.remove(oldest);
+            self.total_bytes = self.total_bytes.saturating_sub(Self::bytes_of(&e.img));
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.total_bytes += bytes;
+        self.entries.push(PreprocCacheEntry { key, tick, img });
+    }
+}
+
+fn preproc_cache() -> &'static Mutex<PreprocCache> {
+    static CACHE: OnceLock<Mutex<PreprocCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(PreprocCache::default()))
+}
+
+fn preproc_cache_key(url: &str, options: &ImageProcessOptions) -> u64 {
+    let mut h = fnv1a_hash(url.as_bytes());
+    h ^= fnv1a_hash(&options.max_image_size.to_le_bytes()).rotate_left(13);
+    h ^= fnv1a_hash(&options.patch_size.to_le_bytes()).rotate_left(29);
+    h ^= fnv1a_hash(&options.merge_size.to_le_bytes()).rotate_left(41);
+    h ^= fnv1a_hash(&options.max_encoded_bytes.to_le_bytes()).rotate_left(57);
+    h
+}
+
+/// [`process_image_url`] with a process-wide LRU cache keyed on the data URI
+/// and preprocessing options. Chat clients replay every image attachment in
+/// the conversation history on each turn; re-decoding and re-resizing the
+/// same images costs seconds per request.
+pub fn process_image_url_cached(url: &str, options: &ImageProcessOptions) -> Result<ProcessedImage> {
+    let key = preproc_cache_key(url, options);
+    if let Ok(mut cache) = preproc_cache().lock() {
+        if let Some(hit) = cache.get(key) {
+            return Ok(hit);
+        }
+    }
+    let img = process_image_url(url, options)?;
+    if let Ok(mut cache) = preproc_cache().lock() {
+        cache.insert(key, img.clone());
+    }
+    Ok(img)
+}
+
 /// Append the Mistral v15 image placeholder token sequence for a `grid_h x grid_w` patch grid:
 /// each of the `h_tok` rows has `w_tok` copies of `[IMG]` followed by `[IMG_BREAK]`
 /// (or `[IMG_END]` on the last row).
@@ -637,6 +731,30 @@ mod tests {
             assert!(process_image_url(bad, &ImageProcessOptions::default()).is_err(), "should reject {bad}");
         }
         assert!(process_image_bytes(&[1, 2, 3, 4], &ImageProcessOptions::default()).is_err());
+    }
+
+    #[test]
+    fn cached_url_preprocess_reuses_and_matches_uncached() {
+        let png = solid_png_rgb(28, 28, [0, 0, 255]);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        let uri = format!("data:image/png;base64,{b64}");
+        let a = process_image_url_cached(&uri, &ImageProcessOptions::default()).unwrap();
+        let b = process_image_url_cached(&uri, &ImageProcessOptions::default()).unwrap();
+        let raw = process_image_url(&uri, &ImageProcessOptions::default()).unwrap();
+        assert_eq!(
+            (a.grid_h, a.grid_w, a.content_hash),
+            (b.grid_h, b.grid_w, b.content_hash)
+        );
+        assert_eq!(
+            (a.grid_h, a.grid_w, a.content_hash),
+            (raw.grid_h, raw.grid_w, raw.content_hash)
+        );
+        assert_eq!(a.patches_bf16, b.patches_bf16);
+        let other = solid_png_rgb(28, 28, [255, 255, 0]);
+        let other_b64 = base64::engine::general_purpose::STANDARD.encode(&other);
+        let other_uri = format!("data:image/png;base64,{other_b64}");
+        let c = process_image_url_cached(&other_uri, &ImageProcessOptions::default()).unwrap();
+        assert_ne!(a.content_hash, c.content_hash);
     }
 
     #[test]

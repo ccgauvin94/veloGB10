@@ -156,12 +156,14 @@ pub fn run_node(
                     return Err(fail(&mut stream, e));
                 }
             }
-            Ok(Op::SlotForward { slot, tokens, want_logits, prefix_len, images }) => {
+            Ok(Op::SlotForward { slot, tokens, want_logits, prefix_len, media_digest, images }) => {
                 // TP2 prefix handshake: for a non-zero head-announced prefix
                 // the model resolves that exact length from this rank's
                 // memory/disk cache and sends Op::PrefixAck (announced or 0)
                 // *before* restoring/forwarding, so the head can fall back to
-                // a full prefill in lockstep on mismatch. `images` carries the
+                // a full prefill in lockstep on mismatch. `media_digest` is
+                // the head's ordered image-content digest (0 for text-only)
+                // that salts the prefix-cache tag; `images` carries the
                 // head's Pixtral span metadata (empty for text-only); the node
                 // joins the lockstep embedding broadcast inside the slot
                 // prefill executor.
@@ -170,6 +172,7 @@ pub fn run_node(
                     &tokens,
                     want_logits,
                     prefix_len,
+                    media_digest,
                     &images,
                     &mut |accepted| TpRank::send_op(&mut stream, &Op::PrefixAck { prefix_len: accepted }),
                 );

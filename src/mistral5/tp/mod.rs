@@ -34,6 +34,11 @@ pub enum Op {
         want_logits: bool,
         #[serde(default)]
         prefix_len: usize,
+        /// Ordered image-content digest of the prompt (0 for text-only).
+        /// Both ranks mix it into the model tag for media prompts so prefix
+        /// snapshots only match requests carrying identical images.
+        #[serde(default)]
+        media_digest: u64,
         /// Image spans in the prompt (empty for text-only). The head encodes
         /// on the head/TP1 before announcing the op, and both ranks join
         /// lockstep BF16 all-reduce(s) broadcasting the projected embeddings
@@ -199,6 +204,7 @@ mod tests {
                 tokens: vec![1, 2, 3],
                 want_logits: true,
                 prefix_len: 7,
+                media_digest: 0xfeed_beef,
                 images: vec![image.clone()],
             },
             Op::SlotReset { slot: 2 },
@@ -230,6 +236,7 @@ mod tests {
                         tokens: ta,
                         want_logits: wa,
                         prefix_len: pa,
+                        media_digest: da,
                         images: ia,
                     },
                     Op::SlotForward {
@@ -237,10 +244,11 @@ mod tests {
                         tokens: tb,
                         want_logits: wb,
                         prefix_len: pb,
+                        media_digest: db,
                         images: ib,
                     },
                 ) => {
-                    assert_eq!((a, ta, wa, pa, ia), (b, tb, wb, pb, ib));
+                    assert_eq!((a, ta, wa, pa, da, ia), (b, tb, wb, pb, db, ib));
                 }
                 (Op::SlotReset { slot: a }, Op::SlotReset { slot: b }) => assert_eq!(a, b),
                 (Op::FreeSlot { slot: a }, Op::FreeSlot { slot: b }) => assert_eq!(a, b),
@@ -267,8 +275,9 @@ mod tests {
         let legacy = r#"{"SlotForward":{"slot":3,"tokens":[4,5],"want_logits":true}}"#;
         let op: Op = serde_json::from_str(legacy).unwrap();
         match op {
-            Op::SlotForward { slot, tokens, want_logits, prefix_len, images } => {
+            Op::SlotForward { slot, tokens, want_logits, prefix_len, media_digest, images } => {
                 assert_eq!((slot, tokens, want_logits, prefix_len), (3, vec![4, 5], true, 0));
+                assert_eq!(media_digest, 0);
                 assert!(images.is_empty());
             }
             other => panic!("unexpected op: {other:?}"),

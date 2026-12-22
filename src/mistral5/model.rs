@@ -25,8 +25,9 @@
 //! the slot's restored `hidden_hist`. Prefix entries use the deterministic
 //! contiguous forward state layout under the shared model tag. Pixtral vision
 //! runs in slots too: the head/TP1 runs the vision tower before announcing a
-//! `SlotForward`, TP2 broadcasts the projected embeddings in lockstep, and
-//! media prompts never hit or populate the text-only prefix cache.
+//! `SlotForward`, TP2 broadcasts the projected embeddings in lockstep. Prompts
+//! carrying images are cached under a tag salted with the ordered image content
+//! digest, so a snapshot only ever matches a request with identical images.
 
 use super::config::*;
 use super::tp::shard::TpGeom;
@@ -581,10 +582,10 @@ fn checked_seq_bytes(cap: usize, per_tok: usize, what: &str) -> Result<usize> {
     })
 }
 
-/// Image placeholder tokens must never hit the text-only prefix cache:
-/// restoring/saving hidden state keyed only by token ids could collide with a
-/// different image occupying the same placeholder span. Media requests keep the
-/// exact pre-vision text path for everything else.
+/// True when a prompt carries image placeholder tokens. Prompts with images
+/// are cached under a tag salted with the ordered image content digest (see
+/// [`prefix_cache::effective_tag`]), so snapshots cannot collide with a
+/// different image occupying the same placeholder span.
 fn has_image_tokens(tokens: &[u32]) -> bool {
     tokens
         .iter()
@@ -667,8 +668,9 @@ impl KvLayer {
 /// own `cur_pos`, per-slot MTP state (`mtp_kv`, `hidden_hist`, lazy GDP verify
 /// checkpoints) and its own `last_hidden` row. Prefix-cache capture/restore
 /// works on these slot buffers via the shared [`PrefixCache`] (media prompts
-/// are never cached). Pixtral vision embeddings are model-level scratch reused
-/// per request and scattered during that slot's prefill chunks.
+/// are cached under their image-digest tag). Pixtral vision embeddings are
+/// model-level scratch reused per request and scattered during that slot's
+/// prefill chunks.
 pub struct SeqSlot {
     pub id: usize,
     pub cur_pos: usize,
@@ -909,6 +911,74 @@ struct SlotMtpPrepRow {
     hist_tok_off: Option<usize>,
 }
 
+/// Host-side LRU cache of projected Pixtral embeddings keyed by
+/// `(grid_h, grid_w, image content hash)`. Chat clients replay every image
+/// attachment in the conversation history on each turn; re-running the
+/// 30-layer vision tower on an already-encoded image costs 2-8 seconds of
+/// TTFT per image per turn, so identical images are served from this cache.
+const VISION_EMBED_CACHE_MAX_BYTES: usize = 256 << 20;
+
+struct VisionEmbedEntry {
+    grid_h: usize,
+    grid_w: usize,
+    content_hash: u64,
+    tick: u64,
+    bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+struct VisionEmbedCache {
+    entries: Vec<VisionEmbedEntry>,
+    total_bytes: usize,
+    tick: u64,
+}
+
+impl VisionEmbedCache {
+    fn get(&mut self, grid_h: usize, grid_w: usize, content_hash: u64) -> Option<&[u8]> {
+        let pos = self.entries.iter().position(|e| {
+            e.grid_h == grid_h && e.grid_w == grid_w && e.content_hash == content_hash
+        })?;
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.entries[pos].tick = tick;
+        Some(&self.entries[pos].bytes)
+    }
+
+    fn insert(&mut self, grid_h: usize, grid_w: usize, content_hash: u64, bytes: Vec<u8>) {
+        if bytes.len() > VISION_EMBED_CACHE_MAX_BYTES {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|e| {
+            e.grid_h == grid_h && e.grid_w == grid_w && e.content_hash == content_hash
+        }) {
+            self.total_bytes = self.total_bytes.saturating_sub(self.entries[pos].bytes.len());
+            self.entries.remove(pos);
+        }
+        while self.total_bytes + bytes.len() > VISION_EMBED_CACHE_MAX_BYTES
+            && !self.entries.is_empty()
+        {
+            let mut oldest = 0usize;
+            for (i, e) in self.entries.iter().enumerate() {
+                if e.tick < self.entries[oldest].tick {
+                    oldest = i;
+                }
+            }
+            let e = self.entries.remove(oldest);
+            self.total_bytes = self.total_bytes.saturating_sub(e.bytes.len());
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.total_bytes += bytes.len();
+        self.entries.push(VisionEmbedEntry {
+            grid_h,
+            grid_w,
+            content_hash,
+            tick,
+            bytes,
+        });
+    }
+}
+
 pub struct Mistral5Model {
     pub cfg: Mistral5Config,
     pub gpu: Gpu,
@@ -921,6 +991,8 @@ pub struct Mistral5Model {
     /// contiguous `[total_image_tokens, HIDDEN]`. Under TP2 the head fills it and
     /// the node receives the identical contents via a lockstep BF16 all-reduce.
     vision_embeds: DevBuf,
+    /// Host LRU of encoder outputs keyed by image content hash (head only).
+    vision_cache: VisionEmbedCache,
     pub max_seq: usize,
     pub tok: std::sync::Arc<super::tok::TekkenTokenizer>,
     ws: Ws,
@@ -1252,6 +1324,7 @@ impl Mistral5Model {
             weights,
             vision,
             vision_embeds: DevBuf::empty(),
+            vision_cache: VisionEmbedCache::default(),
             max_seq,
             tok,
             ws,
@@ -1278,8 +1351,8 @@ impl Mistral5Model {
     // carry per-sequence MTP state (MTP KV cache, hidden history, lazy GDP
     // verify checkpoints) for the speculative decode path. Pixtral image
     // prompts use per-request vision encode + chunked scatter in the slot;
-    // their `hidden_hist` is stored in the slot for MTP warm/draft, and media
-    // prompts never consult or populate the text-only prefix cache.
+    // their `hidden_hist` is stored in the slot for MTP warm/draft, and their
+    // prefix snapshots are tagged with the ordered image content digest.
 
     /// Allocate the lowest-numbered free slot id (buffers are allocated
     /// lazily on first use). Occupancy is tracked by the model; `free_slot`
@@ -1507,7 +1580,8 @@ impl Mistral5Model {
     /// `Op::SlotForward` to the node).
     ///
     /// Head/TP1 consults the shared prefix cache (longest eligible memory/disk
-    /// prefix; media prompts are never eligible), restores it, forwards only
+    /// prefix; image prompts use the content-digest-salted tag), restores it,
+    /// forwards only
     /// the suffix and captures a full-prompt snapshot afterwards; an
     /// exact-length hit restores state/last hidden and runs only lm_head.
     /// Image prompts run the vision tower into the shared
@@ -1546,7 +1620,16 @@ impl Mistral5Model {
             );
         }
         let is_tp_head = self.tp.as_ref().map(|t| t.is_head).unwrap_or(false);
-        let has_media = has_image_tokens(tokens) || !metas.is_empty();
+        // Prompt image identity rides the prefix-cache tag: placeholder token
+        // ids are identical for every image of the same grid, so snapshots
+        // for media prompts are keyed on the ordered image content digest.
+        let media_digest = prefix_cache::media_digest(
+            &images
+                .iter()
+                .map(|im| (im.meta.grid_h, im.meta.grid_w, im.content_hash))
+                .collect::<Vec<_>>(),
+        );
+        let cache_tag = prefix_cache::effective_tag(self.prefix_tag, media_digest);
         // Head/TP1 runs the Pixtral tower BEFORE announcing Op::SlotForward so
         // a vision failure returns to the client while the TP2 node stays idle.
         if !metas.is_empty() {
@@ -1554,7 +1637,6 @@ impl Mistral5Model {
         }
         let cache_ok = prefix_cache::eligible_for_cache(
             true,
-            has_media,
             self.prefix_cache.enabled(),
             tokens.len(),
             self.prefix_cache.min_tokens(),
@@ -1562,8 +1644,7 @@ impl Mistral5Model {
         let mut planned_entry: Option<Arc<prefix_cache::PrefixEntry>> = None;
         let mut planned_len = 0usize;
         if cache_ok {
-            let tag = self.prefix_tag;
-            if let Some(entry) = self.prefix_cache.lookup_longest(tokens, tag) {
+            if let Some(entry) = self.prefix_cache.lookup_longest(tokens, cache_tag) {
                 planned_len = entry.prefix_len;
                 planned_entry = Some(entry);
             }
@@ -1574,6 +1655,7 @@ impl Mistral5Model {
                 tokens: tokens.to_vec(),
                 want_logits,
                 prefix_len: planned_len,
+                media_digest,
                 images: metas.clone(),
             };
             if planned_len > 0 {
@@ -1592,7 +1674,7 @@ impl Mistral5Model {
                     let rejected_len = planned_len;
                     if let Some(entry) = planned_entry.take() {
                         let removed =
-                            self.prefix_cache.forget_candidate(self.prefix_tag, &entry);
+                            self.prefix_cache.forget_candidate(cache_tag, &entry);
                         if self.prefix_cache.log_enabled() {
                             eprintln!(
                                 "[mistral5-prefix] TP node rejected announced slot prefix_len={rejected_len} \
@@ -1610,24 +1692,28 @@ impl Mistral5Model {
                     .broadcast_op(&op)?;
             }
         }
-        self.slot_prefill_exec(slot, tokens, want_logits, planned_entry, &metas)
+        self.slot_prefill_exec(slot, tokens, want_logits, planned_entry, &metas, cache_tag)
     }
 
     /// Node-side entry point used by the TP serving loop for
-    /// `Op::SlotForward { prefix_len, images }`: resolves the announced prefix
-    /// length from this rank's memory/disk cache, invokes `prefix_ack(accepted)`
-    /// when the head announced a non-zero prefix (before restoring/forwarding),
-    /// and then restores/forwards using only the accepted length. Missing,
-    /// corrupt or ineligible entries ack 0 so both ranks fall back to a full
-    /// prefill in lockstep. `images` carries the head's image span metadata
-    /// (empty for text-only requests); the node joins the lockstep embedding
-    /// broadcast inside the executor before forwarding image chunks.
+    /// `Op::SlotForward { prefix_len, media_digest, images }`: resolves the
+    /// announced prefix length from this rank's memory/disk cache, invokes
+    /// `prefix_ack(accepted)` when the head announced a non-zero prefix (before
+    /// restoring/forwarding), and then restores/forwards using only the
+    /// accepted length. `media_digest` is the head's ordered image-content
+    /// digest (0 for text-only) and selects the same media-salted cache tag
+    /// the head used. Missing, corrupt or ineligible entries ack 0 so both
+    /// ranks fall back to a full prefill in lockstep. `images` carries the
+    /// head's image span metadata (empty for text-only requests); the node
+    /// joins the lockstep embedding broadcast inside the executor before
+    /// forwarding image chunks.
     pub fn slot_prefill_tp_node_acked(
         &mut self,
         slot: usize,
         tokens: &[u32],
         want_logits: bool,
         announced_prefix_len: usize,
+        media_digest: u64,
         images: &[ImageMeta],
         prefix_ack: &mut dyn FnMut(usize) -> Result<()>,
     ) -> Result<()> {
@@ -1635,9 +1721,9 @@ impl Mistral5Model {
         let _ = Self::validate_image_prompt(tokens, images)?;
         self.ensure_slot_capacity(slot, tokens.len())?;
         let has_media = has_image_tokens(tokens) || !images.is_empty();
+        let cache_tag = prefix_cache::effective_tag(self.prefix_tag, media_digest);
         let cache_ok = prefix_cache::eligible_for_cache(
             true,
-            has_media,
             self.prefix_cache.enabled(),
             tokens.len(),
             self.prefix_cache.min_tokens(),
@@ -1646,10 +1732,9 @@ impl Mistral5Model {
         let mut accepted = 0usize;
         if announced_prefix_len > 0 {
             if cache_ok {
-                let tag = self.prefix_tag;
                 if let Some(entry) = self.prefix_cache.resolve_announced(
                     tokens,
-                    tag,
+                    cache_tag,
                     announced_prefix_len,
                 ) {
                     let dims = self.prefix_cache.dims();
@@ -1673,19 +1758,19 @@ impl Mistral5Model {
             }
             prefix_ack(accepted)?;
         } else if cache_ok {
-            let tag = self.prefix_tag;
-            let _ = self.prefix_cache.resolve_announced(tokens, tag, 0);
+            let _ = self.prefix_cache.resolve_announced(tokens, cache_tag, 0);
         }
-        self.slot_prefill_exec(slot, tokens, want_logits, planned_entry, images)
+        self.slot_prefill_exec(slot, tokens, want_logits, planned_entry, images, cache_tag)
     }
 
     /// Shared head/node/TP1 slot prefill executor. `planned` is the prefix
-    /// entry both ranks agreed on (None = full prefill; always None for media
-    /// prompts). `metas` are the image spans (empty for text-only); on the head
-    /// `vision_embeds` was already populated before the op broadcast, and the
-    /// node receives the identical rows from the lockstep embedding
-    /// broadcast. Always resets the slot first so a fallback never leaks prior
-    /// request state.
+    /// entry both ranks agreed on (None = full prefill). `cache_tag` is the
+    /// request's effective cache tag (base model tag, or media-digest salted
+    /// for image prompts; identical on both ranks). `metas` are the image
+    /// spans (empty for text-only); on the head `vision_embeds` was already
+    /// populated before the op broadcast, and the node receives the identical
+    /// rows from the lockstep embedding broadcast. Always resets the slot
+    /// first so a fallback never leaks prior request state.
     fn slot_prefill_exec(
         &mut self,
         slot: usize,
@@ -1693,13 +1778,10 @@ impl Mistral5Model {
         want_logits: bool,
         planned: Option<Arc<prefix_cache::PrefixEntry>>,
         metas: &[ImageMeta],
+        cache_tag: u64,
     ) -> Result<()> {
         self.validate_slot_prefill(slot, tokens, metas)?;
         let image_positions = Self::validate_image_prompt(tokens, metas)?;
-        ensure!(
-            planned.is_none() || metas.is_empty(),
-            "slot prefill media prompt must not restore a text prefix cache entry"
-        );
         self.ensure_slot_capacity(slot, tokens.len())?;
         self.slot_reset_local(slot)?;
         let mut start = 0usize;
@@ -1762,7 +1844,6 @@ impl Mistral5Model {
         }
         let min_tokens = self.prefix_cache.min_tokens();
         let snap_stride = self.prefix_cache.snap_stride();
-        let has_media = has_image_tokens(tokens) || !metas.is_empty();
         // Vision: head already encoded before announcing the op; both TP ranks
         // join the lockstep embedding broadcast once per prompt before
         // forwarding any chunk.
@@ -1823,14 +1904,13 @@ impl Mistral5Model {
             }
             self.gpu.sync()?;
             off += n;
-            if !has_media
-                && !last
+            if !last
                 && self.prefix_cache.enabled()
                 && snap_stride > 0
                 && off % snap_stride == 0
                 && off >= min_tokens
             {
-                self.maybe_snapshot_slot_prefix(slot, tokens, off);
+                self.maybe_snapshot_slot_prefix(slot, tokens, off, cache_tag);
             }
         }
         let forwarded = tokens.len().saturating_sub(start);
@@ -1844,11 +1924,10 @@ impl Mistral5Model {
             }
         }
         if !exact_hit
-            && !has_media
             && self.prefix_cache.enabled()
             && tokens.len() >= min_tokens
         {
-            self.maybe_snapshot_slot_prefix(slot, tokens, tokens.len());
+            self.maybe_snapshot_slot_prefix(slot, tokens, tokens.len(), cache_tag);
         }
         Ok(())
     }
@@ -2420,8 +2499,14 @@ impl Mistral5Model {
 
     /// Best-effort per-slot prefix snapshot; any capture/write error is logged
     /// and never fails generation.
-    fn maybe_snapshot_slot_prefix(&mut self, slot: usize, tokens: &[u32], prefix_len: usize) {
-        if let Err(e) = self.try_maybe_snapshot_slot_prefix(slot, tokens, prefix_len) {
+    fn maybe_snapshot_slot_prefix(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        prefix_len: usize,
+        cache_tag: u64,
+    ) {
+        if let Err(e) = self.try_maybe_snapshot_slot_prefix(slot, tokens, prefix_len, cache_tag) {
             if self.prefix_cache.log_enabled() {
                 eprintln!(
                     "[mistral5-prefix] slot {slot} snapshot len={prefix_len} failed (ignored): {e:#}"
@@ -2435,6 +2520,7 @@ impl Mistral5Model {
         slot: usize,
         tokens: &[u32],
         prefix_len: usize,
+        cache_tag: u64,
     ) -> Result<()> {
         if !self.prefix_cache.enabled() {
             return Ok(());
@@ -2451,16 +2537,6 @@ impl Mistral5Model {
             || prefix_len > self.max_seq
             || prefix_len > slot_cap
         {
-            return Ok(());
-        }
-        let prefix_tokens = &tokens[..prefix_len];
-        if has_image_tokens(prefix_tokens) {
-            if self.prefix_cache.log_enabled() {
-                eprintln!(
-                    "[mistral5-prefix] slot {slot} skip snapshot len={} (contains image tokens)",
-                    prefix_len
-                );
-            }
             return Ok(());
         }
         let bytes = match self.prefix_cache.dims().checked_entry_bytes(prefix_len) {
@@ -2502,7 +2578,7 @@ impl Mistral5Model {
         let bytes = entry.byte_len();
         let n_layers = entry.layers.len();
         let t_ins = std::time::Instant::now();
-        self.prefix_cache.insert(Arc::new(entry), self.prefix_tag);
+        self.prefix_cache.insert(Arc::new(entry), cache_tag);
         let ins_ms = t_ins.elapsed().as_secs_f64() * 1000.0;
         if self.prefix_cache.log_enabled() {
             eprintln!(
@@ -4008,9 +4084,30 @@ impl Mistral5Model {
                 "image[{i}] metadata mismatch between patches and prompt"
             );
             let out_ptr = self.vision_embeds.ptr + (row * HIDDEN * 2) as u64;
-            vision
-                .encode_image(&self.gpu, &im.patches, meta.grid_h, meta.grid_w, out_ptr)
-                .with_context(|| format!("vision encode image[{i}]"))?;
+            let embed_bytes = meta.token_count * HIDDEN * 2;
+            if let Some(bytes) = self.vision_cache.get(meta.grid_h, meta.grid_w, im.content_hash) {
+                ensure!(
+                    bytes.len() == embed_bytes,
+                    "vision cache entry size {} != expected {embed_bytes} (grid {}x{})",
+                    bytes.len(),
+                    meta.grid_h,
+                    meta.grid_w
+                );
+                self.gpu.htod(out_ptr, bytes)?;
+                self.gpu.sync()?;
+                eprintln!(
+                    "[mistral5] vision cache hit grid {}x{} ({} tokens)",
+                    meta.grid_h, meta.grid_w, meta.token_count
+                );
+            } else {
+                vision
+                    .encode_image(&self.gpu, &im.patches, meta.grid_h, meta.grid_w, out_ptr)
+                    .with_context(|| format!("vision encode image[{i}]"))?;
+                let mut buf = vec![0u8; embed_bytes];
+                self.gpu.dtoh_at::<u8>(out_ptr, &mut buf)?;
+                self.vision_cache
+                    .insert(meta.grid_h, meta.grid_w, im.content_hash, buf);
+            }
             row += meta.token_count;
         }
         Ok(())

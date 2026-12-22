@@ -12,7 +12,9 @@
 
 use super::config::*;
 use super::tok::TekkenTokenizer;
-use super::vision::preproc::{process_image_url, ImageProcessOptions, ProcessedImage};
+use super::vision::preproc::{
+    process_image_url_cached, ImageProcessOptions, ProcessedImage,
+};
 use super::vision::{emit_image_placeholders, MAX_IMAGES_PER_REQUEST, MAX_TOTAL_PATCHES};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{Map, Value};
@@ -426,7 +428,7 @@ fn encode_message_parts(
                 if images.len() >= MAX_IMAGES_PER_REQUEST {
                     bail!("too many images in one request (maximum {MAX_IMAGES_PER_REQUEST})");
                 }
-                let img = process_image_url(url, &ImageProcessOptions::default())
+                let img = process_image_url_cached(url, &ImageProcessOptions::default())
                     .map_err(|e| anyhow!("invalid image: {e:#}"))?;
                 let total_patches: usize =
                     images.iter().map(|i| i.image.num_patches()).sum::<usize>() + img.num_patches();

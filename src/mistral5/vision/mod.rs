@@ -13,8 +13,8 @@ pub mod tower;
 
 pub use preproc::{
     emit_image_placeholders, image_token_positions, pixtral_image_grid, process_image_bytes,
-    process_image_url, validate_image_placeholders, ImageProcessOptions, PixtralGrid,
-    ProcessedImage, CLIP_MEAN, CLIP_STD,
+    process_image_url, process_image_url_cached, validate_image_placeholders, ImageProcessOptions,
+    PixtralGrid, ProcessedImage, CLIP_MEAN, CLIP_STD,
 };
 
 use crate::mistral5::config::{HIDDEN, VISION_SPATIAL_MERGE};
@@ -101,12 +101,18 @@ pub struct ImageInput {
     pub meta: ImageMeta,
     /// BF16 patch bits `[grid_h * grid_w, 588]` (C, ph, pw) layout.
     pub patches: Vec<u16>,
+    /// 64-bit content hash of the encoded image bytes (vision/prefix cache identity).
+    pub content_hash: u64,
 }
 
 impl ImageInput {
     pub fn from_processed(img: ProcessedImage, token_offset: usize) -> Self {
         let meta = ImageMeta::new(token_offset, img.grid_h, img.grid_w);
-        Self { meta, patches: img.patches_bf16 }
+        Self {
+            meta,
+            patches: img.patches_bf16,
+            content_hash: img.content_hash,
+        }
     }
 
     pub fn validate(&self) -> Result<(), String> {
