@@ -54,6 +54,7 @@ use axum::Router;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -99,6 +100,12 @@ struct App {
     /// Shared vocabulary byte trie for `crate::json_schema`, built lazily on the first
     /// schema-constrained request (262K Tekken ids; one trie per server process).
     schema_vocab: Arc<OnceLock<VocabTable>>,
+    /// Shared scheduler-policy default for loop detection (`parse_loop_detect`).
+    default_loop_detect: Option<(usize, usize)>,
+    /// True while the scheduler/model worker thread is alive (shared /health + /metrics).
+    worker_alive: Arc<AtomicBool>,
+    /// Optional OTel generation-telemetry emitter (`--otel-endpoint`; None = off).
+    otel: Option<Arc<crate::otel::OtelSink>>,
 }
 
 fn arg_val(args: &[String], name: &str) -> Option<String> {
@@ -133,15 +140,17 @@ fn parse_tp_world(args: &[String]) -> Option<u32> {
     None
 }
 
-fn arg_or_env(args: &[String], flag: &str, env: &str) -> Option<String> {
-    arg_val(args, flag).or_else(|| std::env::var(env).ok().filter(|s| !s.trim().is_empty()))
+fn arg_or_env(args: &[String], flag: &str, _env: &str) -> Option<String> {
+    // CLI-1: options come from the shared registry (or argv), never the environment.
+    // Explicit argv first so direct callers/tests that predate main's parse_cli still parse.
+    arg_val(args, flag).or_else(|| crate::opt_or_arg(args, flag))
 }
 
-/// Parse scheduler/admission settings. CLI flags win over env vars:
-///   --max-batch N / MISTRAL5_MAX_BATCH               active job limit (default 1, 1..=MAX_BATCH_SLOTS)
-///   --max-queue N / MISTRAL5_MAX_QUEUE               waiting queue cap (default 16, 1..=4096)
-///   --queue-timeout-ms MS / MISTRAL5_QUEUE_TIMEOUT_MS    0 = disabled (default 120000)
-///   --generation-timeout-ms MS / MISTRAL5_GENERATION_TIMEOUT_MS  0 = disabled (default 0)
+/// Parse scheduler/admission settings (shared option registry; former env names are refused):
+///   --max-batch N                   active job limit (default 1, 1..=MAX_BATCH_SLOTS)
+///   --max-queue N                   waiting queue cap (default 16, 1..=4096)
+///   --queue-timeout-ms MS           0 = disabled (default 120000)
+///   --generation-timeout-ms MS      0 = disabled (default 0)
 fn parse_scheduler_config(args: &[String]) -> Result<SchedulerConfig> {
     let parse_num = |flag: &str, env: &str, default: usize, min: usize, max: usize| -> Result<usize> {
         match arg_or_env(args, flag, env) {
@@ -194,12 +203,12 @@ fn parse_scheduler_config(args: &[String]) -> Result<SchedulerConfig> {
 }
 
 pub fn run(args: &[String], model_dir: &str) -> Result<()> {
-    let host = arg_val(args, "--host").unwrap_or_else(|| "127.0.0.1".to_string());
-    let port: u16 = arg_val(args, "--port")
+    let host = arg_or_env(args, "--host", "").unwrap_or_else(|| "127.0.0.1".to_string());
+    let port: u16 = arg_or_env(args, "--port", "")
         .and_then(|s| s.parse().ok())
         .unwrap_or(9000);
-    let max_seq_req: usize = match arg_val(args, "--max-seq-len")
-        .or_else(|| arg_val(args, "--max-context"))
+    let max_seq_req: usize = match arg_or_env(args, "--max-seq-len", "")
+        .or_else(|| arg_or_env(args, "--max-context", ""))
     {
         Some(s) => s
             .parse()
@@ -209,12 +218,18 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     if max_seq_req == 0 {
         return Err(anyhow!("--max-seq-len/--max-context must be >= 1 (got 0)"));
     }
-    let model_name = arg_val(args, "--model-id").unwrap_or_else(|| "mistral-5-nano".to_string());
-    let default_effort = arg_val(args, "--default-reasoning-effort")
-        .or_else(|| std::env::var("CHONKENGINE_DEFAULT_REASONING_EFFORT").ok())
+    let model_name = arg_or_env(args, "--model-id", "").unwrap_or_else(|| "mistral-5-nano".to_string());
+    let default_effort = arg_or_env(args, "--default-reasoning-effort", "")
         .unwrap_or_else(|| "max".to_string());
-    let api_key = arg_val(args, "--api-key");
+    let api_key = arg_or_env(args, "--api-key", "");
     let sched_cfg = parse_scheduler_config(args)?;
+    // Shared cross-family boot plumbing (the same modules every serving family wires).
+    crate::dispatch_assert::init_from_opts();
+    let _ = crate::kelly_sched::set_from_args(args).map_err(|e| anyhow!("{e}"))?;
+    crate::tool_scrub::boot_notice();
+    let default_loop_detect = crate::ling32::serve::parse_loop_detect(args)?;
+    crate::metrics::set_max_batch(sched_cfg.max_batch);
+    debug_assert!(crate::elastic_pool::supports_family("mistral5"));
 
     let t0 = std::time::Instant::now();
     let tp_world = parse_tp_world(args).unwrap_or(1);
@@ -247,6 +262,29 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     let max_seq = model.max_seq;
     let has_vision = model.cfg.has_vision;
     let tok = model.tok.clone();
+    // Unified-memory hygiene + shared hardware/observability wiring after the weights are on.
+    crate::uma_mem::trim(&model.gpu.dev);
+    let _ = crate::l2_pin::init_persisting_l2(&model.gpu.dev);
+    crate::kv_vmm::bind_notice();
+    if tp_world > 1 {
+        crate::kv_vmm::note_tp_role();
+    }
+    let _ = crate::cpu_affinity::apply_for_serve(args, &[], "mistral5");
+    let otel_sink = crate::otel::sink_from_args(args, &model_name, Some(tp_world))?;
+    let prefix_on = crate::mistral5::opt_bool("MISTRAL5_PREFIX_CACHE", true);
+    let mtp_on = crate::mistral5::opt_bool("MISTRAL5_MTP", true) && model.mtp_available();
+    let graph_on = crate::mistral5::opt_bool("MISTRAL5_GRAPH", true);
+    crate::family_defaults::record_family(
+        "mistral5",
+        tp_world as usize,
+        vec![
+            crate::family_defaults::resolved("max-batch", sched_cfg.max_batch.to_string()),
+            crate::family_defaults::resolved("max-seq-len", max_seq.to_string()),
+            crate::family_defaults::resolved("prefix-cache", if prefix_on { "on" } else { "off" }),
+            crate::family_defaults::resolved("mtp", if mtp_on { "on" } else { "off" }),
+            crate::family_defaults::resolved("cuda-graph", if graph_on { "on" } else { "off" }),
+        ],
+    );
     let default_effort = resolve_default_effort(&tok, &default_effort)?;
     eprintln!(
         "[mistral5] ready in {:.1}s; expert_fmt={:?} kv={} vision={}",
@@ -275,15 +313,32 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
             .unwrap_or_else(|| "disabled".to_string()),
     );
     let model = Arc::new(Mutex::new(model));
+    let worker_alive = Arc::new(AtomicBool::new(false));
     {
         let sched = sched.clone();
         let model = model.clone();
         let tok_worker = tok.clone();
+        let alive = worker_alive.clone();
         std::thread::Builder::new()
             .name("mistral5-sched".to_string())
-            .spawn(move || scheduler_worker_loop(sched, model, tok_worker))
+            .spawn(move || scheduler_worker_loop(sched, model, tok_worker, alive))
             .context("spawn mistral5 scheduler worker")?;
     }
+    let kv_label = if model_uses_fp8_kv(&model) { "fp8" } else { "bf16" };
+    let url = format!("http://{host}:{port}");
+    crate::boot_report::serving(&crate::boot_report::ServingLine {
+        family: "mistral5",
+        model: &model_name,
+        tp: tp_world,
+        ctx: max_seq,
+        batch: sched_cfg.max_batch,
+        kv: kv_label,
+        prefix: if prefix_on { "on" } else { "off" },
+        mtp: if mtp_on { "on" } else { "none" },
+        spec: if mtp_on { "mtp" } else { "plain" },
+        port,
+        url: url.clone(),
+    });
     let app = Arc::new(App {
         sched,
         tok,
@@ -293,23 +348,30 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
         api_key: api_key.map(Arc::new),
         has_vision,
         schema_vocab: Arc::new(OnceLock::new()),
+        default_loop_detect,
+        worker_alive,
+        otel: otel_sink.clone(),
     });
     let router = Router::new()
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
         .route("/v1/models", get(models))
-        .route("/v1/models/:id", get(model_one))
+        .route("/v1/models/*id", get(model_one))
         .route("/health", get(health))
+        .route("/metrics", get(metrics))
         .route("/tokenize", post(tokenize))
         .route("/v1/tokenize", post(tokenize))
-        .route("/v1/detokenize", post(detokenize))
-        .with_state(app);
+        .route("/v1/detokenize", post(detokenize));
+    let router = crate::server::apply_common_shell(router).with_state(app);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .context("tokio runtime")?;
     rt.block_on(async move {
+        if let Some(sink) = otel_sink {
+            tokio::spawn(crate::otel::run_sender(sink));
+        }
         let addr = format!("{host}:{port}");
         let listener = tokio::net::TcpListener::bind(&addr)
             .await
@@ -317,6 +379,13 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
         eprintln!("[mistral5] listening on http://{addr}/v1");
         axum::serve(listener, router).tcp_nodelay(true).await.context("axum serve")
     })
+}
+
+fn model_uses_fp8_kv(model: &Arc<Mutex<Mistral5Model>>) -> bool {
+    model
+        .lock()
+        .map(|m| m.cfg.dsa_fp8_kv)
+        .unwrap_or(false)
 }
 
 fn json_err(status: u16, msg: &str) -> Response {
@@ -358,45 +427,49 @@ fn check_auth(a: &App, headers: &HeaderMap) -> Option<Response> {
 }
 
 async fn health(State(a): State<Arc<App>>) -> Response {
+    crate::server::health_response(a.worker_alive.load(Ordering::Relaxed))
+}
+
+async fn metrics(State(a): State<Arc<App>>) -> Response {
+    let alive = a.worker_alive.load(Ordering::Relaxed);
     let (active, queued) = a.sched.counts();
     let stats = a.sched.stats();
-    json_ok(json!({
-        "status": "ok",
-        "model": *a.model_name,
-        "scheduler": {
-            "max_batch": a.sched.config().max_batch,
-            "max_queue": a.sched.config().max_queue,
-            "active": active,
-            "queued": queued,
-            "submitted": stats.submitted,
-            "admitted": stats.admitted,
-            "rejected_queue_full": stats.rejected_queue_full,
-            "dropped_cancelled": stats.dropped_cancelled,
-            "dropped_queue_timeout": stats.dropped_queue_timeout,
-        }
-    }))
+    let cfg = a.sched.config();
+    let mut body = crate::metrics::render(alive);
+    crate::family_defaults::metrics_append(&mut body);
+    body.push_str(&format!(
+        "# HELP velogb10_mistral5_worker_alive Mistral 5 Nano scheduler/model worker liveness.\n# TYPE velogb10_mistral5_worker_alive gauge\nvelogb10_mistral5_worker_alive {}\n\
+         # HELP velogb10_mistral5_requests_active Active requests in the slot engine.\n# TYPE velogb10_mistral5_requests_active gauge\nvelogb10_mistral5_requests_active {active}\n\
+         # HELP velogb10_mistral5_requests_queued Waiting requests.\n# TYPE velogb10_mistral5_requests_queued gauge\nvelogb10_mistral5_requests_queued {queued}\n\
+         # HELP velogb10_mistral5_requests_total Requests accepted into the scheduler.\n# TYPE velogb10_mistral5_requests_total counter\nvelogb10_mistral5_requests_total {}\n\
+         # HELP velogb10_mistral5_requests_admitted Requests admitted to slots.\n# TYPE velogb10_mistral5_requests_admitted counter\nvelogb10_mistral5_requests_admitted {}\n\
+         # HELP velogb10_mistral5_requests_rejected_queue_full Submissions rejected because the queue was full.\n# TYPE velogb10_mistral5_requests_rejected_queue_full counter\nvelogb10_mistral5_requests_rejected_queue_full {}\n\
+         # HELP velogb10_mistral5_requests_cancelled_waiting Queued requests dropped on cancellation.\n# TYPE velogb10_mistral5_requests_cancelled_waiting counter\nvelogb10_mistral5_requests_cancelled_waiting {}\n\
+         # HELP velogb10_mistral5_requests_queue_timeout Queued requests dropped on queue timeout.\n# TYPE velogb10_mistral5_requests_queue_timeout counter\nvelogb10_mistral5_requests_queue_timeout {}\n\
+         # HELP velogb10_mistral5_max_batch Configured maximum active slots.\n# TYPE velogb10_mistral5_max_batch gauge\nvelogb10_mistral5_max_batch {}\n\
+         # HELP velogb10_mistral5_max_queue Configured waiting queue cap.\n# TYPE velogb10_mistral5_max_queue gauge\nvelogb10_mistral5_max_queue {}\n",
+        u8::from(alive),
+        stats.submitted,
+        stats.admitted,
+        stats.rejected_queue_full,
+        stats.dropped_cancelled,
+        stats.dropped_queue_timeout,
+        cfg.max_batch,
+        cfg.max_queue,
+    ));
+    crate::server::metrics_response(body)
 }
 
 fn model_card(a: &App) -> Value {
-    json!({
-        "id": *a.model_name,
-        "object": "model",
-        "created": 1797626396i64,
-        "owned_by": "mistral5",
-        "max_model_len": a.max_seq
-    })
+    crate::server::model_card(&a.model_name, 1797626396, "mistral5", a.max_seq)
 }
 
 async fn models(State(a): State<Arc<App>>) -> Response {
-    json_ok(json!({"object": "list", "data": [model_card(&a)]}))
+    crate::server::models_list_response(model_card(&a))
 }
 
 async fn model_one(State(a): State<Arc<App>>, AxPath(id): AxPath<String>) -> Response {
-    if id == *a.model_name {
-        json_ok(model_card(&a))
-    } else {
-        json_err(404, "model not found")
-    }
+    crate::server::model_one_response(&id, &a.model_name, model_card(&a))
 }
 
 fn valid_tool_name(name: &str) -> bool {
@@ -1497,6 +1570,10 @@ struct ParsedChat {
     n: usize,
     stream: bool,
     include_usage: bool,
+    /// Per-request thinking budget (`thinking_token_budget`; None = unlimited/absent).
+    think_budget_cap: Option<usize>,
+    /// Shared loop-detector config (window, min reps), from `--loop-detect`.
+    loop_detect: Option<(usize, usize)>,
 }
 
 impl Clone for ParsedChat {
@@ -1518,6 +1595,8 @@ impl Clone for ParsedChat {
             n: self.n,
             stream: self.stream,
             include_usage: self.include_usage,
+            think_budget_cap: self.think_budget_cap,
+            loop_detect: self.loop_detect,
         }
     }
 }
@@ -1762,6 +1841,8 @@ fn parse_chat_request(a: &App, v: &Value) -> Result<ParsedChat, String> {
     let stop_ids = merged_stop_ids(&a.tok, extra_stop_ids);
     let logprobs = parse_chat_logprobs(v)?;
     let n = parse_n(v)?;
+    let think_budget_cap = crate::think_budget::parse_value(v.get("thinking_token_budget"))
+        .map_err(|e| e.to_string())?;
     Ok(ParsedChat {
         prompt_ids,
         images,
@@ -1779,6 +1860,8 @@ fn parse_chat_request(a: &App, v: &Value) -> Result<ParsedChat, String> {
         n,
         stream,
         include_usage,
+        think_budget_cap,
+        loop_detect: a.default_loop_detect,
     })
 }
 
@@ -1800,6 +1883,7 @@ struct ParsedCompletion {
     stream: bool,
     include_usage: bool,
     prompt_tokens: usize,
+    loop_detect: Option<(usize, usize)>,
 }
 
 /// Encode a raw `/v1/completions` prompt with Tekken/Mistral rules: no chat template, plain
@@ -1928,6 +2012,7 @@ fn parse_completions_request(a: &App, v: &Value) -> Result<ParsedCompletion, Str
         stream,
         include_usage,
         prompt_tokens,
+        loop_detect: a.default_loop_detect,
     })
 }
 
@@ -2372,6 +2457,10 @@ struct GenSpec {
     /// Offered tools active (`tool_choice` != none); permits [TOOL_CALLS]/[ARGS]/[CALL_ID]
     /// control tokens when special preservation is otherwise off.
     tools_active: bool,
+    /// Per-request thinking budget cap from `thinking_token_budget` (None = unlimited).
+    think_budget_cap: Option<usize>,
+    /// Shared streaming-loop detector config (window, min reps) from `--loop-detect`.
+    loop_detect: Option<(usize, usize)>,
 }
 
 enum GenEvent {
@@ -2394,6 +2483,10 @@ struct GenSummary {
     /// token budget). Used by streaming tool-call decoding to suppress a truncated raw tool
     /// region after a stop string.
     stopped_by_string: bool,
+    /// `loop_detected` when the shared streaming loop detector ended the reply.
+    stop_reason: Option<String>,
+    /// Wall-clock time the first output token was accepted (for shared request metrics).
+    first_token: Option<Instant>,
 }
 
 #[derive(Clone, Debug)]
@@ -2501,6 +2594,12 @@ fn emit_content_to(
 /// draft distributions need no sorted truncation); ineligible requests use
 /// plain per-slot decode with the standard sampler.
 fn spec_mtp_eligible(spec: &GenSpec, mtp_available: bool) -> bool {
+    // A request with `thinking_token_budget` runs plain decode so the shared budget filter
+    // sees every emitted token in order (speculative batches would be committed before the
+    // forced `[/THINK]` replacement can change them).
+    if spec.think_budget_cap.is_some() {
+        return false;
+    }
     let base = spec.sampling.presence_penalty == 0.0
         && spec.sampling.frequency_penalty == 0.0
         && spec.extra.is_default()
@@ -2518,7 +2617,7 @@ fn spec_mtp_eligible(spec: &GenSpec, mtp_available: bool) -> bool {
 }
 
 fn mtp_depth() -> usize {
-    std::env::var("MISTRAL5_MTP_DEPTH")
+    crate::mistral5::opt_var("MISTRAL5_MTP_DEPTH")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(3)
@@ -2529,7 +2628,7 @@ fn mtp_depth() -> usize {
 /// low-acceptance prose: the third draft+verify row costs more than its expected
 /// recovery (measured +10-20% temp=1 prose vs depth 3); greedy keeps `mtp_depth()`.
 fn stochastic_mtp_depth() -> usize {
-    std::env::var("MISTRAL5_STOCHASTIC_MTP_DEPTH")
+    crate::mistral5::opt_var("MISTRAL5_STOCHASTIC_MTP_DEPTH")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(2)
@@ -2537,10 +2636,7 @@ fn stochastic_mtp_depth() -> usize {
 }
 
 fn env_flag_enabled(name: &str) -> bool {
-    match std::env::var(name) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
-        Err(_) => true,
-    }
+    crate::mistral5::opt_bool(name, true)
 }
 
 /// Greedy MTP verification is exact argmax, so adaptive draft depth does not
@@ -2552,13 +2648,13 @@ fn greedy_mtp_depth_for_slots(mtp_slots: usize) -> usize {
     if !env_flag_enabled("MISTRAL5_MTP_ADAPTIVE") || base <= 1 {
         return base;
     }
-    let threshold = std::env::var("MISTRAL5_MTP_GREEDY_CONC_SLOTS")
+    let threshold = crate::mistral5::opt_var("MISTRAL5_MTP_GREEDY_CONC_SLOTS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(2)
         .max(1);
     if mtp_slots >= threshold {
-        std::env::var("MISTRAL5_MTP_GREEDY_CONC_DEPTH")
+        crate::mistral5::opt_var("MISTRAL5_MTP_GREEDY_CONC_DEPTH")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(1)
@@ -2571,7 +2667,7 @@ fn greedy_mtp_depth_for_slots(mtp_slots: usize) -> usize {
 /// Draft temperature scale applied to stochastic MTP drafts
 /// (`MISTRAL5_DRAFT_TEMP_FACTOR`, default 0.7).
 fn draft_temp_factor() -> f32 {
-    std::env::var("MISTRAL5_DRAFT_TEMP_FACTOR")
+    crate::mistral5::opt_var("MISTRAL5_DRAFT_TEMP_FACTOR")
         .ok()
         .and_then(|s| s.parse::<f32>().ok())
         .filter(|v| v.is_finite() && *v > 0.0)
@@ -2588,7 +2684,7 @@ fn dyn_mtp_enabled() -> bool {
 }
 
 fn dyn_mtp_threshold(name: &str, default: f32) -> f32 {
-    std::env::var(name)
+    crate::mistral5::opt_var(name)
         .ok()
         .and_then(|s| s.parse::<f32>().ok())
         .filter(|v| v.is_finite())
@@ -2664,19 +2760,28 @@ impl TaskKind {
 /// decode for the rest, and per-request Pixtral vision prefills inside slots. `max_batch=1`
 /// simply runs one slot; the same admission, queue timeout, cancellation and output paths
 /// apply at every batch size.
+struct WorkerAliveGuard(Arc<AtomicBool>);
+
+impl Drop for WorkerAliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
 fn scheduler_worker_loop(
     sched: Arc<Scheduler<GenerationTask>>,
     model: Arc<Mutex<Mistral5Model>>,
     tok: Arc<TekkenTokenizer>,
+    alive: Arc<AtomicBool>,
 ) {
+    crate::cpu_affinity::pin_worker();
+    alive.store(true, Ordering::Relaxed);
+    let _alive_guard = WorkerAliveGuard(alive);
     let cfg = sched.config().clone();
     let max_batch = cfg.max_batch.max(1);
     let batch_window = if max_batch > 1 {
-        let ms = std::env::var("MISTRAL5_BATCH_WINDOW_MS")
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(2)
-            .min(50);
+        let ms = crate::mistral5::opt_usize("MISTRAL5_BATCH_WINDOW_MS", 2)
+            .min(50) as u64;
         Duration::from_millis(ms)
     } else {
         Duration::ZERO
@@ -2786,6 +2891,10 @@ fn make_stream_task(spec: GenSpec, tx: std::sync::mpsc::SyncSender<WorkerMsg>) -
 struct GenState {
     rng: Rng,
     schema_guard: Option<SchemaGuard>,
+    think_budget: Option<crate::think_budget::ThinkBudget>,
+    loop_det: Option<crate::loop_detect::LoopDetector>,
+    stop_reason: Option<String>,
+    first_token: Option<Instant>,
     generated: Vec<u32>,
     in_think: bool,
     reasoning: String,
@@ -2816,9 +2925,22 @@ impl GenState {
             42
         };
         let seed = spec.sampling.seed.unwrap_or(default_seed);
+        let think_budget = spec.think_budget_cap.map(|budget| {
+            crate::think_budget::ThinkBudget::new(
+                budget,
+                mistral_think_markers(),
+                &spec.prompt_ids,
+            )
+        });
         Self {
             rng: Rng::new(seed),
             schema_guard: spec.schema.clone().map(SchemaGuard::new),
+            think_budget,
+            loop_det: spec
+                .loop_detect
+                .map(|(w, r)| crate::loop_detect::LoopDetector::for_stop_on_loop(w, r)),
+            stop_reason: None,
+            first_token: None,
             generated: Vec::new(),
             in_think: false,
             reasoning: String::new(),
@@ -2867,6 +2989,7 @@ impl GenState {
         tok: &TekkenTokenizer,
         emit: &mut dyn FnMut(GenEvent),
     ) -> Result<(), String> {
+        let id = crate::think_budget::filter_tok(&mut self.think_budget, id);
         if spec.stop_ids.contains(&id) {
             self.finish = "stop".to_string();
             self.done = true;
@@ -2884,7 +3007,25 @@ impl GenState {
             }
             schema_step = Some(step);
         }
+        if let Some(ld) = self.loop_det.as_mut() {
+            if ld.feed(id) {
+                if let Some(period) = ld.period() {
+                    eprintln!(
+                        "[mistral5] loop_detected: stopped after {} tokens (period={period})",
+                        ld.total()
+                    );
+                }
+                self.finish = "stop".to_string();
+                self.stopped = true;
+                self.stop_reason = Some("loop_detected".to_string());
+                self.done = true;
+                return Ok(());
+            }
+        }
         self.generated.push(id);
+        if self.first_token.is_none() {
+            self.first_token = Some(Instant::now());
+        }
         let mut hit_content_stop = false;
         if spec.parse_channels && id == TOK_BEGIN_THINK {
             self.in_think = true;
@@ -3044,7 +3185,18 @@ impl GenState {
             content_logprobs,
             generated: self.generated.clone(),
             stopped_by_string: self.stopped_by_string,
+            stop_reason: self.stop_reason.clone(),
+            first_token: self.first_token,
         }
+    }
+}
+
+/// Mistral 5 `[THINK]` / `[/THINK]` control-token markers for the shared thinking budget.
+fn mistral_think_markers() -> crate::think_budget::Markers {
+    crate::think_budget::Markers {
+        start: vec![TOK_BEGIN_THINK],
+        end: vec![TOK_END_THINK],
+        force: vec![TOK_END_THINK],
     }
 }
 
@@ -3057,6 +3209,8 @@ fn empty_summary() -> GenSummary {
         content_logprobs: Vec::new(),
         generated: Vec::new(),
         stopped_by_string: false,
+        stop_reason: None,
+        first_token: None,
     }
 }
 
@@ -3298,7 +3452,7 @@ fn run_batched_jobs(
         }
 
         let round_t0 = std::time::Instant::now();
-        let spec_log = std::env::var("MISTRAL5_SPEC_LOG").is_ok();
+        let spec_log = crate::mistral5::opt_bool("MISTRAL5_SPEC_LOG", false);
         let mut round_stats: Vec<(usize, usize, usize, usize, bool, f32)> = Vec::new();
 
         // Build one packed round: plain steps for non-MTP slots and verify groups
@@ -3702,9 +3856,10 @@ fn submit_stream_choice(
     cancel: &CancelToken,
 ) -> Result<StreamChoice, SubmitError> {
     let (tx, rx) = std::sync::mpsc::sync_channel::<WorkerMsg>(64);
+    let rem_hint = spec.prompt_ids.len();
     let task = make_stream_task(spec, tx);
     let submit_time = Instant::now();
-    sched.submit(task, cancel.clone())?;
+    sched.submit_with_hint(task, cancel.clone(), rem_hint)?;
     Ok(StreamChoice { rx, submit_time })
 }
 
@@ -3783,10 +3938,11 @@ async fn wait_single_job(
 ) -> Result<GenSummary, WaitError> {
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let rem_hint = spec.prompt_ids.len();
     let task = make_single_task(spec, started_tx, done_tx);
     let submit_time = Instant::now();
     let queue_timeout = sched.config().queue_timeout;
-    if let Err(e) = sched.submit(task, cancel.clone()) {
+    if let Err(e) = sched.submit_with_hint(task, cancel.clone(), rem_hint) {
         return Err(match e {
             SubmitError::QueueFull => WaitError::QueueFull,
             SubmitError::Closed => WaitError::Closed,
@@ -3924,6 +4080,8 @@ fn chat_gen_spec(req: &ParsedChat, choice: usize, base_seed: u64) -> GenSpec {
         parse_channels: true,
         preserve_special: req.preserve_special,
         tools_active: req.tools_active,
+        think_budget_cap: req.think_budget_cap,
+        loop_detect: req.loop_detect,
     }
 }
 
@@ -3949,6 +4107,8 @@ fn completion_gen_spec(
         parse_channels: false,
         preserve_special: false,
         tools_active: false,
+        think_budget_cap: None,
+        loop_detect: req.loop_detect,
     }
 }
 
@@ -4061,6 +4221,71 @@ fn sse_chat_chunk(
         "choices": [Value::Object(choice)]
     });
     format!("data: {}\n\n", v)
+}
+
+/// Streaming chat finish chunk with an optional `stop_reason` (e.g. `loop_detected`).
+fn sse_chat_finish_chunk(
+    id: &str,
+    created: i64,
+    model: &str,
+    index: usize,
+    finish_reason: &str,
+    logprobs: Option<Value>,
+    stop_reason: Option<&str>,
+) -> String {
+    let mut choice = Map::new();
+    choice.insert("index".into(), json!(index));
+    choice.insert("delta".into(), json!({}));
+    choice.insert("logprobs".into(), logprobs.unwrap_or(Value::Null));
+    choice.insert("finish_reason".into(), Value::String(finish_reason.to_string()));
+    if let Some(sr) = stop_reason {
+        choice.insert("stop_reason".into(), Value::String(sr.to_string()));
+    }
+    let v = json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [Value::Object(choice)]
+    });
+    format!("data: {}\n\n", v)
+}
+
+/// Apply the shared emission-side tool-secret scrubber to parsed tool-call arguments.
+fn scrub_tool_call_args(
+    calls: &mut [ToolCallOut],
+    scrubber: Option<&crate::tool_scrub::Scrubber>,
+) {
+    if let Some(sc) = scrubber {
+        for tc in calls.iter_mut() {
+            tc.arguments = sc.scrub_full(&tc.arguments).into_owned();
+        }
+    }
+}
+
+/// Convert the family's parsed tool calls to the shared `tool_trace` record shape.
+/// True when `--tool-trace` is armed (so the prompt decode for capture is skipped otherwise).
+fn tool_trace_armed() -> bool {
+    crate::opts::get(crate::opt!("tool-trace"))
+        .map(|p| {
+            let p = p.trim();
+            !p.is_empty() && p != "off" && p != "0"
+        })
+        .unwrap_or(false)
+}
+
+fn shared_tool_calls(calls: &[ToolCallOut]) -> Vec<crate::tokenizer::ToolCall> {
+    calls
+        .iter()
+        .map(|c| crate::tokenizer::ToolCall {
+            id: c.id.clone(),
+            kind: "function".to_string(),
+            function: crate::tokenizer::FunctionCall {
+                name: c.name.clone(),
+                arguments: c.arguments.clone(),
+            },
+        })
+        .collect()
 }
 
 fn sse_text_chunk(
@@ -4226,6 +4451,25 @@ async fn chat_completions(
     let schema_enforced = req.schema.is_some();
     let schema_unenforced = req.schema_unenforced;
     let want_logprobs = req.logprobs.is_some();
+    let scrub_mode = crate::tool_scrub::Mode::from_opt();
+    let scrub_msgs = (scrub_mode != crate::tool_scrub::Mode::Off)
+        .then(|| crate::tool_scrub::messages_from_json(v.get("messages")));
+    let trace_turn = if tool_trace_armed() && crate::tool_trace::has_tool_context(&v) {
+        let prompt_text = a.tok.decode(&req.prompt_ids, false);
+        crate::tool_trace::capture(
+            &prompt_text,
+            json!({
+                "family": "mistral5",
+                "req_id": id,
+                "model": *model_name,
+                "prompt_tokens": prompt_tokens,
+                "stream": req.stream,
+            }),
+        )
+    } else {
+        None
+    };
+    let mut metrics_req = crate::metrics::Req::start(prompt_tokens);
 
     if !req.stream {
         let cancel = CancelToken::new();
@@ -4237,36 +4481,51 @@ async fn chat_completions(
         let mut sums = Vec::with_capacity(req.n);
         for i in 0..req.n {
             if cancel.is_cancelled() {
+                metrics_req.finish("cancelled");
                 return wait_error_response(WaitError::Cancelled, &a.sched);
             }
             let spec = chat_gen_spec(&req, i, base_seed);
             match wait_single_job(&a.sched, spec, &cancel).await {
                 Ok(sum) => sums.push(sum),
-                Err(e) => return wait_error_response(e, &a.sched),
+                Err(e) => {
+                    metrics_req.finish("error");
+                    return wait_error_response(e, &a.sched);
+                }
             }
         }
         {
+            let scrubber = scrub_msgs
+                .as_ref()
+                .map(|m| crate::tool_scrub::Scrubber::new(scrub_mode, m));
             let mut choices: Vec<Value> = Vec::with_capacity(sums.len());
             let mut total_completion = 0usize;
+            let mut metrics_finish = "stop".to_string();
             for (i, sum) in sums.into_iter().enumerate() {
                 total_completion += sum.completion_tokens;
+                metrics_req.observe_tokens(sum.completion_tokens, sum.first_token);
                 let GenSummary {
                     content,
-                    reasoning,
+                    reasoning: raw_reasoning,
                     finish,
                     content_logprobs,
+                    stop_reason,
                     ..
                 } = sum;
+                let raw_content = content.clone();
+                let mut reasoning = raw_reasoning.clone();
                 let mut content_value = Value::String(content.clone());
                 let mut tool_calls_value: Option<Value> = None;
                 let mut finish_reason = finish;
                 let mut visible_content_len = content.len();
+                let mut parsed_calls: Vec<ToolCallOut> = Vec::new();
+                let mut final_content_for_trace = raw_content.clone();
                 if let Some(opts) = req.tool_parse.as_ref() {
-                    let parsed: ParsedToolOutput =
+                    let mut parsed: ParsedToolOutput =
                         tool_calls::parse_tool_output_with_options(&content, opts);
                     if !parsed.tool_calls.is_empty() {
                         // Valid calls: prose prefix (or null when empty) + structured calls;
                         // raw [TOOL_CALLS]/[ARGS]/[CALL_ID] markers are stripped.
+                        scrub_tool_call_args(&mut parsed.tool_calls, scrubber.as_ref());
                         content_value = if parsed.content.is_empty() {
                             Value::Null
                         } else {
@@ -4275,8 +4534,37 @@ async fn chat_completions(
                         tool_calls_value = Some(tool_calls_json(&parsed.tool_calls, false));
                         finish_reason = "tool_calls".to_string();
                         visible_content_len = parsed.content.len();
+                        final_content_for_trace = parsed.content.clone();
+                        parsed_calls = parsed.tool_calls;
+                    } else {
+                        // Otherwise fallback: keep raw content exactly as generated, no calls.
+                        final_content_for_trace = parsed.content.clone();
                     }
-                    // Otherwise fallback: keep raw content exactly as generated, no calls.
+                }
+                if let Some(sc) = scrubber.as_ref() {
+                    if let Some(s) = content_value.as_str() {
+                        let scrubbed = sc.scrub_full(s).into_owned();
+                        if scrubbed != s {
+                            content_value = Value::String(scrubbed);
+                        }
+                    }
+                    if !reasoning.is_empty() {
+                        reasoning = sc.scrub_full(&reasoning).into_owned();
+                    }
+                }
+                if i == 0 {
+                    if let Some(turn) = trace_turn.as_ref() {
+                        let calls = shared_tool_calls(&parsed_calls);
+                        crate::tool_trace::log(
+                            turn,
+                            &format!("{raw_reasoning}{raw_content}"),
+                            &raw_content,
+                            Some(&final_content_for_trace),
+                            &calls,
+                            &finish_reason,
+                        );
+                    }
+                    metrics_finish = finish_reason.clone();
                 }
                 let mut msg = Map::new();
                 msg.insert("role".into(), Value::String("assistant".into()));
@@ -4299,9 +4587,13 @@ async fn chat_completions(
                 } else {
                     choice.insert("logprobs".into(), Value::Null);
                 }
+                if let Some(sr) = stop_reason {
+                    choice.insert("stop_reason".into(), Value::String(sr));
+                }
                 choice.insert("finish_reason".into(), Value::String(finish_reason));
                 choices.push(Value::Object(choice));
             }
+            metrics_req.finish(&metrics_finish);
             let body = json!({
                 "id": id,
                 "object": "chat.completion",
@@ -4323,8 +4615,9 @@ async fn chat_completions(
         let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(128);
         let base_seed = req.sampling.seed.unwrap_or_else(now_nanos_u64);
         let queue_timeout = a.sched.config().queue_timeout;
+        let mut role_chunk = String::new();
         for i in 0..req.n {
-            let _ = tx.try_send(sse_chat_chunk(
+            let chunk = sse_chat_chunk(
                 &id,
                 created,
                 &model_name,
@@ -4332,7 +4625,11 @@ async fn chat_completions(
                 json!({"role": "assistant", "content": ""}),
                 None,
                 None,
-            ));
+            );
+            if i == 0 {
+                role_chunk = chunk.clone();
+            }
+            let _ = tx.try_send(chunk);
         }
         // Submit the first choice BEFORE returning the SSE response so a saturated queue is
         // reported as a clean HTTP 429 JSON error instead of a 200 stream that errors later.
@@ -4342,8 +4639,18 @@ async fn chat_completions(
             &cancel,
         ) {
             Ok(c) => c,
-            Err(e) => return submit_error_response(e, &a.sched),
+            Err(e) => {
+                metrics_req.finish("error");
+                return submit_error_response(e, &a.sched);
+            }
         };
+        let otel_req = a.otel.as_ref().map(|sink| {
+            let sid = headers.get("x-session-id").and_then(|v| v.to_str().ok());
+            sink.open_from_json(sid, &v, &id).1
+        });
+        if let Some(o) = otel_req.as_ref() {
+            o.start(crate::otel::sse_json(&role_chunk));
+        }
         let spawn_tx = tx.clone();
         let tok_json = a.tok.clone();
         let req2 = req.clone();
@@ -4358,6 +4665,8 @@ async fn chat_completions(
             let mut errored = false;
             let mut cancelled = false;
             let mut next_choice = Some(first_choice);
+            let mut req_finish: &'static str = "cancelled";
+            let otel = otel_req;
             for i in 0..req2.n {
                 // Choice boundary cancellation check.
                 if cancel.is_cancelled() {
@@ -4387,6 +4696,9 @@ async fn chat_completions(
                     cancelled = true;
                     break;
                 }
+                let mut scrubber = scrub_msgs
+                    .as_ref()
+                    .map(|m| crate::tool_scrub::Scrubber::new(scrub_mode, m));
                 let tool_parse_opts = req2.tool_parse.clone();
                 let mut tool_parser = tool_parse_opts
                     .as_ref()
@@ -4402,21 +4714,32 @@ async fn chat_completions(
                     let id_s = id2.clone();
                     let model_s = model_name2.clone();
                     let cancel_sink = cancel.clone();
+                    let otel_ref = otel.as_ref();
                     let mut sink = |ev: GenEvent, chunks_ok: &mut bool| {
                         if cancel_sink.is_cancelled() {
                             *chunks_ok = false;
                             return;
                         }
                         let chunk_opt: Option<String> = match ev {
-                            GenEvent::Reasoning(s) => Some(sse_chat_chunk(
-                                &id_s,
-                                created,
-                                &model_s,
-                                i,
-                                json!({"reasoning_content": s}),
-                                None,
-                                None,
-                            )),
+                            GenEvent::Reasoning(s) => {
+                                let out = match scrubber.as_mut() {
+                                    Some(sc) => sc.push_reasoning(&s).into_owned(),
+                                    None => s,
+                                };
+                                if out.is_empty() {
+                                    None
+                                } else {
+                                    Some(sse_chat_chunk(
+                                        &id_s,
+                                        created,
+                                        &model_s,
+                                        i,
+                                        json!({"reasoning_content": out}),
+                                        None,
+                                        None,
+                                    ))
+                                }
+                            }
                             GenEvent::Content { text, logprobs, .. } => {
                                 if let Some(parser) = tool_parser.as_mut() {
                                     if want_logprobs {
@@ -4427,12 +4750,43 @@ async fn chat_completions(
                                         None
                                     } else {
                                         tool_published_bytes += safe.len();
+                                        let out = match scrubber.as_mut() {
+                                            Some(sc) => sc.push_content(&safe).into_owned(),
+                                            None => safe,
+                                        };
+                                        if out.is_empty() {
+                                            None
+                                        } else {
+                                            let lp = if want_logprobs {
+                                                let ready = take_ready_logprobs(
+                                                    &mut tool_lp_pending,
+                                                    tool_published_bytes,
+                                                );
+                                                Some(chat_logprobs_json(sink_tok.as_ref(), &ready))
+                                            } else {
+                                                None
+                                            };
+                                            Some(sse_chat_chunk(
+                                                &id_s,
+                                                created,
+                                                &model_s,
+                                                i,
+                                                json!({"content": out}),
+                                                None,
+                                                lp,
+                                            ))
+                                        }
+                                    }
+                                } else {
+                                    let out = match scrubber.as_mut() {
+                                        Some(sc) => sc.push_content(&text).into_owned(),
+                                        None => text,
+                                    };
+                                    if out.is_empty() {
+                                        None
+                                    } else {
                                         let lp = if want_logprobs {
-                                            let ready = take_ready_logprobs(
-                                                &mut tool_lp_pending,
-                                                tool_published_bytes,
-                                            );
-                                            Some(chat_logprobs_json(sink_tok.as_ref(), &ready))
+                                            Some(chat_logprobs_json(sink_tok.as_ref(), &logprobs))
                                         } else {
                                             None
                                         };
@@ -4441,30 +4795,18 @@ async fn chat_completions(
                                             created,
                                             &model_s,
                                             i,
-                                            json!({"content": safe}),
+                                            json!({"content": out}),
                                             None,
                                             lp,
                                         ))
                                     }
-                                } else {
-                                    let lp = if want_logprobs {
-                                        Some(chat_logprobs_json(sink_tok.as_ref(), &logprobs))
-                                    } else {
-                                        None
-                                    };
-                                    Some(sse_chat_chunk(
-                                        &id_s,
-                                        created,
-                                        &model_s,
-                                        i,
-                                        json!({"content": text}),
-                                        None,
-                                        lp,
-                                    ))
                                 }
                             }
                         };
                         if let Some(chunk) = chunk_opt {
+                            if let Some(o) = otel_ref {
+                                o.delta(crate::otel::sse_json(&chunk));
+                            }
                             if sink_tx.blocking_send(chunk).is_err() {
                                 *chunks_ok = false;
                                 cancel_sink.cancel();
@@ -4499,12 +4841,65 @@ async fn chat_completions(
                             break;
                         }
                         total_completion += sum.completion_tokens;
+                        metrics_req.observe_tokens(sum.completion_tokens, sum.first_token);
                         let mut finish_reason = sum.finish.clone();
+                        // Flush the scrubber's held-back reasoning tail before the finish chunk.
+                        let tail_reason = scrubber
+                            .as_mut()
+                            .map(|sc| sc.finish_reasoning(""))
+                            .unwrap_or_default();
+                        if !tail_reason.is_empty() {
+                            let chunk = sse_chat_chunk(
+                                &id2,
+                                created,
+                                &model_name2,
+                                i,
+                                json!({"reasoning_content": tail_reason}),
+                                None,
+                                None,
+                            );
+                            if let Some(o) = otel.as_ref() {
+                                o.delta(crate::otel::sse_json(&chunk));
+                            }
+                            if spawn_tx.blocking_send(chunk).is_err() {
+                                cancelled = true;
+                                break;
+                            }
+                        }
+                        let mut calls_for_trace: Vec<ToolCallOut> = Vec::new();
+                        let mut content_for_trace = sum.content.clone();
                         if let Some(parser) = tool_parser.as_mut() {
                             let fin = parser.finish();
+                            let suppress_raw_tool_region = sum.stopped_by_string
+                                && fin.content.starts_with(tool_calls::TOOL_CALLS_MARKER);
                             if !fin.tool_calls.is_empty() {
+                                let mut tcs_out = fin.tool_calls.clone();
+                                scrub_tool_call_args(&mut tcs_out, scrubber.as_ref());
+                                // Flush any prose the scrubber still holds before the calls.
+                                let tail = scrubber
+                                    .as_mut()
+                                    .map(|sc| sc.finish_content(""))
+                                    .unwrap_or_default();
+                                if !tail.is_empty() {
+                                    let chunk = sse_chat_chunk(
+                                        &id2,
+                                        created,
+                                        &model_name2,
+                                        i,
+                                        json!({"content": tail}),
+                                        None,
+                                        None,
+                                    );
+                                    if let Some(o) = otel.as_ref() {
+                                        o.delta(crate::otel::sse_json(&chunk));
+                                    }
+                                    if spawn_tx.blocking_send(chunk).is_err() {
+                                        cancelled = true;
+                                        break;
+                                    }
+                                }
                                 // One full-arguments delta per call, indexes 0..n-1.
-                                let tcs = tool_calls_json(&fin.tool_calls, true);
+                                let tcs = tool_calls_json(&tcs_out, true);
                                 let chunk = sse_chat_chunk(
                                     &id2,
                                     created,
@@ -4514,20 +4909,32 @@ async fn chat_completions(
                                     None,
                                     None,
                                 );
+                                if let Some(o) = otel.as_ref() {
+                                    o.delta(crate::otel::sse_json(&chunk));
+                                }
                                 if spawn_tx.blocking_send(chunk).is_err() {
                                     cancelled = true;
                                     break;
                                 }
                                 finish_reason = "tool_calls".to_string();
-                            } else if !fin.content.is_empty() {
-                                // Flush the parser's unpublished tail. If a stop string cut the
-                                // reply inside a [TOOL_CALLS] region, suppress the raw marker
-                                // region entirely so control markers never leak.
-                                let suppress_raw_tool_region = sum.stopped_by_string
-                                    && fin.content.starts_with(tool_calls::TOOL_CALLS_MARKER);
+                                calls_for_trace = tcs_out;
+                            } else {
                                 if !suppress_raw_tool_region {
-                                    tool_published_bytes += fin.content.len();
+                                    content_for_trace = fin.content.clone();
+                                }
+                                let tail = scrubber
+                                    .as_mut()
+                                    .map(|sc| {
+                                        if suppress_raw_tool_region {
+                                            sc.finish_content("")
+                                        } else {
+                                            sc.finish_content(&fin.content)
+                                        }
+                                    })
+                                    .unwrap_or_default();
+                                if !tail.is_empty() {
                                     let lp = if want_logprobs {
+                                        tool_published_bytes += fin.content.len();
                                         let ready = take_ready_logprobs(
                                             &mut tool_lp_pending,
                                             tool_published_bytes,
@@ -4541,26 +4948,75 @@ async fn chat_completions(
                                         created,
                                         &model_name2,
                                         i,
-                                        json!({"content": fin.content}),
+                                        json!({"content": tail}),
                                         None,
                                         lp,
                                     );
+                                    if let Some(o) = otel.as_ref() {
+                                        o.delta(crate::otel::sse_json(&chunk));
+                                    }
                                     if spawn_tx.blocking_send(chunk).is_err() {
                                         cancelled = true;
                                         break;
                                     }
                                 }
                             }
+                        } else {
+                            let tail = scrubber
+                                .as_mut()
+                                .map(|sc| sc.finish_content(""))
+                                .unwrap_or_default();
+                            if !tail.is_empty() {
+                                let chunk = sse_chat_chunk(
+                                    &id2,
+                                    created,
+                                    &model_name2,
+                                    i,
+                                    json!({"content": tail}),
+                                    None,
+                                    None,
+                                );
+                                if let Some(o) = otel.as_ref() {
+                                    o.delta(crate::otel::sse_json(&chunk));
+                                }
+                                if spawn_tx.blocking_send(chunk).is_err() {
+                                    cancelled = true;
+                                    break;
+                                }
+                            }
                         }
-                        let finish_chunk = sse_chat_chunk(
+                        if i == 0 {
+                            if let Some(turn) = trace_turn.as_ref() {
+                                let calls = shared_tool_calls(&calls_for_trace);
+                                crate::tool_trace::log(
+                                    turn,
+                                    &format!("{}{}", sum.reasoning, sum.content),
+                                    &sum.content,
+                                    Some(&content_for_trace),
+                                    &calls,
+                                    &finish_reason,
+                                );
+                            }
+                            req_finish = if finish_reason == "length" {
+                                "length"
+                            } else if finish_reason == "tool_calls" {
+                                "tool_calls"
+                            } else {
+                                "stop"
+                            };
+                        }
+                        let finish_chunk = sse_chat_finish_chunk(
                             &id2,
                             created,
                             &model_name2,
                             i,
-                            json!({}),
-                            Some(&finish_reason),
+                            &finish_reason,
                             None,
+                            sum.stop_reason.as_deref(),
                         );
+                        if let Some(o) = otel.as_ref() {
+                            o.end(crate::otel::sse_json(&finish_chunk));
+                        }
                         if spawn_tx.blocking_send(finish_chunk).is_err() {
                             cancelled = true;
                             break;
@@ -4603,6 +5059,16 @@ async fn chat_completions(
                     }
                 }
             }
+            if errored {
+                req_finish = "error";
+            } else if cancelled {
+                if req_finish != "length" && req_finish != "tool_calls" && req_finish != "stop" {
+                    req_finish = "cancelled";
+                }
+            } else if req_finish == "cancelled" {
+                req_finish = "stop";
+            }
+            metrics_req.finish(req_finish);
             if !cancelled && !errored && include_usage {
                 let usage = json!({
                     "id": id2,
@@ -4612,7 +5078,11 @@ async fn chat_completions(
                     "choices": [],
                     "usage": usage_json(prompt_tokens, total_completion)
                 });
-                let _ = spawn_tx.blocking_send(format!("data: {}\n\n", usage));
+                let chunk = format!("data: {}\n\n", usage);
+                if let Some(o) = otel.as_ref() {
+                    o.delta(crate::otel::sse_json(&chunk));
+                }
+                let _ = spawn_tx.blocking_send(chunk);
             }
             if !cancelled {
                 let _ = spawn_tx.blocking_send("data: [DONE]\n\n".to_string());
@@ -4668,32 +5138,49 @@ async fn completions(
     let model_name = a.model_name.clone();
     let prompt_tokens = req.prompt_tokens;
     let want_logprobs = req.logprobs.is_some();
+    let scrub_mode = crate::tool_scrub::Mode::from_opt();
+    let mut metrics_req = crate::metrics::Req::start(prompt_tokens);
 
     if !req.stream {
         let cancel = CancelToken::new();
         let _cancel_guard = CancelOnDrop(Some(cancel.clone()));
         let base_seed = req.sampling.seed.unwrap_or_else(now_nanos_u64);
+        let scrubber = (scrub_mode != crate::tool_scrub::Mode::Off)
+            .then(|| crate::tool_scrub::Scrubber::new(scrub_mode, &[]));
         let mut results = Vec::with_capacity(req.prompts.len() * req.n);
         let mut total_completion = 0usize;
+        let mut metrics_finish = "stop".to_string();
         for (pi, p) in req.prompts.iter().enumerate() {
             for ci in 0..req.n {
                 let idx = pi * req.n + ci;
                 if cancel.is_cancelled() {
+                    metrics_req.finish("cancelled");
                     return wait_error_response(WaitError::Cancelled, &a.sched);
                 }
                 let spec = completion_gen_spec(&req, &p.tokens, idx, base_seed);
                 let sum = match wait_single_job(&a.sched, spec, &cancel).await {
                     Ok(s) => s,
-                    Err(e) => return wait_error_response(e, &a.sched),
+                    Err(e) => {
+                        metrics_req.finish("error");
+                        return wait_error_response(e, &a.sched);
+                    }
                 };
                 total_completion += sum.completion_tokens;
+                metrics_req.observe_tokens(sum.completion_tokens, sum.first_token);
+                if idx == 0 {
+                    metrics_finish = sum.finish.clone();
+                }
                 let echo_prefix = if req.echo && !p.echo_text.is_empty() {
                     p.echo_text.clone()
                 } else {
                     String::new()
                 };
                 let echo_chars = if req.echo { p.echo_text.chars().count() } else { 0 };
-                let text = format!("{}{}", echo_prefix, &sum.content);
+                let gen_text = match scrubber.as_ref() {
+                    Some(sc) => sc.scrub_full(&sum.content).into_owned(),
+                    None => sum.content.clone(),
+                };
+                let text = format!("{}{}", echo_prefix, &gen_text);
                 results.push(CompletionChoiceResult {
                     index: idx,
                     text,
@@ -4705,6 +5192,7 @@ async fn completions(
                 });
             }
         }
+        metrics_req.finish(&metrics_finish);
         {
             let mut choices: Vec<Value> = Vec::with_capacity(results.len());
             for r in results {
@@ -4745,7 +5233,10 @@ async fn completions(
         let first_spec = completion_gen_spec(&req, &req.prompts[0].tokens, 0, base_seed);
         let first_choice = match submit_stream_choice(&a.sched, first_spec, &cancel) {
             Ok(c) => c,
-            Err(e) => return submit_error_response(e, &a.sched),
+            Err(e) => {
+                metrics_req.finish("error");
+                return submit_error_response(e, &a.sched);
+            }
         };
         let spawn_tx = tx.clone();
         let tok_json = a.tok.clone();
@@ -4759,6 +5250,7 @@ async fn completions(
             let mut total_completion = 0usize;
             let mut errored = false;
             let mut cancelled = false;
+            let mut req_finish: &'static str = "cancelled";
             let mut next_choice = Some(first_choice);
             let total_choices = req.prompts.len() * req.n;
             'outer: for idx in 0..total_choices {
@@ -4813,6 +5305,8 @@ async fn completions(
                 let mut content_char_cursor = 0usize;
                 let mut chunks_ok = true;
                 let mut started = false;
+                let mut scrubber = (scrub_mode != crate::tool_scrub::Mode::Off)
+                    .then(|| crate::tool_scrub::Scrubber::new(scrub_mode, &[]));
                 let mut gen_res: Result<GenSummary, GenFailure> = Err(GenFailure::Cancelled);
                 {
                     let sink_tx = spawn_tx.clone();
@@ -4820,7 +5314,7 @@ async fn completions(
                     let id_s = id2.clone();
                     let model_s = model_name2.clone();
                     let cancel_sink = cancel.clone();
-                    let mut sink = move |ev: GenEvent, chunks_ok: &mut bool| {
+                    let mut sink = |ev: GenEvent, chunks_ok: &mut bool| {
                         if cancel_sink.is_cancelled() {
                             *chunks_ok = false;
                             return;
@@ -4828,6 +5322,13 @@ async fn completions(
                         match ev {
                             GenEvent::Reasoning(_) => {}
                             GenEvent::Content { text, logprobs, start_byte } => {
+                                let text = match scrubber.as_mut() {
+                                    Some(sc) => sc.push_content(&text).into_owned(),
+                                    None => text,
+                                };
+                                if text.is_empty() {
+                                    return;
+                                }
                                 let lp = if want_logprobs && !logprobs.is_empty() {
                                     Some(completion_logprobs_chunk_json(
                                         sink_tok.as_ref(),
@@ -4884,6 +5385,33 @@ async fn completions(
                             break 'outer;
                         }
                         total_completion += sum.completion_tokens;
+                        metrics_req.observe_tokens(sum.completion_tokens, sum.first_token);
+                        if idx == 0 {
+                            req_finish = if sum.finish == "length" {
+                                "length"
+                            } else {
+                                "stop"
+                            };
+                        }
+                        let tail = scrubber
+                            .as_mut()
+                            .map(|sc| sc.finish_content(""))
+                            .unwrap_or_default();
+                        if !tail.is_empty() {
+                            let chunk = sse_text_chunk(
+                                &id2,
+                                created,
+                                &model_name2,
+                                idx,
+                                &tail,
+                                None,
+                                None,
+                            );
+                            if spawn_tx.blocking_send(chunk).is_err() {
+                                cancelled = true;
+                                break 'outer;
+                            }
+                        }
                         let chunk = sse_text_chunk(
                             &id2,
                             created,
@@ -4935,6 +5463,16 @@ async fn completions(
                     }
                 }
             }
+            if errored {
+                req_finish = "error";
+            } else if cancelled {
+                if req_finish != "length" && req_finish != "stop" {
+                    req_finish = "cancelled";
+                }
+            } else if req_finish == "cancelled" {
+                req_finish = "stop";
+            }
+            metrics_req.finish(req_finish);
             if !cancelled && !errored && include_usage {
                 let usage = json!({
                     "id": id2,

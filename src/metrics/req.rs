@@ -84,6 +84,13 @@ impl Req {
         if self.first.is_none() { self.first = Some(Instant::now()); }
         self.ntok += 1;
     }
+    /// Record a batch of generated tokens together with the time the first output token
+    /// was accepted (servers whose summary carries both values call this once per choice).
+    pub fn observe_tokens(&mut self, n: usize, first: Option<Instant>) {
+        if n == 0 { return; }
+        if self.first.is_none() { self.first = first; }
+        self.ntok += n as u64;
+    }
     /// v0.7.3 (#8.2): prompt tokens this request served from the prefix cache
     /// (TokEvent::Admitted). Counted once, at request end, into
     /// `velogb10_prompt_tokens_cached_total`.

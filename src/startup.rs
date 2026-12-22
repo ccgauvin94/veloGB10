@@ -166,6 +166,7 @@ fn family(dir: &str) -> Family {
     if crate::minicpm5::config::is_minicpm5_dir(std::path::Path::new(dir)) { return Family::Other; } // MINICPM5: openbmb/MiniCPM5-15B-A2.5B
     if crate::flint::config::FlintConfig::is_flint_dir(std::path::Path::new(dir)) { return Family::Other; } // FLINT: nvfp4 + lossless stock bf12/bf16
     if crate::kimi31::config::Kimi31Config::is_kimi31_dir(std::path::Path::new(dir)) { return Family::Other; } // KIMI31: EXL3 MCG/MUL1 + KDA + DSA + Latent MoE
+    if crate::mistral5::config::Mistral5Config::is_dir(std::path::Path::new(dir)) { return Family::Other; } // MISTRAL5: Mistral consolidated pack (params.json + tekken.json)
     if crate::exl3_serve::is_exl3_pack(dir) { return Family::Exl3; }
     // a single-file EXL3 pack has no index until the boot synthesizes one (cli_opts_bridge, after this block)
     let qc = read_json(&std::path::Path::new(dir).join("quantization_config.json"));

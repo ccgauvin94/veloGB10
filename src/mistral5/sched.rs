@@ -240,6 +240,8 @@ struct Queued<T> {
     payload: T,
     cancel: CancelToken,
     enqueued: Instant,
+    /// Estimated remaining work in tokens (prompt length) for Kelly-Stall admission.
+    rem_hint: usize,
 }
 
 struct State<T> {
@@ -348,10 +350,22 @@ impl<T: Send + 'static> Scheduler<T> {
         (st.active, st.queue.len())
     }
 
-    /// Enqueue a job at the back of the FIFO queue. Fails immediately when the waiting queue
-    /// is full (or the scheduler is closed). Cancelling `cancel` later removes the queued job
-    /// promptly via the registered waker.
+    /// Enqueue a job at the back of the waiting queue with no remaining-work hint (FIFO when
+    /// the shared scheduler policy is fifo; 1-token work under kelly-stall). Fails immediately
+    /// when the waiting queue is full (or the scheduler is closed). Cancelling `cancel` later
+    /// removes the queued job promptly via the registered waker.
     pub fn submit(self: &Arc<Self>, payload: T, cancel: CancelToken) -> Result<(), SubmitError> {
+        self.submit_with_hint(payload, cancel, 1)
+    }
+
+    /// Enqueue a job with an estimated remaining-work hint (prompt tokens); the shared
+    /// `kelly_sched` policy picks the next admission order (lossless: order only).
+    pub fn submit_with_hint(
+        self: &Arc<Self>,
+        payload: T,
+        cancel: CancelToken,
+        rem_hint: usize,
+    ) -> Result<(), SubmitError> {
         let (id, dropped) = {
             let mut st = self
                 .state
@@ -375,6 +389,7 @@ impl<T: Send + 'static> Scheduler<T> {
                 payload,
                 cancel: cancel.clone(),
                 enqueued: Instant::now(),
+                rem_hint,
             });
             (id, dropped)
         };
@@ -439,8 +454,14 @@ impl<T: Send + 'static> Scheduler<T> {
             }
             let n = want.min(free).min(st.queue.len());
             let mut jobs = Vec::with_capacity(n);
+            let now = Instant::now();
+            let policy = crate::kelly_sched::sched_policy();
             for _ in 0..n {
-                let q = st.queue.pop_front().expect("queue non-empty");
+                let pick = crate::kelly_sched::pick_admission_idx(
+                    st.queue.len(), policy, now,
+                    |i| { let q = &st.queue[i]; (q.rem_hint, q.enqueued) },
+                ).expect("queue non-empty");
+                let q = st.queue.remove(pick).expect("pick in bounds");
                 st.active += 1;
                 st.stats.admitted += 1;
                 jobs.push(ActiveJob {
@@ -484,8 +505,14 @@ impl<T: Send + 'static> Scheduler<T> {
             }
             let n = want.min(free).min(st.queue.len());
             let mut jobs = Vec::with_capacity(n);
+            let now = Instant::now();
+            let policy = crate::kelly_sched::sched_policy();
             for _ in 0..n {
-                let q = st.queue.pop_front().expect("queue non-empty");
+                let pick = crate::kelly_sched::pick_admission_idx(
+                    st.queue.len(), policy, now,
+                    |i| { let q = &st.queue[i]; (q.rem_hint, q.enqueued) },
+                ).expect("queue non-empty");
+                let q = st.queue.remove(pick).expect("pick in bounds");
                 st.active += 1;
                 st.stats.admitted += 1;
                 jobs.push(ActiveJob {

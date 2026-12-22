@@ -40,7 +40,7 @@ pub fn boot_head(args: &[String], model_dir: &Path, world: usize, max_seq: usize
         .with_context(|| format!("--model-dir {}", model_dir.display()))?;
     let explicit = nodes_of(args)?;
     let wait = std::time::Duration::from_secs(
-        crate::arg_value(args, "--discover-wait").and_then(|s| s.parse().ok()).unwrap_or(5),
+        crate::opt_or_arg(args, "--discover-wait").and_then(|s| s.parse().ok()).unwrap_or(5),
     );
     let mut tpc = crate::tp::TpConfig::from_opts();
     tpc.world = world as u32;
@@ -79,6 +79,9 @@ pub fn boot_head(args: &[String], model_dir: &Path, world: usize, max_seq: usize
         let _ = s.set_nodelay(true);
     }
     model.tp = Some(TpRank::new(x, true, streams)?);
+    crate::uma_mem::trim(&dev);
+    let _ = crate::l2_pin::init_persisting_l2(&dev);
+    crate::kv_vmm::note_tp_role();
     crate::thermal::start();
     Ok(HeadBoot { model, world, describe })
 }
@@ -102,8 +105,8 @@ pub fn run_node(
         Ok(v) => v,
         Err(e) => return Err(fail(&mut stream, e.into())),
     };
-    let max_seq: usize = crate::arg_value(&argv, "--max-seq-len")
-        .or_else(|| crate::arg_value(&argv, "--max-context"))
+    let max_seq: usize = crate::opt_or_arg(&argv, "--max-seq-len")
+        .or_else(|| crate::opt_or_arg(&argv, "--max-context"))
         .and_then(|s| s.parse().ok())
         .unwrap_or(DEFAULT_CTX);
     let dev = match cudarc::driver::CudaDevice::new(0).context("CUDA device 0") {
@@ -137,6 +140,11 @@ pub fn run_node(
         Ok(t) => t,
         Err(e) => return Err(fail(&mut stream, e)),
     });
+    crate::uma_mem::trim(&dev);
+    let _ = crate::l2_pin::init_persisting_l2(&dev);
+    crate::kv_vmm::note_tp_role();
+    let _ = crate::cpu_affinity::ensure_worker_mask(&[]);
+    crate::cpu_affinity::pin_worker();
     crate::tp_serve::send_serving(&mut stream, &crate::tp_serve::ServingMsg::Ready)?;
     let _ = stream.set_nodelay(true);
     crate::thermal::start();

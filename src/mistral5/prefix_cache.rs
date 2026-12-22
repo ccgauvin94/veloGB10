@@ -21,17 +21,17 @@
 //! prompt. A disk disagreement can only downgrade to a full prefill, never
 //! hang or produce mismatched state.
 //!
-//! Environment flags:
-//! - `MISTRAL5_PREFIX_CACHE=0`     disable prefix caching entirely (default on; TP1 + TP2)
-//! - `MISTRAL5_PREFIX_DISK=0`      keep entries in host memory only (default on; works on TP1 + TP2)
-//! - `MISTRAL5_PREFIX_DIR=...`     override disk directory (default `$HOME/.cache/velogb10/mistral5_prefix`)
-//! - `MISTRAL5_PREFIX_MEM_MB=N`    host-memory LRU budget in MiB (default 512)
-//! - `MISTRAL5_PREFIX_MAX_ENTRIES=N` max entries in memory LRU (default 8)
-//! - `MISTRAL5_PREFIX_DISK_MB=N`   disk budget in MiB (default 1024)
-//! - `MISTRAL5_PREFIX_MIN_TOKENS=N` minimum cached prefix length (default 64)
-//! - `MISTRAL5_PREFIX_SNAP_STRIDE=N` also snapshot at chunk boundaries whose
+//! Option-registry flags (the former `MISTRAL5_PREFIX_*` environment names are refused at startup):
+//! - `--mistral5-prefix-cache on|off`     disable prefix caching entirely (default on; TP1 + TP2)
+//! - `--mistral5-prefix-disk on|off`      keep entries in host memory only when off (default on)
+//! - `--mistral5-prefix-dir <dir>`        override disk directory (default `$HOME/.cache/velogb10/mistral5_prefix`)
+//! - `--mistral5-prefix-mem-mb <N>`       host-memory LRU budget in MiB (default 512)
+//! - `--mistral5-prefix-max-entries <N>`  max entries in memory LRU (default 8)
+//! - `--mistral5-prefix-disk-mb <N>`      disk budget in MiB (default 1024)
+//! - `--mistral5-prefix-min-tokens <N>`   minimum cached prefix length (default 64)
+//! - `--mistral5-prefix-snap-stride <N>`  also snapshot at chunk boundaries whose
 //!   absolute prefix length is a multiple of N (default 0 = prompt end only)
-//! - `MISTRAL5_PREFIX_LOG=1`       debug logging
+//! - `--mistral5-prefix-log on|off`       debug logging
 //!
 //! Disk snapshot format (little-endian), file name
 //! `m5p_<tag:016x>_<len>_<h1:016x>_<h2:016x>.bin`:
@@ -182,18 +182,11 @@ pub struct CacheConfig {
 }
 
 fn env_flag(name: &str, default: bool) -> bool {
-    match std::env::var(name) {
-        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "0" | "false" | "no" | "off" => false,
-            "1" | "true" | "yes" | "on" => true,
-            _ => default,
-        },
-        Err(_) => default,
-    }
+    crate::mistral5::opt_bool(name, default)
 }
 
 fn env_usize(name: &str, default: usize) -> usize {
-    std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(default)
+    crate::mistral5::opt_usize(name, default)
 }
 
 /// Resolve (cache enabled, disk enabled) from the requested flags. TP2 uses
@@ -241,7 +234,7 @@ impl CacheConfig {
         let disk_limit_bytes = env_usize("MISTRAL5_PREFIX_DISK_MB", 1024).saturating_mul(1024 * 1024);
         let min_tokens = env_usize("MISTRAL5_PREFIX_MIN_TOKENS", 64).max(1);
         let snap_stride = env_usize("MISTRAL5_PREFIX_SNAP_STRIDE", 0);
-        let disk_dir = if let Ok(dir) = std::env::var("MISTRAL5_PREFIX_DIR") {
+        let disk_dir = if let Ok(dir) = crate::mistral5::opt_var("MISTRAL5_PREFIX_DIR") {
             if dir.trim().is_empty() {
                 None
             } else {
@@ -249,8 +242,6 @@ impl CacheConfig {
             }
         } else if let Some(home) = std::env::var_os("HOME") {
             Some(PathBuf::from(home).join(".cache/velogb10/mistral5_prefix"))
-        } else if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
-            Some(PathBuf::from(xdg).join("velogb10/mistral5_prefix"))
         } else {
             None
         };
@@ -1575,6 +1566,17 @@ impl PrefixCache {
     /// Store a snapshot in the memory LRU and optionally on disk.
     pub fn insert(&mut self, entry: Arc<PrefixEntry>, tag: u64) {
         if !self.cfg.enabled {
+            return;
+        }
+        // Live UMA pressure (shared prefix_pool policy): skip new snapshots rather than grow
+        // host memory / disk while other tenants need the unified-memory budget.
+        if crate::prefix_pool::uma_pressure_deficit_live() > 0 {
+            if self.cfg.log {
+                eprintln!(
+                    "[mistral5-prefix] skip store len={} under UMA pressure deficit",
+                    entry.prefix_len
+                );
+            }
             return;
         }
         if !entry.is_valid_for(&self.dims) {

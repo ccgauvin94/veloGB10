@@ -17,7 +17,7 @@
 //! `cargo test --lib family_caps::tests::print_parity_report -- --ignored --nocapture` to view
 //! the full matrix and open backlog.
 
-/// The 8 active production serving model families.
+/// The 9 active production serving model families.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Family {
     Exl3Fp4l,
@@ -28,10 +28,11 @@ pub enum Family {
     Inkling2,
     Flint,
     Kimi31,
+    Mistral5,
 }
 
 impl Family {
-    pub const ALL: [Family; 8] = [
+    pub const ALL: [Family; 9] = [
         Family::Exl3Fp4l,
         Family::Naive,
         Family::Dsv41,
@@ -40,6 +41,7 @@ impl Family {
         Family::Inkling2,
         Family::Flint,
         Family::Kimi31,
+        Family::Mistral5,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -52,6 +54,7 @@ impl Family {
             Family::Inkling2 => "inkling2",
             Family::Flint => "flint",
             Family::Kimi31 => "kimi31",
+            Family::Mistral5 => "mistral5",
         }
     }
 
@@ -74,6 +77,7 @@ impl Family {
             Family::Inkling2 => &["src/inkling2"],
             Family::Flint => &["src/flint"],
             Family::Kimi31 => &["src/kimi31"],
+            Family::Mistral5 => &["src/mistral5"],
         }
     }
 }
@@ -104,6 +108,7 @@ pub struct CapabilityRow {
     pub inkling2: Support,
     pub flint: Support,
     pub kimi31: Support,
+    pub mistral5: Support,
 }
 
 impl CapabilityRow {
@@ -117,6 +122,7 @@ impl CapabilityRow {
             Family::Inkling2 => self.inkling2,
             Family::Flint => self.flint,
             Family::Kimi31 => self.kimi31,
+            Family::Mistral5 => self.mistral5,
         }
     }
 }
@@ -149,6 +155,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: w(&["crate::server::apply_common_shell", "crate::server::health_response", "crate::server::model_one_response"]),
         flint: w(&["crate::server::apply_common_shell", "crate::server::health_response", "crate::server::model_one_response"]),
         kimi31: w(&["crate::server::apply_common_shell", "crate::server::health_response", "crate::server::model_one_response"]),
+        mistral5: w(&["crate::server::apply_common_shell", "crate::server::health_response", "crate::server::model_one_response"]),
     },
     CapabilityRow {
         name: "completions_endpoint",
@@ -161,6 +168,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: w(&["v1/completions"]),
         flint: w(&["v1/completions"]),
         kimi31: w(&["v1/completions"]),
+        mistral5: w(&["v1/completions"]),
     },
     CapabilityRow {
         name: "stop_sequences",
@@ -173,6 +181,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: w(&["StopMatcher"]),
         flint: w(&["StopMatcher"]),
         kimi31: w(&["StopMatcher"]),
+        mistral5: w(&["find_stop"]),
     },
     CapabilityRow {
         name: "prometheus_metrics_render",
@@ -185,6 +194,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: w(&["metrics::render"]),
         flint: w(&["metrics::render"]),
         kimi31: w(&["metrics::render"]),
+        mistral5: w(&["metrics::render"]),
     },
     CapabilityRow {
         name: "health_worker_liveness",
@@ -197,6 +207,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: w(&["forward.alive()", "crate::server::health_response"]),
         flint: w(&["forward.alive()", "crate::server::health_response"]),
         kimi31: w(&["check_alive", "crate::server::health_response"]),
+        mistral5: w(&["worker_alive", "crate::server::health_response"]),
     },
     CapabilityRow {
         name: "tool_scrub_and_trace",
@@ -209,6 +220,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: w(&["tool_scrub::", "tool_trace::"]),
         flint: w(&["tool_scrub::", "tool_trace::"]),
         kimi31: w(&["tool_scrub::", "tool_trace::"]),
+        mistral5: w(&["crate::tool_scrub::", "crate::tool_trace::"]),
     },
     CapabilityRow {
         name: "loop_detect",
@@ -221,6 +233,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: w(&["loop_detect::"]),
         flint: w(&["loop_detect::"]),
         kimi31: w(&["loop_detect::"]),
+        mistral5: w(&["crate::loop_detect::"]),
     },
     CapabilityRow {
         name: "think_budget",
@@ -233,6 +246,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: w(&["think_budget::ThinkBudget", "think_budget::filter_tok"]),
         flint: w(&["think_budget::ThinkBudget", "think_budget::filter_tok"]),
         kimi31: w(&["think_budget::ThinkBudget", "think_budget::filter_tok"]),
+        mistral5: w(&["crate::think_budget::ThinkBudget", "crate::think_budget::filter_tok"]),
     },
     CapabilityRow {
         name: "json_schema_masking",
@@ -245,6 +259,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: w(&["json_schema::compile_request_schema", "json_schema::SchemaTracker", "ink2_apply_schema_mask"]),
         flint: w(&["json_schema::compile_request_schema", "json_schema::SchemaTracker", "flint_apply_schema_mask"]),
         kimi31: w(&["json_schema::compile_request_schema_for_vocab", "SchemaTracker", "k31_apply_schema_mask"]),
+        mistral5: w(&["compile_request_schema_for_vocab", "SchemaTracker"]),
     },
     CapabilityRow {
         name: "otel_tracing",
@@ -257,6 +272,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: w(&["otel::sink_from_args", "otel::run_sender", "open_from_json"]),
         flint: w(&["otel::sink_from_args", "otel::run_sender", "open_from_json"]),
         kimi31: w(&["otel::sink_from_args", "otel::run_sender", "open_from_json"]),
+        mistral5: w(&["crate::otel::sink_from_args", "crate::otel::run_sender", "open_from_json"]),
     },
     CapabilityRow {
         name: "boot_report_vocabulary",
@@ -269,6 +285,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: w(&["boot_report::"]),
         flint: w(&["boot_report::"]),
         kimi31: w(&["boot_report::"]),
+        mistral5: w(&["boot_report::"]),
     },
     CapabilityRow {
         name: "family_defaults_registry",
@@ -281,6 +298,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: w(&["family_defaults::record_family"]),
         flint: w(&["family_defaults::record_family"]),
         kimi31: w(&["family_defaults::record_family"]),
+        mistral5: w(&["family_defaults::record_family"]),
     },
     // ---- 2. Scheduling, Operations & Hardware Hygiene ----
     CapabilityRow {
@@ -294,6 +312,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: w(&["thermal::start", "thermal::pace", "thermal::pace_pass"]),
         flint: w(&["thermal::start", "thermal::pace", "thermal::pace_pass"]),
         kimi31: w(&["thermal::start", "thermal::pace", "thermal::pace_pass"]),
+        mistral5: w(&["thermal::start"]),
     },
     CapabilityRow {
         name: "host_wait_hybrid",
@@ -306,6 +325,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: w(&["host_wait::"]),
         flint: w(&["host_wait::"]),
         kimi31: w(&["host_wait::"]),
+        mistral5: w(&["host_wait::stream_wait"]),
     },
     CapabilityRow {
         name: "cpu_affinity_big_cores",
@@ -318,6 +338,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: w(&["cpu_affinity::apply_for_serve", "cpu_affinity::ensure_worker_mask"]),
         flint: w(&["cpu_affinity::apply_for_serve", "cpu_affinity::ensure_worker_mask"]),
         kimi31: w(&["cpu_affinity::apply_for_serve", "cpu_affinity::ensure_worker_mask"]),
+        mistral5: w(&["cpu_affinity::apply_for_serve", "pin_worker"]),
     },
     CapabilityRow {
         name: "uma_mem_trim",
@@ -330,6 +351,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: w(&["uma_mem::trim"]),
         flint: w(&["uma_mem::trim"]),
         kimi31: w(&["uma_mem::trim"]),
+        mistral5: w(&["uma_mem::trim"]),
     },
     CapabilityRow {
         name: "cuda_graph_lru_cap",
@@ -342,6 +364,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: na("fixed-slot per-width decode/verify/draft graph slots (bounded by construction)"),
         flint: w(&["GraphCache"]),
         kimi31: w(&["DecodeGraphCache", "GRAPH_CAP"]),
+        mistral5: w(&["SlotGraphCache", "GRAPH_CAP"]),
     },
     CapabilityRow {
         name: "kelly_sched_and_sarathi",
@@ -354,6 +377,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: w(&["kelly_sched::"]),
         flint: w(&["kelly_sched::"]),
         kimi31: w(&["kelly_sched::pick_admission_idx", "kelly_sched::prefill_chunk_size"]),
+        mistral5: w(&["kelly_sched::pick_admission_idx", "kelly_sched::prefill_chunk_size"]),
     },
     CapabilityRow {
         name: "elastic_pool",
@@ -366,6 +390,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: w(&["elastic_pool::supports_family"]),
         flint: w(&["elastic_pool::supports_family"]),
         kimi31: w(&["elastic_pool::supports_family"]),
+        mistral5: w(&["elastic_pool::supports_family"]),
     },
     CapabilityRow {
         name: "lane_pack_reserve_wide",
@@ -378,6 +403,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: na("ragged-spec-budget multi-lane scheduler"),
         flint: na("unified KvSlab CUDA-graphed multi-lane scheduler"),
         kimi31: na("single-lane KDA+DSA+DSpark CUDA-graphed verify scheduler"),
+        mistral5: na("single flexible slot engine (up to 8 slots, MTP + plain decode packed into one round); no lane-pack/serial scheduler"),
     },
     CapabilityRow {
         name: "dispatch_assert_guards",
@@ -390,6 +416,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: w(&["dispatch_assert::record", "dispatch_assert::init_from_opts"]),
         flint: w(&["dispatch_assert::record", "dispatch_assert::init_from_opts"]),
         kimi31: w(&["dispatch_assert::record", "dispatch_assert::init_from_opts"]),
+        mistral5: w(&["dispatch_assert::record", "dispatch_assert::init_from_opts"]),
     },
     // ---- 3. KV Cache, Prefix Caching & L2 Pinning ----
     CapabilityRow {
@@ -403,6 +430,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: na("FP16 (__half) + FP8 E4M3 KV cache; lossless crate::bf12 already active by default on BF16 QKV/Wo/LM-head"),
         flint: w(&["bf12"]),
         kimi31: w(&["bf12"]),
+        mistral5: na("DSA KV is FP8 E4M3 + FP32 GDP recurrent state; no BF16 KV to pack (LBF12 is BF16 weight packing, not KV)"),
     },
     CapabilityRow {
         name: "l2_pin_persisting_window",
@@ -415,6 +443,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: w(&["l2_pin::"]),
         flint: w(&["l2_pin::"]),
         kimi31: w(&["l2_pin::"]),
+        mistral5: w(&["l2_pin::init_persisting_l2"]),
     },
     CapabilityRow {
         name: "kv_vmm_and_spill_pool",
@@ -427,6 +456,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: w(&["prefix_pool::", "save_full_kv", "uma_pressure_deficit_live", "kv_vmm::bind_notice", "kv_vmm::note_tp_role"]),
         flint: w(&["pick_cost_weighted_victim", "uma_pressure_deficit_live", "kv_vmm::bind_notice", "kv_vmm::note_tp_role"]),
         kimi31: w(&["hash_vis_splices", "pick_cost_weighted_victim", "uma_pressure_deficit_live", "kv_vmm::bind_notice", "kv_vmm::note_tp_role"]),
+        mistral5: w(&["uma_pressure_deficit_live", "kv_vmm::bind_notice", "kv_vmm::note_tp_role"]),
     },
     // ---- 4. Speculative Decoding & Sampling ----
     CapabilityRow {
@@ -440,6 +470,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: w(&["copy_span::", "copy_record::"]),
         flint: w(&["copy_span::", "copy_record::", "copy_prefill::"]),
         kimi31: w(&["copy_span::", "copy_record::"]),
+        mistral5: na("MTP head supplies speculative drafts; no prompt-lookup copy arm"),
     },
     CapabilityRow {
         name: "suffix_draft_automaton",
@@ -452,6 +483,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: w(&["suffix_draft::"]),
         flint: w(&["suffix_draft::"]),
         kimi31: w(&["suffix_draft::"]),
+        mistral5: na("MTP head supplies speculative drafts; no suffix automaton"),
     },
     CapabilityRow {
         name: "sampling_penalties_and_min_p",
@@ -464,6 +496,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: w(&["min_p", "apply_penalties_sparse", "parse_min_p_and_penalties"]),
         flint: w(&["min_p", "apply_penalties_sparse", "parse_min_p_and_penalties"]),
         kimi31: w(&["min_p", "apply_penalties_sparse", "parse_min_p_and_penalties"]),
+        mistral5: w(&["min_p", "presence_penalty", "frequency_penalty"]),
     },
     CapabilityRow {
         name: "mtp_reprobe_backoff",
@@ -476,6 +509,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: w(&["Policy"]),
         flint: w(&["mtp_reprobe::"]),
         kimi31: w(&["mtp_reprobe::"]),
+        mistral5: w(&["next_dynamic_mtp_depth", "p_ema"]),
     },
     // ---- 5. Transport, Weight Loading & Fast Startup ----
     CapabilityRow {
@@ -489,6 +523,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: w(&["ShardReader"]),
         flint: w(&["ShardReader"]),
         kimi31: w(&["ShardReader"]),
+        mistral5: w(&["ShardReader"]),
     },
     CapabilityRow {
         name: "nvme_fast_reboot_stage_cache",
@@ -501,6 +536,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: w(&["stage_cache"]),
         flint: w(&["stage_cache", "stage::try_load"]),
         kimi31: w(&["stage_cache", "stage::try_load"]),
+        mistral5: na("pre-consolidated safetensors pack loaded directly; TP shard sync uses the cluster blob cache, not a repack stage"),
     },
     CapabilityRow {
         name: "quantize_nvfp4_46mse_drafter",
@@ -513,6 +549,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: w(&["quantize_nvfp4_46mse"]),
         flint: w(&["quantize_nvfp4_46mse"]),
         kimi31: na("Kimi-K3.1 DSpark ships native EXL3-K6 / BF16 checkpoints with rank-0 shortlist Markov"),
+        mistral5: na("MTP head ships in the model pack (MXFP4/FP8); no boot-time drafter quantization"),
     },
     CapabilityRow {
         name: "velo_fabric_rdma",
@@ -525,6 +562,7 @@ pub const CAPABILITIES: &[CapabilityRow] = &[
         inkling2: w(&["RdmaXport"]),
         flint: w(&["RdmaXport"]),
         kimi31: w(&["RdmaXport"]),
+        mistral5: w(&["RdmaXport"]),
     },
 ];
 
@@ -621,6 +659,7 @@ mod tests {
         "kimi31",
         "ling32",
         "minicpm5",
+        "mistral5",
         "naive",
         "ple",
         "qwen",

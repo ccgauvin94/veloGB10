@@ -917,7 +917,7 @@ pub fn run_head_pool(args: &[String]) -> Result<()> {
 /// Every serving family that exposes `--server --host <ip> --port <p>` and `/health` (200/503) is
 /// compatible with `--exec-mode elastic-pool` (DPxTP sub-cluster replicas).
 pub fn supports_family(family: &str) -> bool {
-    matches!(family, "exl3/fp4l" | "naive" | "dsv41" | "gemma4" | "ling32" | "inkling2" | "ergo" | "minicpm5" | "flint" | "kimi31")
+    matches!(family, "exl3/fp4l" | "naive" | "dsv41" | "gemma4" | "ling32" | "inkling2" | "ergo" | "minicpm5" | "flint" | "kimi31" | "mistral5")
 }
 
 #[cfg(test)]
@@ -936,7 +936,7 @@ mod tests {
         .collect();
         let kept = strip_pool_flags(&args);
         assert_eq!(kept, vec!["--max-batch", "8", "--max-seq-len=65536", "--kv-cache", "bf12"]);
-        for fam in ["exl3/fp4l", "naive", "dsv41", "gemma4", "ling32", "inkling2", "ergo", "minicpm5", "flint", "kimi31"] {
+        for fam in ["exl3/fp4l", "naive", "dsv41", "gemma4", "ling32", "inkling2", "ergo", "minicpm5", "flint", "kimi31", "mistral5"] {
             assert!(supports_family(fam), "{fam} must be supported by elastic-pool");
         }
     }

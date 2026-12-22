@@ -48,7 +48,7 @@ fn prefill_tc_min() -> usize {
     use std::sync::OnceLock;
     static V: OnceLock<usize> = OnceLock::new();
     *V.get_or_init(|| {
-        std::env::var("MISTRAL5_PREFILL_TC_MIN")
+        crate::mistral5::opt_var("MISTRAL5_PREFILL_TC_MIN")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .unwrap_or(128)
@@ -66,13 +66,7 @@ fn prefill_tc_min() -> usize {
 fn topk_adaptive_enabled() -> bool {
     use std::sync::OnceLock;
     static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| match std::env::var("MISTRAL5_TOPK_ADAPTIVE") {
-        Ok(v) => !matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "no" | "off"
-        ),
-        Err(_) => true,
-    })
+    *V.get_or_init(|| crate::mistral5::opt_bool("MISTRAL5_TOPK_ADAPTIVE", true))
 }
 
 /// Experimental: overlap the routed MoE partial with the shared expert / WideRes
@@ -80,20 +74,14 @@ fn topk_adaptive_enabled() -> bool {
 fn moe_decode_overlap_enabled() -> bool {
     use std::sync::OnceLock;
     static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| match std::env::var("MISTRAL5_MOE_OVERLAP_DECODE") {
-        Ok(v) => !matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "no" | "off"
-        ),
-        Err(_) => true,
-    })
+    *V.get_or_init(|| crate::mistral5::opt_bool("MISTRAL5_MOE_OVERLAP_DECODE", true))
 }
 
 fn bf16_cublas_mask() -> u32 {
     use std::sync::OnceLock;
     static MASK: OnceLock<u32> = OnceLock::new();
     *MASK.get_or_init(|| {
-        std::env::var("MISTRAL5_BF16_CUBLAS_MASK")
+        crate::mistral5::opt_var("MISTRAL5_BF16_CUBLAS_MASK")
             .ok()
             .and_then(|s| {
                 let t = s.trim();
@@ -356,7 +344,8 @@ struct SlotGraphCache {
     replays: u64,
 }
 
-const SLOT_GRAPH_CAP: usize = 128;
+/// Bounded LRU cap on captured decode graphs (shared `cuda_graph_lru_cap` capability).
+const GRAPH_CAP: usize = 128;
 
 enum SlotGraphAction {
     Disabled,
@@ -402,7 +391,7 @@ impl SlotGraphCache {
     }
 
     fn insert(&mut self, key: MistralGraphKey, exec: GraphExec) {
-        while self.entries.len() >= SLOT_GRAPH_CAP {
+        while self.entries.len() >= GRAPH_CAP {
             let Some((&old_k, _)) = self
                 .entries
                 .iter()
@@ -438,13 +427,7 @@ struct ForwardGraphArgs {
 }
 
 fn slot_graphs_enabled() -> bool {
-    match std::env::var("MISTRAL5_GRAPH") {
-        Ok(v) => {
-            let s = v.trim().to_ascii_lowercase();
-            !(s == "0" || s == "off" || s == "false" || s == "no")
-        }
-        Err(_) => true,
-    }
+    crate::mistral5::opt_bool("MISTRAL5_GRAPH", true)
 }
 
 fn dsa_score_bucket(n_keys: usize) -> usize {
@@ -575,7 +558,7 @@ struct SlotRoundPlan {
 const DEFAULT_INIT_SEQ: usize = 2048;
 
 fn initial_seq_capacity(max_seq: usize) -> usize {
-    let cap = match std::env::var("MISTRAL5_INIT_SEQ")
+    let cap = match crate::mistral5::opt_var("MISTRAL5_INIT_SEQ")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
     {
@@ -1790,8 +1773,20 @@ impl Mistral5Model {
         let forward_started = std::time::Instant::now();
         let mut off = start;
         let mut img_cursor = 0usize;
+        let n_decoding = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| *i != slot && s.as_ref().map_or(false, |x| x.cur_pos > 0))
+            .count();
+        let prefill_chunk = crate::kelly_sched::prefill_chunk_size(
+            crate::kelly_sched::chunked_prefill_mode(),
+            MAX_CHUNK,
+            MAX_CHUNK,
+            n_decoding,
+        );
         while off < tokens.len() {
-            let n = (tokens.len() - off).min(MAX_CHUNK);
+            let n = (tokens.len() - off).min(prefill_chunk);
             let last = off + n == tokens.len();
             let pos0 = self.slots[slot].as_ref().map(|s| s.cur_pos).unwrap_or(0);
             let mut vision_chunk: Option<VisionChunk> = None;

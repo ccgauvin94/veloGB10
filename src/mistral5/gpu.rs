@@ -300,7 +300,7 @@ impl Gpu {
         unsafe { cudarc::cublas::result::set_stream(handle, stream as *mut _) }
             .map_err(|e| anyhow!("cublasSetStream: {e:?}"))?;
 
-        let prof = if std::env::var("MISTRAL5_PROF").ok().as_deref() == Some("1") {
+        let prof = if crate::mistral5::opt_bool("MISTRAL5_PROF", false) {
             let ev = std::ptr::null_mut();
             let mut start_ev = ev;
             let r = unsafe { sys::cuEventCreate(&mut start_ev, 0) };
@@ -390,8 +390,8 @@ impl Gpu {
     pub fn sync_active(&self) -> Result<()> {
         self.bind()?;
         let st = self.active_stream();
-        let r = unsafe { sys::cuStreamSynchronize(st) };
-        ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuStreamSynchronize(active): {r:?}");
+        crate::host_wait::stream_wait(st)
+            .map_err(|e| anyhow!("host_wait stream_wait(active): {e}"))?;
         if st == self.stream {
             self.prof_flush();
         }
@@ -593,8 +593,8 @@ impl Gpu {
 
     pub fn sync(&self) -> Result<()> {
         self.bind()?;
-        let r = unsafe { sys::cuStreamSynchronize(self.stream) };
-        ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuStreamSynchronize: {r:?}");
+        crate::host_wait::stream_wait(self.stream)
+            .map_err(|e| anyhow!("host_wait stream_wait: {e}"))?;
         self.prof_flush();
         Ok(())
     }
@@ -1478,6 +1478,13 @@ impl Gpu {
         pairs: usize,
         inter_local: usize,
     ) -> Result<()> {
+        crate::dispatch_assert::record(
+            if mx4 { crate::dispatch_assert::FMT_MXFP4 } else { crate::dispatch_assert::FMT_NVFP4 },
+            pairs,
+            crate::dispatch_assert::ARM_MXFP4_NATIVE,
+            32,
+            "mistral5.moe_up",
+        );
         let mut a = KArgs::new();
         let gx = inter_local.div_ceil(8) as u32;
         if mx4 {
@@ -1503,6 +1510,13 @@ impl Gpu {
         pairs: usize,
         k_local: usize,
     ) -> Result<()> {
+        crate::dispatch_assert::record(
+            if mx4 { crate::dispatch_assert::FMT_MXFP4 } else { crate::dispatch_assert::FMT_NVFP4 },
+            pairs,
+            crate::dispatch_assert::ARM_MXFP4_NATIVE,
+            32,
+            "mistral5.moe_down",
+        );
         let mut a = KArgs::new();
         if mx4 {
             a.v(act).v(idx).v(wts).v(w2).v(w2_scale).v(ytmp).v(pairs as i32).v(k_local as i32);
@@ -1923,6 +1937,8 @@ impl Gpu {
         ybf: u64,
         mode: i32,
     ) -> Result<()> {
+        let arm = if t <= 8 { crate::dispatch_assert::ARM_BF16_SLICE } else { crate::dispatch_assert::ARM_BF16_BINV };
+        crate::dispatch_assert::record(crate::dispatch_assert::FMT_BF16, t, arm, 8, "mistral5.bf16_gemv");
         let k8 = k >> 3;
         let nwarps = k8.div_ceil(32).clamp(1, 16);
         let mut a = KArgs::new();
@@ -1953,6 +1969,10 @@ impl Gpu {
         ybf: u64,
         mode: i32,
     ) -> Result<()> {
+        crate::dispatch_assert::record(
+            crate::dispatch_assert::FMT_BF16, t, crate::dispatch_assert::ARM_BF16_SLICE, 8,
+            "mistral5.bf16_gemv_lbf12",
+        );
         let k8 = k >> 3;
         let nwarps = k8.div_ceil(32).clamp(1, 16);
         let mut a = KArgs::new();

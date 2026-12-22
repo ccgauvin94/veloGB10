@@ -10,8 +10,6 @@ use super::tp::shard::TpGeom;
 use super::gpu::{DevBuf, Gpu};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,12 +31,13 @@ struct TensorMeta {
 }
 
 struct Shard {
-    file: File,
+    name: String,
     #[allow(dead_code)]
     path: PathBuf,
 }
 
 pub struct PackReader {
+    reader: crate::exl3::ShardReader,
     shards: Vec<Shard>,
     tensors: HashMap<String, TensorMeta>,
     /// `gb10_shard.json` when `dir` is a shipped per-rank shard dir (None for a source pack).
@@ -78,14 +77,22 @@ impl PackReader {
         files.sort();
         let mut shards = Vec::new();
         let mut tensors = HashMap::new();
+        // IOURING1: the shared ShardReader (sequential fadvise + io_uring read-ahead once
+        // traffic passes 4 MiB, UMA-sized 512 MiB window) reads the pack; evict_all() drops
+        // the page cache once the load is done so weights do not double-count on unified memory.
+        let reader = crate::exl3::ShardReader::with_window(
+            &dir.to_string_lossy(),
+            crate::exl3::PREFETCH_WINDOW_UMA,
+        );
         for (si, fname) in files.iter().enumerate() {
             let path = dir.join(fname);
-            let file = File::open(&path).with_context(|| format!("open {}", path.display()))?;
-            let mut len_buf = [0u8; 8];
-            file.read_exact_at(&mut len_buf, 0).with_context(|| format!("read header len {fname}"))?;
-            let hlen = u64::from_le_bytes(len_buf) as usize;
-            let mut hbuf = vec![0u8; hlen];
-            file.read_exact_at(&mut hbuf, 8).with_context(|| format!("read header {fname}"))?;
+            let len_buf = reader
+                .read_bytes_at(fname, 0, 8, "header len")
+                .with_context(|| format!("read header len {fname}"))?;
+            let hlen = u64::from_le_bytes(len_buf[..8].try_into().unwrap()) as usize;
+            let hbuf = reader
+                .read_bytes_at(fname, 8, hlen, "header")
+                .with_context(|| format!("read header {fname}"))?;
             let header: serde_json::Value =
                 serde_json::from_slice(&hbuf).with_context(|| format!("parse header {fname}"))?;
             let obj = header.as_object().context("safetensors header not an object")?;
@@ -117,7 +124,7 @@ impl PackReader {
                     },
                 );
             }
-            shards.push(Shard { file, path });
+            shards.push(Shard { name: fname.clone(), path });
         }
         let shard_info = crate::shard_plan::read_shard_info(dir)?;
         let presliced_names: HashSet<String> = match &shard_info {
@@ -127,7 +134,7 @@ impl PackReader {
             _ => HashSet::new(),
         };
         let presliced = !presliced_names.is_empty();
-        Ok(Self { shards, tensors, shard_info, presliced, presliced_names })
+        Ok(Self { reader, shards, tensors, shard_info, presliced, presliced_names })
     }
 
     fn meta(&self, name: &str) -> Result<&TensorMeta> {
@@ -160,20 +167,21 @@ impl PackReader {
             m.nbytes,
             dst.len()
         );
-        self.shards[m.shard]
-            .file
-            .read_exact_at(dst, m.offset)
+        self.reader
+            .read_exact_into(dst, &self.shards[m.shard].name, m.offset, name)
             .with_context(|| format!("read tensor {name}"))
     }
 
     pub fn read_raw(&self, name: &str) -> Result<Vec<u8>> {
         let m = self.meta(name)?;
-        let mut buf = vec![0u8; m.nbytes];
-        self.shards[m.shard]
-            .file
-            .read_exact_at(&mut buf, m.offset)
-            .with_context(|| format!("read tensor {name}"))?;
-        Ok(buf)
+        self.reader
+            .read_bytes_at(&self.shards[m.shard].name, m.offset, m.nbytes, name)
+            .with_context(|| format!("read tensor {name}"))
+    }
+
+    /// Stop read-ahead threads and drop the shards' page-cache pages once loading is done.
+    pub fn evict_all(&self) {
+        self.reader.evict_all();
     }
 
     pub fn read_bf16_raw(&self, name: &str) -> Result<Vec<u8>> {
@@ -395,7 +403,7 @@ fn upload_mat(gpu: &Gpu, data: &[u8], n: usize, k: usize, name: &str) -> Result<
 }
 
 fn lbf12_enabled() -> bool {
-    std::env::var("MISTRAL5_LBF12").map(|v| v != "0").unwrap_or(true)
+    crate::mistral5::opt_bool("MISTRAL5_LBF12", true)
 }
 
 /// Upload a BF16 matrix and, when enabled, also build its bit-exact LBF12
@@ -422,7 +430,7 @@ fn upload_mat_lbf12(
 }
 
 fn mx8_enabled() -> bool {
-    std::env::var("MISTRAL5_DENSE").map(|v| v != "bf16").unwrap_or(true)
+    crate::mistral5::opt_var("MISTRAL5_DENSE").map(|v| v != "bf16").unwrap_or(true)
 }
 
 fn read_optional_qscale(reader: &PackReader, names: &[String], expected: usize) -> Result<Option<Vec<f32>>> {
@@ -1196,7 +1204,7 @@ fn load_dsa(reader: &PackReader, gpu: &Gpu, p: &str, geom: &TpGeom) -> Result<Ds
 }
 
 fn sparse_w2_enabled() -> bool {
-    std::env::var("MISTRAL5_SPARSE_W2").map(|v| v != "0").unwrap_or(true)
+    crate::mistral5::opt_bool("MISTRAL5_SPARSE_W2", true)
 }
 
 fn load_experts(
@@ -1489,9 +1497,7 @@ pub fn lm_shard_enabled() -> bool {
     use std::sync::OnceLock;
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| {
-        std::env::var("MISTRAL5_LM_SHARD")
-            .map(|s| s != "0")
-            .unwrap_or(true)
+        crate::mistral5::opt_bool("MISTRAL5_LM_SHARD", true)
     })
 }
 
@@ -1567,7 +1573,7 @@ pub fn load_weights(dir: &Path, gpu: &Gpu, cfg: &Mistral5Config, geom: &TpGeom) 
     }
     let readout_logit = upload_f32(gpu, &reader.read_f32("wide_residual_readout.read_logit")?, "readout")?;
     let final_norm = upload_f32(gpu, &reader.read_f32("norm.weight")?, "final_norm")?;
-    let nv4_enabled = std::env::var("MISTRAL5_NV4").map(|v| v != "0").unwrap_or(true);
+    let nv4_enabled = crate::mistral5::opt_bool("MISTRAL5_NV4", true);
     let lm_raw = reader.read_bf16_raw("output.weight")?;
     // Under TP2 both ranks receive their contiguous vocab half (`output.weight` is
     // pre-sliced per rank) and both build a local NVFP4 draft head for the sharded
@@ -1632,7 +1638,7 @@ pub fn load_weights(dir: &Path, gpu: &Gpu, cfg: &Mistral5Config, geom: &TpGeom) 
     } else {
         None
     };
-    let mtp_disabled = std::env::var("MISTRAL5_MTP").map(|v| v == "0").unwrap_or(false);
+    let mtp_disabled = !crate::mistral5::opt_bool("MISTRAL5_MTP", true);
     let mtp = if !mtp_disabled && reader.has("mtp_linear.weight") {
         Some(load_mtp(&reader, gpu, mx4)?)
     } else {
@@ -1652,6 +1658,7 @@ pub fn load_weights(dir: &Path, gpu: &Gpu, cfg: &Mistral5Config, geom: &TpGeom) 
         }
         eprintln!("[mistral5] dense NVFP4 (GDP+shared) built in {:.1}s", t0.elapsed().as_secs_f64());
     }
+    reader.evict_all();
     Ok(Weights {
         blocks,
         readout_logit,
