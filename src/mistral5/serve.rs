@@ -435,8 +435,9 @@ async fn metrics(State(a): State<Arc<App>>) -> Response {
     let (active, queued) = a.sched.counts();
     let stats = a.sched.stats();
     let cfg = a.sched.config();
+    // `metrics::render` already appends the shared family_defaults block (via the
+    // exl3_serve copy-span metrics chain), so only the Mistral5-specific series are added here.
     let mut body = crate::metrics::render(alive);
-    crate::family_defaults::metrics_append(&mut body);
     body.push_str(&format!(
         "# HELP velogb10_mistral5_worker_alive Mistral 5 Nano scheduler/model worker liveness.\n# TYPE velogb10_mistral5_worker_alive gauge\nvelogb10_mistral5_worker_alive {}\n\
          # HELP velogb10_mistral5_requests_active Active requests in the slot engine.\n# TYPE velogb10_mistral5_requests_active gauge\nvelogb10_mistral5_requests_active {active}\n\
