@@ -13,6 +13,7 @@ Every row below was measured live with the **same single unified `sm_120f` `velo
 |---|---|---|---:|---:|---|---|
 | **2× RTX PRO 6000 Max-Q (96 GB, `TP=2`)** | `ipc-p2p` (`BAR1`, `7.5 µs`) | **`Inkling-2-Small-VeloQ1-2.00bpw`** (`154 GB`, 48L, 384E) | **`182–221` / `252 tok/s`** | **`57–79 tok/s`** | `26.2 s` (`3.1K/s`, 81K) / `61.3 s` (`2.7K/s`, 163K) / **`110.8 s` (`2.2K/s`, `244.6K` tok, `68.3 tok/s` decode!)** | **`c=3: 432 tok/s`** (**`770` peak**, `144/worker`, `90%` acc / `10.0` depth, `2%` CV) |
 | **4× RTX PRO 6000 (96 GB, `TP=2`)** | `ipc-p2p` (`PHB`) | `Qwen4-35B-VeloQ2-4.00bpw` | **`465–518` / `577 tok/s`** | **`182–194 tok/s`** | **`4.94 s` (`13.3K/s`)** / `11.07 s` (`11.8K/s`) / `18.27 s` (`10.8K/s`) | `c=32` RAW: **`1,516 tok/s`** (`TP=4`) |
+| **RTX PRO 6000 (96 GB)** (`TP` not recorded, see §2.4) | — | **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** + `DWarp-v25` (`59.0 GiB`, 95B-A7B) | **`365–370` / `420 tok/s`** (overall med `170`) | **`137–166 tok/s`** | `6.01 s` (`9,223/s`, 64K) / `11.39 s` (`9,734/s`, 128K) / **`12.53 s` (`13,274/s`, `192K` tok)** | **`c=32: 1,467 tok/s`** (`45.8/worker`), `c=16: 1,070`, `c=8: 985`, `c=4: 775` |
 | **4× RTX 5090 (32 GB, `TP=4`)** | `ipc-shm` (`NODE`) | `Qwen4-35B-VeloQ2-4.00bpw` | — | — | — | **`c=4: 847`**, **`c=8: 872`**, **`c=16: 1,076`**, **`c=32: 1,373 tok/s`** (**`1,691` peak**, `0%` CV) |
 | **2× RTX 5090 (32 GB, `TP=2`, `v0.9.0`)** | `ipc-shm` (`NODE`) + DDR5 PLE | `Qwen4-35B-VeloQ2-4.00bpw` + `DWarp-v2-VeloQ2-PQD` | **`376–444` / `535 tok/s`** | **`156–195 tok/s`** | `5.08 s` (`12.9K/s`) / **`10.79 s` (`12.1K/s`)** / **`17.25 s` (`11.4K/s`)** | **`c=32: 1,519 tok/s`** (`220 ms` TTFT, `256K` ctx, `max_verify_live=64`) |
 | **1× RTX 5090 (32 GB, `TP=1`, `v0.9.0`)** | solo + DDR5 PLE | **`Qwen4-35B-VeloQ2-4.00bpw`** + `DWarp-v2-VeloQ2-PQD` | **`518–578` / `664 tok/s`** | **`196–251 tok/s`** | **`3.88 s` (`16.9K/s`, server)** / **`8.76 s` (`15.0K/s`)** / **`14.51 s` (`13.6K/s`, `192K` clean!)** | **`c=16: 1,217 tok/s`** (**`2,505` peak**, `76.1/worker`, **`0%` CV**, `262K` ctx) |
@@ -33,6 +34,8 @@ Every row below was measured live with the **same single unified `sm_120f` `velo
 > - [`doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4`](https://huggingface.co/doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4) (`448 MiB`, lossless `T=0` & `T>0` speculative drafter)
 > - [`doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-PQD-NVFP4`](https://huggingface.co/doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-PQD-NVFP4) (base PQD drafter)
 > - [`doth4580/Qwen3.8-27B-VeloQ1-4.50bpw`](https://huggingface.co/doth4580/Qwen3.8-27B-VeloQ1-4.50bpw) (dense 27B reference)
+> - [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (`58.98 GiB`, 95B-A7B Mistral 5 hybrid `GDP-J3 + DSA MQA + Latent-MoE` + 30L Pixtral vision + built-in `mtp_layers.0`)
+> - [`doth4580/NemoChonk-Nano-95B-A7B-DWarp-v25`](https://huggingface.co/doth4580/NemoChonk-Nano-95B-A7B-DWarp-v25) (`1.30 GiB`, `DWarp v2.5` / `OPQSpec NVFP4` drafter for `Nano-95B`)
 
 ---
 
@@ -89,6 +92,46 @@ Tested on a **CUDA 12-only host** (`Linux 7.0`, driver `620.70.10`, zero system 
 
 - **Overall median / p90 / peak decode (`1_FULL_TEST`, `14/14` turns through `244,564` input tokens):** **`179`** / **`229`** / **`252 tok/s`** (Ansi C **`221` med / `252` peak**, Python **`182` med / `197` peak**, `244.6K` prefill **`110.8 s`** @ `68.3 tok/s` post-244K decode).
 - **`3×` Concurrent Code (`3 × 2,048` out tokens):** **`432 tok/s` aggregate sustained** (**`770 tok/s` peak**, `144 tok/s/worker`, `90%` draft acceptance, `10.0` avg depth, `2%` CV).
+
+### 2.4 `NemoChonk-Nano-95B-A7B-Preview` + `DWarp-v25` on RTX PRO 6000 (96 GB) — `1_FULL_TEST` & `c=4 / 8 / 16 / 32`
+
+Live **VeloBenchmark 0.4.7** sessions on **NVIDIA RTX PRO 6000 Blackwell (96 GB)**, `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`59.0 GiB`, 95B-A7B) with the `DWarp-v25` drafter. `1_FULL_TEST` ran with `reasoning_effort = low`, `max_tokens 65,536`; the concurrent sessions with reasoning off, `2,048` output tokens per worker. All five sessions ran on the same single server (`~/.velobenchmark` `veloGB10` provider); **the session reports do not record the launch topology (`TP=1` vs `TP=2` or lane count), so the topology is not claimed here** — 1× 96 GB RTX PRO 6000 is the documented solo recipe for `Nano-95B` (see [NEMOCHONK_SETUP.md](usage-guides/NEMOCHONK_SETUP.md)).
+
+**`1_FULL_TEST`** (14 sequential turns, `147` → `166,345` prompt tokens):
+
+- **Overall median decode:** **`170 tok/s`** (`min 127` / `max 420`, `p50 / p90 / p99 = 170 / 379 / 400 tok/s`)
+- **TTFT p50:** **`0.79 s`** (`p95 / p99 12.53 s`) | **TPOT:** `5.2 ms` | **Stability:** `95%` | **Run-to-run CV:** `33%`
+- **Tokens:** `8,739` total (`2,249` reasoning / `6,490` output, `26%` reasoning share)
+
+| # | Turn | Prompt Tok | Out Tok | TTFT | Prefill Rate | Median Decode | Min / Max Decode | Draft Acc % | Avg Depth |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | Ansi C pure code | `147` | `3,103` | `104 ms` | `1,412` | **`370 tok/s`** | `311` / `406 tok/s` | `83%` | `5.0` |
+| 2 | Python Code | `121` | `1,612` | `160 ms` | `755` | **`365 tok/s`** | `351` / **`420 tok/s`** | `83%` | `5.2` |
+| 3 | Philosophy | `33` | `742` | `154 ms` | `214` | **`166 tok/s`** | `150` / `187 tok/s` | `78%` | `4.0` |
+| 4 | Story | `35` | `1,024` | `145 ms` | `241` | **`137 tok/s`** | `127` / `155 tok/s` | `76%` | `3.6` |
+| 5 | Reasoning | `27` | `1,748` | `116 ms` | `233` | **`159 tok/s`** | `152` / `179 tok/s` | `76%` | `3.6` |
+| 6 | Prefill 1K | `906` | `48` | `244 ms` | `3,709 ptok/s` | `241 tok/s` | `241` / `241` | `80%` | `4.9` |
+| 7 | Prefill 2K | `1,776` | `57` | `407 ms` | `4,364 ptok/s` | `288 tok/s` | `288` / `288` | `81%` | `4.0` |
+| 8 | Prefill 4K | `3,504` | `76` | `791 ms` | `4,430 ptok/s` | `189 tok/s` | `189` / `189` | `74%` | `3.2` |
+| 9 | Prefill 8K | `6,975` | `55` | `1.40 s` | `4,989 ptok/s` | `197 tok/s` | `197` / `197` | `75%` | `3.2` |
+| 10 | Prefill 16K | `13,898` | `27` | `2.70 s` | `5,140 ptok/s` | `135 tok/s` | `135` / `135` | `71%` | `3.0` |
+| 11 | Prefill 32K | `27,762` | `57` | `3.07 s` | `9,057 ptok/s` | `234 tok/s` | `234` / `234` | `81%` | `4.7` |
+| 12 | Prefill 64K | `55,473` | `67` | `6.01 s` | `9,223 ptok/s` | `239 tok/s` | `239` / `239` | `78%` | `4.0` |
+| 13 | Prefill 128K | `110,909` | `65` | `11.39 s` | `9,734 ptok/s` | `180 tok/s` | `180` / `180` | `77%` | `3.5` |
+| 14 | **Prefill 192K** | `166,345` | `58` | `12.53 s` | **`13,274 ptok/s`** | **`207 tok/s`** | `207` / `207` | `78%` | `3.8` |
+
+**Concurrent Code (`C1_CODE`, `T>0`, 1 step, `2,048` out tokens per worker, reasoning off):**
+
+| Workers | Aggregate Sustained | End-to-End (sum / wall) | Mean Worker | Avg TTFT | Avg Depth | Stability | CV |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`c=4`** | `775 tok/s` | `738 tok/s` | `194 tok/s` | `183 ms` | `4.7` | `98%` | `2%` |
+| **`c=8`** | `985 tok/s` | `952 tok/s` | `123 tok/s` | `96 ms` | `3.1` | `97%` | `2%` |
+| **`c=16`** | `1,070 tok/s` | `1,058 tok/s` | `66.9 tok/s` | `199 ms` | `2.5` | `96%` | `1%` |
+| **`c=32`** | **`1,467 tok/s`** | `1,458 tok/s` | `45.8 tok/s` | `185 ms` | `22.4` † | `94%` | `0%` |
+
+† `c=32` depth is the report's Σ/avg row; the per-lane depth column contains a few extreme outliers (`2045.0`, `510.8`) so the average is not representative — per-lane medians are dominated by `~20–70`.
+
+- Per-worker spread at `c=32`: `45.8 / 45.9 tok/s` (min / max) — the load is flat across all 32 lanes; `65,536` tokens in `44.9 s` wall.
 
 ---
 
