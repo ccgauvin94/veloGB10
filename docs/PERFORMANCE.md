@@ -1,11 +1,11 @@
-<!-- Public copy of the measured performance ledger (snapshot 2026-12-01).
-     Full per-topology tables for every supported model family. -->
+<!-- Public copy of the measured performance ledger (snapshot 2026-12-01, v0.9.0 family
+     coverage added 2026-12-25). Full per-topology tables for every supported model family. -->
 
 # VeloEngine — Latest Verified Performance Numbers by Model & Topology
 
-**Snapshot Date:** 2026-12-01  
+**Snapshot Date:** 2026-12-01 *(families added 2026-12-25)*  
 **Target Codebase Baseline:** `master` @ `caa439ef` (`gb10_inference v0.8.1`, self-contained static binary with embedded `sm_121a` PTX)  
-**Purpose:** Single source of truth for updating the public `README.md` performance tables across all 11 supported model families and all tensor-parallel (`TP=1, 2, 3, 4, 6, 8`) and Elastic Pool (`DP × TP`) topologies.
+**Purpose:** Single source of truth for updating the public `README.md` performance tables across all supported model families (`v0.9.0`, 22 model rows in `README.md`, including `GLM-5.3`, `Tencent Hy4-flash`, `Mistral NemoChonk`, `Meta Muse-Glimmer`, `Qwen4-35B-A3B`, `MiniCPM5`, `RecursiveSI Flint-v1.1`, `Amazon Ergo`, `Kimi-K3.1-Pro`) and all tensor-parallel (`TP=1, 2, 3, 4, 6, 8`) and Elastic Pool (`DP × TP`) topologies.
 
 > [!NOTE]
 > **Measurement Hardware & Conventions**
@@ -23,7 +23,7 @@
 
 ## 1. Quick Headline Summary (README-Ready Overview)
 
-Best measured **default / lossless** performance per supported model family on NVIDIA GB10 clusters (see detailed per-topology tables in §§2–14 for full TP=1..8 scaling and opt-in speed flags):
+Best measured **default / lossless** performance per supported model family on NVIDIA GB10 clusters (see detailed per-topology tables in §§2–24 for full TP=1..8 scaling and opt-in speed flags):
 
 | Model Family | Recommended Pack | Headline Topology | Code Decode (`T=0` / Sampled) | Story Decode | Long-Ctx Prefill / Decode | Multi-User Throughput (`sust / e2e`) | Supported Topologies |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
@@ -42,6 +42,17 @@ Best measured **default / lossless** performance per supported model family on N
 | **Qwen3.6-35B-A3B** | EXL3 3.5 bpw / NVFP4 + DFlash | **TP=8 / TP=4** | **`138.2`** / **`145.0`** (`TP=8` EXL3) · `84–100.5` (`TP=4` NVFP4†) | — | `1,248` (`TP=4` NVFP4†, `2K`) | — | TP=1, 2, 4, 8 |
 | **Qwen3.5 Family** *(0.8B–122B)* | `NVFP4-MIXED` | **TP=1..8** | `270.7` (`0.8B` `TP=1`) · `108.2` / `124.1` (`9B` `TP=8`) · `46.1` (`122B` `TP=2`†) | `203.6` (`0.8B` `TP=1`) | `504` (`122B` `TP=2`†, `2K`) | `c=4`: `706.4 / 582.8` (`0.8B` `TP=1`) | TP=1, 2, 3, 4, 6, 8 |
 | **Tencent Hy3** *(295B-A21B)* | `NVFP4` (`kv=q4`, `mxfp4=on`) | **TP=2** | **`~25`** tok/s *(single-user, `--mtp off`)* | — | Fits `256K` ctx (`~80.2 GB` wt + `~30 GB` KV/rank) | — | TP=2 |
+| **GLM-5.3-Flash** | `VeloQ1-2.25bpw` (`97.6 GiB`) / `EXL3` / `BF16` + `DFlash2-LiteTree` | **TP=8** | `41.8` (`TP=1` `T=0.6`) · `107.2` (`TP=4` `T=0.6`) / **`150.7`** (`T=0.6`) · **`117.5`** (`T=1.0`) · **`155.0`** (`T=0.0`) | — | `256K` Sieve FP8 FlashMLA · `8.4 s` warm boot | — | TP=1, 2, 3, 4, 6, 8 |
+| **GLM-5.3** *(744B-A40B non-Flash)* | `EXL3-K4-MC` (`~367 GiB`) / Stock `BF16` + `DFlash2` | — | — | — | — | — | TP=4, 6, 8 |
+| **Tencent Hy4-flash** | `VeloQ1-3.35bpw-Quality` (`70.6 GiB`) / `2.00bpw-Speed` (`47.0 GiB`) + bundled 5L `DFly2` `DWarp` | **TP=2** | `39.1` (`TP=1` `T=0.7`) / **`63.5`** (`TP=2` `T=0.7`) | — | `320K` ctx + 4L External Engram (`1.77 s` 1024p ViT) | `c=4`: `70.5` · `c=8`: **`76.0`** (`TP=2`) | TP=1, 2, 3, 4, 6, 8 |
+| **Mistral NemoChonk-Nano-95B** | `MXFP4` (`59.0 GiB`) + `DWarp-v25` | **TP=1 / TP=4** | `59.9` C / `51.3` long-DSA (`TP=1` `T=1.0`) · **`136.9`** (`TP=4` `T=1.0`, `16K`) | — | hybrid GDP-J3 + DSA + Latent-MoE + 30L Pixtral ViT | `c=32`: **`640.9`** (`TP=4`) · `576.7` (`TP=2`) · `331.2` (`TP=1`) | TP=1, 2, 4, 8 |
+| **Mistral NemoChonk-Flash-422B** | `Flash-422B-A24B` `Pruned-MXFP4` (`206.5 GiB`) | — | — | — | — | — | TP=2..8 |
+| **Meta Muse-Glimmer-1.5-30B** | `NVFP4` (`17 GiB`) / `BF16` (`BF12`) + Official 5L `DFlash2` Assistant + 50L Image/Video ViT | **TP=2** | `103.2–110.4` Math · `60.5–74.7` C (`TP=1`) / **`180.0–184.5`** Math · **`118.1`** C (`TP=2`) | — | `256K`–`1M` ctx + image & video ViT (`12.0 s` boot) | `c=8`: **`241–250`** (`TP=2`) | TP=1, 2, 3, 4, 6, 8 + RTX |
+| **Qwen4-35B-A3B** | `VeloQ2-4.00bpw` / `VeloQ1-2.26bpw` / `Asym-TFQ5` / `FP8` / `BF16` + `DWarp-v2-VeloQ2-PQD` | **TP=4 / TP=8** | `110.4–167.0` (`TP=1`) · `232.9` (`TP=2` `c=4`) · `259.2` (`TP=4`) / **`275–299.9`** (`TP=8` `T=1.0`) · **`280.5`** (`T=0.0`) | — | `250K` PF `97.7 s` (`2,522 /s`, NIAH PASS) · `1M` SealKV | `c=8`: **`490.6`** (`589.4` peak) | TP=1, 2, 3, 4, 6, 8 + RTX |
+| **MiniCPM5-15B-A2.5B** | `VeloQ1-4.00bpw` (`KL=0.0237`) / `Asym-TFQ5-3.00bpw` + `DotH-DWarp-v1` | **TP=8** | `357.2` Math (`TP=1` `T=1.0`) / **`682.0`** Math (`T=0.7`) · **`621.1`** (`T=1.0`) · **`368.7`** Code | **`472.9`** `think` (`T=0.7`) | `2,093` (`33K` NIAH PASS) · `512K` SealKV | `c=32`: **`2,351.2`** agg (`DP2×TP4`) · `2,341.3` (`DP4×TP2`) | TP=1, 2, 4, 6, 8 + Pool |
+| **RecursiveSI Flint-v1.1** | `Asym-TFQ5-3.0bpw` / NVFP4 / Bf12 + `Flint-DFlash2` | **TP=1 / TP=8** | `116.1` / **`165.1`** med · **`184.9`** peak tok/s | — | `256` `B=4` · `581` `COPYPF` | — | TP=1..8 |
+| **Amazon Ergo** *(1.1T / 56.9B)* | `Asym-TFQ5-3.0bpw` (`426 GiB`) / Stock MXFP4 + `SealKV` + `Ergo-DSpark` | **TP=8** | **`51.1`** / **`35–40.8`** tok/s | — | `634–726` (`24K–41K`) / `36.4` | warm prefix: `10,682 eff` (`564 ms`) | TP=4, 6, 8 |
+| **Kimi-K3.1-Pro** *(~2.8T)* | `VeloQ1-1.86bpw` (`665.4 GiB`) + `DSpark-CHALICE-NVFP4` + GPU `MoonViT-V2` | **TP=8** | **`32.2–45.6`** solo `T=1.0` | — | `647–782` PF @ `64K` · `601 ms` 1080p ViT | `c=8`: **`75.0–80.3`** (`T=1.0`) | TP=8 |
 
 *\*Gemma 4 TP=8 and Ling-3.2-Air TP=8 rows were measured Nov 28–29 prior to the Dec 1 NVFP4 drafter (`fc85df00`) and Track 4A (`29230ad4`) optimizations; current `master` performance at TP=8 is expected to equal or exceed these numbers.*  
 *†Older Oct 2026 baseline (see §11).*
@@ -367,7 +378,159 @@ Covers **Qwen3.6-35B-A3B**, **Qwen3.5-0.8B through 122B-A10B**, and compatible Q
 
 ---
 
-## 13. Multi-User Elastic Pool (`DP × TP`) Scaling on 8× GB10
+## 13. GLM-5.3-Flash & GLM-5.3 (`glm53`, MLA + DSA + KDA MoE)
+
+- **Packs:** [`doth4580/GLM-5.3-Flash-VeloQ1-2.25bpw`](https://huggingface.co/doth4580/GLM-5.3-Flash-VeloQ1-2.25bpw) (`97.64 GiB`, fits `1× GB10`), `zai-org/GLM-5.3-Flash` (`EXL3` / `BF16`), plus the full non-Flash `GLM-5.3` (`744B-A40B`, `rope_dim=64`) `EXL3-K4-MC` (`~367 GiB`) / `zai-org/GLM-5.3-BF16`.
+- **Drafter:** [`doth4580/GLM-5.3-Flash-DFlash2-LiteTree`](https://huggingface.co/doth4580/GLM-5.3-Flash-DFlash2-LiteTree) (`2.19 GiB`); full `GLM-5.3` pairs with `incoai/GLM-5.3-DFlash2` (`~2.4 GiB`).
+- **Flags:** `--glm53-litetree auto --kv-cache bf12 --kv-pool lazy --prefix-cache on --max-batch 32 --max-seq-len 262144 --max-tokens 65536`.
+
+| Topology | `T=0.0` Greedy | `T=0.6` / `T=1.0` Sampled | Warm boot |
+| :---: | ---: | ---: | ---: |
+| **TP=1** (`1× GB10`) | — | `41.8` (`T=0.6`) | — |
+| **TP=4** | — | `107.2` (`T=0.6`) · `87.3` (`T=1.0`) | `9.5 s` |
+| **TP=8** | **`155.0`** | **`150.7`** (`T=0.6`) · **`117.5`** (`T=1.0`) | `8.4 s` |
+
+- `256K` Sieve FP8 FlashMLA (`bf12 -> e4m3` union-only MLA conversion) across `32` concurrent lanes. `TP=2/3/6` supported with identical flags.
+- **GLM-5.3 non-Flash (`744B-A40B`):** supported on `TP=4, 6, 8`; **no live E2E benchmark published yet** — cells are `—`, not estimates.
+
+---
+
+## 14. Tencent Hy4-flash (`hy4flash`)
+
+- **Packs:** `VeloQ1-3.35bpw-Quality` (`70.6 GiB`) and `2.00bpw-Speed` (`47.0 GiB`); both ship the bundled 5-layer `DFly2` block-diffusion speculator (zero-retrain `DWarp`).
+- **Architecture:** `42`-layer hybrid `Indexed-Sparse MLA + SWA-512 + 4-stream IHC4 + Latent-MoE + 4-layer External Engram + Vision ViT`.
+- **Flags:** `TP=1` solo, or `TP=2/4/8` over Velo-Fabric RoCEv2.
+
+| Workload | Measured |
+| :--- | :--- |
+| Solo Code `T=0.7` (`TP=1`) | **`39.1 tok/s`** |
+| Solo Code `T=0.7` (`TP=2`) | **`63.5 tok/s`** (faster than `T=0.0` greedy while lossless) |
+| `c=4` (`TP=2`) | `70.5 tok/s` |
+| `c=8` (`TP=2`) | **`76.0 tok/s`** |
+| Vision ViT `1024×1024` (`4096`-patch) | `1.77 s` |
+| Context | `320K` ctx + 4-layer External Engram, `~11.7 GiB` auto Engram RAM cache |
+
+---
+
+## 15. Mistral NemoChonk (`nemochonk`)
+
+- **Packs:** [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (`59.0 GiB`, fits `1× GB10` or `1× 96 GB RTX PRO 6000`) and [`doth4580/NemoChonk-Flash-422B-A24B-Pruned-MXFP4`](https://huggingface.co/doth4580/NemoChonk-Flash-422B-A24B-Pruned-MXFP4) (`206.5 GiB`).
+- **Drafter:** [`doth4580/NemoChonk-Nano-95B-A7B-DWarp-v25`](https://huggingface.co/doth4580/NemoChonk-Nano-95B-A7B-DWarp-v25) (`1.30 GiB`, `OPQSpec NVFP4` `0.58 GiB` VRAM or `BF16`/`BF12`).
+- **Architecture:** hybrid `GDP-J3 + DSA + Latent-MoE` + `30`-layer Pixtral vision (`vid_pool=2x` on rank 0).
+
+| Topology | Solo Decode | `c=32` Aggregate |
+| :---: | ---: | ---: |
+| **TP=1** | `59.9` Code · `51.3` long-DSA (`T=1.0`) | **`331.2`** (`T=1.0`) / `352.3` (`T=0.0`, `BF12` drafter) · `273` (`OPQSpec NVFP4`) |
+| **TP=2** | — | **`576.7`** |
+| **TP=4** | **`136.9`** (`16K`, `T=1.0`) | **`640.9`** (`T=1.0`) |
+
+**RTX PRO 6000 (96 GB, `x86_64-sm120f`, **PREVIEW - BETA**):** `Nano-95B` + `DWarp-v25` was measured live — see `docs/RTX_BLACKWELL_PERFORMANCE_PREVIEW.md` §2.4 (`1_FULL_TEST` 14 turns through `166K` prompt tokens; `c=32: 1,467 tok/s`, `c=16: 1,070`, `c=8: 985`, `c=4: 775`; `192K` prefill `13,274 ptok/s`). Topology was not recorded in that session, so it is not attributed to `TP=1` or `TP=2` here.
+- **NemoChonk-Flash-422B-A24B:** supported on `TP=2..8`; **no live E2E benchmark published yet** — cells are `—`.
+
+---
+
+## 16. Meta Muse-Glimmer-1.5-30B (`museglimmer`)
+
+- **Packs:** `NVFP4` (`17 GiB`) or `BF16` (`BF12`) trunk, plus the official 5-layer `DFlash2` assistant and the `50`-layer image/video ViT.
+- **Architecture:** `52`-layer dense multimodal.
+
+| Topology | Math | Code | `c=8` | Context |
+| :---: | ---: | ---: | ---: | :--- |
+| **TP=1** | `103.2–110.4` | `60.5–74.7` | — | `256K`–`1M` ctx + image & video ViT |
+| **TP=2** (RoCEv2) | **`180.0–184.5`** | **`118.1`** | **`241–250`** | `12.0 s` boot |
+
+- `TP=3, 4, 6, 8` and RTX Blackwell (`x86_64`) supported with the same flags.
+
+---
+
+## 17. Qwen4-35B-A3B (`qwen4`)
+
+- **Packs:** `VeloQ2-4.00bpw` *(recommended all-around)*, `VeloQ2-4.50bpw-bf16ple`, `VeloQ1-2.26bpw`, `Asym-TFQ5` (`2.33–4.00 bpw`), official `FP8` (`60.16 GB`) and unquantized `BF16` (`113.68 GB`).
+- **Drafter:** `DotH-DWarp-v2-VeloQ2-PQD` / `DFlash2-NVFP4` / bundled native `MTP.0`.
+
+| Topology | `T=0.0` Greedy | Sampled `T=1.0` | `c=4` | `c=8` |
+| :---: | ---: | ---: | ---: | ---: |
+| **TP=1** (`VeloQ1-2.26bpw`) | `147.1` | `110.4–167.0` (`DWarp`) | `170.7` | — |
+| **TP=2** | — | `197–206` | `232.9` | `306.8` |
+| **TP=3** | — | `219.5` | `228.4` | `351.1` |
+| **TP=4** | `211.8` | **`264–283`** (`259.2`) | `258.4` | `405.4` |
+| **TP=6** | `256.9` | `258.8` | `285.9` | `452.9` |
+| **TP=8** | **`280.5`** (`298.8` @131K) | **`275–299.9`** (`dflash2-rq`) | `299.5` | **`490.6`** (`589.4` peak) |
+
+- `250K` prefill `97.7 s` (`2,522 tok/s`, NIAH PASS); `1M` SealKV; `3.70K tok/s` QSA prefill and `0.40 ms` `PrefixPool` restore at `TP=8`.
+- **Stock `FP8`:** `TP=1` `47.9 tok/s` (`T=1.0`) / `84.9` agg `c=4`; `TP=4` `101.1` / `162.6` agg, `1,573 tok/s` prefill, `169 ms` prefix-hit.
+- **Stock `BF16`:** `TP=1` `36.7` / `58.8` agg `c=4`; `TP=4` `72.6` / `112.1` agg.
+- **RTX Blackwell (preview):** `5090` `518–664 tok/s`; `TP=2` `c=32` `1,519 tok/s`; `16.9K tok/s` `64K` prefill.
+
+---
+
+## 18. MiniCPM5-15B-A2.5B (`minicpm5`)
+
+- **Packs:** `VeloQ1-4.00bpw` (`KL=0.0237`) or `Asym-TFQ5-3.00bpw` + `DotH-DWarp-v1`; `SealKV` `512K` context.
+
+| Workload | Measured |
+| :--- | :--- |
+| `TP=8` Math `T=0.7` (`Dyn-EP` + `DWarp-v1`) | **`682.0 tok/s`** (`AL=10.11`, `TTFT 25.6 ms`) |
+| `TP=8` Math `T=1.0` | **`621.1 tok/s`** |
+| `TP=8` `think` `T=0.7` | `472.9 tok/s` |
+| `TP=8` Code `T=0.7` | `368.7 tok/s` |
+| `TP=1` Math `T=1.0` | `357.2 tok/s` (`4.6×` AR) |
+| `TP=1` `c=32` | `775.4 agg tok/s` |
+| Elastic Pool `DP2×TP4` `c=32` `T=0.7` | **`2,351.2 agg tok/s`** |
+| Elastic Pool `DP4×TP2` `c=32` | **`2,341.3 agg tok/s`** (`94.2 tok/s/lane`) · `2,238.3` at `T=1.0` |
+| Elastic Pool `DP8×TP1` `c=8` | `1,795 tok/s` (`261.5 tok/s/lane`) |
+| `33K` NIAH | `2,093` prefill (PASS) |
+
+- Gates: synthetic CPU vs GPU parity `cos 1.000000`, `compute-sanitizer --tool memcheck` `0` errors with `FP8 + SealKV K4V2 + DWarp-v1` and CUDA graphs.
+
+---
+
+## 19. RecursiveSI Flint-v1.1 (`flint`)
+
+- **Model:** `39.8B` total / `2.5B` active MoE coding-agent build (`49` hybrid layers: `35` SWA-513 + `14` NoPE full-attention, `256` routed SwiGLU experts).
+- **Packs:** `Flint-v1.1-Asym-TFQ5-3.0bpw` *(recommended)*, official `RecursiveSI/flint-v1.1-nvfp4` (`22.86 GB`), and lossless `RecursiveSI/flint-v1.1` `BF16` (`59.99 GB` -> `Bf12`).
+- **Drafter:** `Flint-DFlash2`.
+
+| Pack | `M=1` Decode | `T=1.0` |
+| :--- | ---: | ---: |
+| `Asym-TFQ5-3.0bpw` (exact spec default) | — | **`165.1` med · `184.9` peak** |
+| `RecursiveSI/flint-v1.1-nvfp4` | **`116.1`** | `165.1` |
+| `RecursiveSI/flint-v1.1` `BF16`/`Bf12` | `43.2` | `67.0` |
+| Plain `M=1` (`--mtp off`) | `116.05` | `113.43` (`52.66` story, `43.16` long) |
+
+- Quality: `-36.7%` held-out Forward-KL vs official `flint-v1.1-nvfp4` (`0.399781` vs `0.631404`, `-51.5%` on `<think>` math) at `-20.2%` size.
+- `256` `B=4`, `581` `COPYPF`, `32` lanes. Gates: `--probe-flint-binv` `0.000000e0`, `--probe-flint-dflash2` `cos 0.999918`.
+
+---
+
+## 20. Amazon Ergo 1.1T / 56.9B (`ergo`)
+
+- **Packs:** `doth4580/Ergo-Asym-TFQ5-3.0bpw` (`426.4 GiB`) or `Amazon-FMR/Ergo` native OCP `MXFP4` (`584 GiB`, `65` shards); `Ergo-DSpark` drafter; `SealKV K4V2` (`131,072` ctx).
+
+| Topology | Decode | Prefill | Notes |
+| :---: | ---: | ---: | :--- |
+| **TP=8** | **`51.1`** (`T=1.0`) / `35–40.8` | **`634–726`** (`24K–41K`) | `SealKV`, `Hub-EP m=20` |
+| **TP=4** | — | — | supported |
+
+- Warm prefix hit: **`10,682` effective tok/s** at `564 ms` TTFT. `TP=6` supported.
+
+---
+
+## 21. Kimi-K3.1-Pro (`kimi`)
+
+- **Pack:** `doth4580/Kimi-K3.1-Pro-VeloQ1-1.86bpw` (`665.4 GiB`) + `DSpark-CHALICE-NVFP4` drafter + GPU `MoonViT-V2` vision. `263K` ctx / `64K` out, `TP=8` (`8× GB10`, dual-rail 200GbE RoCEv2).
+
+| Workload (`TP=8`) | Measured |
+| :--- | :--- |
+| Solo decode `T=1.0` | **`32.2–45.6 tok/s`** |
+| Prefill @ `64K` | **`647–782 tok/s`** |
+| `c=8` aggregate (`T=1.0`) | **`75.0–80.3 tok/s`** |
+| 1080p ViT | `601 ms` |
+| `--kv-cache nvfp4-mla` | bf12 / bf16 / nvfp4 MLA, INT8 TC DSA indexer |
+
+---
+
+## 22. Multi-User Elastic Pool (`DP × TP`) Scaling on 8× GB10
 
 When serving 8–32 concurrent users on an 8-box cluster, `--exec-mode elastic-pool --pool-tp <W>` splits the 8 boxes into `DP` independent `TP=W` replicas, trading negligible single-user latency for dramatically higher aggregate throughput and `5.7×–10.5×` lower TTFT.
 
@@ -384,7 +547,7 @@ When serving 8–32 concurrent users on an 8-box cluster, `--exec-mode elastic-p
 
 ---
 
-## 14. Cold-Load (`io_uring` PR #54) & Fast Warm-Boot Reference
+## 23. Cold-Load (`io_uring` PR #54) & Fast Warm-Boot Reference
 
 `master` @ `caa439ef` includes the universal `io_uring` `ShardReader` + reusable host buffers + UMA-safe eviction sweep across all model loaders (`EXL3`, `DSV4.1`, `FP4L`, `Ling-3.2-Air`, `Inkling-2`, `Gemma 4`, `Naive`), alongside local `O_DIRECT` stage caches where supported.
 
@@ -413,7 +576,7 @@ When serving 8–32 concurrent users on an 8-box cluster, `--exec-mode elastic-p
 
 ---
 
-## 15. Coverage, Freshness & `README.md` Authoring Notes
+## 24. Coverage, Freshness & `README.md` Authoring Notes
 
 Use these notes when deciding footnotes or follow-up benchmark runs before/after updating `README.md`:
 
@@ -430,4 +593,18 @@ Use these notes when deciding footnotes or follow-up benchmark runs before/after
    - **Inkling-2-Mini + `DWarp-v1`:** `TP=3, TP=6, TP=8`
    - **Inkling-2-Small Native:** `TP=4, TP=6` · **Inkling-2-Small EXL3:** `TP=6`
    - **Qwen3.8-27B Official FP8:** `TP=1, TP=2, TP=4`
+   - **GLM-5.3-Flash:** `TP=2, TP=3, TP=6` · **GLM-5.3 non-Flash (`744B-A40B`):** all topologies (`TP=4, 6, 8` supported, no live E2E benchmark published yet)
+   - **Tencent Hy4-flash:** `TP=3, TP=4, TP=6, TP=8` (measured `TP=1` and `TP=2` only)
+   - **Mistral NemoChonk-Nano-95B:** `TP=8` · **NemoChonk-Flash-422B-A24B:** all (`TP=2..8` supported, no live E2E benchmark published yet)
+   - **Meta Muse-Glimmer-1.5-30B:** `TP=3, TP=4, TP=6, TP=8` (measured `TP=1` and `TP=2`)
+   - **Qwen4-35B-A3B:** all `TP=1..8` measured for `Asym-TFQ5`; `VeloQ2-4.00bpw` per-topology sweep outstanding
+   - **MiniCPM5-15B-A2.5B:** `TP=2, TP=4, TP=6` single-lane cells (elastic-pool cells exist)
+   - **RecursiveSI Flint-v1.1:** `TP=2..8` (measured `TP=1` and `TP=8`)
+   - **Amazon Ergo:** `TP=4, TP=6` (measured `TP=8` only)
+   - **Kimi-K3.1-Pro:** `TP=1..4, TP=6` not supported/measured — `TP=8` only
    - **Drop-In Qwen3.5 Packs (`Ornith-1.5-122B`, `KAT-Coder-V2.5`, `VeriLoop-E2`, `Qwen3.6-27B`):** Functional drop-ins on the Qwen3.5/3.6 engine; no separate E2E benchmark tables recorded.
+4. **`v0.9.0` Family Coverage (added 2026-12-25):**
+   - Sections 13–21 and their headline-matrix rows were added on 2026-12-25 from **measured results already published in the `v0.9.0` setup guides and `README.md`** (`docs/usage-guides/*_SETUP.md`), not from a new benchmark run.
+   - Provenance for those cells is the guide each came from; the `v0.8.1` harness keys above do **not** apply to them, and commit/date provenance is therefore omitted rather than invented.
+   - `Mistral NemoChonk-Nano-95B` on RTX PRO 6000 is documented in `docs/RTX_BLACKWELL_PERFORMANCE_PREVIEW.md` §2.4.
+   - Two supported models have **no live benchmark at all yet** and carry `—` throughout: `GLM-5.3` non-Flash (`744B-A40B`) and `Mistral NemoChonk-Flash-422B-A24B`.
