@@ -132,6 +132,12 @@ pub fn wire_bf16_resolve(raw: Option<&str>) -> bool {
     matches!(raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1" | "on" | "true"))
 }
 
+/// ST-TP-002: resolve BF16-Direct wire compression with default ON (used by `TpBranch::Gemma4`;
+/// explicit `--dsv41-wire-bf16 off|0|false` falls back to bit-exact FP32 wire).
+pub fn wire_bf16_resolve_default_on(raw: Option<&str>) -> bool {
+    !matches!(raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false"))
+}
+
 /// Whether an `n`-float world-4 frame takes reduce-scatter + all-gather: at least `rsag_min` bytes (0 = never), a 64 B
 /// multiple (quarters of whole float4s), its half within one primary ring slot and its quarter within the single-stage
 /// bound.
@@ -178,6 +184,9 @@ const DUAL_MAGIC: u32 = 0xD41D_0A10;
 fn dual_agree(rank: usize, _world: usize, pair_ok: bool) -> (Option<String>, String) {
     let mode = dual_mode_of(crate::opts::get(crate::opt!("dsv41-dual-rail")).as_deref());
     if mode == DualMode::Off { return (None, "--dsv41-dual-rail off".into()); }
+    if crate::tp::is_ipc_transport() {
+        return (None, "single-host IPC transport uses one ring (P2P BAR1 when peer GPUs are visible, else SHM)".into());
+    }
     let devs = crate::tp::rdma_devs();
     let dev2 = devs.get(1).cloned();
     let mut local = if !pair_ok { Err("the dsv41 PDL exchange pair is not serving (--dsv41-xchg legacy or --tp-gpu-recv on)".to_string()) }
@@ -196,6 +205,17 @@ fn dual_agree(rank: usize, _world: usize, pair_ok: bool) -> (Option<String>, Str
         }
         Err(e) => (None, format!("the rail-2 agreement failed ({e:#}): running on rail 1 only")),
     }
+}
+
+/// Consumer-fused RDMA stage-only + custom downstream collect/norm descriptor.
+#[derive(Clone, Copy, Debug)]
+pub struct FoldedXchgPlan {
+    pub ctx1: u64,
+    pub ctx2: u64,
+    pub ha: usize,
+    pub hb: usize,
+    pub gpu_recv: bool,
+    pub rel_ptr: u64,
 }
 
 struct Single {
@@ -275,7 +295,13 @@ impl RdmaXport {
         ctx.branch_check(branch)?;
         let (rank, world, link) = ctx.into_parts();
         let log_tag = if matches!(branch, crate::tp::TpBranch::Dsv41) { "dsv41" } else { "velo-fabric" };
-        Self::attach_checked(dev, rank, world, link, row_bytes, log_tag, false)
+        let default_wire_bf16 = matches!(
+            branch,
+            crate::tp::TpBranch::Gemma4
+                | crate::tp::TpBranch::MuseGlimmer
+                | crate::tp::TpBranch::NemoChonk
+        );
+        Self::attach_checked_ex(dev, rank, world, link, row_bytes, log_tag, false, default_wire_bf16)
     }
 
     /// Attach a `TpLink` whose caller already ran `sanity()` / `branch_check()` (used by EXL3 Qwen, NVFP4 Qwen,
@@ -286,10 +312,24 @@ impl RdmaXport {
         dev: &Arc<CudaDevice>,
         rank: i32,
         world: i32,
+        link: crate::net::TpLink,
+        row_bytes: usize,
+        log_tag: &str,
+        do_boot_rendezvous: bool,
+    ) -> Result<Self> {
+        Self::attach_checked_ex(dev, rank, world, link, row_bytes, log_tag, do_boot_rendezvous, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attach_checked_ex(
+        dev: &Arc<CudaDevice>,
+        rank: i32,
+        world: i32,
         mut link: crate::net::TpLink,
         row_bytes: usize,
         log_tag: &str,
         do_boot_rendezvous: bool,
+        default_wire_bf16: bool,
     ) -> Result<Self> {
         ensure!(matches!(world, 2 | 3 | 4 | 6 | 8), "velo-fabric TP transport: world {} (2, 3, 4, 6, or 8)", world);
         ensure!(!(world > 2 && (world as usize).is_power_of_two() && link.oneshot_on()), "velo-fabric TP world {}: the one-shot primary link is not taken", world);
@@ -303,7 +343,11 @@ impl RdmaXport {
         let trace_dir = crate::opts::get(crate::opt!("dsv41-xchg-trace")).filter(|d| !d.trim().is_empty());
         if trace_dir.is_some() { link.bench_config(0, true); }
         let gpu_recv = gpu_recv_resolve(crate::opts::var(crate::opt!("tp-gpu-recv")).ok().as_deref());
-        let wire_bf16 = wire_bf16_resolve(crate::opts::get(crate::opt!("dsv41-wire-bf16")).as_deref());
+        let wire_bf16 = if default_wire_bf16 {
+            wire_bf16_resolve_default_on(crate::opts::get(crate::opt!("dsv41-wire-bf16")).as_deref())
+        } else {
+            wire_bf16_resolve(crate::opts::get(crate::opt!("dsv41-wire-bf16")).as_deref())
+        };
         let pair = world == 2 && super::xchg::mode() == super::xchg::Mode::Pdl;
         let mut xchg = if pair || (world == 2 && trace_dir.is_some()) {
             Some(super::xchg::Xchg::new_with_tag(dev, 2, rank as usize, pair, trace_dir.is_some(), gpu_recv, wire_bf16, log_tag).context("velo-fabric xchg")?)
@@ -536,7 +580,18 @@ impl RdmaXport {
                                },
                                if single.is_some() { format!(", single-stage proxy on core {TP_SINGLE_PROXY_CORE}") } else { String::new() });
         let describe = format!("{describe} | {dual_line}{}", dual.as_ref().map_or(String::new(), |d| format!(" (rail-2 device {})", d.dev)));
-        let links = [addr, single_addr, dual_addr, dual_p2_addr].into_iter().filter(|a| *a != 0).collect();
+        let links: Vec<usize> = [addr, single_addr, dual_addr, dual_p2_addr].into_iter().filter(|a| *a != 0).collect();
+        // Direct BAR1 P2P in d41x requires GPU-validated receive (`gpu_recv == true`); disable P2P flags if `--tp-gpu-recv off`.
+        if !gpu_recv {
+            for &la in &links { crate::net::set_p2p_active(la, false); }
+        }
+        let p2p_on = links.iter().any(|&la| crate::net::is_p2p_active(la));
+        if let Some(x) = xchg.as_mut() { x.p2p_active = p2p_on; }
+        let describe = if p2p_on {
+            format!("{describe} | IPC-P2P direct BAR1 VRAM rings ACTIVE (zero CPU proxy hops)")
+        } else {
+            describe
+        };
         let out = RdmaXport { rank, world, ctx: cptr, k1, k2, k1m: (k1mf, arrive), single, dual, pipe, pipe_min, single_cap, rsag_min, hier_min, direct_rsag_min, links, describe, xchg };
         VF_WORLD.store(world as u64, std::sync::atomic::Ordering::Relaxed);
         VF_DUAL.store(u64::from(out.dual_on()), std::sync::atomic::Ordering::Relaxed);
@@ -740,6 +795,58 @@ impl RdmaXport {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Decoupled PDL (`arXiv:2612.16928` §3.3): returns the GPU `dpdl_rdy` pointer when a 1-RTT
+    /// single/dual-rail exchange of `n` elements (`eb` = 2 for BF16, 4 for FP32) with `n_slices`
+    /// is eligible for per-slice producer-overlapped staging.
+    pub fn dpdl_rdy_for(&self, n: usize, eb: usize, n_slices: usize) -> Option<u64> {
+        if !super::xchg::dpdl_on() || n_slices < 2 || n_slices > super::xchg::DPDL_MAX_SLICES {
+            return None;
+        }
+        let x = self.xchg.as_ref().filter(|x| x.pair)?;
+        self.single_or_dual_plan(n, eb)?;
+        Some(x.dpdl_rdy_ptr())
+    }
+
+    /// Decoupled PDL (`arXiv:2612.16928` §3.3): Native BF16-in / BF16-out 1-RTT exchange with
+    /// per-slice producer-overlapped staging (`dpdl_rdy_for(n, 2, n_slices)` must have been `Some`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn all_reduce_bf16_io_dpdl_raw(
+        &self,
+        raw_stream: cudarc::driver::sys::CUstream,
+        fallback_stream: &CudaStream,
+        bf16_ptr: u64,
+        n: usize,
+        n_slices: usize,
+        rows: usize,
+        row_bytes: usize,
+    ) -> Result<bool> {
+        let Some((ctx1, ctx2, ha, hb)) = self.single_or_dual_plan(n, 2) else { return Ok(false); };
+        let x = self.xchg.as_ref().unwrap();
+        let st_u64 = if !raw_stream.is_null() { raw_stream as u64 } else { fallback_stream.stream as u64 };
+        x.exchange_bf16_io_dpdl(st_u64, ctx1, ctx2, bf16_ptr, ha, hb, n_slices, rows, row_bytes)?;
+        Ok(true)
+    }
+
+    /// Decoupled PDL (`arXiv:2612.16928` §3.3): Native FP32 1-RTT exchange with per-slice
+    /// producer-overlapped staging (`dpdl_rdy_for(n, 4, n_slices)` must have been `Some`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn all_reduce_f32_dpdl_raw(
+        &self,
+        raw_stream: cudarc::driver::sys::CUstream,
+        fallback_stream: &CudaStream,
+        base: u64,
+        n: usize,
+        n_slices: usize,
+        rows: usize,
+        row_floats: usize,
+    ) -> Result<bool> {
+        let Some((ctx1, ctx2, ha, hb)) = self.single_or_dual_plan(n, 4) else { return Ok(false); };
+        let x = self.xchg.as_ref().unwrap();
+        let st_u64 = if !raw_stream.is_null() { raw_stream as u64 } else { fallback_stream.stream as u64 };
+        x.exchange_f32_dpdl(st_u64, ctx1, ctx2, base, ha, hb, false, n_slices, rows, row_floats)?;
+        Ok(true)
     }
 
     /// Phase 1b: Native BF16-in / BF16-out 1-RTT dual-rail PDL all-reduce on `raw_stream` (no bf16<->f32 scratch).
@@ -950,6 +1057,42 @@ impl RdmaXport {
         Ok(true)
     }
 
+    /// Decoupled PDL (`ST-TP-032`): stage-only K1 overlapping producer writes via `dpdl_rdy[0..n_slices)`
+    /// into the identical single/dual slots expected by `folded_xchg_plan(n, is_fp32)`.
+    pub fn stage_only_raw_dpdl(
+        &self,
+        raw_stream: cudarc::driver::sys::CUstream,
+        local_ptr: u64,
+        n: usize,
+        n_slices: usize,
+        is_fp32: bool,
+    ) -> Result<bool> {
+        let eb = if is_fp32 { 4 } else { 2 };
+        if !super::xchg::dpdl_on()
+            || n_slices < 2
+            || n_slices > super::xchg::DPDL_MAX_SLICES
+            || (n * eb) % n_slices != 0
+        {
+            return Ok(false);
+        }
+        let Some((ctx1, ctx2, ha, hb)) = self.single_or_dual_plan(n, eb) else {
+            return Ok(false);
+        };
+        let x = self.xchg.as_ref().filter(|x| x.pair).unwrap();
+        x.stage_dpdl_raw_bytes(
+            raw_stream as u64,
+            ctx1,
+            ctx2,
+            local_ptr,
+            ha * eb,
+            hb * eb,
+            n_slices,
+            1,
+            n * eb,
+        )?;
+        Ok(true)
+    }
+
     /// Phase 1b (#9): launch consumer-fused Collect + ResidualAdd + RMSNorm matching `stage_only_raw`.
     #[allow(clippy::too_many_arguments)]
     pub fn collect_resnorm_raw(
@@ -973,6 +1116,24 @@ impl RdmaXport {
         let x = self.xchg.as_ref().unwrap();
         x.collect_resnorm(raw_stream as u64, ctx1, ctx2.unwrap_or(0), ha, hb, normed, residual, local, w_norm,
                           h, batch, eps, i32::from(is_fp32), flavor)
+    }
+
+    /// Descriptor for consumer-fused RDMA stage-only + custom downstream collect/norm kernels.
+    pub fn folded_xchg_plan(&self, n: usize, is_fp32: bool) -> Option<FoldedXchgPlan> {
+        let eb = if is_fp32 { 4 } else { 2 };
+        if !is_fp32 && self.world >= 3 && self.direct_rsag_min > 0 && n * eb >= self.direct_rsag_min && n * eb > 256 * 1024 {
+            return None;
+        }
+        let (ctx1, ctx2, ha, hb) = self.single_or_dual_plan(n, eb)?;
+        let x = self.xchg.as_ref()?;
+        Some(FoldedXchgPlan {
+            ctx1,
+            ctx2: ctx2.unwrap_or(0),
+            ha,
+            hb,
+            gpu_recv: x.gpu_recv,
+            rel_ptr: x.rel_ptr(),
+        })
     }
 
     /// Phase 1b + 1c: EXL3 decode/verify folded-K1 + `collect_f16_pf` plan `(ctx1, ctx2_or_0, ha, hb)` for FP32 partials.
@@ -1014,6 +1175,43 @@ impl RdmaXport {
         let eb = if x.wire_bf16 { 2 } else { 4 };
         let Some((ctx1, ctx2, ha, hb)) = self.single_or_dual_plan(n, eb) else { return Ok(false); };
         x.stage_only_act_f32(stream.stream as u64, ctx1, ctx2, base, ha, hb)?;
+        Ok(true)
+    }
+
+    /// Decoupled PDL (`arXiv:2612.16928` §3.3): returns `dpdl_rdy` GPU pointer when an FP32
+    /// activation frame of `n` floats can run Decoupled PDL stage (fused `collect_hc_post` or standard collect).
+    pub fn dpdl_rdy_for_act(&self, n: usize, n_slices: usize) -> Option<u64> {
+        if !super::xchg::dpdl_on() || n_slices < 2 || n_slices > super::xchg::DPDL_MAX_SLICES {
+            return None;
+        }
+        if !self.can_fuse_hc_post(n) { return None; }
+        let x = self.xchg.as_ref().filter(|x| x.pair)?;
+        Some(x.dpdl_rdy_ptr())
+    }
+
+    /// Decoupled PDL (`arXiv:2612.16928` §3.3): stage-only K1 for a fused DSV4.1 `collect_hc_post` sublayer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_act_only_dpdl(
+        &self, stream: &CudaStream, base: u64, n: usize, n_slices: usize, rows: usize, row_floats: usize,
+    ) -> Result<bool> {
+        if !self.can_fuse_hc_post(n) { return Ok(false); }
+        let x = self.xchg.as_ref().unwrap();
+        let eb = if x.wire_bf16 { 2 } else { 4 };
+        let Some((ctx1, ctx2, ha, hb)) = self.single_or_dual_plan(n, eb) else { return Ok(false); };
+        x.stage_dpdl_act_f32(stream.stream as u64, ctx1, ctx2, base, ha, hb, n_slices, rows, row_floats)?;
+        Ok(true)
+    }
+
+    /// Decoupled PDL (`arXiv:2612.16928` §3.3): full FP32/BF16-wire activation exchange with DPDL stage.
+    #[allow(clippy::too_many_arguments)]
+    pub fn all_reduce_act_dpdl(
+        &self, stream: &CudaStream, base: u64, n: usize, n_slices: usize, rows: usize, row_floats: usize,
+    ) -> Result<bool> {
+        if !self.can_fuse_hc_post(n) { return Ok(false); }
+        let x = self.xchg.as_ref().unwrap();
+        let eb = if x.wire_bf16 { 2 } else { 4 };
+        let Some((ctx1, ctx2, ha, hb)) = self.single_or_dual_plan(n, eb) else { return Ok(false); };
+        x.exchange_f32_dpdl(stream.stream as u64, ctx1, ctx2, base, ha, hb, x.wire_bf16, n_slices, rows, row_floats)?;
         Ok(true)
     }
 
@@ -1098,6 +1296,46 @@ impl RdmaXport {
         self.single_or_dual_plan(n, 2).is_some()
     }
 
+    /// Kimi-K3.1 K10+W5-B + Decoupled PDL (`arXiv:2612.16928`): consumer-fused BF16 Stage + Collect
+    /// + RMSNorm with optional per-slice Decoupled PDL stage (`dpdl_slices > 0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn all_reduce_k31_resnorm_dpdl_raw(
+        &self,
+        raw_stream: cudarc::driver::sys::CUstream,
+        normed: u64,
+        residual: u64,
+        local: u64,
+        w_norm: u64,
+        dim: usize,
+        batch: usize,
+        eps: f32,
+        round_norm_bf16: bool,
+        pf_ptr: u64,
+        pf_bytes: u32,
+        dpdl_slices: usize,
+    ) -> Result<bool> {
+        let n = batch * dim;
+        if batch == 0 || dim % 4 != 0 || dim > 8192 || !self.can_fuse_k31_bf16(n) {
+            return Ok(false);
+        }
+        let x = self.xchg.as_ref().unwrap();
+        let Some((ctx1, ctx2, ha, hb)) = self.single_or_dual_plan(n, 2) else {
+            return Ok(false);
+        };
+        let st = raw_stream as u64;
+        if dpdl_slices > 0 {
+            x.stage_dpdl_raw_bytes(st, ctx1, ctx2, local, ha * 2, hb * 2, dpdl_slices, 1, n * 2)?;
+        } else {
+            x.stage_only_raw_bytes(st, ctx1, ctx2, local, ha * 2, hb * 2)?;
+        }
+        x.collect_k31_resnorm(
+            st, ctx1, ctx2.unwrap_or(0), ha, hb,
+            normed, residual, local, w_norm, dim, batch, eps, round_norm_bf16,
+            pf_ptr, pf_bytes,
+        )?;
+        Ok(true)
+    }
+
     /// Kimi-K3.1 K10+W5-B: Consumer-fused BF16 Stage + Collect + optional ResidualAdd + BF16 RMSNorm
     /// + interruptible RDMA-wait L2 prefetch of `[pf_ptr, pf_ptr + pf_bytes)`.
     #[allow(clippy::too_many_arguments)]
@@ -1115,22 +1353,10 @@ impl RdmaXport {
         pf_ptr: u64,
         pf_bytes: u32,
     ) -> Result<bool> {
-        let n = batch * dim;
-        if batch == 0 || dim % 4 != 0 || dim > 8192 || !self.can_fuse_k31_bf16(n) {
-            return Ok(false);
-        }
-        let x = self.xchg.as_ref().unwrap();
-        let Some((ctx1, ctx2, ha, hb)) = self.single_or_dual_plan(n, 2) else {
-            return Ok(false);
-        };
-        let st = raw_stream as u64;
-        x.stage_only_raw_bytes(st, ctx1, ctx2, local, ha * 2, hb * 2)?;
-        x.collect_k31_resnorm(
-            st, ctx1, ctx2.unwrap_or(0), ha, hb,
-            normed, residual, local, w_norm, dim, batch, eps, round_norm_bf16,
-            pf_ptr, pf_bytes,
-        )?;
-        Ok(true)
+        self.all_reduce_k31_resnorm_dpdl_raw(
+            raw_stream, normed, residual, local, w_norm, dim, batch, eps, round_norm_bf16,
+            pf_ptr, pf_bytes, 0,
+        )
     }
 
     /// Kimi-K3.1 K10+W5-B: Consumer-fused BF16 Stage + Collect + Block AttnRes Mix + Output RMSNorm
@@ -1206,6 +1432,18 @@ impl RdmaXport {
         }
         let blocks: Vec<(usize, usize)> = byte_spans.iter().map(|&(off, len)| (off / 16, (off + len) / 16)).collect();
         self.sp_all_gather_multi(fallback_stream, &[(base, 16)], &blocks)
+    }
+
+    /// True when `all_gather_bytes_raw` runs entirely on the caller's stream via direct RDMA/NVLink
+    /// (`direct_ag_w2` / `direct_ag_rows_multi`), making it CUDA-Graph capturable.
+    pub fn can_graph_all_gather(&self) -> bool {
+        if self.world <= 1 {
+            return true;
+        }
+        if self.world == 2 {
+            return self.xchg.as_ref().is_some_and(|x| x.pair);
+        }
+        self.xchg.as_ref().is_some_and(|x| x.pair) && self.single.is_some()
     }
 
     /// True when `ptr` matches any doorbell transport ctx owned by this `RdmaXport` (primary, single-stage, or dual-rail).
@@ -1375,6 +1613,11 @@ impl RdmaXport {
     /// The transport's abort word (0 = healthy).
     pub fn abort_code(&self) -> u64 {
         self.links.iter().map(|a| crate::net::ctx_abort_status(*a)).find(|c| *c != 0).unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn wire_bf16_on(&self) -> bool {
+        self.xchg.as_ref().map_or(false, |x| x.wire_bf16)
     }
 
     /// In-place exact fp32 sum all-reduce of `n` floats at device address `base` (NEVER BF16-compressed).
@@ -1565,6 +1808,27 @@ impl RdmaXport {
                                     .context("velo-fabric wide prefill RS")?;
                                 self.sp_all_gather_multi(fallback_stream, &[(base, rl * 4)], &blocks)
                                     .context("velo-fabric wide prefill AG")?;
+                                return Ok(());
+                            }
+                        }
+                    }
+                    // Under single-host BAR1 IPC-P2P, keep wide FP32 frames on direct P2P d41x kernels
+                    // instead of bouncing through host-RAM `tp_xport::reduce_pipe`!
+                    if self.links.first().copied().is_some_and(crate::net::is_p2p_active) {
+                        if let Some(x) = self.xchg.as_ref().filter(|x| x.pair) {
+                            if self.world >= 3 {
+                                if let Some(s) = self.single.as_ref() {
+                                    return x.direct_wide_allreduce(st_u64, s.ctx, None, base, n, self.single_cap, usize::MAX);
+                                }
+                            } else if self.world == 2 {
+                                let max_floats = ((crate::tp::TP_SLOT_BYTES.saturating_sub(64)) / 4) & !3;
+                                let mut off = 0usize;
+                                while off < n {
+                                    let ch = (n - off).min(max_floats);
+                                    x.exchange(st_u64, self.ctx, base + (off * 4) as u64, ch)
+                                        .context("velo-fabric w2 p2p wide exchange")?;
+                                    off += ch;
+                                }
                                 return Ok(());
                             }
                         }

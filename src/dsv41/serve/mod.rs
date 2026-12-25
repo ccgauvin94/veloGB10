@@ -53,9 +53,9 @@ use self::forward::{Forward, StubForward};
 use self::sampler::Sampling;
 use self::sink::SinkCfg;
 
-/// Default concurrent lanes when `--max-batch` is omitted (`THE POSTURE` 4-user default), and the multi-user ceiling (`--max-batch 8`).
+/// Default concurrent lanes when `--max-batch` is omitted (`THE POSTURE` 4-user default), and the multi-user ceiling (`--max-batch 32`).
 pub const DEFAULT_LANES: usize = 4;
-pub const MAX_LANES: usize = 8;
+pub const MAX_LANES: usize = 32;
 
 /// Is `dir` a DeepSeek-V4.1 pack of ANY weight format (native or EXL3)? The routing predicate: it must be asked BEFORE
 /// `exl3_serve::is_exl3_pack`, which would otherwise claim an EXL3 dsv41 pack for the Flash-Next trunk.
@@ -82,11 +82,12 @@ pub fn prefix_cache_on(v: Option<&str>) -> bool {
 /// The sampler defaults: the pack's `generation_config.json` (temperature / top_p / top_k) when it has them, else DeepSeek's 1.0 / 1.0.
 pub fn default_sampling(dir: &Path) -> Sampling {
     let mut s = Sampling::default();
+    let (temp, top_p, top_k) = crate::request_opts::load_gen_sampling_defaults(dir, s.temperature, s.top_p, s.top_k);
+    s.temperature = temp;
+    s.top_p = top_p;
+    s.top_k = top_k;
     if let Some(v) = std::fs::read_to_string(dir.join("generation_config.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) {
-        if let Some(t) = v.get("temperature").and_then(|x| x.as_f64()) { s.temperature = t as f32; }
-        if let Some(p) = v.get("top_p").and_then(|x| x.as_f64()) { s.top_p = p as f32; }
         if let Some(m) = v.get("min_p").and_then(|x| x.as_f64()) { s.min_p = (m as f32).clamp(0.0, 1.0); }
-        if let Some(k) = v.get("top_k").and_then(|x| x.as_u64()) { s.top_k = k as usize; }
     }
     s
 }
@@ -115,6 +116,12 @@ pub fn setup(args: &[String], model_dir: &str, tok: &QwenTokenizer, cfg: &Dsv41C
     let pool_gb = opt_ranged("prefix-pool-gb", 32);
     let reasoning_end = crate::think_budget::reasoning_cfg().end_str.clone()
         .and_then(|s| tok.encode(&s, false).ok()).filter(|v| v.contains(&THINK_END_ID)).unwrap_or_else(|| vec![THINK_END_ID]);
+    let think_markers = crate::think_budget::Markers::new(
+        vec![THINK_START_ID],
+        vec![THINK_END_ID],
+        reasoning_end.clone(),
+    )
+    .with_cognitive_tokens(|s| tok.encode(s, false).ok());
     let settings = ServeSettings {
         model_name, max_seq_len,
         default_max_tokens: arg("--max-tokens").and_then(|s| s.parse().ok()),
@@ -138,6 +145,7 @@ pub fn setup(args: &[String], model_dir: &str, tok: &QwenTokenizer, cfg: &Dsv41C
         grid_snaps: opt_ranged("dsv41-prefix-grid-snaps", 4) as usize,
         prefill_chunk: arg("--prefill-chunk").and_then(|s| s.parse().ok()).unwrap_or(default_chunk),
         force_think_end: reasoning_end,
+        think_markers,
         near_end: opt_str("dsv41-prefix-near-end").as_deref() == Some("on"),
         tail_merge: opt_ranged("dsv41-prefill-tail-merge", 512) as usize,
     };
@@ -181,7 +189,7 @@ pub async fn serve_on(listener: tokio::net::TcpListener, app: Arc<http::App>) ->
 /// nodes). The prefix pool is sized at run time by the governor (`tp::mem`). A pack the plan cannot read, or one whose
 /// weights alone exceed the box, is one line too: the stub forward loads nothing, so it goes on; a real forward has
 /// nothing to load into and says so.
-pub fn apply_memory_fit(args: &[String], dir: &Path, su: &mut Setup, stub: bool) {
+pub fn apply_memory_fit(args: &[String], dir: &Path, su: &mut Setup, stub: bool) -> Result<()> {
     let arg = |f: &str| crate::arg_value(args, f).map(str::to_string);
     let world: usize = tp_world(args).unwrap_or(1);
     // the TP forward's chunk is the engine's (`run_tp`: `--prefill-chunk`, default 2048), not T0's planning figure
@@ -206,9 +214,35 @@ pub fn apply_memory_fit(args: &[String], dir: &Path, su: &mut Setup, stub: bool)
             if explicit_cache.is_none() || f.engram_cache_mib != cache {
                 if let Some(o) = opts::lookup("engram-row-cache-mib") { opts::set(o, f.engram_cache_mib.to_string()); }
             }
+            if !stub && crate::kv_vmm::requested_mode() == Some(crate::kv_vmm::Mode::Lazy) {
+                if let Some(pb) = crate::kv_vmm::pool_bytes_from_opts() {
+                    let ws = crate::dsv41::load::fit::workspace(&c, world, f.chunk, f.engram_cache_mib);
+                    let need = inp.weights.saturating_add(ws).saturating_add(pb as u64);
+                    if need > f.budget {
+                        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+                        anyhow::bail!(
+                            "memory fit failed at --tp {world}: weights ({:.2} GiB) + workspace ({:.2} GiB) + \
+                             --kv-pool lazy --kv-pool-gb ({:.2} GiB) = {:.2} GiB exceeds budget {:.2} GiB. \
+                             Reduce --kv-pool-gb.",
+                            gib(inp.weights),
+                            gib(ws),
+                            gib(pb as u64),
+                            gib(need),
+                            gib(f.budget),
+                        );
+                    }
+                }
+            }
         }
-        Err(e) => crate::boot_report::notice(&format!("memory fit not applied at --tp {world}: {e:#}{}", if stub { " (the stub forward loads no weights, so the boot goes on)" } else { "" })),
+        Err(e) => {
+            if stub {
+                crate::boot_report::notice(&format!("memory fit not applied at --tp {world}: {e:#} (the stub forward loads no weights, so the boot goes on)"));
+            } else {
+                anyhow::bail!("memory fit failed at --tp {world}: {e:#}");
+            }
+        }
     }
+    Ok(())
 }
 
 /// `--tp N` from the command line (a bare `--tp` means 2, as everywhere else).
@@ -258,6 +292,13 @@ fn run_tp(args: &[String], model_dir: &str, cfg: Dsv41Config, tok: Arc<QwenToken
     metrics::set(&metrics::PREFIX_ON, su.engine.prefix.is_some() as u64);
     metrics::set(&metrics::SINK_ON, 0);
     crate::metrics::kv_pool_init(su.lanes, su.settings.max_seq_len);
+    {
+        let sb = crate::dsv41::state::LaneState::plan(&cfg, su.settings.max_seq_len).bytes();
+        let n_lanes = su.lanes as u64;
+        crate::metrics::kv_pool_add_bytes(0, sb.main_kv.saturating_add(sb.swa).saturating_mul(n_lanes));
+        crate::metrics::kv_pool_add_bytes(1, sb.index_k.saturating_mul(n_lanes));
+        crate::metrics::kv_pool_add_bytes(2, sb.dspark.saturating_mul(n_lanes));
+    }
     scrub_notice();
     crate::metrics::set_max_batch_requested(su.lanes_requested);
     let mut slot = Some(su);
@@ -265,9 +306,9 @@ fn run_tp(args: &[String], model_dir: &str, cfg: Dsv41Config, tok: Arc<QwenToken
     let (vocab, dsv) = (cfg.vocab, Path::new(model_dir).to_path_buf());
     let mut head = |s: &mut crate::dsv41::tp::serve::TpServe, say: &mut dyn FnMut(String)| -> Result<()> {
         let su = slot.take().context("the head program ran twice")?;
-        // Pin HTTP + spawned host worker threads to big Cortex-X925 cores (excluding core 5 launch
-        // & cores 18..19 RDMA proxies) AFTER weight load completes.
-        let _ = crate::cpu_affinity::apply_for_serve(&args_owned, &[5, 18, 19], "dsv41")?;
+        // Pin HTTP + spawned host worker threads to big Cortex-X925 cores (excluding core 5 launch;
+        // Velo-Fabric RDMA proxies live on split A725 cores 3, 4, 13, 14) AFTER weight load completes.
+        let _ = crate::cpu_affinity::apply_for_serve(&args_owned, &[5], "dsv41")?;
         let (handle, parts) = engine::channel();
         let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
         let (prefix_on, lanes, ctx, model, port) = (su.engine.prefix.is_some(), su.lanes, su.settings.max_seq_len, su.settings.model_name.clone(), su.port);
@@ -284,7 +325,7 @@ fn run_tp(args: &[String], model_dir: &str, cfg: Dsv41Config, tok: Arc<QwenToken
         let (tx_up, rx_up) = std::sync::mpsc::channel::<Result<()>>();
         std::thread::Builder::new().name("dsv41-http".into()).spawn(move || {
             let r = (|| -> Result<()> {
-                let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().context("tokio runtime")?;
+                let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().context("tokio runtime")?;
                 rt.block_on(async move {
                     if let Some(sink) = otel_sink {
                         tokio::spawn(crate::otel::run_sender(sink));
@@ -349,12 +390,19 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     if cfg.vision.is_some() && !su.settings.vision_on {
         crate::boot_report::notice("--dsv41-vision off: Rank-0 vision tower and aligner are NOT loaded; multimodal requests will be refused (400 images_unsupported)");
     }
-    apply_memory_fit(args, dir, &mut su, opt_on("dsv41-stub-forward"));
+    apply_memory_fit(args, dir, &mut su, opt_on("dsv41-stub-forward"))?;
     if !opt_on("dsv41-stub-forward") {
         let world = tp_world(args).unwrap_or(1);
         if world < 2 {
-            bail!("DeepSeek-V4.1-Flash does not fit one GB10 (the EXL3 2.9 bpw pack alone is ~200 GB): start with --tp 2 --nodes <ip> (or --tp 4 with three nodes). \
-                   To exercise the serve shell without a model, start with --dsv41-stub-forward");
+            let can_solo_tier = crate::dsv41::load::ship::census_of(dir)
+                .is_ok_and(|c| !c.tfq5_layers.is_empty())
+                && crate::moe_tier::MoeTierOpts::from_cli()
+                    .map_or(true, |o| o.mode != crate::moe_tier::ExpertTierMode::Vram);
+            if !can_solo_tier {
+                bail!("DeepSeek-V4.1-Flash does not fit one GB10 (the EXL3 2.9 bpw pack alone is ~200 GB): start with --tp 2 --nodes <ip> (or --tp 4 with three nodes). \
+                       For single-box NVMe expert streaming, use a VeloQ1 TFQ5 pack with --expert-tier auto. \
+                       To exercise the serve shell without a model, start with --dsv41-stub-forward");
+            }
         }
         return run_tp(args, model_dir, cfg, tok, su, world);
     }
@@ -371,6 +419,13 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     metrics::set(&metrics::SERVING, 1);
     metrics::set(&metrics::STUB, 1);
     crate::metrics::kv_pool_init(su.lanes, su.settings.max_seq_len);
+    {
+        let sb = crate::dsv41::state::LaneState::plan(&cfg, su.settings.max_seq_len).bytes();
+        let n_lanes = su.lanes as u64;
+        crate::metrics::kv_pool_add_bytes(0, sb.main_kv.saturating_add(sb.swa).saturating_mul(n_lanes));
+        crate::metrics::kv_pool_add_bytes(1, sb.index_k.saturating_mul(n_lanes));
+        crate::metrics::kv_pool_add_bytes(2, sb.dspark.saturating_mul(n_lanes));
+    }
     scrub_notice();
     metrics::set(&metrics::LANES, su.lanes as u64);
     metrics::set(&metrics::LANES_REQUESTED, su.lanes_requested as u64);
@@ -383,8 +438,8 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     let (prefix_on, lanes, ctx, model, port) = (su.engine.prefix.is_some(), su.lanes, su.settings.max_seq_len, su.settings.model_name.clone(), su.port);
     let otel_sink = crate::otel::sink_from_args(args, &model, Some(1))?;
     let app = Arc::new(http::App { max_model_len: ctx, settings: su.settings, tok, engine: handle, http: su.http, created, otel: otel_sink.clone() });
-    let _ = crate::cpu_affinity::apply_for_serve(args, &[5, 18, 19], "dsv41")?;
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().context("tokio runtime")?;
+    let _ = crate::cpu_affinity::apply_for_serve(args, &[5], "dsv41")?;
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().context("tokio runtime")?;
     rt.block_on(async move {
         if let Some(sink) = otel_sink {
             tokio::spawn(crate::otel::run_sender(sink));

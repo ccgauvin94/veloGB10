@@ -268,7 +268,7 @@ fn plan_mlp(m: &MlpWeights, lens: &mut Vec<usize>) -> MlpMeta {
             lens.push(router_w.len() * 2);
             lens.push(expert_bias.len() * 4);
             let rm = match routed {
-                RoutedExpertsWeight::Nv4 { w13, s13, gs13, w2, s2, gs2, ni, k } => {
+                RoutedExpertsWeight::Nv4 { w13, s13, gs13, w2, s2, gs2, ni, k, .. } => {
                     lens.push(w13.len());
                     lens.push(s13.len());
                     lens.push(gs13.len() * 4);
@@ -352,6 +352,11 @@ fn read_mlp(rd: &mut StageReader, dev: &Arc<CudaDevice>, m: &MlpMeta) -> Result<
                     gs2: rd.next_slice::<f32>(dev)?,
                     ni: routed.ni,
                     k: routed.k,
+                    tier_layer: None,
+                    exp_byte_offs: None,
+                    slot_off_s13: 0,
+                    slot_off_w2: 0,
+                    slot_off_s2: 0,
                 },
                 1 => RoutedExpertsWeight::Fp8B128Ep {
                     w13: rd.next_slice::<u8>(dev)?,
@@ -496,6 +501,7 @@ pub fn try_load(
         layers,
         mtp,
         device_bytes: meta.device_bytes,
+        blob_tier: None,
     }))
 }
 

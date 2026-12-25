@@ -75,9 +75,9 @@ pub fn cpu_tower_threads() -> usize {
     CPU_TOWER_THREADS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Run `f(first_row, rows_out)` over `n` rows of `per_row` outputs each, split into `threads`
-/// contiguous row ranges, one per thread (`threads` <= 1, or one row: inline on this thread).
-/// Threads spawned here inherit the calling thread's CPU affinity (the server's worker mask).
+/// Run `f(first_row, rows_out)` over `n` rows of `per_row` outputs each, using dynamic
+/// work-stealing across `threads` (via the persistent big-core pool when `threads <= host_pool::concurrency()`,
+/// or all-cores dynamic stealing for larger explicit `--vision-cpu-threads` values).
 fn par_rows(n: usize, per_row: usize, out: &mut [f32], threads: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
     assert_eq!(out.len(), n * per_row);
     let t = threads.clamp(1, n.max(1));
@@ -85,13 +85,20 @@ fn par_rows(n: usize, per_row: usize, out: &mut [f32], threads: usize, f: impl F
         f(0, out);
         return;
     }
-    let chunk = n.div_ceil(t);
-    std::thread::scope(|sc| {
-        let f = &f;
-        for (c, part) in out.chunks_mut(chunk * per_row).enumerate() {
-            sc.spawn(move || f(c * chunk, part));
-        }
-    });
+    let out_ptr = crate::host_pool::SendMutPtr(out.as_mut_ptr());
+    // Align chunks to 16 tokens (the register-blocking width of `gemm_rows`) for peak efficiency.
+    let chunk = (n / (t * 4)).clamp(16, 64);
+    if t <= crate::host_pool::concurrency() {
+        crate::host_pool::parallel_for(n, chunk, |r0, r1| {
+            let part = unsafe { out_ptr.slice_mut(r0 * per_row, (r1 - r0) * per_row) };
+            f(r0, part);
+        });
+    } else {
+        crate::host_pool::parallel_for_all_cores(n, chunk, t, |r0, r1| {
+            let part = unsafe { out_ptr.slice_mut(r0 * per_row, (r1 - r0) * per_row) };
+            f(r0, part);
+        });
+    }
 }
 
 /// Rows `first .. first + out.len() / outn` of `[N, inn] @ [inn, outn]^T + bias`, weights
@@ -803,14 +810,130 @@ pub fn prepare_vision_request_gpu(
     let mut embeds: Vec<f32> = Vec::new();
     let mut infos = Vec::with_capacity(image_urls.len());
     let mut hits = 0usize;
-    for url in image_urls {
-        // VISCACHE: same payload-keyed memo as the CPU twin — a cached image never touches the
-        // GPU tower at all. The key carries the tower kind: the CPU-fallback arm keeps its own entries.
-        let (o, from_cache) = tower_cached("gpu", url, || process_data_url_gpu(gvt, url))?;
-        hits += from_cache as usize;
-        let mg = gvt.host().dims.merge;
-        infos.push(ImageInfo { num_tokens: o.num_tokens, grid_h: o.grid_h / mg, grid_w: o.grid_w / mg, pixel_hash: o.pixel_hash });
-        embeds.extend_from_slice(&o.merged);
+    let mg = gvt.host().dims.merge;
+    if image_urls.len() >= 2 && crate::host_pool::concurrency() > 1 {
+        // Multi-image requests: check VISCACHE first, then decode + smart-resize + patchify all
+        // cache-missed images in parallel across the persistent big-core pool before running the
+        // GPU tower in exact prompt order (0-ULP bit-identical to serial processing).
+        let mut cached: Vec<Option<VisionOutput>> = Vec::with_capacity(image_urls.len());
+        let mut miss_indices: Vec<usize> = Vec::new();
+        {
+            let mut c = VISCACHE.lock().unwrap_or_else(|p| p.into_inner());
+            let on = c.enabled();
+            for (idx, url) in image_urls.iter().enumerate() {
+                let key = viscache_key("gpu", url);
+                if let Some(o) = c.get(&key) {
+                    crate::metrics::vision_cache_hit();
+                    cached.push(Some(o));
+                    hits += 1;
+                } else {
+                    if on {
+                        crate::metrics::vision_cache_miss();
+                    }
+                    cached.push(None);
+                    miss_indices.push(idx);
+                }
+            }
+        }
+        let preproc_cfg = gvt.host().preproc.clone();
+        // Producer-consumer CPU→GPU pipeline: big-core CPU workers decode/resize/patchify misses
+        // in ascending order `0, 1, ...` while the calling (GPU) thread immediately runs
+        // `gvt.forward` as soon as each image becomes ready — overlapping CPU preprocessing of
+        // images `i+1..` concurrently behind GPU ViT execution of image `i`. Output order, pixel
+        // values, embeddings, and VISCACHE entries are 0-ULP bit-identical to sequential execution.
+        let n_misses = miss_indices.len();
+        let slots: Vec<(parking_lot::Mutex<Option<anyhow::Result<crate::vision_preproc::PreprocessedImage>>>, parking_lot::Condvar)> =
+            (0..n_misses).map(|_| (parking_lot::Mutex::new(None), parking_lot::Condvar::new())).collect();
+        let next_miss = std::sync::atomic::AtomicUsize::new(0);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let n_prod = n_misses.min(crate::host_pool::concurrency().saturating_sub(1)).max(1);
+        let mut miss_slot_by_idx: Vec<Option<usize>> = vec![None; image_urls.len()];
+        for (mi, &idx) in miss_indices.iter().enumerate() {
+            miss_slot_by_idx[idx] = Some(mi);
+        }
+        let mut gpu_err: Option<anyhow::Error> = None;
+        std::thread::scope(|sc| {
+            let slots_ref = &slots;
+            let misses_ref = &miss_indices;
+            let next_ref = &next_miss;
+            let cancel_ref = &cancel;
+            let cfg_ref = &preproc_cfg;
+            for _ in 0..n_prod {
+                sc.spawn(move || {
+                    crate::cpu_affinity::pin_worker();
+                    loop {
+                        if cancel_ref.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
+                        let mi = next_ref.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        if mi >= misses_ref.len() {
+                            break;
+                        }
+                        let url = &image_urls[misses_ref[mi]];
+                        let r = preprocess_data_url(url, cfg_ref);
+                        let (mu, cv) = &slots_ref[mi];
+                        let mut g = mu.lock();
+                        *g = Some(r);
+                        cv.notify_one();
+                    }
+                });
+            }
+            for (idx, url) in image_urls.iter().enumerate() {
+                let o = if let Some(hit) = cached[idx].take() {
+                    hit
+                } else {
+                    let mi = miss_slot_by_idx[idx].unwrap();
+                    let (mu, cv) = &slots[mi];
+                    let pre_res = {
+                        let mut g = mu.lock();
+                        while g.is_none() {
+                            cv.wait(&mut g);
+                        }
+                        g.take().unwrap()
+                    };
+                    let pre = match pre_res {
+                        Ok(p) => p,
+                        Err(e) => {
+                            cancel.store(true, std::sync::atomic::Ordering::Release);
+                            gpu_err = Some(e);
+                            break;
+                        }
+                    };
+                    let (merged, _states) = match gvt.forward(&pre.pixel_values, pre.grid_h, pre.grid_w, false) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            cancel.store(true, std::sync::atomic::Ordering::Release);
+                            gpu_err = Some(e);
+                            break;
+                        }
+                    };
+                    let tn = (pre.grid_h * pre.grid_w) / (mg * mg);
+                    let out = VisionOutput { merged, grid_h: pre.grid_h, grid_w: pre.grid_w, num_tokens: tn, pixel_hash: pixel_hash(&pre) };
+                    let key = viscache_key("gpu", url);
+                    let mut c = VISCACHE.lock().unwrap_or_else(|p| p.into_inner());
+                    if c.enabled() {
+                        let ev = c.put(&key, &out);
+                        crate::metrics::vision_cache_evictions(ev as u64);
+                        crate::metrics::vision_cache_bytes(c.bytes() as u64);
+                    }
+                    out
+                };
+                infos.push(ImageInfo { num_tokens: o.num_tokens, grid_h: o.grid_h / mg, grid_w: o.grid_w / mg, pixel_hash: o.pixel_hash });
+                embeds.extend_from_slice(&o.merged);
+            }
+        });
+        if let Some(e) = gpu_err {
+            return Err(e);
+        }
+    } else {
+        for url in image_urls {
+            // VISCACHE: same payload-keyed memo as the CPU twin — a cached image never touches the
+            // GPU tower at all. The key carries the tower kind: the CPU-fallback arm keeps its own entries.
+            let (o, from_cache) = tower_cached("gpu", url, || process_data_url_gpu(gvt, url))?;
+            hits += from_cache as usize;
+            infos.push(ImageInfo { num_tokens: o.num_tokens, grid_h: o.grid_h / mg, grid_w: o.grid_w / mg, pixel_hash: o.pixel_hash });
+            embeds.extend_from_slice(&o.merged);
+        }
     }
     let (expanded_tokens, spans) = expand_image_pads(prompt_tokens, &infos, gvt.host().image_pad);
     Ok(PreparedVision { expanded_tokens, image_embeds: embeds, spans, cache_hits: hits })

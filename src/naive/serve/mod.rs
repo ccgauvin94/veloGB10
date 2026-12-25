@@ -52,7 +52,8 @@ pub enum Ctl {
     Admit { prompt: Vec<u32>, max_new: usize, seed: u64, sp: SampleParams, min_new: usize, ignore_eos: bool,
             #[serde(default)] reuse: usize, #[serde(default)] snap: Option<usize>,
             #[serde(default)] think_budget: Option<(usize, crate::think_budget::Markers)>,
-            #[serde(default)] schema: Option<(serde_json::Value, Option<u32>)> },
+            #[serde(default)] schema: Option<(serde_json::Value, Option<u32>)>,
+            #[serde(default)] logprobs: Option<u8> },
     Tok { t: u32, stop: bool },
     /// S8: one speculative round's committed tokens (the lagging lockstep check of the node)
     Round { toks: Vec<u32>, stop: bool },
@@ -69,6 +70,13 @@ pub enum Ctl {
     LQuick { kind: u8, check: Vec<Vec<u32>> },
     /// Cross-lane prefix pool UMA pressure eviction (head -> nodes lockstep drop + uma_mem::trim).
     PoolDrop { ids: Vec<u64> },
+    /// Shared CUDA VMM pool (`--kv-pool lazy|full`): boot-time agreement on page-table digest.
+    VmmBootAgree { digest: u64 },
+    /// Shared CUDA VMM pool (`--kv-pool lazy`): evict idle `victims`, privatize `slot` past `keep`, ensure mapped through `want`.
+    VmmPrepare { slot: usize, keep: usize, want: usize, victims: Vec<usize> },
+    /// Shared CUDA VMM pool (`--kv-pool lazy`): zero-copy active-lane/warm-idle `/btw` fork `src -> dst` at `reuse` tokens
+    /// (aliases DSA `kc`/`vc`/`kq` pages with hardware `PROT_READ`, copies tiny `ks` + SWA/drafter `PrefixSnap`).
+    VmmFork { src: usize, dst: usize, reuse: usize, want: usize, victims: Vec<usize> },
     Shutdown,
 }
 
@@ -81,7 +89,9 @@ pub struct LAdmit { pub lane: usize, pub slot: usize, pub prompt: Vec<u32>, pub 
                     /// Optional THINKBUDGET1 `(budget, markers)` replicated in lockstep across all TP ranks
                     #[serde(default)] pub think_budget: Option<(usize, crate::think_budget::Markers)>,
                     /// Optional JSON-schema `(response_format, defer_until)` replicated in lockstep across all TP ranks
-                    #[serde(default)] pub schema: Option<(serde_json::Value, Option<u32>)> }
+                    #[serde(default)] pub schema: Option<(serde_json::Value, Option<u32>)>,
+                    /// Optional OpenAI `top_logprobs` count replicated in lockstep across all TP ranks
+                    #[serde(default)] pub logprobs: Option<u8> }
 
 /// S8: the head's drafter (the node has none: drafts travel in a slot exchange).
 pub struct HeadSpec {
@@ -212,10 +222,13 @@ pub struct Engine {
     /// the current round's drafts are argmax draws (no q written): the accept kernel uses a one-hot q
     pub draft_onehot: bool,
     /// G1 (`--naive-lanes N`): concurrent requests (1 = the one-at-a-time serve), their shared sampler table and the
-    /// multi-request steps for m = 2..=lanes (`lsteps[m - 2]`); the model holds `lanes` KV slots
+    /// multi-request steps for m = 2..=min(lanes, 16) (`lsteps[m - 2]`); lanes 17..=32 micro-batch via `dec16`/`lsteps_hi`
+    /// reusing the same shared `Ws`.
     pub lanes: usize,
     pub lane_tab: Option<super::decode::LaneTab>,
     pub lsteps: Vec<DecodeStep>,
+    pub dec16: Option<DecodeStep>,
+    pub lsteps_hi: Vec<DecodeStep>,
     /// prefix reuse state (`--prefix-cache on`): one snapshot per KV slot (lanes 1 = slot 0); empty = off
     pub pfx: Vec<PrefixSnap>,
     /// Cross-lane cost-weighted prefix pool (PFXPOOL3): archives outgoing slot states (SWA + full DSA + indexer + drafter)
@@ -238,8 +251,9 @@ pub struct Engine {
 pub const SWA_RING: usize = 4096;
 
 /// Self-contained archived prefix state for cross-lane `crate::prefix_pool::Pool` restore:
-/// SWA rings + full-attention K/V/indexer rows `[0..at)` + optional drafter context rings.
+/// SWA rings + `PFXPOOL2` delta full-attention K/V/indexer rows `[row_start..at)` + optional drafter context rings.
 pub struct NaivePoolSnap {
+    pub row_start: usize,
     pub at: usize,
     pub dr_ok: bool,
     pub swa: Vec<(usize, CudaSlice<u16>, CudaSlice<u16>)>,

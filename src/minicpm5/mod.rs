@@ -812,4 +812,242 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn vp_top_s_merge_handles_all_masked_tp_shard() {
+        use crate::minicpm5::model::forward::VpTopSRow;
+        let k_loc = 8usize;
+        let stride = ((6 + 2 * k_loc) + 3) & !3;
+        // Rank 0 shard: completely masked out by JSON schema (`max_v = -inf`, `sum_exp = 0`, `cnt = 0`).
+        let mut r0 = vec![0.0f32; stride];
+        r0[0] = f32::NEG_INFINITY;
+        r0[1] = f32::from_bits(i32::MAX as u32);
+        r0[2] = f32::from_bits(0);
+        r0[3] = f32::from_bits(0);
+        r0[4] = f32::NEG_INFINITY;
+        r0[5] = f32::from_bits(0);
+
+        // Rank 1 shard: 2 allowed tokens (id=100 logit=2.0, id=101 logit=1.0) at T=1.0.
+        let mut r1 = vec![0.0f32; stride];
+        let se: f64 = 1.0 + (-1.0f64).exp();
+        let se_bits = se.to_bits();
+        r1[0] = 2.0;
+        r1[1] = f32::from_bits(100);
+        r1[2] = f32::from_bits(se_bits as u32);
+        r1[3] = f32::from_bits((se_bits >> 32) as u32);
+        r1[4] = f32::NEG_INFINITY;
+        r1[5] = f32::from_bits(2);
+        r1[6] = f32::from_bits(100);
+        r1[7] = 2.0;
+        r1[8] = f32::from_bits(101);
+        r1[9] = 1.0;
+
+        let merged = VpTopSRow::merge_from_ranks(&[&r0, &r1], k_loc, 1.0);
+        assert!(merged.total_sum_exp.is_finite(), "sum_exp must not be NaN when one rank is all-masked");
+        assert!((merged.total_sum_exp - se).abs() < 1e-6);
+        assert_eq!(merged.best_id, 100);
+        let sp = crate::minicpm5::cpu::SamplingParams { temperature: 1.0, top_p: 1.0, ..Default::default() };
+        let probs = merged.try_build_exact_probs(&sp).expect("exact probs");
+        assert_eq!(probs.len(), 2);
+        assert_eq!(probs[0].0, 100);
+        assert!((probs[0].1 + probs[1].1 - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn minicpm5_apply_schema_mask_and_all_masked_vp_extract_gpu() {
+        let Ok(dev) = cudarc::driver::CudaDevice::new(0) else { return; };
+        let kernels = crate::minicpm5::gpu::MiniCpm5Kernels::get(&dev).unwrap();
+        use cudarc::driver::DevicePtr;
+
+        let rows = 2usize;
+        let vn = 64usize;
+        let ld = 64usize;
+        let v0 = 32usize; // simulated TP rank 1 shard [32..96)
+        let nw = 4usize;  // 128-token vocab
+
+        // Row 0: allow only global tokens 35 and 40 (inside shard); Row 1: allow only token 5 (outside shard -> all -inf!)
+        let logits_init: Vec<f32> = (0..rows * ld).map(|i| (i % 17) as f32 * 0.25 + 1.0).collect();
+        let d_logits = dev.htod_copy(logits_init.clone()).unwrap();
+        let mut words = vec![0u32; rows * nw];
+        words[0 * nw + (35 >> 5)] |= 1u32 << (35 & 31);
+        words[0 * nw + (40 >> 5)] |= 1u32 << (40 & 31);
+        words[1 * nw + (5 >> 5)] |= 1u32 << (5 & 31);
+        let flags = vec![1i32, 1i32];
+        let d_words = dev.htod_copy(words).unwrap();
+        let d_flags = dev.htod_copy(flags).unwrap();
+
+        let mut ka = crate::minicpm5::gpu::KArgs::new();
+        ka.ptr(*d_logits.device_ptr())
+            .ptr(*d_words.device_ptr())
+            .ptr(*d_flags.device_ptr())
+            .i32(rows as i32).i32(ld as i32).i32(v0 as i32).i32(vn as i32).i32(nw as i32);
+        kernels.launch("minicpm5_apply_schema_mask", (1, rows as u32, 1), (256, 1, 1), 0, &mut ka).unwrap();
+
+        // Also run `mc5_vp_top_s_extract_batch` over both rows (row 1 is 100% -inf -> must not OOB or NaN!).
+        let k_loc = 8usize;
+        let stride = ((6 + 2 * k_loc) + 3) & !3;
+        let d_out = dev.alloc_zeros::<f32>(rows * stride).unwrap();
+        let mut eka = crate::minicpm5::gpu::KArgs::new();
+        eka.ptr(*d_logits.device_ptr())
+            .ptr(*d_out.device_ptr())
+            .i32(rows as i32).i32(ld as i32).i32(v0 as i32).i32(vn as i32).i32(k_loc as i32)
+            .ptr(0).f32(1.0).ptr(0).ptr(0).ptr(0).i32(0).ptr(0).ptr(0).ptr(0).ptr(0);
+        kernels.launch("mc5_vp_top_s_extract_batch", (rows as u32, 1, 1), (256, 1, 1), 0, &mut eka).unwrap();
+        kernels.sync().unwrap();
+
+        let got = dev.dtoh_sync_copy(&d_logits).unwrap();
+        for c in 0..vn {
+            let gid = v0 + c;
+            if gid == 35 || gid == 40 {
+                assert_eq!(got[c], logits_init[c], "allowed token {gid} mutated");
+            } else {
+                assert!(got[c].is_infinite() && got[c].is_sign_negative(), "row0 disallowed {gid} not -inf");
+            }
+            assert!(got[ld + c].is_infinite() && got[ld + c].is_sign_negative(), "row1 disallowed {gid} not -inf");
+        }
+        let pack = dev.dtoh_sync_copy(&d_out).unwrap();
+        assert_eq!(pack[5].to_bits(), 2, "row0 should extract exactly 2 allowed tokens");
+        assert!(pack[stride + 0].is_infinite() && pack[stride + 0].is_sign_negative(), "row1 max_v must be -inf");
+        assert_eq!(pack[stride + 5].to_bits(), 0, "row1 all-masked shard must extract 0 tokens (no OOB)");
+    }
+
+    #[test]
+    fn minicpm5_nvfp4_kv_write_prefill_and_decode_parity() {
+        use cudarc::driver::{CudaDevice, DevicePtr};
+        use half::bf16;
+        let Ok(dev) = CudaDevice::new(0) else { return; };
+        let kernels = crate::minicpm5::gpu::MiniCpm5Kernels::get(&dev).unwrap();
+
+        let mut st = 0x51C5_F444_1234_ABCDu64;
+        let mut rf = |s: f32| -> f32 {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((st >> 40) as f32) / ((1u32 << 24) as f32);
+            (u * 2.0 - 1.0) * s
+        };
+        let cos_sim = |a: &[f32], b: &[f32]| -> f64 {
+            let (mut d, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                d += (x as f64) * (y as f64);
+                na += (x as f64) * (x as f64);
+                nb += (y as f64) * (y as f64);
+            }
+            d / (na.sqrt() * nb.sqrt()).max(1e-12)
+        };
+
+        let (nq, nkv, hd, rows, kv_cap) = (16usize, 2usize, 128usize, 48usize, 64usize);
+        let total_b = 2 * nq + 2 * nkv;
+        let qkv: Vec<f32> = (0..rows * total_b * hd).map(|_| rf(0.6)).collect();
+        let inv_freq: Vec<f32> = (0..64).map(|i| 5_000_000.0f32.powf(-(2.0 * i as f32) / 128.0)).collect();
+        let row_pos: Vec<i32> = (0..rows as i32).collect();
+        let row_lane = vec![0i32; rows];
+        let q_to_kvh: Vec<i32> = (0..nq as i32).map(|h| h / (nq / nkv) as i32).collect();
+        let scale = (hd as f32).powf(-0.5);
+
+        let d_qkv = dev.htod_copy(qkv).unwrap();
+        let d_inv = dev.htod_copy(inv_freq).unwrap();
+        let d_pos = dev.htod_copy(row_pos).unwrap();
+        let d_lane = dev.htod_copy(row_lane).unwrap();
+        let d_q2k = dev.htod_copy(q_to_kvh).unwrap();
+        let d_q = dev.alloc_zeros::<f32>(rows * nq * hd).unwrap();
+        let d_gate = dev.alloc_zeros::<u16>(rows * nq * hd).unwrap();
+        let d_k_bf16 = dev.alloc_zeros::<u16>(kv_cap * nkv * hd).unwrap();
+        let d_v_bf16 = dev.alloc_zeros::<u16>(kv_cap * nkv * hd).unwrap();
+        let d_k_nv4 = dev.alloc_zeros::<u8>(kv_cap * nkv * 72).unwrap();
+        let d_v_nv4 = dev.alloc_zeros::<u8>(kv_cap * nkv * 72).unwrap();
+        let d_pf_k = dev.alloc_zeros::<u16>(nkv * kv_cap * hd).unwrap();
+        let d_pf_v = dev.alloc_zeros::<u16>(nkv * kv_cap * hd).unwrap();
+
+        let d_o_bf16 = dev.alloc_zeros::<u16>(rows * nq * hd).unwrap();
+        let d_o_pf4 = dev.alloc_zeros::<u16>(rows * nq * hd).unwrap();
+        let d_o_gqa4 = dev.alloc_zeros::<u16>(rows * nq * hd).unwrap();
+        let d_o_fa24 = dev.alloc_zeros::<u16>(rows * nq * hd).unwrap();
+        let d_part_o = dev.alloc_zeros::<f32>(2 * rows * nq * hd).unwrap();
+        let d_part_lse = dev.alloc_zeros::<f32>(2 * rows * nq * 2).unwrap();
+
+        // Populate BF16 and NVFP4 KV caches
+        {
+            let mut ka = crate::minicpm5::gpu::KArgs::new();
+            ka.ptr(*d_qkv.device_ptr()).ptr(*d_inv.device_ptr()).ptr(*d_pos.device_ptr())
+                .ptr(*d_lane.device_ptr()).ptr(0).ptr(*d_q.device_ptr()).ptr(*d_gate.device_ptr())
+                .ptr(*d_k_bf16.device_ptr()).ptr(*d_v_bf16.device_ptr())
+                .i32(rows as i32).i32(nq as i32).i32(nkv as i32).i32(kv_cap as i32);
+            kernels.launch("mc5_qkv_split_rope_kv_bf16", (total_b as u32, rows as u32, 1), (64, 1, 1), 0, &mut ka).unwrap();
+        }
+        {
+            let mut ka = crate::minicpm5::gpu::KArgs::new();
+            ka.ptr(*d_qkv.device_ptr()).ptr(*d_inv.device_ptr()).ptr(*d_pos.device_ptr())
+                .ptr(*d_lane.device_ptr()).ptr(0).ptr(*d_q.device_ptr()).ptr(*d_gate.device_ptr())
+                .ptr(*d_k_nv4.device_ptr()).ptr(*d_v_nv4.device_ptr())
+                .i32(rows as i32).i32(nq as i32).i32(nkv as i32).i32(kv_cap as i32);
+            kernels.launch("mc5_qkv_split_rope_kv_nvfp4", (total_b as u32, rows as u32, 1), (64, 1, 1), 0, &mut ka).unwrap();
+        }
+
+        // Reference BF16 prefill
+        let gx = (rows as u32).div_ceil((128 / (nq / nkv)) as u32);
+        {
+            let mut ka = crate::minicpm5::gpu::KArgs::new();
+            ka.ptr(*d_q.device_ptr()).ptr(*d_k_bf16.device_ptr()).ptr(*d_v_bf16.device_ptr())
+                .ptr(*d_gate.device_ptr()).ptr(*d_q2k.device_ptr()).ptr(*d_o_bf16.device_ptr())
+                .i32(rows as i32).i32(nq as i32).i32(nkv as i32).i32(kv_cap as i32)
+                .i32(0).i32(0).f32(scale);
+            kernels.launch("mc5_attn_prefill_gqa_tc_bf16", (gx, nkv as u32, 1), (256, 1, 1), 0, &mut ka).unwrap();
+        }
+        // NVFP4 dequant + head-major prefill
+        {
+            let mut ka = crate::minicpm5::gpu::KArgs::new();
+            ka.ptr(*d_pf_k.device_ptr()).ptr(*d_pf_v.device_ptr())
+                .ptr(*d_k_nv4.device_ptr()).ptr(*d_v_nv4.device_ptr())
+                .i32(0).i32(nkv as i32).i32(kv_cap as i32).i32(rows as i32).i32(kv_cap as i32);
+            kernels.launch("mc5_nvfp4_dequant_to_bf16", ((rows as u32).div_ceil(16), nkv as u32, 1), (128, 1, 1), 0, &mut ka).unwrap();
+            let mut ka2 = crate::minicpm5::gpu::KArgs::new();
+            ka2.ptr(*d_q.device_ptr()).ptr(*d_pf_k.device_ptr()).ptr(*d_pf_v.device_ptr())
+                .ptr(*d_gate.device_ptr()).ptr(*d_q2k.device_ptr()).ptr(*d_o_pf4.device_ptr())
+                .i32(rows as i32).i32(nq as i32).i32(nkv as i32).i32(kv_cap as i32)
+                .i32(0).i32(0).f32(scale);
+            kernels.launch("mc5_attn_prefill_gqa_tc_headmajor", (gx, nkv as u32, 1), (256, 1, 1), 0, &mut ka2).unwrap();
+        }
+        // NVFP4 GQA TC split-KV (n_splits=2) + combine
+        {
+            let gs = 3i32; // gqa = 8 = 1 << 3
+            let rpc = 2usize;
+            let mut ka = crate::minicpm5::gpu::KArgs::new();
+            ka.ptr(*d_q.device_ptr()).ptr(*d_k_nv4.device_ptr()).ptr(*d_v_nv4.device_ptr())
+                .ptr(*d_gate.device_ptr()).ptr(*d_pos.device_ptr()).ptr(*d_lane.device_ptr())
+                .ptr(*d_part_o.device_ptr()).ptr(*d_part_lse.device_ptr()).ptr(0)
+                .i32(rows as i32).i32(nq as i32).i32(nkv as i32).i32(kv_cap as i32)
+                .i32(2).i32(rpc as i32).i32(gs).f32(scale).ptr(0).i32(0).i32(0);
+            kernels.launch("mc5_attn_gqa_tc_nvfp4", (nkv as u32, (rows as u32).div_ceil(rpc as u32), 2), (128, 1, 1), 0, &mut ka).unwrap();
+            let mut kc = crate::minicpm5::gpu::KArgs::new();
+            kc.ptr(*d_part_o.device_ptr()).ptr(*d_part_lse.device_ptr())
+                .ptr(*d_gate.device_ptr()).ptr(*d_o_gqa4.device_ptr())
+                .i32(rows as i32).i32(nq as i32).i32(2).i32(0);
+            kernels.launch("mc5_attn_combine_gated", (nq as u32, rows as u32, 1), (32, 1, 1), 0, &mut kc).unwrap();
+        }
+        // NVFP4 FA2 TC direct (n_splits=1)
+        {
+            let rpc = 16usize;
+            let mut ka = crate::minicpm5::gpu::KArgs::new();
+            ka.ptr(*d_q.device_ptr()).ptr(*d_k_nv4.device_ptr()).ptr(*d_v_nv4.device_ptr())
+                .ptr(*d_gate.device_ptr()).ptr(*d_pos.device_ptr()).ptr(*d_lane.device_ptr())
+                .ptr(*d_q2k.device_ptr()).ptr(*d_part_o.device_ptr()).ptr(*d_part_lse.device_ptr())
+                .ptr(*d_o_fa24.device_ptr())
+                .i32(rows as i32).i32(nq as i32).i32(nkv as i32).i32(kv_cap as i32)
+                .i32(1).i32(rpc as i32).f32(scale).ptr(0).i32(0).i32(0);
+            kernels.launch("mc5_attn_fa2_tc_nvfp4", (nq as u32, (rows as u32).div_ceil(rpc as u32), 1), (128, 1, 1), 0, &mut ka).unwrap();
+        }
+        kernels.sync().unwrap();
+
+        let to_f = |b: &cudarc::driver::CudaSlice<u16>| -> Vec<f32> {
+            dev.dtoh_sync_copy(b).unwrap().into_iter().map(|u| bf16::from_bits(u).to_f32()).collect()
+        };
+        let (ob, op, og, ofa) = (to_f(&d_o_bf16), to_f(&d_o_pf4), to_f(&d_o_gqa4), to_f(&d_o_fa24));
+        let c_pf = cos_sim(&ob, &op);
+        let c_gqa = cos_sim(&op, &og);
+        let c_fa2 = cos_sim(&op, &ofa);
+        assert!(
+            c_pf > 0.98 && c_gqa > 0.9999 && c_fa2 > 0.9999,
+            "minicpm5 NVFP4 KV parity failed: pf_vs_bf16={c_pf:.6} gqa_vs_pf={c_gqa:.6} fa2_vs_pf={c_fa2:.6}"
+        );
+        crate::reprintln!("MINICPM5_NVFP4_KV_OK ratio=3.556x pf_vs_bf16={c_pf:.6} gqa_vs_pf={c_gqa:.6} fa2_vs_pf={c_fa2:.6}");
+    }
 }

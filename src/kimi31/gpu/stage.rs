@@ -553,6 +553,7 @@ pub fn try_load(
                         i_local: *i_local,
                         e0: *e0,
                         e1: *e1,
+                        tier_layer: None,
                         w1_w_slab: WeightBuf::from_stage(&mut rd, dev, vmm.as_ref())?,
                         w1_word_offs: rd.next_slice::<u64>(dev)?,
                         w1_rx2: rd.next_slice::<u8>(dev)?,
@@ -626,6 +627,7 @@ pub fn try_load(
         layers,
         output_res,
         lm_head,
+        moe_tier: None,
     }))
 }
 
@@ -633,7 +635,7 @@ pub fn try_load(
 /// and NVMe has >= 25 GiB headroom. Non-fatal on any I/O or headroom skip.
 pub fn save(dir: &Path, dev: &Arc<CudaDevice>, w: &Kimi31Weights) {
     let mode = stage_cache::mode();
-    if mode == StageMode::Off {
+    if mode == StageMode::Off || w.moe_tier.is_some() {
         return;
     }
     let fp = stage_cache::compute_fingerprint(
@@ -807,6 +809,7 @@ pub fn save(dir: &Path, dev: &Arc<CudaDevice>, w: &Kimi31Weights) {
                             i_local,
                             e0,
                             e1,
+                            tier_layer: _,
                             w1_w_slab,
                             w1_word_offs,
                             w1_rx2,

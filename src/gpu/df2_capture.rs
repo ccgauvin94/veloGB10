@@ -97,6 +97,10 @@ impl GpuModel {
                     data: *data.device_ptr() as u64,
                     row_scale: *row_scale.device_ptr() as u64,
                 }),
+                W::Mx8 { data, blk_scale, .. } => Some(BorrowedW::Mx8 {
+                    data: *data.device_ptr() as u64,
+                    blk_scale: *blk_scale.device_ptr() as u64,
+                }),
                 W::Bf16(b) => Some(BorrowedW::Bf16 { ptr: *b.device_ptr() as u64 }),
                 _ => None,
             }
@@ -124,14 +128,69 @@ impl GpuModel {
         let is_bf16_borrow = matches!(head_w, W::Bf16(_));
         let is_bf12_borrow = matches!(head_w, W::Bf12 { .. });
         let is_fp8_borrow = matches!(head_w, W::Fp8 { .. } | W::Fp8Blk { .. });
+        let is_mx8_borrow = matches!(head_w, W::Mx8 { .. });
+        let is_nvfp4_borrow = matches!(head_w, W::Nvfp4 { .. }) && self.mxfp4.is_none();
         let q2s_off = crate::opts::var(crate::opt!("no-df2-q2stage")).is_ok();
+        let sl_raw = crate::opts::get(crate::opt!("df2-shortlist")).unwrap_or_else(|| "auto".to_string());
+        let sl_is_auto = sl_raw.trim().eq_ignore_ascii_case("auto");
         let shortlist_rows = self.df2_shortlist_rows();
-        let want_shortlist = shortlist_rows > 0 && !q2s_off && !self.lm_head_sharded
-            && (is_bf16_borrow || is_bf12_borrow || is_fp8_borrow);
-        let want_2stage = !want_shortlist && is_bf16_borrow && !q2s_off;
-        let want_plain_q = !want_shortlist && !q2s_off
-            && (is_bf12_borrow || is_fp8_borrow || (is_bf16_borrow && crate::opts::var(crate::opt!("df2-qhead")).is_ok()));
-        let head = if want_shortlist || want_2stage || want_plain_q {
+        let want_2bit_screen = sl_is_auto
+            && shortlist_rows > 0
+            && !q2s_off
+            && !self.lm_head_sharded
+            && self.mxfp4.is_none()
+            && (is_bf16_borrow || is_bf12_borrow || is_nvfp4_borrow || is_mx8_borrow || matches!(head_w, W::Fp8 { k32: false, .. }));
+        let screen_2bit_opt = if want_2bit_screen {
+            self.lm_head_2bit().and_then(|h2| {
+                let rescore = match head_w {
+                    W::Nvfp4 { qweight, scales, gs, .. } => Some(crate::dflash2::round::Screen2BitRescore::Nvfp4(
+                        crate::dflash2::round::Nvfp4Ptrs {
+                            qweight: *qweight.device_ptr() as u64,
+                            scales: *scales.device_ptr() as u64,
+                            gs: *gs.device_ptr() as u64,
+                        },
+                    )),
+                    W::Bf12 { buf, esc_off, esc_kv, e_base, .. } => Some(crate::dflash2::round::Screen2BitRescore::Bf12 {
+                        buf: *buf.device_ptr() as u64,
+                        esc_off: *esc_off.device_ptr() as u64,
+                        esc_kv: *esc_kv.device_ptr() as u64,
+                        e_base: *e_base,
+                    }),
+                    W::Fp8 { data, row_scale, k32: false, .. } => Some(crate::dflash2::round::Screen2BitRescore::Fp8 {
+                        data: *data.device_ptr() as u64,
+                        row_scale: *row_scale.device_ptr() as u64,
+                    }),
+                    W::Mx8 { data, blk_scale, .. } => Some(crate::dflash2::round::Screen2BitRescore::Mx8 {
+                        data: *data.device_ptr() as u64,
+                        blk_scale: *blk_scale.device_ptr() as u64,
+                    }),
+                    W::Bf16(b) => Some(crate::dflash2::round::Screen2BitRescore::Bf16 {
+                        ptr: *b.device_ptr() as u64,
+                    }),
+                    _ => None,
+                }?;
+                let mb = (h2.w2.len() * 4 + h2.s2.len() * 4) as f64 / (1024.0 * 1024.0);
+                crate::reprintln!(
+                    "[df2] using 2-bit Lloyd-Max full-vocab draft head screen ({:.0} MB, {}/{} rows) + exact top-512 rescore",
+                    mb, h2.vocab, h2.vocab
+                );
+                Some(BorrowedW::Screen2Bit(crate::dflash2::round::Screen2BitPtrs {
+                    w2: *h2.w2.device_ptr() as u64,
+                    s2: *h2.s2.device_ptr() as u64,
+                    rescore,
+                }))
+            })
+        } else {
+            None
+        };
+        let want_shortlist = screen_2bit_opt.is_none() && shortlist_rows > 0 && !q2s_off && !self.lm_head_sharded
+            && (is_bf16_borrow || is_bf12_borrow || is_fp8_borrow || is_mx8_borrow || is_nvfp4_borrow);
+        let want_2stage = screen_2bit_opt.is_none() && !want_shortlist && is_bf16_borrow && !q2s_off;
+        let want_plain_q = screen_2bit_opt.is_none() && !want_shortlist && !q2s_off
+            && (is_bf12_borrow || is_fp8_borrow || is_mx8_borrow || (is_bf16_borrow && crate::opts::var(crate::opt!("df2-qhead")).is_ok()));
+        let head = if let Some(s2) = screen_2bit_opt {
+            s2
+        } else if want_shortlist || want_2stage || want_plain_q {
             match self.df2_q_head_borrow() {
                 Some(W::Nvfp4 { qweight, scales, gs, m: qm, .. }) if want_shortlist && *qm == shortlist_rows => {
                     let special_tail = 512usize.min(shortlist_rows);
@@ -196,7 +255,7 @@ impl GpuModel {
     /// F8-CATCHUP / Phase Q3: lazily-built NVFP4-MMA copy (or 131K shortlist) of a Bf16/Bf12/Fp8/Fp8Blk
     /// borrowed head. One ~0.7–2s host round-trip at first borrow; every later draft round reads
     /// ~136–254 MiB instead of 509–1017 MiB. Target verify ALWAYS uses the original exact lm_head.
-    fn df2_q_head_borrow(&self) -> Option<&W> {
+    pub(super) fn df2_q_head_borrow(&self) -> Option<&W> {
         self.df2_q_head.get_or_init(|| self.build_df2_q_head()).as_ref()
     }
 
@@ -208,6 +267,54 @@ impl GpuModel {
         let (m, k) = (self.cfg.vocab_size, self.cfg.hidden_size);
         if m % 16 != 0 || k % 16 != 0 {
             return None;
+        }
+        // Native NVFP4-MMA head: slice the 131K shortlist directly on GPU via 16-row tile D2D copies
+        // (zero host round-trip, zero requantization error, <1 ms!).
+        if let W::Nvfp4 { qweight, scales, gs, m: nm, k: nk } = head_src {
+            let shortlist = self.df2_shortlist_rows();
+            if self.mxfp4.is_some() || shortlist == 0 || shortlist >= m || *nm != m || *nk != k {
+                return None;
+            }
+            let tail = 512usize.min(shortlist);
+            let split = shortlist - tail;
+            let t_split = split / 16;
+            let t_tail = tail / 16;
+            let t_src_tail = (m - tail) / 16;
+            let nblk = k / 16;
+            let tile_qw = nblk * 128; // 8 * k bytes per 16-row tile
+            let tile_sc = nblk * 16;  // k bytes per 16-row tile
+            let sub_qw = self.dev.alloc_zeros::<u8>((t_split + t_tail) * tile_qw).ok()?;
+            let sub_sc = self.dev.alloc_zeros::<u8>((t_split + t_tail) * tile_sc).ok()?;
+            let sub_gs = self.dev.alloc_zeros::<f32>(t_split + t_tail).ok()?;
+            unsafe {
+                let d2d = |dst: u64, src: u64, bytes: usize| -> Option<()> {
+                    if bytes == 0 { return Some(()); }
+                    let r = cudarc::driver::sys::cuMemcpyDtoDAsync_v2(dst, src, bytes, self.stream.stream);
+                    (r == cudarc::driver::sys::CUresult::CUDA_SUCCESS).then_some(())
+                };
+                d2d(*sub_qw.device_ptr() as u64, *qweight.device_ptr() as u64, t_split * tile_qw)?;
+                d2d(*sub_qw.device_ptr() as u64 + (t_split * tile_qw) as u64,
+                    *qweight.device_ptr() as u64 + (t_src_tail * tile_qw) as u64, t_tail * tile_qw)?;
+                d2d(*sub_sc.device_ptr() as u64, *scales.device_ptr() as u64, t_split * tile_sc)?;
+                d2d(*sub_sc.device_ptr() as u64 + (t_split * tile_sc) as u64,
+                    *scales.device_ptr() as u64 + (t_src_tail * tile_sc) as u64, t_tail * tile_sc)?;
+                d2d(*sub_gs.device_ptr() as u64, *gs.device_ptr() as u64, t_split * 4)?;
+                d2d(*sub_gs.device_ptr() as u64 + (t_split * 4) as u64,
+                    *gs.device_ptr() as u64 + (t_src_tail * 4) as u64, t_tail * 4)?;
+            }
+            self.sync_stream();
+            let packed_mb = ((t_split + t_tail) * (tile_qw + tile_sc + 4)) / 1_000_000;
+            crate::reprintln!(
+                "[df2] sliced native NVFP4 draft head shortlist on GPU ({} MB, rows={}/{}) — target verify stays exact full-vocab",
+                packed_mb, shortlist, m
+            );
+            return Some(W::Nvfp4 {
+                qweight: crate::vmm_arena::WeightBuf::from_cuda(sub_qw),
+                scales: crate::vmm_arena::WeightBuf::from_cuda(sub_sc),
+                gs: sub_gs,
+                m: shortlist,
+                k,
+            });
         }
         let mut host: Vec<half::bf16> = match head_src {
             W::Bf16(b) => {
@@ -260,6 +367,20 @@ impl GpuModel {
                 drop(tmp);
                 h
             }
+            W::Mx8 { data, blk_scale, m: fm, k: fk } => {
+                if *fm != m || *fk != k {
+                    return None;
+                }
+                crate::reprintln!("[df2] dequanting borrowed mxfp8 head -> NVFP4-mma in memory ({m} x {k}) — one-time");
+                let tmp = self.dev.alloc_zeros::<half::bf16>(m * k).ok()?;
+                blaunch!(self, "dequant_mx8_k32_b",
+                    ((m / 16) as u32, (k / 32).div_ceil(8) as u32, 1), (256, 1, 1), 0,
+                    (*tmp.device_ptr() as u64, *data.device_ptr() as u64, *blk_scale.device_ptr() as u64, m as i32, k as i32));
+                self.sync_stream();
+                let h = self.dev.dtoh_sync_copy(&tmp).ok()?;
+                drop(tmp);
+                h
+            }
             _ => return None,
         };
         let shortlist = self.df2_shortlist_rows();
@@ -281,8 +402,8 @@ impl GpuModel {
         let (wt, st) = crate::quant::repack_nvfp4_mma(&t.qweight, &t.scales, eff_m, k);
         let inv_gs = 1.0 / t.global_scale; // kernel convention: gs = 1/global_scale per 16-row tile
         let gsv = vec![inv_gs; eff_m / 16];
-        let qweight = self.dev.htod_sync_copy(&wt).ok()?;
-        let scales = self.dev.htod_sync_copy(&st).ok()?;
+        let qweight = crate::vmm_arena::WeightBuf::upload(&self.dev, self.vmm_arena.as_ref(), &wt).ok()?;
+        let scales = crate::vmm_arena::WeightBuf::upload(&self.dev, self.vmm_arena.as_ref(), &st).ok()?;
         let gs = self.dev.htod_sync_copy(&gsv).ok()?;
         let packed_mb = (wt.len() + st.len() + gsv.len() * 4) / 1_000_000;
         crate::reprintln!(
@@ -343,11 +464,62 @@ impl GpuModel {
     pub fn df2_borrow_for_round(
         &self,
     ) -> Option<(crate::dflash2::round::BorrowedW, crate::dflash2::round::BorrowedW, Option<crate::dflash2::round::Df2VocabTp>)> {
-        use crate::dflash2::round::{BorrowedW, Df2VocabTp, Nvfp4Ptrs};
+        use crate::dflash2::round::{BorrowedW, Df2VocabTp, Nvfp4Ptrs, Screen2BitPtrs, Screen2BitRescore};
         if let Some(fab) = &self.tp_fabric {
             if self.tp_world > 1 && self.lm_head_sharded && self.vocab_shard_factor() > 1 {
                 if let Some(w) = &self.lm_head {
-                    let head_sh = match w {
+                    let rank = self.tp_rank.max(0) as usize;
+                    let world = self.tp_world as usize;
+                    let (v_off, v_local) = self.vocab_span_for_rank(rank);
+                    let q2s_off = crate::opts::var(crate::opt!("no-df2-q2stage")).is_ok();
+                    let sl_off = crate::opts::get(crate::opt!("df2-shortlist"))
+                        .map(|s| s.trim().eq_ignore_ascii_case("0"))
+                        .unwrap_or(false);
+                    // 2B: Vocab-parallel 2-bit Lloyd-Max draft screen + exact local Top-512 rescore
+                    // (works for W::Bf12 / W::Nvfp4 / W::Fp8 / W::Bf16; cuts Qwen4 draft head from
+                    // 286 MB full-vocab NVFP4 down to 30.5 MB/rank at TP=4 and 61 MB/rank at TP=2!).
+                    let vp_screen2bit = if !q2s_off && !sl_off && self.mxfp4.is_none() && v_local >= 512 {
+                        let rescore_opt = match w {
+                            W::Bf12 { buf, esc_off, esc_kv, e_base, .. } => Some(Screen2BitRescore::Bf12 {
+                                buf: *buf.device_ptr() as u64,
+                                esc_off: *esc_off.device_ptr() as u64,
+                                esc_kv: *esc_kv.device_ptr() as u64,
+                                e_base: *e_base,
+                            }),
+                            W::Nvfp4 { qweight, scales, gs, .. } => Some(Screen2BitRescore::Nvfp4(Nvfp4Ptrs {
+                                qweight: *qweight.device_ptr() as u64,
+                                scales: *scales.device_ptr() as u64,
+                                gs: *gs.device_ptr() as u64,
+                            })),
+                            W::Fp8 { data, row_scale, k32: false, .. } => Some(Screen2BitRescore::Fp8 {
+                                data: *data.device_ptr() as u64,
+                                row_scale: *row_scale.device_ptr() as u64,
+                            }),
+                            W::Mx8 { data, blk_scale, .. } => Some(Screen2BitRescore::Mx8 {
+                                data: *data.device_ptr() as u64,
+                                blk_scale: *blk_scale.device_ptr() as u64,
+                            }),
+                            W::Bf16(b) => Some(Screen2BitRescore::Bf16 { ptr: *b.device_ptr() as u64 }),
+                            _ => None,
+                        };
+                        rescore_opt.and_then(|rescore| {
+                            let h2 = self.lm_head_2bit()?;
+                            if h2.vocab != v_local { return None; }
+                            let mb = (h2.w2.len() * 4 + h2.s2.len() * 4) as f64 / (1024.0 * 1024.0);
+                            crate::reprintln!(
+                                "[df2] using vocab-parallel 2-bit Lloyd-Max draft head screen ({:.1} MB/rank, {}/{} rows) + exact local top-512 rescore",
+                                mb, h2.vocab, self.cfg.vocab_size
+                            );
+                            Some(BorrowedW::Screen2Bit(Screen2BitPtrs {
+                                w2: *h2.w2.device_ptr() as u64,
+                                s2: *h2.s2.device_ptr() as u64,
+                                rescore,
+                            }))
+                        })
+                    } else {
+                        None
+                    };
+                    let head_sh = vp_screen2bit.or_else(|| match w {
                         W::Nvfp4 { qweight, scales, gs, .. } => Some(BorrowedW::Nvfp4(Nvfp4Ptrs {
                             qweight: *qweight.device_ptr() as u64,
                             scales: *scales.device_ptr() as u64,
@@ -357,9 +529,13 @@ impl GpuModel {
                             data: *data.device_ptr() as u64,
                             row_scale: *row_scale.device_ptr() as u64,
                         }),
+                        W::Mx8 { data, blk_scale, .. } => Some(BorrowedW::Mx8 {
+                            data: *data.device_ptr() as u64,
+                            blk_scale: *blk_scale.device_ptr() as u64,
+                        }),
                         W::Bf16(b) => Some(BorrowedW::Bf16 { ptr: *b.device_ptr() as u64 }),
                         _ => None,
-                    };
+                    });
                     if let Some(head_sh) = head_sh {
                         let embed = match &self.embed {
                             W::Nvfp4 { qweight, scales, gs, .. } => Some(BorrowedW::Nvfp4(Nvfp4Ptrs {
@@ -374,9 +550,6 @@ impl GpuModel {
                             W::Bf16(b) => Some(BorrowedW::Bf16 { ptr: *b.device_ptr() as u64 }),
                             _ => None,
                         }?;
-                        let rank = self.tp_rank.max(0) as usize;
-                        let world = self.tp_world as usize;
-                        let (v_off, v_local) = self.vocab_span_for_rank(rank);
                         let vt = Df2VocabTp { fabric: fab.clone(), world, rank, v_off, v_local };
                         return Some((head_sh, embed, Some(vt)));
                     }
@@ -385,6 +558,34 @@ impl GpuModel {
         }
         let (h, e) = self.df2_borrow()?;
         Some((h, e, None))
+    }
+
+    /// Release the retained full-vocab pre-shard `df2_full_head` copy once vocab-parallel
+    /// `DWarp`/`DFlash2` has borrowed the rank-local sharded `lm_head` (or when drafter load
+    /// falls back to MTP). Reclaims up to ~1.02 GiB/GPU on every TP rank before `check_boot_kv_fit`.
+    pub fn release_unused_df2_full_head(&mut self) -> usize {
+        let Some(w) = self.df2_full_head.take() else {
+            return 0;
+        };
+        let bytes = match &w {
+            W::Bf16(b) => b.len() * 2,
+            W::Bf12 { buf, esc_off, esc_kv, .. } => buf.len() + esc_off.len() * 4 + esc_kv.len() * 8,
+            W::Fp8 { data, row_scale, .. } => data.len() + row_scale.len() * 4,
+            W::Fp8Blk { data, blk_scale, .. } => data.len() + blk_scale.len() * 4,
+            W::Nvfp4 { qweight, scales, gs, .. } => qweight.len() + scales.len() + gs.len() * 4,
+            W::Nvfp4Raw { qweight, scales, .. } => qweight.len() + scales.len(),
+            W::Int8Grp { data, grp_scale, .. } => data.len() + grp_scale.len() * 4,
+            W::Q2 { codes, scales, .. } => codes.len() + scales.len(),
+            W::Mx8 { data, blk_scale, .. } => data.len() + blk_scale.len(),
+        };
+        drop(w);
+        let _ = self.dev.synchronize();
+        crate::reprintln!(
+            "[tp] rank {} — released unused full-vocab df2_full_head ({:.1} MiB VRAM reclaimed)",
+            self.tp_rank,
+            bytes as f64 / (1024.0 * 1024.0),
+        );
+        bytes
     }
 
     pub fn df2_ar_ctx(&self) -> Option<crate::dflash2::round::Df2ArCtx> {

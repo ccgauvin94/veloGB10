@@ -23,84 +23,500 @@ pub struct NetCtx {
     _private: [u8; 0],
 }
 
-extern "C" {
-    /// CLI-1: the transport's options (the shim reads no env) — call before every net_init.
-    fn net_set_opts(spin_us: u64, tail_drill: c_int, oneshot: c_int, tp_diag: c_int);
-    fn net_set_probe(hold_ms: u32);
-    /// ISSUES 153: the node registers its head control stream fd so the C bring-up retry loops
-    /// abort the instant the head goes away (MSG_PEEK inside the shim — protocol bytes are
-    /// never consumed). net_abort_check is the test/diagnostic probe of that liveness.
-    fn net_set_abort_fd(fd: c_int);
-    fn net_abort_check() -> c_int;
-    fn net_init(rank: c_int, world: c_int, peer_ips: *const *const c_char, n_peers: c_int,
-                tcp_port: c_int, dev_name: *const c_char,
-                gid_idx: c_int, fp32_capacity_bytes: c_int, payload_bytes: c_int) -> *mut NetCtx;
-    fn net_set_payload(c: *mut NetCtx, payload_bytes: c_int, fp32: c_int) -> c_int;
-    /// TP-4F2: the NEXT net_init (world 4) builds a uniform one-shot ctx (consumed by that init).
-    fn net_set_oneshot_uniform_once(on: c_int);
-    /// TP-4F2: tie this ctx's abort to the primary link's (both ways, inside its proxy loop).
-    fn net_set_parent(c: *mut NetCtx, parent: *mut NetCtx);
-    fn net_oneshot_on(c: *mut NetCtx) -> c_int;   // P3-1: the ctx's one-shot selector (single source of truth)
-    fn net_set_recv_mode(c: *mut NetCtx, gpu: c_int) -> c_int;
-    fn net_mark_proxy_starting(c: *mut NetCtx);
-    fn net_rx_done(c: *mut NetCtx) -> u64;
-    fn net_ctx_dptr(c: *mut NetCtx) -> *mut c_void;
-    fn net_peer_ip(c: *mut NetCtx) -> *const c_char;
-    fn net_flags_dptr(c: *mut NetCtx) -> *mut c_void;
-    fn net_send_dptr(c: *mut NetCtx) -> *mut c_void;
-    fn net_recv_dptr(c: *mut NetCtx) -> *mut c_void;
-    fn net_send_hptr(c: *mut NetCtx) -> *mut c_void;
-    fn net_recv_hptr(c: *mut NetCtx) -> *mut c_void;
-    /// S-B9-REL-TP2RACE (issue #10): the exchange generation counter, a monotone bump for the race
-    /// probe's slot alignment, and the probe's withheld-slot clobber counter (must stay 0).
-    fn net_xchg_gen(c: *mut NetCtx) -> u64;
-    fn net_gen_add(c: *mut NetCtx, delta: u64) -> u64;
-    fn net_probe_hits(c: *mut NetCtx) -> u64;
-    fn net_device_epoch(c: *mut NetCtx) -> u64;
-    fn net_gate_waits(c: *mut NetCtx) -> u64;
-    fn net_wait_sleeps() -> u64;
-    /// CPUIDLE: the proxy idle tier (--proxy-idle-us) and its counters (all proxies, process-wide).
-    fn net_set_proxy_idle(us: u64);
-    /// --proxy-owed-wait: 1 = park the owed wait in WFET (FEAT_WFxT), 0 = spin (the default).
-    fn net_set_proxy_owed(wfet: c_int);
-    fn net_proxy_parks() -> u64;
-    fn net_proxy_park_ns() -> u64;
-    fn net_bench_cq_hold(c: *mut NetCtx, hold: u32, hold_us: u32) -> c_int;
-    fn net_gpu_ready(c: *mut NetCtx) -> u64;
-    fn net_tail_fires(c: *mut NetCtx) -> u64;
-    fn net_gpu_rx_skips(c: *mut NetCtx) -> u64;
-    fn net_abort_status(c: *mut NetCtx) -> u64;
-    fn net_exchange(c: *mut NetCtx, nbytes: c_int) -> c_int;
-    fn net_flush(c: *mut NetCtx) -> c_int;
-    fn net_proxy_loop(c: *mut NetCtx, core: c_int);
-    fn net_pin_thread(core: c_int) -> c_int;
-    fn net_bench_config(c: *mut NetCtx, inject_delay_us_max: u32, ts_on: c_int);
-    fn net_now_ns() -> u64;
-    fn net_cpu_ts(c: *mut NetCtx) -> *mut u64;
-    fn net_gpu_ts(c: *mut NetCtx) -> *mut u64;
-    fn net_counters(c: *mut NetCtx, posted: *mut u64, retired: *mut u64,
-                    released: *mut u64, tail_fires: *mut u64);
-    fn net_request_flush(c: *mut NetCtx, target_epoch: u64);
-    fn net_agree(c: *mut NetCtx, val: u64, step_mask: u64, step_val: u64) -> u64;
-    fn net_exchange_one(c: *mut NetCtx, peer_rank: c_int, nbytes: c_int) -> c_int;
-    fn net_exchange_one_dl(c: *mut NetCtx, peer_rank: c_int, nbytes: c_int, deadline_ns: u64) -> c_int;
-    fn net_exchange_all_peers(c: *mut NetCtx, nbytes: c_int, deadline_ns: u64) -> c_int;
-    fn net_agree_dl(c: *mut NetCtx, val: u64, step_mask: u64, step_val: u64, deadline_ns: u64) -> u64;
-    fn net_ctrl_recv_hptr(c: *mut NetCtx, src: c_int) -> *mut c_void;
-    fn net_ctrl_send_hptr(c: *mut NetCtx) -> *mut c_void;
-    fn net_world(c: *mut NetCtx) -> c_int;
-    fn net_rank(c: *mut NetCtx) -> c_int;
-    fn net_abort(c: *mut NetCtx);
-    fn net_shutdown(c: *mut NetCtx);
-    // R9 DIAGNOSTIC (world>2, --tp-diag=1) — per-epoch payload checksum rings.
-    fn net_diag_send_xor(c: *mut NetCtx) -> u64;
-    fn net_diag_recv_xor(c: *mut NetCtx) -> u64;
-    fn net_diag_send_hptr(c: *mut NetCtx) -> *mut c_void;
-    fn net_diag_recv_hptr(c: *mut NetCtx) -> *mut c_void;
-    fn net_diag_send_idx(c: *mut NetCtx) -> u64;
-    fn net_diag_recv_idx(c: *mut NetCtx) -> u64;
-    fn net_diag_folds(c: *mut NetCtx, send_fold: *mut u64, recv_fold: *mut u64);
-    fn net_diag_dump(c: *mut NetCtx, path: *const c_char);
+/// Process-wide transport selector: false = RDMA (`native/net_shim.c`), true = single-host IPC-SHM (`native/net_shim_ipc.c`).
+static TRANSPORT_IPC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_transport_ipc(on: bool) {
+    TRANSPORT_IPC.store(on, std::sync::atomic::Ordering::Release);
+}
+
+pub fn is_ipc_transport() -> bool {
+    TRANSPORT_IPC.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn set_ipc_cuda_device(dev: i32) {
+    unsafe { ipc_ffi::ipc_net_set_cuda_device(dev as c_int) }
+}
+
+pub fn set_ipc_p2p(mode: i32) {
+    unsafe { ipc_ffi::ipc_net_set_p2p(mode as c_int) }
+}
+
+pub fn set_p2p_active(ctx_addr: usize, on: bool) {
+    if ctx_addr != 0 && is_ipc_transport() {
+        unsafe { ipc_ffi::ipc_net_set_p2p_active(ctx_addr as *mut NetCtx, if on { 1 } else { 0 }) }
+    }
+}
+
+pub fn is_p2p_active(ctx_addr: usize) -> bool {
+    if ctx_addr == 0 || !is_ipc_transport() { return false; }
+    unsafe { ipc_ffi::ipc_net_p2p_active(ctx_addr as *const NetCtx) != 0 }
+}
+
+pub fn set_ipc_ns(ns: &str) {
+    if let Ok(c) = CString::new(ns) {
+        unsafe { ipc_ffi::ipc_net_set_ns(c.as_ptr()) }
+    }
+}
+
+#[cfg(feature = "rdma")]
+mod rdma_ffi {
+    use super::NetCtx;
+    use std::os::raw::{c_char, c_int, c_void};
+    extern "C" {
+        pub fn net_set_opts(spin_us: u64, tail_drill: c_int, oneshot: c_int, tp_diag: c_int);
+        pub fn net_set_probe(hold_ms: u32);
+        pub fn net_set_abort_fd(fd: c_int);
+        pub fn net_abort_check() -> c_int;
+        pub fn net_init(rank: c_int, world: c_int, peer_ips: *const *const c_char, n_peers: c_int,
+                        tcp_port: c_int, dev_name: *const c_char,
+                        gid_idx: c_int, fp32_capacity_bytes: c_int, payload_bytes: c_int) -> *mut NetCtx;
+        pub fn net_set_payload(c: *mut NetCtx, payload_bytes: c_int, fp32: c_int) -> c_int;
+        pub fn net_set_oneshot_uniform_once(on: c_int);
+        pub fn net_set_parent(c: *mut NetCtx, parent: *mut NetCtx);
+        pub fn net_oneshot_on(c: *mut NetCtx) -> c_int;
+        pub fn net_set_recv_mode(c: *mut NetCtx, gpu: c_int) -> c_int;
+        pub fn net_mark_proxy_starting(c: *mut NetCtx);
+        pub fn net_rx_done(c: *mut NetCtx) -> u64;
+        pub fn net_ctx_dptr(c: *mut NetCtx) -> *mut c_void;
+        pub fn net_peer_ip(c: *mut NetCtx) -> *const c_char;
+        pub fn net_flags_dptr(c: *mut NetCtx) -> *mut c_void;
+        pub fn net_send_dptr(c: *mut NetCtx) -> *mut c_void;
+        pub fn net_recv_dptr(c: *mut NetCtx) -> *mut c_void;
+        pub fn net_send_hptr(c: *mut NetCtx) -> *mut c_void;
+        pub fn net_recv_hptr(c: *mut NetCtx) -> *mut c_void;
+        pub fn net_xchg_gen(c: *mut NetCtx) -> u64;
+        pub fn net_gen_add(c: *mut NetCtx, delta: u64) -> u64;
+        pub fn net_probe_hits(c: *mut NetCtx) -> u64;
+        pub fn net_device_epoch(c: *mut NetCtx) -> u64;
+        pub fn net_gate_waits(c: *mut NetCtx) -> u64;
+        pub fn net_wait_sleeps() -> u64;
+        pub fn net_set_proxy_idle(us: u64);
+        pub fn net_set_proxy_owed(wfet: c_int);
+        pub fn net_proxy_parks() -> u64;
+        pub fn net_proxy_park_ns() -> u64;
+        pub fn net_bench_cq_hold(c: *mut NetCtx, hold: u32, hold_us: u32) -> c_int;
+        pub fn net_gpu_ready(c: *mut NetCtx) -> u64;
+        pub fn net_tail_fires(c: *mut NetCtx) -> u64;
+        pub fn net_gpu_rx_skips(c: *mut NetCtx) -> u64;
+        pub fn net_abort_status(c: *mut NetCtx) -> u64;
+        pub fn net_exchange(c: *mut NetCtx, nbytes: c_int) -> c_int;
+        pub fn net_flush(c: *mut NetCtx) -> c_int;
+        pub fn net_proxy_loop(c: *mut NetCtx, core: c_int);
+        pub fn net_pin_thread(core: c_int) -> c_int;
+        pub fn net_bench_config(c: *mut NetCtx, inject_delay_us_max: u32, ts_on: c_int);
+        pub fn net_now_ns() -> u64;
+        pub fn net_cpu_ts(c: *mut NetCtx) -> *mut u64;
+        pub fn net_gpu_ts(c: *mut NetCtx) -> *mut u64;
+        pub fn net_counters(c: *mut NetCtx, posted: *mut u64, retired: *mut u64,
+                            released: *mut u64, tail_fires: *mut u64);
+        pub fn net_request_flush(c: *mut NetCtx, target_epoch: u64);
+        pub fn net_agree(c: *mut NetCtx, val: u64, step_mask: u64, step_val: u64) -> u64;
+        pub fn net_exchange_one(c: *mut NetCtx, peer_rank: c_int, nbytes: c_int) -> c_int;
+        pub fn net_exchange_one_dl(c: *mut NetCtx, peer_rank: c_int, nbytes: c_int, deadline_ns: u64) -> c_int;
+        pub fn net_exchange_all_peers(c: *mut NetCtx, nbytes: c_int, deadline_ns: u64) -> c_int;
+        pub fn net_agree_dl(c: *mut NetCtx, val: u64, step_mask: u64, step_val: u64, deadline_ns: u64) -> u64;
+        pub fn net_ctrl_recv_hptr(c: *mut NetCtx, src: c_int) -> *mut c_void;
+        pub fn net_ctrl_send_hptr(c: *mut NetCtx) -> *mut c_void;
+        pub fn net_world(c: *mut NetCtx) -> c_int;
+        pub fn net_rank(c: *mut NetCtx) -> c_int;
+        pub fn net_abort(c: *mut NetCtx);
+        pub fn net_shutdown(c: *mut NetCtx);
+        pub fn net_diag_send_xor(c: *mut NetCtx) -> u64;
+        pub fn net_diag_recv_xor(c: *mut NetCtx) -> u64;
+        pub fn net_diag_send_hptr(c: *mut NetCtx) -> *mut c_void;
+        pub fn net_diag_recv_hptr(c: *mut NetCtx) -> *mut c_void;
+        pub fn net_diag_send_idx(c: *mut NetCtx) -> u64;
+        pub fn net_diag_recv_idx(c: *mut NetCtx) -> u64;
+        pub fn net_diag_folds(c: *mut NetCtx, send_fold: *mut u64, recv_fold: *mut u64);
+        pub fn net_diag_dump(c: *mut NetCtx, path: *const c_char);
+    }
+}
+
+#[cfg(not(feature = "rdma"))]
+#[allow(unused_variables, dead_code)]
+mod rdma_ffi {
+    use super::NetCtx;
+    use std::os::raw::{c_char, c_int, c_void};
+
+    pub unsafe fn net_set_opts(spin_us: u64, tail_drill: c_int, oneshot: c_int, tp_diag: c_int) {}
+    pub unsafe fn net_set_probe(hold_ms: u32) {}
+    pub unsafe fn net_set_abort_fd(fd: c_int) {}
+    pub unsafe fn net_abort_check() -> c_int { 0 }
+    pub unsafe fn net_init(rank: c_int, world: c_int, peer_ips: *const *const c_char, n_peers: c_int,
+                           tcp_port: c_int, dev_name: *const c_char,
+                           gid_idx: c_int, fp32_capacity_bytes: c_int, payload_bytes: c_int) -> *mut NetCtx {
+        eprintln!("[net] RDMA disabled at build time (--no-default-features); pass --tp-transport ipc-shm for single-host multi-GPU TP or rebuild with default feature `rdma`.");
+        std::ptr::null_mut()
+    }
+    pub unsafe fn net_set_payload(c: *mut NetCtx, payload_bytes: c_int, fp32: c_int) -> c_int { -1 }
+    pub unsafe fn net_set_oneshot_uniform_once(on: c_int) {}
+    pub unsafe fn net_set_parent(c: *mut NetCtx, parent: *mut NetCtx) {}
+    pub unsafe fn net_oneshot_on(c: *mut NetCtx) -> c_int { 0 }
+    pub unsafe fn net_set_recv_mode(c: *mut NetCtx, gpu: c_int) -> c_int { -1 }
+    pub unsafe fn net_mark_proxy_starting(c: *mut NetCtx) {}
+    pub unsafe fn net_rx_done(c: *mut NetCtx) -> u64 { 0 }
+    pub unsafe fn net_ctx_dptr(c: *mut NetCtx) -> *mut c_void { std::ptr::null_mut() }
+    pub unsafe fn net_peer_ip(c: *mut NetCtx) -> *const c_char { std::ptr::null() }
+    pub unsafe fn net_flags_dptr(c: *mut NetCtx) -> *mut c_void { std::ptr::null_mut() }
+    pub unsafe fn net_send_dptr(c: *mut NetCtx) -> *mut c_void { std::ptr::null_mut() }
+    pub unsafe fn net_recv_dptr(c: *mut NetCtx) -> *mut c_void { std::ptr::null_mut() }
+    pub unsafe fn net_send_hptr(c: *mut NetCtx) -> *mut c_void { std::ptr::null_mut() }
+    pub unsafe fn net_recv_hptr(c: *mut NetCtx) -> *mut c_void { std::ptr::null_mut() }
+    pub unsafe fn net_xchg_gen(c: *mut NetCtx) -> u64 { 0 }
+    pub unsafe fn net_gen_add(c: *mut NetCtx, delta: u64) -> u64 { 0 }
+    pub unsafe fn net_probe_hits(c: *mut NetCtx) -> u64 { 0 }
+    pub unsafe fn net_device_epoch(c: *mut NetCtx) -> u64 { 0 }
+    pub unsafe fn net_gate_waits(c: *mut NetCtx) -> u64 { 0 }
+    pub unsafe fn net_wait_sleeps() -> u64 { 0 }
+    pub unsafe fn net_set_proxy_idle(us: u64) {}
+    pub unsafe fn net_set_proxy_owed(wfet: c_int) {}
+    pub unsafe fn net_proxy_parks() -> u64 { 0 }
+    pub unsafe fn net_proxy_park_ns() -> u64 { 0 }
+    pub unsafe fn net_bench_cq_hold(c: *mut NetCtx, hold: u32, hold_us: u32) -> c_int { -1 }
+    pub unsafe fn net_gpu_ready(c: *mut NetCtx) -> u64 { 0 }
+    pub unsafe fn net_tail_fires(c: *mut NetCtx) -> u64 { 0 }
+    pub unsafe fn net_gpu_rx_skips(c: *mut NetCtx) -> u64 { 0 }
+    pub unsafe fn net_abort_status(c: *mut NetCtx) -> u64 { 1 }
+    pub unsafe fn net_exchange(c: *mut NetCtx, nbytes: c_int) -> c_int { -1 }
+    pub unsafe fn net_flush(c: *mut NetCtx) -> c_int { -1 }
+    pub unsafe fn net_proxy_loop(c: *mut NetCtx, core: c_int) {}
+    pub unsafe fn net_pin_thread(core: c_int) -> c_int {
+        if crate::cpu_affinity::pin_current_thread(&[core as usize]).is_ok() { 0 } else { -1 }
+    }
+    pub unsafe fn net_bench_config(c: *mut NetCtx, inject_delay_us_max: u32, ts_on: c_int) {}
+    pub unsafe fn net_now_ns() -> u64 {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut ts);
+        (ts.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec as u64)
+    }
+    pub unsafe fn net_cpu_ts(c: *mut NetCtx) -> *mut u64 { std::ptr::null_mut() }
+    pub unsafe fn net_gpu_ts(c: *mut NetCtx) -> *mut u64 { std::ptr::null_mut() }
+    pub unsafe fn net_counters(c: *mut NetCtx, posted: *mut u64, retired: *mut u64,
+                               released: *mut u64, tail_fires: *mut u64) {
+        if !posted.is_null() { *posted = 0; }
+        if !retired.is_null() { *retired = 0; }
+        if !released.is_null() { *released = 0; }
+        if !tail_fires.is_null() { *tail_fires = 0; }
+    }
+    pub unsafe fn net_request_flush(c: *mut NetCtx, target_epoch: u64) {}
+    pub unsafe fn net_agree(c: *mut NetCtx, val: u64, step_mask: u64, step_val: u64) -> u64 { 0 }
+    pub unsafe fn net_exchange_one(c: *mut NetCtx, peer_rank: c_int, nbytes: c_int) -> c_int { -1 }
+    pub unsafe fn net_exchange_one_dl(c: *mut NetCtx, peer_rank: c_int, nbytes: c_int, deadline_ns: u64) -> c_int { -1 }
+    pub unsafe fn net_exchange_all_peers(c: *mut NetCtx, nbytes: c_int, deadline_ns: u64) -> c_int { -1 }
+    pub unsafe fn net_agree_dl(c: *mut NetCtx, val: u64, step_mask: u64, step_val: u64, deadline_ns: u64) -> u64 { 0 }
+    pub unsafe fn net_ctrl_recv_hptr(c: *mut NetCtx, src: c_int) -> *mut c_void { std::ptr::null_mut() }
+    pub unsafe fn net_ctrl_send_hptr(c: *mut NetCtx) -> *mut c_void { std::ptr::null_mut() }
+    pub unsafe fn net_world(c: *mut NetCtx) -> c_int { 1 }
+    pub unsafe fn net_rank(c: *mut NetCtx) -> c_int { 0 }
+    pub unsafe fn net_abort(c: *mut NetCtx) {}
+    pub unsafe fn net_shutdown(c: *mut NetCtx) {}
+    pub unsafe fn net_diag_send_xor(c: *mut NetCtx) -> u64 { 0 }
+    pub unsafe fn net_diag_recv_xor(c: *mut NetCtx) -> u64 { 0 }
+    pub unsafe fn net_diag_send_hptr(c: *mut NetCtx) -> *mut c_void { std::ptr::null_mut() }
+    pub unsafe fn net_diag_recv_hptr(c: *mut NetCtx) -> *mut c_void { std::ptr::null_mut() }
+    pub unsafe fn net_diag_send_idx(c: *mut NetCtx) -> u64 { 0 }
+    pub unsafe fn net_diag_recv_idx(c: *mut NetCtx) -> u64 { 0 }
+    pub unsafe fn net_diag_folds(c: *mut NetCtx, send_fold: *mut u64, recv_fold: *mut u64) {
+        if !send_fold.is_null() { *send_fold = 0; }
+        if !recv_fold.is_null() { *recv_fold = 0; }
+    }
+    pub unsafe fn net_diag_dump(c: *mut NetCtx, path: *const c_char) {}
+}
+
+/// Single-host multi-GPU POSIX `shm_open` + `cudaHostRegister` shim (`native/net_shim_ipc.c`).
+/// Always linked (zero `libibverbs` / `libmlx5` dependency).
+mod ipc_ffi {
+    use super::NetCtx;
+    use std::os::raw::{c_char, c_int, c_void};
+    extern "C" {
+        pub fn ipc_net_set_cuda_device(dev: c_int);
+        pub fn ipc_net_set_p2p(mode: c_int);
+        pub fn ipc_net_p2p_active(c: *const NetCtx) -> c_int;
+        pub fn ipc_net_set_p2p_active(c: *mut NetCtx, on: c_int);
+        pub fn ipc_net_set_ns(ns: *const c_char);
+        pub fn ipc_net_set_opts(spin_us: u64, tail_drill: c_int, oneshot: c_int, tp_diag: c_int);
+        pub fn ipc_net_set_probe(hold_ms: u32);
+        pub fn ipc_net_set_abort_fd(fd: c_int);
+        pub fn ipc_net_abort_check() -> c_int;
+        pub fn ipc_net_init(rank: c_int, world: c_int, peer_ips: *const *const c_char, n_peers: c_int,
+                            tcp_port: c_int, dev_name: *const c_char,
+                            gid_idx: c_int, fp32_capacity_bytes: c_int, payload_bytes: c_int) -> *mut NetCtx;
+        pub fn ipc_net_set_payload(c: *mut NetCtx, payload_bytes: c_int, fp32: c_int) -> c_int;
+        pub fn ipc_net_set_oneshot_uniform_once(on: c_int);
+        pub fn ipc_net_set_parent(c: *mut NetCtx, parent: *mut NetCtx);
+        pub fn ipc_net_oneshot_on(c: *mut NetCtx) -> c_int;
+        pub fn ipc_net_set_recv_mode(c: *mut NetCtx, gpu: c_int) -> c_int;
+        pub fn ipc_net_mark_proxy_starting(c: *mut NetCtx);
+        pub fn ipc_net_rx_done(c: *mut NetCtx) -> u64;
+        pub fn ipc_net_ctx_dptr(c: *mut NetCtx) -> *mut c_void;
+        pub fn ipc_net_peer_ip(c: *mut NetCtx) -> *const c_char;
+        pub fn ipc_net_flags_dptr(c: *mut NetCtx) -> *mut c_void;
+        pub fn ipc_net_send_dptr(c: *mut NetCtx) -> *mut c_void;
+        pub fn ipc_net_recv_dptr(c: *mut NetCtx) -> *mut c_void;
+        pub fn ipc_net_send_hptr(c: *mut NetCtx) -> *mut c_void;
+        pub fn ipc_net_recv_hptr(c: *mut NetCtx) -> *mut c_void;
+        pub fn ipc_net_xchg_gen(c: *mut NetCtx) -> u64;
+        pub fn ipc_net_gen_add(c: *mut NetCtx, delta: u64) -> u64;
+        pub fn ipc_net_probe_hits(c: *mut NetCtx) -> u64;
+        pub fn ipc_net_device_epoch(c: *mut NetCtx) -> u64;
+        pub fn ipc_net_gate_waits(c: *mut NetCtx) -> u64;
+        pub fn ipc_net_wait_sleeps() -> u64;
+        pub fn ipc_net_set_proxy_idle(us: u64);
+        pub fn ipc_net_set_proxy_owed(wfet: c_int);
+        pub fn ipc_net_proxy_parks() -> u64;
+        pub fn ipc_net_proxy_park_ns() -> u64;
+        pub fn ipc_net_bench_cq_hold(c: *mut NetCtx, hold: u32, hold_us: u32) -> c_int;
+        pub fn ipc_net_gpu_ready(c: *mut NetCtx) -> u64;
+        pub fn ipc_net_tail_fires(c: *mut NetCtx) -> u64;
+        pub fn ipc_net_gpu_rx_skips(c: *mut NetCtx) -> u64;
+        pub fn ipc_net_abort_status(c: *mut NetCtx) -> u64;
+        pub fn ipc_net_exchange(c: *mut NetCtx, nbytes: c_int) -> c_int;
+        pub fn ipc_net_flush(c: *mut NetCtx) -> c_int;
+        pub fn ipc_net_proxy_loop(c: *mut NetCtx, core: c_int);
+        pub fn ipc_net_pin_thread(core: c_int) -> c_int;
+        pub fn ipc_net_bench_config(c: *mut NetCtx, inject_delay_us_max: u32, ts_on: c_int);
+        pub fn ipc_net_now_ns() -> u64;
+        pub fn ipc_net_cpu_ts(c: *mut NetCtx) -> *mut u64;
+        pub fn ipc_net_gpu_ts(c: *mut NetCtx) -> *mut u64;
+        pub fn ipc_net_counters(c: *mut NetCtx, posted: *mut u64, retired: *mut u64,
+                                released: *mut u64, tail_fires: *mut u64);
+        pub fn ipc_net_request_flush(c: *mut NetCtx, target_epoch: u64);
+        pub fn ipc_net_agree(c: *mut NetCtx, val: u64, step_mask: u64, step_val: u64) -> u64;
+        pub fn ipc_net_exchange_one(c: *mut NetCtx, peer_rank: c_int, nbytes: c_int) -> c_int;
+        pub fn ipc_net_exchange_one_dl(c: *mut NetCtx, peer_rank: c_int, nbytes: c_int, deadline_ns: u64) -> c_int;
+        pub fn ipc_net_exchange_all_peers(c: *mut NetCtx, nbytes: c_int, deadline_ns: u64) -> c_int;
+        pub fn ipc_net_agree_dl(c: *mut NetCtx, val: u64, step_mask: u64, step_val: u64, deadline_ns: u64) -> u64;
+        pub fn ipc_net_ctrl_recv_hptr(c: *mut NetCtx, src: c_int) -> *mut c_void;
+        pub fn ipc_net_ctrl_send_hptr(c: *mut NetCtx) -> *mut c_void;
+        pub fn ipc_net_world(c: *mut NetCtx) -> c_int;
+        pub fn ipc_net_rank(c: *mut NetCtx) -> c_int;
+        pub fn ipc_net_abort(c: *mut NetCtx);
+        pub fn ipc_net_shutdown(c: *mut NetCtx);
+        pub fn ipc_net_diag_send_xor(c: *mut NetCtx) -> u64;
+        pub fn ipc_net_diag_recv_xor(c: *mut NetCtx) -> u64;
+        pub fn ipc_net_diag_send_hptr(c: *mut NetCtx) -> *mut c_void;
+        pub fn ipc_net_diag_recv_hptr(c: *mut NetCtx) -> *mut c_void;
+        pub fn ipc_net_diag_send_idx(c: *mut NetCtx) -> u64;
+        pub fn ipc_net_diag_recv_idx(c: *mut NetCtx) -> u64;
+        pub fn ipc_net_diag_folds(c: *mut NetCtx, send_fold: *mut u64, recv_fold: *mut u64);
+        pub fn ipc_net_diag_dump(c: *mut NetCtx, path: *const c_char);
+    }
+}
+
+#[inline] unsafe fn net_set_opts(spin_us: u64, tail_drill: c_int, oneshot: c_int, tp_diag: c_int) {
+    ipc_ffi::ipc_net_set_opts(spin_us, tail_drill, oneshot, tp_diag);
+    rdma_ffi::net_set_opts(spin_us, tail_drill, oneshot, tp_diag);
+}
+#[inline] unsafe fn net_set_probe(hold_ms: u32) {
+    ipc_ffi::ipc_net_set_probe(hold_ms);
+    rdma_ffi::net_set_probe(hold_ms);
+}
+#[inline] unsafe fn net_set_abort_fd(fd: c_int) {
+    ipc_ffi::ipc_net_set_abort_fd(fd);
+    rdma_ffi::net_set_abort_fd(fd);
+}
+#[allow(dead_code)]
+#[inline] unsafe fn net_abort_check() -> c_int { if is_ipc_transport() { ipc_ffi::ipc_net_abort_check() } else { rdma_ffi::net_abort_check() } }
+#[inline] unsafe fn net_init(rank: c_int, world: c_int, peer_ips: *const *const c_char, n_peers: c_int,
+                             tcp_port: c_int, dev_name: *const c_char, gid_idx: c_int,
+                             fp32_capacity_bytes: c_int, payload_bytes: c_int) -> *mut NetCtx {
+    if is_ipc_transport() {
+        ipc_ffi::ipc_net_init(rank, world, peer_ips, n_peers, tcp_port, dev_name, gid_idx, fp32_capacity_bytes, payload_bytes)
+    } else {
+        rdma_ffi::net_init(rank, world, peer_ips, n_peers, tcp_port, dev_name, gid_idx, fp32_capacity_bytes, payload_bytes)
+    }
+}
+#[inline] unsafe fn net_set_payload(c: *mut NetCtx, payload_bytes: c_int, fp32: c_int) -> c_int {
+    if is_ipc_transport() { ipc_ffi::ipc_net_set_payload(c, payload_bytes, fp32) } else { rdma_ffi::net_set_payload(c, payload_bytes, fp32) }
+}
+#[inline] unsafe fn net_set_oneshot_uniform_once(on: c_int) {
+    ipc_ffi::ipc_net_set_oneshot_uniform_once(on);
+    rdma_ffi::net_set_oneshot_uniform_once(on);
+}
+#[inline] unsafe fn net_set_parent(c: *mut NetCtx, parent: *mut NetCtx) {
+    if is_ipc_transport() { ipc_ffi::ipc_net_set_parent(c, parent) } else { rdma_ffi::net_set_parent(c, parent) }
+}
+#[inline] unsafe fn net_oneshot_on(c: *mut NetCtx) -> c_int {
+    if is_ipc_transport() { ipc_ffi::ipc_net_oneshot_on(c) } else { rdma_ffi::net_oneshot_on(c) }
+}
+#[inline] unsafe fn net_set_recv_mode(c: *mut NetCtx, gpu: c_int) -> c_int {
+    if is_ipc_transport() { ipc_ffi::ipc_net_set_recv_mode(c, gpu) } else { rdma_ffi::net_set_recv_mode(c, gpu) }
+}
+#[inline] unsafe fn net_mark_proxy_starting(c: *mut NetCtx) {
+    if is_ipc_transport() { ipc_ffi::ipc_net_mark_proxy_starting(c) } else { rdma_ffi::net_mark_proxy_starting(c) }
+}
+#[inline] unsafe fn net_rx_done(c: *mut NetCtx) -> u64 {
+    if is_ipc_transport() { ipc_ffi::ipc_net_rx_done(c) } else { rdma_ffi::net_rx_done(c) }
+}
+#[inline] unsafe fn net_ctx_dptr(c: *mut NetCtx) -> *mut c_void {
+    if is_ipc_transport() { ipc_ffi::ipc_net_ctx_dptr(c) } else { rdma_ffi::net_ctx_dptr(c) }
+}
+#[inline] unsafe fn net_peer_ip(c: *mut NetCtx) -> *const c_char {
+    if is_ipc_transport() { ipc_ffi::ipc_net_peer_ip(c) } else { rdma_ffi::net_peer_ip(c) }
+}
+#[inline] unsafe fn net_flags_dptr(c: *mut NetCtx) -> *mut c_void {
+    if is_ipc_transport() { ipc_ffi::ipc_net_flags_dptr(c) } else { rdma_ffi::net_flags_dptr(c) }
+}
+#[inline] unsafe fn net_send_dptr(c: *mut NetCtx) -> *mut c_void {
+    if is_ipc_transport() { ipc_ffi::ipc_net_send_dptr(c) } else { rdma_ffi::net_send_dptr(c) }
+}
+#[inline] unsafe fn net_recv_dptr(c: *mut NetCtx) -> *mut c_void {
+    if is_ipc_transport() { ipc_ffi::ipc_net_recv_dptr(c) } else { rdma_ffi::net_recv_dptr(c) }
+}
+#[inline] unsafe fn net_send_hptr(c: *mut NetCtx) -> *mut c_void {
+    if is_ipc_transport() { ipc_ffi::ipc_net_send_hptr(c) } else { rdma_ffi::net_send_hptr(c) }
+}
+#[inline] unsafe fn net_recv_hptr(c: *mut NetCtx) -> *mut c_void {
+    if is_ipc_transport() { ipc_ffi::ipc_net_recv_hptr(c) } else { rdma_ffi::net_recv_hptr(c) }
+}
+#[inline] unsafe fn net_xchg_gen(c: *mut NetCtx) -> u64 {
+    if is_ipc_transport() { ipc_ffi::ipc_net_xchg_gen(c) } else { rdma_ffi::net_xchg_gen(c) }
+}
+#[inline] unsafe fn net_gen_add(c: *mut NetCtx, delta: u64) -> u64 {
+    if is_ipc_transport() { ipc_ffi::ipc_net_gen_add(c, delta) } else { rdma_ffi::net_gen_add(c, delta) }
+}
+#[inline] unsafe fn net_probe_hits(c: *mut NetCtx) -> u64 {
+    if is_ipc_transport() { ipc_ffi::ipc_net_probe_hits(c) } else { rdma_ffi::net_probe_hits(c) }
+}
+#[inline] unsafe fn net_device_epoch(c: *mut NetCtx) -> u64 {
+    if is_ipc_transport() { ipc_ffi::ipc_net_device_epoch(c) } else { rdma_ffi::net_device_epoch(c) }
+}
+#[inline] unsafe fn net_gate_waits(c: *mut NetCtx) -> u64 {
+    if is_ipc_transport() { ipc_ffi::ipc_net_gate_waits(c) } else { rdma_ffi::net_gate_waits(c) }
+}
+#[inline] unsafe fn net_wait_sleeps() -> u64 {
+    if is_ipc_transport() { ipc_ffi::ipc_net_wait_sleeps() } else { rdma_ffi::net_wait_sleeps() }
+}
+#[inline] unsafe fn net_set_proxy_idle(us: u64) {
+    ipc_ffi::ipc_net_set_proxy_idle(us);
+    rdma_ffi::net_set_proxy_idle(us);
+}
+#[inline] unsafe fn net_set_proxy_owed(wfet: c_int) {
+    ipc_ffi::ipc_net_set_proxy_owed(wfet);
+    rdma_ffi::net_set_proxy_owed(wfet);
+}
+#[inline] unsafe fn net_proxy_parks() -> u64 {
+    if is_ipc_transport() { ipc_ffi::ipc_net_proxy_parks() } else { rdma_ffi::net_proxy_parks() }
+}
+#[inline] unsafe fn net_proxy_park_ns() -> u64 {
+    if is_ipc_transport() { ipc_ffi::ipc_net_proxy_park_ns() } else { rdma_ffi::net_proxy_park_ns() }
+}
+#[inline] unsafe fn net_bench_cq_hold(c: *mut NetCtx, hold: u32, hold_us: u32) -> c_int {
+    if is_ipc_transport() { ipc_ffi::ipc_net_bench_cq_hold(c, hold, hold_us) } else { rdma_ffi::net_bench_cq_hold(c, hold, hold_us) }
+}
+#[inline] unsafe fn net_gpu_ready(c: *mut NetCtx) -> u64 {
+    if is_ipc_transport() { ipc_ffi::ipc_net_gpu_ready(c) } else { rdma_ffi::net_gpu_ready(c) }
+}
+#[inline] unsafe fn net_tail_fires(c: *mut NetCtx) -> u64 {
+    if is_ipc_transport() { ipc_ffi::ipc_net_tail_fires(c) } else { rdma_ffi::net_tail_fires(c) }
+}
+#[inline] unsafe fn net_gpu_rx_skips(c: *mut NetCtx) -> u64 {
+    if is_ipc_transport() { ipc_ffi::ipc_net_gpu_rx_skips(c) } else { rdma_ffi::net_gpu_rx_skips(c) }
+}
+#[inline] unsafe fn net_abort_status(c: *mut NetCtx) -> u64 {
+    if is_ipc_transport() { ipc_ffi::ipc_net_abort_status(c) } else { rdma_ffi::net_abort_status(c) }
+}
+#[inline] unsafe fn net_exchange(c: *mut NetCtx, nbytes: c_int) -> c_int {
+    if is_ipc_transport() { ipc_ffi::ipc_net_exchange(c, nbytes) } else { rdma_ffi::net_exchange(c, nbytes) }
+}
+#[inline] unsafe fn net_flush(c: *mut NetCtx) -> c_int {
+    if is_ipc_transport() { ipc_ffi::ipc_net_flush(c) } else { rdma_ffi::net_flush(c) }
+}
+#[inline] unsafe fn net_proxy_loop(c: *mut NetCtx, core: c_int) {
+    if is_ipc_transport() { ipc_ffi::ipc_net_proxy_loop(c, core) } else { rdma_ffi::net_proxy_loop(c, core) }
+}
+#[inline] unsafe fn net_pin_thread(core: c_int) -> c_int {
+    if is_ipc_transport() { ipc_ffi::ipc_net_pin_thread(core) } else { rdma_ffi::net_pin_thread(core) }
+}
+#[inline] unsafe fn net_bench_config(c: *mut NetCtx, inject_delay_us_max: u32, ts_on: c_int) {
+    if is_ipc_transport() { ipc_ffi::ipc_net_bench_config(c, inject_delay_us_max, ts_on) } else { rdma_ffi::net_bench_config(c, inject_delay_us_max, ts_on) }
+}
+#[inline] unsafe fn net_now_ns() -> u64 {
+    if is_ipc_transport() { ipc_ffi::ipc_net_now_ns() } else { rdma_ffi::net_now_ns() }
+}
+#[inline] unsafe fn net_cpu_ts(c: *mut NetCtx) -> *mut u64 {
+    if is_ipc_transport() { ipc_ffi::ipc_net_cpu_ts(c) } else { rdma_ffi::net_cpu_ts(c) }
+}
+#[inline] unsafe fn net_gpu_ts(c: *mut NetCtx) -> *mut u64 {
+    if is_ipc_transport() { ipc_ffi::ipc_net_gpu_ts(c) } else { rdma_ffi::net_gpu_ts(c) }
+}
+#[inline] unsafe fn net_counters(c: *mut NetCtx, posted: *mut u64, retired: *mut u64,
+                                 released: *mut u64, tail_fires: *mut u64) {
+    if is_ipc_transport() {
+        ipc_ffi::ipc_net_counters(c, posted, retired, released, tail_fires)
+    } else {
+        rdma_ffi::net_counters(c, posted, retired, released, tail_fires)
+    }
+}
+#[inline] unsafe fn net_request_flush(c: *mut NetCtx, target_epoch: u64) {
+    if is_ipc_transport() { ipc_ffi::ipc_net_request_flush(c, target_epoch) } else { rdma_ffi::net_request_flush(c, target_epoch) }
+}
+#[inline] unsafe fn net_agree(c: *mut NetCtx, val: u64, step_mask: u64, step_val: u64) -> u64 {
+    if is_ipc_transport() { ipc_ffi::ipc_net_agree(c, val, step_mask, step_val) } else { rdma_ffi::net_agree(c, val, step_mask, step_val) }
+}
+#[inline] unsafe fn net_exchange_one(c: *mut NetCtx, peer_rank: c_int, nbytes: c_int) -> c_int {
+    if is_ipc_transport() { ipc_ffi::ipc_net_exchange_one(c, peer_rank, nbytes) } else { rdma_ffi::net_exchange_one(c, peer_rank, nbytes) }
+}
+#[inline] unsafe fn net_exchange_one_dl(c: *mut NetCtx, peer_rank: c_int, nbytes: c_int, deadline_ns: u64) -> c_int {
+    if is_ipc_transport() { ipc_ffi::ipc_net_exchange_one_dl(c, peer_rank, nbytes, deadline_ns) } else { rdma_ffi::net_exchange_one_dl(c, peer_rank, nbytes, deadline_ns) }
+}
+#[inline] unsafe fn net_exchange_all_peers(c: *mut NetCtx, nbytes: c_int, deadline_ns: u64) -> c_int {
+    if is_ipc_transport() { ipc_ffi::ipc_net_exchange_all_peers(c, nbytes, deadline_ns) } else { rdma_ffi::net_exchange_all_peers(c, nbytes, deadline_ns) }
+}
+#[inline] unsafe fn net_agree_dl(c: *mut NetCtx, val: u64, step_mask: u64, step_val: u64, deadline_ns: u64) -> u64 {
+    if is_ipc_transport() { ipc_ffi::ipc_net_agree_dl(c, val, step_mask, step_val, deadline_ns) } else { rdma_ffi::net_agree_dl(c, val, step_mask, step_val, deadline_ns) }
+}
+#[inline] unsafe fn net_ctrl_recv_hptr(c: *mut NetCtx, src: c_int) -> *mut c_void {
+    if is_ipc_transport() { ipc_ffi::ipc_net_ctrl_recv_hptr(c, src) } else { rdma_ffi::net_ctrl_recv_hptr(c, src) }
+}
+#[inline] unsafe fn net_ctrl_send_hptr(c: *mut NetCtx) -> *mut c_void {
+    if is_ipc_transport() { ipc_ffi::ipc_net_ctrl_send_hptr(c) } else { rdma_ffi::net_ctrl_send_hptr(c) }
+}
+#[inline] unsafe fn net_world(c: *mut NetCtx) -> c_int {
+    if is_ipc_transport() { ipc_ffi::ipc_net_world(c) } else { rdma_ffi::net_world(c) }
+}
+#[inline] unsafe fn net_rank(c: *mut NetCtx) -> c_int {
+    if is_ipc_transport() { ipc_ffi::ipc_net_rank(c) } else { rdma_ffi::net_rank(c) }
+}
+#[inline] unsafe fn net_abort(c: *mut NetCtx) {
+    if is_ipc_transport() { ipc_ffi::ipc_net_abort(c) } else { rdma_ffi::net_abort(c) }
+}
+#[inline] unsafe fn net_shutdown(c: *mut NetCtx) {
+    if is_ipc_transport() { ipc_ffi::ipc_net_shutdown(c) } else { rdma_ffi::net_shutdown(c) }
+}
+#[inline] unsafe fn net_diag_send_xor(c: *mut NetCtx) -> u64 {
+    if is_ipc_transport() { ipc_ffi::ipc_net_diag_send_xor(c) } else { rdma_ffi::net_diag_send_xor(c) }
+}
+#[allow(dead_code)]
+#[inline] unsafe fn net_diag_recv_xor(c: *mut NetCtx) -> u64 {
+    if is_ipc_transport() { ipc_ffi::ipc_net_diag_recv_xor(c) } else { rdma_ffi::net_diag_recv_xor(c) }
+}
+#[allow(dead_code)]
+#[inline] unsafe fn net_diag_send_hptr(c: *mut NetCtx) -> *mut c_void {
+    if is_ipc_transport() { ipc_ffi::ipc_net_diag_send_hptr(c) } else { rdma_ffi::net_diag_send_hptr(c) }
+}
+#[allow(dead_code)]
+#[inline] unsafe fn net_diag_recv_hptr(c: *mut NetCtx) -> *mut c_void {
+    if is_ipc_transport() { ipc_ffi::ipc_net_diag_recv_hptr(c) } else { rdma_ffi::net_diag_recv_hptr(c) }
+}
+#[allow(dead_code)]
+#[inline] unsafe fn net_diag_send_idx(c: *mut NetCtx) -> u64 {
+    if is_ipc_transport() { ipc_ffi::ipc_net_diag_send_idx(c) } else { rdma_ffi::net_diag_send_idx(c) }
+}
+#[allow(dead_code)]
+#[inline] unsafe fn net_diag_recv_idx(c: *mut NetCtx) -> u64 {
+    if is_ipc_transport() { ipc_ffi::ipc_net_diag_recv_idx(c) } else { rdma_ffi::net_diag_recv_idx(c) }
+}
+#[inline] unsafe fn net_diag_folds(c: *mut NetCtx, send_fold: *mut u64, recv_fold: *mut u64) {
+    if is_ipc_transport() {
+        ipc_ffi::ipc_net_diag_folds(c, send_fold, recv_fold)
+    } else {
+        rdma_ffi::net_diag_folds(c, send_fold, recv_fold)
+    }
+}
+#[inline] unsafe fn net_diag_dump(c: *mut NetCtx, path: *const c_char) {
+    if is_ipc_transport() { ipc_ffi::ipc_net_diag_dump(c, path) } else { rdma_ffi::net_diag_dump(c, path) }
 }
 
 /// Ring geometry mirror (TP_DIAG_RING_EPOCHS in net_shim.c). Entries are [epoch, partner, fnv64].
@@ -142,7 +558,32 @@ pub fn proxy_parked_secs() -> f64 { (unsafe { net_proxy_park_ns() }) as f64 / 1e
 /// poll thread parked on a little A725 balloons latency and drains the GPU stream mid-token). Returns
 /// false if the mask did not take — treat that as a measurement-invalidating fault, not a warning:
 /// scheduling jitter is indistinguishable from a protocol stall in the numbers.
-pub fn pin_thread(core: i32) -> bool { unsafe { net_pin_thread(core as c_int) == 0 } }
+static IPC_RANK: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+pub fn pin_thread(core: i32) -> bool {
+    if crate::cpu_affinity::is_disabled() {
+        return true;
+    }
+    let target = if is_ipc_transport() {
+        // On single-host multi-GPU IPC, all W rank processes share one CPU. Pinning every rank's
+        // scheduler/launch thread to the same core (e.g. core 9 or 5) forces CFS preemption
+        // (+3.7 ms/step). Use the true TpLink rank (never TpConfig::node_rank, which defaults to 1
+        // on the head process!) so rank 0..W-1 land on strictly disjoint physical cores.
+        let ncpu = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as i32;
+        let rank_idx = match IPC_RANK.load(std::sync::atomic::Ordering::Relaxed) {
+            r if r >= 0 => r,
+            _ => crate::tp::ipc_cuda_device().max(0),
+        };
+        if ncpu >= 16 {
+            (16 + (core.max(0) % 4) + rank_idx * 4) % ncpu
+        } else {
+            (core.max(0) + rank_idx * 2) % ncpu
+        }
+    } else {
+        core
+    };
+    unsafe { net_pin_thread(target as c_int) == 0 }
+}
 
 /// `CLOCK_MONOTONIC_RAW` in ns — the exact clock the proxy stamps its per-epoch timestamps with, so
 /// bench deltas against them are meaningful (`Instant` is `CLOCK_MONOTONIC` and drifts from `_RAW`).
@@ -192,18 +633,18 @@ pub fn agree(step: u64, accept_count: u8, hash: u32) -> Option<(u8, u32)> {
     agree_ext(step, accept_count, 0, hash)
 }
 
-/// The widest verify the lockstep token can name (its width field is five bits).
-pub const AGREE_WIDTH_MAX: usize = 31;
+/// The widest verify the lockstep token can name (its width field is eight bits: 0..=255).
+pub const AGREE_WIDTH_MAX: usize = 255;
 
 /// A verify width as the token carries it, or None when it does not fit. S-B9-CF-AGREE16B (W5): this is
 /// the ONLY narrowing of a width on its way into a lockstep word. The NVFP4 and DFlash call sites used to
 /// write `width as u8` and leave the range check to `agree_ext`, which then saw the wrapped value: 256 + k
-/// would have arrived as k and passed. Unreachable with today's widths (at most 16); structurally
-/// impossible now, because the check sees the whole `usize` before any cast.
+/// would have arrived as k and passed. Structurally impossible now, because the check sees the whole
+/// `usize` before any cast.
 pub fn agree_width(k_verify: usize) -> Option<u8> {
     if k_verify <= AGREE_WIDTH_MAX { Some(k_verify as u8) } else { None }
 }
-const AGREE_DIGEST_BITS: u32 = 27;
+const AGREE_DIGEST_BITS: u32 = 24;
 // What this proves: the NVFP4 / DFlash verify widths (rows 1..=MAX_VERIFY) fit the field. The EXL3 widths
 // are `drafts + 1 <= MTP_MAX_K + 1` and, for a shared plain step, the number of busy lanes: that one is
 // bounded by `--max-batch`, which the EXL3 server checks against AGREE_WIDTH_MAX at boot (TP=2 only: the
@@ -305,7 +746,7 @@ pub fn drill_hash_flip(rank: i32) -> u32 { 0xDEAD ^ ((((rank as u32) & 0xFF) + 1
 /// field: `agree_ext` and `exl3_serve::tp_agree_fields` refuse it before a word is built, and this
 /// function panics on one (in release builds too) instead of masking it.
 pub fn agree_word(k_verify: u8, hash: u32) -> u32 {
-    assert!(k_verify as usize <= AGREE_WIDTH_MAX, "verify width {k_verify} does not fit the token's 5-bit width field");
+    assert!(k_verify as usize <= AGREE_WIDTH_MAX, "verify width {k_verify} does not fit the token's 8-bit width field");
     ((k_verify as u32) << AGREE_DIGEST_BITS) | ((hash ^ (hash >> AGREE_DIGEST_BITS)) & ((1 << AGREE_DIGEST_BITS) - 1))
 }
 
@@ -751,6 +1192,7 @@ impl TpLink {
 
     pub fn connect(rank: i32, peer_ip: &str, tcp_port: u16, dev: &str, gid_idx: i32,
                    slot_bytes: usize) -> anyhow::Result<Self> {
+        IPC_RANK.store(rank, std::sync::atomic::Ordering::Relaxed);
         push_net_opts();
         // world==2 legacy call: a synthetic 2-entry peer-IP list indexed by rank (peer_ips[1-rank]
         // is the peer — identical to the old single peer_ip). net_init dispatches to the unchanged
@@ -775,6 +1217,7 @@ impl TpLink {
     pub fn connect_nway(rank: i32, world: i32, peer_ips: &[IpAddr], tcp_port: u16, dev: &str,
                         gid_idx: i32, slot_bytes: usize) -> anyhow::Result<Self> {
         anyhow::ensure!(world >= 2, "connect_nway: world must be >= 2");
+        IPC_RANK.store(rank, std::sync::atomic::Ordering::Relaxed);
         push_net_opts();
         anyhow::ensure!(peer_ips.len() >= world as usize, "connect_nway: peer_ips too short");
         let dev_c = CString::new(dev)?;

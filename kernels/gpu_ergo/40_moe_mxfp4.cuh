@@ -1563,3 +1563,78 @@ extern "C" __global__ void __launch_bounds__(256) ergo_expert_norm_combine_fused
         *reinterpret_cast<float4*>(dst + c) = acc;
     }
 }
+
+// Decoupled PDL (`arXiv:2612.16928` §3.3): identical 0-ULP per-row norm+combine + per-row release flag
+extern "C" __global__ void __launch_bounds__(256) ergo_expert_norm_combine_fused_dpdl(
+    const float* __restrict__ route_in,
+    const float* __restrict__ expert_scale,
+    const int* __restrict__ ids,
+    const float* __restrict__ rw,
+    float* __restrict__ out,
+    unsigned* __restrict__ dpdl_rdy,
+    int rows, int top_k, int H, int e_first, int n_local, float eps, int publish_shared_rdy
+) {
+    ERGO_PDL_ENTRY();
+    __shared__ int   sm_le[16];
+    __shared__ float sm_rw[16];
+    __shared__ float sm_inv[16];
+
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const int tid = threadIdx.x;
+    if (publish_shared_rdy != 0 && tid == 0) {
+        // Shared-expert rows `[rows .. 2*rows)` are already joined before this kernel; release
+        // their DPDL ready flags immediately so Rail-1 stages & rings RDMA while MoE norm+combine runs.
+        asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(dpdl_rdy + rows + row), "r"(1u) : "memory");
+    }
+    const int base = row * top_k;
+    const int tk = (top_k <= 16) ? top_k : 16;
+
+    if (tid < tk) {
+        const int gid = ids[base + tid];
+        const int le = (gid >= 0) ? (gid - e_first) : -1;
+        sm_le[tid]  = (le >= 0 && le < n_local) ? le : -1;
+        sm_rw[tid]  = rw[base + tid];
+        sm_inv[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    for (int k = 0; k < tk; ++k) {
+        if (sm_le[k] < 0) continue;
+        const float* src = route_in + (size_t)(base + k) * H;
+        float ss = 0.0f;
+        for (int c = tid; c < H; c += 256) {
+            const float v = src[c];
+            ss = __fmaf_rn(v, v, ss);
+        }
+        const float inv = rsqrtf(__fmaf_rn(ergo_block_sum256(ss), 1.0f / (float)H, eps));
+        if (tid == 0) sm_inv[k] = inv;
+        __syncthreads();
+    }
+
+    float* dst = out + (size_t)row * H;
+    for (int c = tid * 4; c < H; c += 256 * 4) {
+        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int k = 0; k < tk; ++k) {
+            const int le = sm_le[k];
+            if (le < 0) continue;
+            const float inv = sm_inv[k];
+            const float w   = sm_rw[k];
+            const float4 s4  = *reinterpret_cast<const float4*>(route_in + (size_t)(base + k) * H + c);
+            const float4 sc4 = *reinterpret_cast<const float4*>(expert_scale + (size_t)le * H + c);
+            const float v0 = __bfloat162float(__float2bfloat16_rn(__fmul_rn(__fmul_rn(s4.x, inv), sc4.x)));
+            const float v1 = __bfloat162float(__float2bfloat16_rn(__fmul_rn(__fmul_rn(s4.y, inv), sc4.y)));
+            const float v2 = __bfloat162float(__float2bfloat16_rn(__fmul_rn(__fmul_rn(s4.z, inv), sc4.z)));
+            const float v3 = __bfloat162float(__float2bfloat16_rn(__fmul_rn(__fmul_rn(s4.w, inv), sc4.w)));
+            acc.x = __fmaf_rn(w, v0, acc.x);
+            acc.y = __fmaf_rn(w, v1, acc.y);
+            acc.z = __fmaf_rn(w, v2, acc.z);
+            acc.w = __fmaf_rn(w, v3, acc.w);
+        }
+        *reinterpret_cast<float4*>(dst + c) = acc;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(dpdl_rdy + row), "r"(1u) : "memory");
+    }
+}

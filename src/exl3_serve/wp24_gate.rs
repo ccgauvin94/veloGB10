@@ -127,7 +127,7 @@ pub fn wp24_served_gate(args: &[String], model_dir: &str) -> Result<bool> {
     };
     let trials = num("--trials", 600)?.max(50);
     let positions = num("--positions", 6)?.clamp(3, 32);
-    let width = num("--max-batch", 4)?.clamp(1, 16);
+    let width = num("--max-batch", 4)?.clamp(1, 32);
     let n_seeds = num("--seeds", 2)?.max(2);
     let top_k = num("--top-k", 20)?;
     let max_seq_len = num("--max-seq-len", 4096)?;
@@ -164,7 +164,9 @@ pub fn wp24_served_gate(args: &[String], model_dir: &str) -> Result<bool> {
     let mtp_k = crate::exl3_forward::mtp_depth_default();
     anyhow::ensure!(prompt.len() >= 2 && prompt.len() + positions + mtp_k + 4 < model.max_pos(),
                     "WP24 gate: prompt of {} tokens does not fit the window", prompt.len());
-    let mut sc = FwdModel::scratch(model.dev(), &model.cfg, width.max(mtp_k + 1), model.max_pos())?;
+    let sc_width = width.min(16).max(mtp_k + 1);
+    let mut sc = FwdModel::scratch_vrows_slots(model.dev(), &model.cfg, sc_width, model.max_pos(),
+                                             crate::exl3_forward::MTP_MAX_K + 1, width)?;
     let chunk = 2048usize;
     let psc0 = model.prefill_scratch(chunk)?;
     model.precapture_decode_graphs(&mut sc, width, mtp_k, draft_conf > 0.0)?;

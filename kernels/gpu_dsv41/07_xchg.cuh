@@ -40,6 +40,14 @@ static __device__ __forceinline__ unsigned long long d41x_xc_ld(const unsigned l
     asm volatile("ld.relaxed.sys.b64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
     return v;
 }
+static __device__ __forceinline__ unsigned long long d41x_xc_ld_acq(const unsigned long long* p) {
+    unsigned long long v;
+    asm volatile("ld.acquire.sys.b64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+    return v;
+}
+static __device__ __forceinline__ void d41x_xc_st_rlx(unsigned long long* p, unsigned long long v) {
+    asm volatile("st.relaxed.sys.b64 [%0], %1;" :: "l"(p), "l"(v) : "memory");
+}
 static __device__ __forceinline__ void d41x_xc_st_rel(unsigned long long* p, unsigned long long v) {
     asm volatile("st.release.sys.b64 [%0], %1;" :: "l"(p), "l"(v) : "memory");
 }
@@ -120,37 +128,145 @@ static __device__ __forceinline__ int d41x_xc_gate_single(tp_dev_ctx* c, unsigne
     return d41x_xc_gate_ptr(c, d41x_xc_flag(c, TP_F_CPU_DONE), e, rel_slot);
 }
 
+// Single-host PCIe BAR1 P2P helpers (active iff c->p2p && (c->p2p->flags & 1u); 0 overhead on RDMA/IPC-SHM).
+static __device__ __forceinline__ int d41x_p2p_on(const tp_dev_ctx* c) {
+    return c->p2p != nullptr && (c->p2p->flags & 1u) != 0u;
+}
+static __device__ __forceinline__ const unsigned char* d41x_xc_w2_recv_slot(const tp_dev_ctx* c, unsigned long long e) {
+    const unsigned char* base = d41x_p2p_on(c) ? c->p2p->w2_recv[c->rank] : c->recv_ring;
+    return base + (size_t)(e & (TP_RING_SLOTS - 1)) * c->slot_stride;
+}
+static __device__ __forceinline__ unsigned char* d41x_p2p_w2_peer_slot(const tp_dev_ctx* c, unsigned long long e) {
+    return c->p2p->w2_recv[1 - c->rank] + (size_t)(e & (TP_RING_SLOTS - 1)) * c->slot_stride;
+}
+static __device__ __forceinline__ unsigned char* d41x_p2p_os_peer_slot(const tp_dev_ctx* c, int peer, unsigned long long e) {
+    return c->p2p->oneshot_recv[peer]
+        + ((unsigned long long)c->rank * (unsigned long long)TP_RING_SLOTS
+           + (e & (TP_RING_SLOTS - 1))) * (unsigned long long)c->slot_stride;
+}
+static __device__ __forceinline__ unsigned char* d41x_p2p_nway_peer_slot(const tp_dev_ctx* c, int peer, unsigned long long e) {
+    const unsigned long long r = (unsigned long long)c->rounds;
+    const unsigned long long round = e % r;
+    const unsigned long long slot = (e / r) & (TP_RING_SLOTS - 1);
+    return c->p2p->nway_recv[peer] + (round * (unsigned long long)TP_RING_SLOTS + slot) * (unsigned long long)c->slot_stride;
+}
+static __device__ __forceinline__ int d41x_p2p_reuse_wait(tp_dev_ctx* c, unsigned long long tgt, unsigned peer_mask) {
+    const TpP2pPeers* p2p = c->p2p;
+    const int w = (int)c->world;
+    for (int p = 0; p < w; p++) {
+        if (!(peer_mask & (1u << p))) continue;
+        const unsigned long long* ack = p2p->local_ack[p];
+        if (d41x_xc_ld_acq(ack) >= tgt) continue;
+        const unsigned long long* cpub = p2p->peer_cpu_done[p];
+        if (d41x_xc_ld_acq(cpub) >= tgt) continue;
+        if (blockIdx.x == 0) c->gate_waits += 1;
+        const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
+        const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
+        unsigned ns = 64u, cap = 2048u;
+        while (d41x_xc_ld_acq(ack) < tgt && d41x_xc_ld_acq(cpub) < tgt) {
+            if (d41x_xc_ld(ab)) return 1;
+            if (d41x_xc_now() >= deadline) { d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11ull); return 1; }
+            __nanosleep(ns);
+            if (ns < cap) ns <<= 1;
+        }
+    }
+    return 0;
+}
+static __device__ __forceinline__ void d41x_p2p_ack_peer(tp_dev_ctx* c, int peer, unsigned long long e) {
+    if (e > 1ull) d41x_xc_st_rlx(c->p2p->peer_ack[peer], e - 1ull);
+}
+static __device__ __forceinline__ void d41x_p2p_ack_mask(tp_dev_ctx* c, unsigned peer_mask, unsigned long long e) {
+    if (e <= 1ull) return;
+    const int w = (int)c->world;
+    const int rk = (int)c->rank;
+    const TpP2pPeers* p2p = c->p2p;
+    for (int step = 1; step < w; step++) {
+        const int p = (rk + step) % w;
+        if (peer_mask & (1u << p)) d41x_xc_st_rlx(p2p->peer_ack[p], e - 1ull);
+    }
+}
+static __device__ __forceinline__ void d41x_p2p_pub_slot(tp_dev_ctx* c, unsigned char* slot, unsigned long long e, unsigned wire) {
+    d41x_xc_st_rel((unsigned long long*)(slot + wire), e);
+    if (c->p2p->epoch_host) d41x_xc_st_rlx(c->p2p->epoch_host, e);
+}
+static __device__ __forceinline__ void d41x_p2p_pub_os(tp_dev_ctx* c, unsigned long long e, unsigned wire, unsigned peer_mask) {
+    const int w = (int)c->world;
+    const int rk = (int)c->rank;
+    const TpP2pPeers* p2p = c->p2p;
+    const size_t os_off = ((size_t)rk * (size_t)TP_RING_SLOTS + (size_t)(e & (TP_RING_SLOTS - 1))) * c->slot_stride + wire;
+    asm volatile("fence.release.sys;" ::: "memory");
+    for (int step = 1; step < w; step++) {
+        const int p = (rk + step) % w;
+        if (peer_mask & (1u << p)) d41x_xc_st_rlx((unsigned long long*)(p2p->oneshot_recv[p] + os_off), e);
+    }
+    if (p2p->epoch_host) d41x_xc_st_rlx(p2p->epoch_host, e);
+}
+static __device__ __forceinline__ void d41x_p2p_bcast_u4(tp_dev_ctx* c, unsigned long long e, const void* src, unsigned nbytes) {
+    const int w = (int)c->world;
+    const int rk = (int)c->rank;
+    const unsigned n16 = nbytes >> 4;
+    const unsigned stride = gridDim.x * blockDim.x;
+    const unsigned tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint4* s4 = (const uint4*)src;
+    const TpP2pPeers* p2p = c->p2p;
+    const size_t os_off = ((size_t)rk * (size_t)TP_RING_SLOTS + (size_t)(e & (TP_RING_SLOTS - 1))) * c->slot_stride;
+    // Peer-outer, contiguous-inner conflict-free ring schedule (s4 stays hot in L1/L2 while PCIe
+    // write-combining coalesces full 256B/512B bursts into each peer BAR1 window!).
+    for (int step = 1; step < w; step++) {
+        const int p = (rk + step) % w;
+        uint4* dst = (uint4*)(p2p->oneshot_recv[p] + os_off);
+        for (unsigned i = tid; i < n16; i += stride) dst[i] = s4[i];
+        if (nbytes & 15u) {
+            const unsigned n4 = nbytes >> 2;
+            const unsigned* src4 = (const unsigned*)src;
+            unsigned* du = (unsigned*)dst;
+            for (unsigned i = (n16 << 2) + tid; i < n4; i += stride) du[i] = src4[i];
+        }
+    }
+}
+
 // Stage (world 2, fp32 payload, nbytes a 16 B multiple): reuse gate, copy the local partial into send[e % R], last
 // block publishes tail + len tag + epoch, release-stores gpu_ready (the doorbell). = tp_gate_copy_signal_mb with
 // src_f16 = 0 and world 2, plus the PDL prologue. No printf (ABI rule 7): a gate timeout only sets abort 11.
 extern "C" __global__ void d41x_xc_stage(tp_dev_ctx* c, const void* src, unsigned nbytes, unsigned* arrive,
                                          unsigned long long* tr) {
     const unsigned long long t_in = d41x_xc_now();
-    D41_PDL_ENTRY();   // the producer's partial is complete; the collect may become resident now
+    // Decoupled PDL prologue: release collect and overlap TX-ring reuse gate (C2C sys load + fence)
+    // with the producer's epilogue; wait on producer only right before reading `src`.
+    D41_PDL_RELEASE();
     const unsigned long long e = c->epoch + 1;   // every block reads the pre-kernel counter
     const unsigned s = (unsigned)(e & (TP_RING_SLOTS - 1));
     __shared__ int s_ab;
+    const int is_p2p = d41x_p2p_on(c);
     if (threadIdx.x == 0) {
         s_ab = 0;
         if (e > TP_RING_SLOTS) {
             const unsigned long long tgt = e - TP_RING_SLOTS;
-            const unsigned long long* ret = d41x_xc_flag(c, TP_F_TX_RETIRED);
-            const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
-            if (blockIdx.x == 0 && d41x_xc_ld(ret) < tgt) c->gate_waits += 1;
-            const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
-            unsigned ns = 64, cap = 2048u;
-            while (d41x_xc_ld(ret) < tgt) {
-                if (d41x_xc_ld(ab)) { s_ab = 1; break; }
-                if (d41x_xc_now() >= deadline) { d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11); s_ab = 1; break; }
-                __nanosleep(ns);
-                if (ns < cap) ns <<= 1;
+            if (is_p2p) {
+                s_ab = d41x_p2p_reuse_wait(c, tgt, 1u << (1 - c->rank));
+            } else {
+                const unsigned long long* ret = d41x_xc_flag(c, TP_F_TX_RETIRED);
+                const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
+                if (blockIdx.x == 0 && d41x_xc_ld(ret) < tgt) c->gate_waits += 1;
+                const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
+                unsigned ns = 64, cap = 2048u;
+                while (d41x_xc_ld(ret) < tgt) {
+                    if (d41x_xc_ld(ab)) { s_ab = 1; break; }
+                    if (d41x_xc_now() >= deadline) { d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11); s_ab = 1; break; }
+                    __nanosleep(ns);
+                    if (ns < cap) ns <<= 1;
+                }
+                if (!s_ab) asm volatile("fence.acquire.sys;" ::: "memory");
             }
-            if (!s_ab) asm volatile("fence.acquire.sys;" ::: "memory");
         }
-        if (blockIdx.x == 0) { d41x_xc_stamp(tr, e, D41X_XC_TR_S_IN, t_in); d41x_xc_stamp(tr, e, D41X_XC_TR_S_GO, d41x_xc_now()); }
+    }
+    unsigned char* slot = is_p2p ? d41x_p2p_w2_peer_slot(c, e) : (c->send_ring + (size_t)s * c->slot_stride);
+    D41_PDL_WAIT_ONLY();   // the producer's partial is now complete before reading `src`
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        d41x_xc_stamp(tr, e, D41X_XC_TR_S_IN, t_in);
+        d41x_xc_stamp(tr, e, D41X_XC_TR_S_GO, d41x_xc_now());
     }
     __syncthreads();
-    unsigned char* slot = c->send_ring + (size_t)s * c->slot_stride;
     if (!s_ab) {
         const unsigned n16 = nbytes >> 4;
         uint4* dst = (uint4*)slot;
@@ -159,19 +275,38 @@ extern "C" __global__ void d41x_xc_stage(tp_dev_ctx* c, const void* src, unsigne
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        __threadfence_system();                         // this block's payload stores, system scope
-        const unsigned prev = atomicAdd(arrive, 1u);    // device-memory counter (GPU-only line, I6-safe)
-        if (prev == gridDim.x - 1) {
-            __threadfence_system();                     // acquire side of the last-block pattern
-            *arrive = 0u;                               // the next stage waits for this grid (PDL) first
-            c->epoch = e;                               // advances even on abort (I9 no-op)
-            if (!d41x_xc_ld(d41x_xc_flag(c, TP_F_ABORT))) {
-                const unsigned wire = (nbytes + 7u) & ~7u;
-                *(unsigned long long*)(slot + wire) = e;                 // tail epoch, written LAST
-                c->len_local[e & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e, wire);
-                d41x_xc_st_rel(d41x_xc_flag(c, TP_F_GPU_READY), e);     // the doorbell (I1)
+        if (is_p2p) {
+            int is_last = 1;
+            if (gridDim.x > 1) {
+                __threadfence_system();
+                is_last = (atomicAdd(arrive, 1u) == gridDim.x - 1);
+                if (is_last) { __threadfence_system(); *arrive = 0u; }
             }
-            d41x_xc_stamp(tr, e, D41X_XC_TR_S_DB, d41x_xc_now());
+            if (is_last) {
+                c->epoch = e;
+                if (!s_ab) {
+                    const unsigned wire = (nbytes + 7u) & ~7u;
+                    d41x_p2p_pub_slot(c, slot, e, wire);
+                } else if (c->p2p && c->p2p->epoch_host) {
+                    d41x_xc_st_rlx(c->p2p->epoch_host, e);
+                }
+                d41x_xc_stamp(tr, e, D41X_XC_TR_S_DB, d41x_xc_now());
+            }
+        } else {
+            __threadfence_system();                         // this block's payload stores, system scope
+            const unsigned prev = atomicAdd(arrive, 1u);    // device-memory counter (GPU-only line, I6-safe)
+            if (prev == gridDim.x - 1) {
+                __threadfence_system();                     // acquire side of the last-block pattern
+                *arrive = 0u;                               // the next stage waits for this grid (PDL) first
+                tp_ctx_set_epoch(c, e);                     // advances even on abort (I9 no-op)
+                if (!d41x_xc_ld(d41x_xc_flag(c, TP_F_ABORT))) {
+                    const unsigned wire = (nbytes + 7u) & ~7u;
+                    *(unsigned long long*)(slot + wire) = e;                 // tail epoch, written LAST
+                    c->len_local[e & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e, wire);
+                    d41x_xc_st_rel(d41x_xc_flag(c, TP_F_GPU_READY), e);     // the doorbell (I1)
+                }
+                d41x_xc_stamp(tr, e, D41X_XC_TR_S_DB, d41x_xc_now());
+            }
         }
     }
 }
@@ -215,7 +350,7 @@ extern "C" __global__ void d41x_xc_collect(tp_dev_ctx* c, float* buf, int n, uns
     }
     __syncthreads();
     if (s_ab) return;                                   // I9: no-op through the stream
-    const float* peer = (const float*)(c->recv_ring + (size_t)(e & (TP_RING_SLOTS - 1)) * c->slot_stride);
+    const float* peer = (const float*)d41x_xc_w2_recv_slot(c, e);
     d41x_xc_sum<4>(buf, peer, n >> 2, c->rank == 0);
     if (tr) {
         __syncthreads();
@@ -251,73 +386,109 @@ static __device__ __forceinline__ unsigned long long* d41x_xc_nway(tp_dev_ctx* c
     return (unsigned long long*)((char*)c->nway_flags + (size_t)peer * TP_CL + sub_off);
 }
 static __device__ __forceinline__ const unsigned char* d41x_xc_os_slot(tp_dev_ctx* c, int sender, unsigned long long e) {
-    return c->oneshot_recv + ((unsigned long long)sender * (unsigned long long)TP_RING_SLOTS
-                              + (e & (TP_RING_SLOTS - 1))) * (unsigned long long)c->slot_stride;
+    const unsigned char* base = d41x_p2p_on(c) ? c->p2p->oneshot_recv[c->rank] : c->oneshot_recv;
+    return base + ((unsigned long long)sender * (unsigned long long)TP_RING_SLOTS
+                   + (e & (TP_RING_SLOTS - 1))) * (unsigned long long)c->slot_stride;
 }
 
 // Stage (world 4, uniform one-shot ctx, nbytes % 16 == 0). = tp_gate_copy_signal_os_mb + the PDL prologue; no printf.
 extern "C" __global__ void d41x_xc4_stage(tp_dev_ctx* c, const void* src, unsigned nbytes, unsigned* arrive,
                                           unsigned long long* tr) {
     const unsigned long long t_in = d41x_xc_now();
-    D41_PDL_ENTRY();
+    D41_PDL_RELEASE();
     const unsigned long long e = c->epoch + 1;
     const unsigned s = (unsigned)(e & (TP_RING_SLOTS - 1));
+    const int is_p2p = d41x_p2p_on(c);
+    const unsigned all_peers = ((1u << c->world) - 1u) & ~(1u << c->rank);
     __shared__ int s_ab;
     if (threadIdx.x == 0) {
         s_ab = 0;
         if (e > TP_RING_SLOTS) {
             const unsigned long long tgt = e - TP_RING_SLOTS;
-            const unsigned qmask = c->qp_mask ? c->qp_mask[tgt & (TP_QPMASK_SLOTS - 1)] : 0u;
-            const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
-            for (int p = 0; p < (int)c->world && !s_ab; p++) {
-                if (!(qmask & (1u << p))) continue;              // only the QPs e-R was posted to
-                const unsigned long long* ret = d41x_xc_nway(c, p, TP_NWAY_TX_OFF);
-                if (blockIdx.x == 0 && d41x_xc_ld(ret) < tgt) c->gate_waits += 1;
-                const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
-                unsigned ns = 64, cap = 2048u;
-                while (d41x_xc_ld(ret) < tgt) {
-                    if (d41x_xc_ld(ab)) { s_ab = 1; break; }
-                    if (d41x_xc_now() >= deadline) { d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11); s_ab = 1; break; }
-                    __nanosleep(ns);
-                    if (ns < cap) ns <<= 1;
+            const unsigned qmask = c->qp_mask ? c->qp_mask[tgt & (TP_QPMASK_SLOTS - 1)] : all_peers;
+            if (is_p2p) {
+                s_ab = d41x_p2p_reuse_wait(c, tgt, qmask ? qmask : all_peers);
+            } else {
+                const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
+                for (int p = 0; p < (int)c->world && !s_ab; p++) {
+                    if (!(qmask & (1u << p))) continue;              // only the QPs e-R was posted to
+                    const unsigned long long* ret = d41x_xc_nway(c, p, TP_NWAY_TX_OFF);
+                    if (blockIdx.x == 0 && d41x_xc_ld(ret) < tgt) c->gate_waits += 1;
+                    const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
+                    unsigned ns = 64, cap = 2048u;
+                    while (d41x_xc_ld(ret) < tgt) {
+                        if (d41x_xc_ld(ab)) { s_ab = 1; break; }
+                        if (d41x_xc_now() >= deadline) { d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11); s_ab = 1; break; }
+                        __nanosleep(ns);
+                        if (ns < cap) ns <<= 1;
+                    }
                 }
+                if (!s_ab) asm volatile("fence.acquire.sys;" ::: "memory");
             }
-            if (!s_ab) asm volatile("fence.acquire.sys;" ::: "memory");
         }
-        if (blockIdx.x == 0) { d41x_xc_stamp(tr, e, D41X_XC_TR_S_IN, t_in); d41x_xc_stamp(tr, e, D41X_XC_TR_S_GO, d41x_xc_now()); }
+    }
+    unsigned char* slot = c->send_ring + (size_t)s * c->slot_stride;
+    D41_PDL_WAIT_ONLY();
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        d41x_xc_stamp(tr, e, D41X_XC_TR_S_IN, t_in);
+        d41x_xc_stamp(tr, e, D41X_XC_TR_S_GO, d41x_xc_now());
     }
     __syncthreads();
-    unsigned char* slot = c->send_ring + (size_t)s * c->slot_stride;
     if (!s_ab) {
-        uint4* dst = (uint4*)slot;
-        const uint4* s4 = (const uint4*)src;
-        const unsigned n16 = nbytes >> 4;
-        const unsigned stride = gridDim.x * blockDim.x;
-        for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += stride) dst[i] = s4[i];
-        if (nbytes & 15u) {
-            const unsigned n4 = nbytes >> 2;
-            unsigned* dst4 = (unsigned*)slot;
-            const unsigned* src4 = (const unsigned*)src;
-            for (unsigned i = (n16 << 2) + blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += stride) dst4[i] = src4[i];
+        if (is_p2p) {
+            d41x_p2p_bcast_u4(c, e, src, nbytes);
+        } else {
+            uint4* dst = (uint4*)slot;
+            const uint4* s4 = (const uint4*)src;
+            const unsigned n16 = nbytes >> 4;
+            const unsigned stride = gridDim.x * blockDim.x;
+            for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += stride) dst[i] = s4[i];
+            if (nbytes & 15u) {
+                const unsigned n4 = nbytes >> 2;
+                unsigned* dst4 = (unsigned*)slot;
+                const unsigned* src4 = (const unsigned*)src;
+                for (unsigned i = (n16 << 2) + blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += stride) dst4[i] = src4[i];
+            }
         }
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        __threadfence_system();
-        const unsigned prev = atomicAdd(arrive, 1u);
-        if (prev == gridDim.x - 1) {
-            __threadfence_system();
-            *arrive = 0u;
-            c->epoch = e;
-            if (c->world > 2 && c->qp_mask)             // a one-shot epoch: posted to ALL peers' QPs
-                c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = ((1u << c->world) - 1u) & ~(1u << c->rank);
-            if (!d41x_xc_ld(d41x_xc_flag(c, TP_F_ABORT))) {
-                const unsigned wire = (nbytes + 7u) & ~7u;
-                *(unsigned long long*)(slot + wire) = e;
-                c->len_local[e & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e, wire);
-                d41x_xc_st_rel(d41x_xc_flag(c, TP_F_GPU_READY), e);
+        if (is_p2p) {
+            int is_last = 1;
+            if (gridDim.x > 1) {
+                __threadfence_system();
+                is_last = (atomicAdd(arrive, 1u) == gridDim.x - 1);
+                if (is_last) { __threadfence_system(); *arrive = 0u; }
             }
-            d41x_xc_stamp(tr, e, D41X_XC_TR_S_DB, d41x_xc_now());
+            if (is_last) {
+                c->epoch = e;
+                if (c->world > 2 && c->qp_mask)
+                    c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = all_peers;
+                if (!s_ab) {
+                    const unsigned wire = (nbytes + 7u) & ~7u;
+                    d41x_p2p_pub_os(c, e, wire, all_peers);
+                } else if (c->p2p && c->p2p->epoch_host) {
+                    d41x_xc_st_rlx(c->p2p->epoch_host, e);
+                }
+                d41x_xc_stamp(tr, e, D41X_XC_TR_S_DB, d41x_xc_now());
+            }
+        } else {
+            __threadfence_system();
+            const unsigned prev = atomicAdd(arrive, 1u);
+            if (prev == gridDim.x - 1) {
+                __threadfence_system();
+                *arrive = 0u;
+                tp_ctx_set_epoch(c, e);
+                if (c->world > 2 && c->qp_mask)             // a one-shot epoch: posted to ALL peers' QPs
+                    c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = all_peers;
+                if (!d41x_xc_ld(d41x_xc_flag(c, TP_F_ABORT))) {
+                    const unsigned wire = (nbytes + 7u) & ~7u;
+                    *(unsigned long long*)(slot + wire) = e;
+                    c->len_local[e & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e, wire);
+                    d41x_xc_st_rel(d41x_xc_flag(c, TP_F_GPU_READY), e);
+                }
+                d41x_xc_stamp(tr, e, D41X_XC_TR_S_DB, d41x_xc_now());
+            }
         }
     }
 }
@@ -392,7 +563,7 @@ extern "C" __global__ void d41x_xc4d_stage(tp_dev_ctx* c1, tp_dev_ctx* c2, const
     const unsigned nbytes = blockIdx.y ? nb2 : nb1;
     unsigned* arrive = arrive2 + blockIdx.y;
     const unsigned long long t_in = d41x_xc_now();
-    D41_PDL_ENTRY();
+    D41_PDL_RELEASE();
     const unsigned long long e = c->epoch + 1;
     const unsigned s = (unsigned)(e & (TP_RING_SLOTS - 1));
     __shared__ int s_ab;
@@ -417,10 +588,14 @@ extern "C" __global__ void d41x_xc4d_stage(tp_dev_ctx* c1, tp_dev_ctx* c2, const
             }
             if (!s_ab) asm volatile("fence.acquire.sys;" ::: "memory");
         }
-        if (blockIdx.x == 0) { d41x_xc_stamp(tr, e, D41X_XC_TR_S_IN, t_in); d41x_xc_stamp(tr, e, D41X_XC_TR_S_GO, d41x_xc_now()); }
+    }
+    unsigned char* slot = c->send_ring + (size_t)s * c->slot_stride;
+    D41_PDL_WAIT_ONLY();
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        d41x_xc_stamp(tr, e, D41X_XC_TR_S_IN, t_in);
+        d41x_xc_stamp(tr, e, D41X_XC_TR_S_GO, d41x_xc_now());
     }
     __syncthreads();
-    unsigned char* slot = c->send_ring + (size_t)s * c->slot_stride;
     if (!s_ab) {
         uint4* dst = (uint4*)slot;
         const uint4* s4 = (const uint4*)src;
@@ -441,7 +616,7 @@ extern "C" __global__ void d41x_xc4d_stage(tp_dev_ctx* c1, tp_dev_ctx* c2, const
         if (prev == gridDim.x - 1) {
             __threadfence_system();
             *arrive = 0u;
-            c->epoch = e;
+            tp_ctx_set_epoch(c, e);
             if (c->world > 2 && c->qp_mask)             // a one-shot epoch: posted to ALL peers' QPs
                 c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = ((1u << c->world) - 1u) & ~(1u << c->rank);
             if (!d41x_xc_ld(d41x_xc_flag(c, TP_F_ABORT))) {
@@ -611,10 +786,11 @@ static __device__ __forceinline__ int d41x_xct_partner(tp_dev_ctx* c, unsigned l
     return (int)c->rank ^ (1 << (int)(e % (unsigned long long)c->rounds));
 }
 static __device__ __forceinline__ const unsigned char* d41x_xct_slot(tp_dev_ctx* c, unsigned long long e) {
+    const unsigned char* base = d41x_p2p_on(c) ? c->p2p->nway_recv[c->rank] : c->nway_recv;
     const unsigned long long r = (unsigned long long)c->rounds;
     const unsigned long long round = e % r;
     const unsigned long long slot = (e / r) & (TP_RING_SLOTS - 1);
-    return c->nway_recv + (round * (unsigned long long)TP_RING_SLOTS + slot) * (unsigned long long)c->slot_stride;
+    return base + (round * (unsigned long long)TP_RING_SLOTS + slot) * (unsigned long long)c->slot_stride;
 }
 
 // Tree stage (world > 2, primary link): = tp_gate_copy_signal_mb's world>2 arm (fp32 bytes) + the PDL prologue.
@@ -624,28 +800,34 @@ extern "C" __global__ void d41x_xct_stage(tp_dev_ctx* c, const void* src, unsign
     D41_PDL_ENTRY();
     const unsigned long long e = c->epoch + 1;
     const unsigned s = (unsigned)(e & (TP_RING_SLOTS - 1));
+    const int is_p2p = d41x_p2p_on(c);
+    const int partner = d41x_xct_partner(c, e);
     __shared__ int s_ab;
     if (threadIdx.x == 0) {
         s_ab = 0;
         if (e > TP_RING_SLOTS) {
             const unsigned long long tgt = e - TP_RING_SLOTS;
-            const unsigned long long* ret = d41x_xc_nway(c, d41x_xct_partner(c, tgt), TP_NWAY_TX_OFF);
-            const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
-            if (blockIdx.x == 0 && d41x_xc_ld(ret) < tgt) c->gate_waits += 1;
-            const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
-            unsigned ns = 64, cap = 2048u;
-            while (d41x_xc_ld(ret) < tgt) {
-                if (d41x_xc_ld(ab)) { s_ab = 1; break; }
-                if (d41x_xc_now() >= deadline) { d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11); s_ab = 1; break; }
-                __nanosleep(ns);
-                if (ns < cap) ns <<= 1;
+            if (is_p2p) {
+                s_ab = d41x_p2p_reuse_wait(c, tgt, 1u << d41x_xct_partner(c, tgt));
+            } else {
+                const unsigned long long* ret = d41x_xc_nway(c, d41x_xct_partner(c, tgt), TP_NWAY_TX_OFF);
+                const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
+                if (blockIdx.x == 0 && d41x_xc_ld(ret) < tgt) c->gate_waits += 1;
+                const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
+                unsigned ns = 64, cap = 2048u;
+                while (d41x_xc_ld(ret) < tgt) {
+                    if (d41x_xc_ld(ab)) { s_ab = 1; break; }
+                    if (d41x_xc_now() >= deadline) { d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11); s_ab = 1; break; }
+                    __nanosleep(ns);
+                    if (ns < cap) ns <<= 1;
+                }
+                if (!s_ab) asm volatile("fence.acquire.sys;" ::: "memory");
             }
-            if (!s_ab) asm volatile("fence.acquire.sys;" ::: "memory");
         }
         if (blockIdx.x == 0) { d41x_xc_stamp(tr, e, D41X_XC_TR_S_IN, t_in); d41x_xc_stamp(tr, e, D41X_XC_TR_S_GO, d41x_xc_now()); }
     }
     __syncthreads();
-    unsigned char* slot = c->send_ring + (size_t)s * c->slot_stride;
+    unsigned char* slot = is_p2p ? d41x_p2p_nway_peer_slot(c, partner, e) : (c->send_ring + (size_t)s * c->slot_stride);
     if (!s_ab) {
         uint4* dst = (uint4*)slot;
         const uint4* s4 = (const uint4*)src;
@@ -666,13 +848,17 @@ extern "C" __global__ void d41x_xct_stage(tp_dev_ctx* c, const void* src, unsign
         if (prev == gridDim.x - 1) {
             __threadfence_system();
             *arrive = 0u;
-            c->epoch = e;
-            if (c->qp_mask) c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = 1u << d41x_xct_partner(c, e);   // a tree epoch
+            tp_ctx_set_epoch(c, e);
+            if (c->qp_mask) c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = 1u << partner;   // a tree epoch
             if (!d41x_xc_ld(d41x_xc_flag(c, TP_F_ABORT))) {
                 const unsigned wire = (nbytes + 7u) & ~7u;
-                *(unsigned long long*)(slot + wire) = e;
-                c->len_local[e & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e, wire);
-                d41x_xc_st_rel(d41x_xc_flag(c, TP_F_GPU_READY), e);
+                if (is_p2p) {
+                    d41x_p2p_pub_slot(c, slot, e, wire);
+                } else {
+                    *(unsigned long long*)(slot + wire) = e;
+                    c->len_local[e & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e, wire);
+                    d41x_xc_st_rel(d41x_xc_flag(c, TP_F_GPU_READY), e);
+                }
             }
             d41x_xc_stamp(tr, e, D41X_XC_TR_S_DB, d41x_xc_now());
         }
@@ -681,6 +867,7 @@ extern "C" __global__ void d41x_xct_stage(tp_dev_ctx* c, const void* src, unsign
 
 // Tree collect (world > 2, primary link): proxy validates partner(e)'s tail under SEQ_CST before storing
 // cpu_done[partner] = e, so single-CTA C2C polling on cpu_done[partner] + L2 handoff via `rel` suffices.
+// Under single-host PCIe BAR1 P2P, CTA 0 polls the local VRAM slot tail directly and wakes sibling CTAs.
 // Then dst[i] = lower + upper over n floats in place (lower = the pair's rank whose bit round(e) is 0).
 extern "C" __global__ void d41x_xct_collect(tp_dev_ctx* c, float* dst, int n, unsigned long long* tr,
                                             unsigned long long* rel) {
@@ -691,7 +878,34 @@ extern "C" __global__ void d41x_xct_collect(tp_dev_ctx* c, float* dst, int n, un
     __shared__ int s_ab;
     if (threadIdx.x == 0) {
         if (blockIdx.x == 0) { d41x_xc_stamp(tr, e, D41X_XC_TR_C_IN, t_in); d41x_xc_stamp(tr, e, D41X_XC_TR_C_GO, d41x_xc_now()); }
-        s_ab = d41x_xc_gate_ptr(c, d41x_xc_nway(c, d41x_xct_partner(c, e), TP_NWAY_CPU_OFF), e, rel);
+        if (d41x_p2p_on(c)) {
+            int ab_flag = 0;
+            if (rel != nullptr && gridDim.x > 1 && blockIdx.x > 0) {
+                unsigned long long rv;
+                do { rv = d41x_xc_ld_gpu(rel); } while ((rv & 0x7fffffffffffffffull) < e);
+                ab_flag = (int)(rv >> 63);
+                if (!ab_flag) asm volatile("fence.acquire.sys;" ::: "memory");
+            } else {
+                const unsigned wire = ((unsigned)n * 4u + 7u) & ~7u;
+                const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
+                const unsigned long long* tail = (const unsigned long long*)(slot + wire);
+                unsigned polls = 0;
+                unsigned long long t0 = 0ull;
+                while (d41x_xc_ld(tail) != e) {
+                    if (d41x_xc_poll_abort(c, ab, polls, t0)) { ab_flag = 1; break; }
+                }
+                if (!ab_flag) {
+                    asm volatile("fence.acquire.sys;" ::: "memory");
+                    d41x_p2p_ack_peer(c, d41x_xct_partner(c, e), e);
+                }
+                if (rel != nullptr && gridDim.x > 1) {
+                    d41x_xc_st_rel_gpu(rel, ab_flag ? (e | 0x8000000000000000ull) : e);
+                }
+            }
+            s_ab = ab_flag;
+        } else {
+            s_ab = d41x_xc_gate_ptr(c, d41x_xc_nway(c, d41x_xct_partner(c, e), TP_NWAY_CPU_OFF), e, rel);
+        }
         if (blockIdx.x == 0) d41x_xc_stamp(tr, e, D41X_XC_TR_C_SEEN, d41x_xc_now());
     }
     __syncthreads();
@@ -758,7 +972,7 @@ extern "C" __global__ void d41x_xctd_stage(tp_dev_ctx* c1, tp_dev_ctx* c2, const
         if (prev == gridDim.x - 1) {
             __threadfence_system();
             *arrive = 0u;
-            c->epoch = e;
+            tp_ctx_set_epoch(c, e);
             if (c->qp_mask) c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = 1u << d41x_xct_partner(c, e);
             if (!d41x_xc_ld(d41x_xc_flag(c, TP_F_ABORT))) {
                 const unsigned wire = (nbytes + 7u) & ~7u;
@@ -895,17 +1109,27 @@ static __device__ __forceinline__ int d41x_xc_gate_gpu_w2(tp_dev_ctx* c, unsigne
         if (!ab_flag) asm volatile("fence.acquire.sys;" ::: "memory");
         return ab_flag;
     }
+    const int is_p2p = d41x_p2p_on(c);
     const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
-    const unsigned char* slot = c->recv_ring + (size_t)(e & (TP_RING_SLOTS - 1)) * c->slot_stride;
+    const unsigned char* slot = d41x_xc_w2_recv_slot(c, e);
     const unsigned long long* tail = (const unsigned long long*)(slot + wire);
     unsigned polls = 0;
     unsigned long long t0 = 0ull;
-    while (d41x_xc_ld(tail) != e) {
-        if (d41x_xc_poll_abort(c, ab, polls, t0)) { ab_flag = 1; break; }
-    }
-    if (!ab_flag) {
-        asm volatile("fence.acquire.sys;" ::: "memory");
-        d41x_xc_st_rel(d41x_xc_flag(c, TP_F_RX_DONE), e);
+    if (is_p2p) {
+        while (d41x_xc_ld_acq(tail) != e) {
+            if (d41x_xc_poll_abort(c, ab, polls, t0)) { ab_flag = 1; break; }
+        }
+        if (!ab_flag) {
+            d41x_p2p_ack_peer(c, 1 - c->rank, e);
+        }
+    } else {
+        while (d41x_xc_ld(tail) != e) {
+            if (d41x_xc_poll_abort(c, ab, polls, t0)) { ab_flag = 1; break; }
+        }
+        if (!ab_flag) {
+            asm volatile("fence.acquire.sys;" ::: "memory");
+            d41x_xc_st_rel(d41x_xc_flag(c, TP_F_RX_DONE), e);
+        }
     }
     if (rel_slot != nullptr && gridDim.x > 1) {
         d41x_xc_st_rel_gpu(rel_slot, ab_flag ? (e | 0x8000000000000000ull) : e);
@@ -925,6 +1149,7 @@ static __device__ __forceinline__ int d41x_xc_gate_gpu_os(tp_dev_ctx* c, unsigne
         if (!ab_flag) asm volatile("fence.acquire.sys;" ::: "memory");
         return ab_flag;
     }
+    const int is_p2p = d41x_p2p_on(c);
     const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
     unsigned polls = 0;
     unsigned long long t0 = 0ull;
@@ -934,13 +1159,23 @@ static __device__ __forceinline__ int d41x_xc_gate_gpu_os(tp_dev_ctx* c, unsigne
         int p = rk - step;
         if (p < 0) p += w;
         const unsigned long long* tail = (const unsigned long long*)(d41x_xc_os_slot(c, p, e) + wire);
-        while (d41x_xc_ld(tail) != e) {
-            if (d41x_xc_poll_abort(c, ab, polls, t0)) { ab_flag = 1; break; }
+        if (is_p2p) {
+            while (d41x_xc_ld_acq(tail) != e) {
+                if (d41x_xc_poll_abort(c, ab, polls, t0)) { ab_flag = 1; break; }
+            }
+        } else {
+            while (d41x_xc_ld(tail) != e) {
+                if (d41x_xc_poll_abort(c, ab, polls, t0)) { ab_flag = 1; break; }
+            }
         }
     }
     if (!ab_flag) {
-        asm volatile("fence.acquire.sys;" ::: "memory");
-        d41x_xc_st_rel(d41x_xc_flag(c, TP_F_RX_DONE), e);
+        if (is_p2p) {
+            d41x_p2p_ack_mask(c, ((1u << c->world) - 1u) & ~(1u << c->rank), e);
+        } else {
+            asm volatile("fence.acquire.sys;" ::: "memory");
+            d41x_xc_st_rel(d41x_xc_flag(c, TP_F_RX_DONE), e);
+        }
     }
     if (rel_slot != nullptr && gridDim.x > 1) {
         d41x_xc_st_rel_gpu(rel_slot, ab_flag ? (e | 0x8000000000000000ull) : e);
@@ -962,7 +1197,7 @@ extern "C" __global__ void d41x_xc_collect_g(tp_dev_ctx* c, float* buf, int n, u
     }
     __syncthreads();
     if (s_ab) return;
-    const float* peer = (const float*)(c->recv_ring + (size_t)(e & (TP_RING_SLOTS - 1)) * c->slot_stride);
+    const float* peer = (const float*)d41x_xc_w2_recv_slot(c, e);
     d41x_xc_sum<4>(buf, peer, n >> 2, c->rank == 0);
     if (tr) {
         __syncthreads();
@@ -980,7 +1215,7 @@ extern "C" __global__ void d41x_xcd_stage(tp_dev_ctx* c1, tp_dev_ctx* c2, const 
     unsigned* arrive = arrive2 + blockIdx.y;
     unsigned long long* tr_r = blockIdx.y ? nullptr : tr;
     const unsigned long long t_in = d41x_xc_now();
-    D41_PDL_ENTRY();
+    D41_PDL_RELEASE();
     const unsigned long long e = c->epoch + 1;
     const unsigned s = (unsigned)(e & (TP_RING_SLOTS - 1));
     __shared__ int s_ab;
@@ -1001,10 +1236,14 @@ extern "C" __global__ void d41x_xcd_stage(tp_dev_ctx* c1, tp_dev_ctx* c2, const 
             }
             if (!s_ab) asm volatile("fence.acquire.sys;" ::: "memory");
         }
-        if (blockIdx.x == 0) { d41x_xc_stamp(tr_r, e, D41X_XC_TR_S_IN, t_in); d41x_xc_stamp(tr_r, e, D41X_XC_TR_S_GO, d41x_xc_now()); }
+    }
+    unsigned char* slot = c->send_ring + (size_t)s * c->slot_stride;
+    D41_PDL_WAIT_ONLY();
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        d41x_xc_stamp(tr_r, e, D41X_XC_TR_S_IN, t_in);
+        d41x_xc_stamp(tr_r, e, D41X_XC_TR_S_GO, d41x_xc_now());
     }
     __syncthreads();
-    unsigned char* slot = c->send_ring + (size_t)s * c->slot_stride;
     if (!s_ab) {
         const unsigned n16 = nbytes >> 4;
         uint4* dst = (uint4*)slot;
@@ -1018,7 +1257,7 @@ extern "C" __global__ void d41x_xcd_stage(tp_dev_ctx* c1, tp_dev_ctx* c2, const 
         if (prev == gridDim.x - 1) {
             __threadfence_system();
             *arrive = 0u;
-            c->epoch = e;
+            tp_ctx_set_epoch(c, e);
             if (!d41x_xc_ld(d41x_xc_flag(c, TP_F_ABORT))) {
                 const unsigned wire = (nbytes + 7u) & ~7u;
                 *(unsigned long long*)(slot + wire) = e;
@@ -1048,7 +1287,7 @@ extern "C" __global__ void d41x_xcd_collect(tp_dev_ctx* c1, tp_dev_ctx* c2, floa
     }
     __syncthreads();
     if (s_ab) return;
-    const float* peer = (const float*)(c->recv_ring + (size_t)(e & (TP_RING_SLOTS - 1)) * c->slot_stride);
+    const float* peer = (const float*)d41x_xc_w2_recv_slot(c, e);
     d41x_xc_sum<4>(buf, peer, n >> 2, c->rank == 0);
     if (tr_r) {
         __syncthreads();
@@ -1076,7 +1315,7 @@ extern "C" __global__ void d41x_xcd_collect_g(tp_dev_ctx* c1, tp_dev_ctx* c2, fl
     }
     __syncthreads();
     if (s_ab) return;
-    const float* peer = (const float*)(c->recv_ring + (size_t)(e & (TP_RING_SLOTS - 1)) * c->slot_stride);
+    const float* peer = (const float*)d41x_xc_w2_recv_slot(c, e);
     d41x_xc_sum<4>(buf, peer, n >> 2, c->rank == 0);
     if (tr_r) {
         __syncthreads();
@@ -1349,73 +1588,20 @@ static __device__ __forceinline__ uint2 d41x_xc_ldcv2_u32(const uint2* p) {
 extern "C" __global__ void d41x_xc_stage_b16(tp_dev_ctx* c, const float* src, unsigned nfloats, unsigned* arrive,
                                              unsigned long long* tr) {
     const unsigned long long t_in = d41x_xc_now();
-    D41_PDL_ENTRY();
+    D41_PDL_RELEASE();
     const unsigned long long e = c->epoch + 1;
     const unsigned s = (unsigned)(e & (TP_RING_SLOTS - 1));
+    const int is_p2p = d41x_p2p_on(c);
     __shared__ int s_ab;
     if (threadIdx.x == 0) {
         s_ab = 0;
         if (e > TP_RING_SLOTS) {
             const unsigned long long tgt = e - TP_RING_SLOTS;
-            const unsigned long long* ret = d41x_xc_flag(c, TP_F_TX_RETIRED);
-            const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
-            if (blockIdx.x == 0 && d41x_xc_ld(ret) < tgt) c->gate_waits += 1;
-            const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
-            unsigned ns = 64, cap = 2048u;
-            while (d41x_xc_ld(ret) < tgt) {
-                if (d41x_xc_ld(ab)) { s_ab = 1; break; }
-                if (d41x_xc_now() >= deadline) { d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11); s_ab = 1; break; }
-                __nanosleep(ns);
-                if (ns < cap) ns <<= 1;
-            }
-            if (!s_ab) asm volatile("fence.acquire.sys;" ::: "memory");
-        }
-        if (blockIdx.x == 0) { d41x_xc_stamp(tr, e, D41X_XC_TR_S_IN, t_in); d41x_xc_stamp(tr, e, D41X_XC_TR_S_GO, d41x_xc_now()); }
-    }
-    __syncthreads();
-    unsigned char* slot = c->send_ring + (size_t)s * c->slot_stride;
-    if (!s_ab) {
-        const unsigned n4 = nfloats >> 2;
-        uint2* dst = (uint2*)slot;
-        const float4* s4 = (const float4*)src;
-        for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += gridDim.x * blockDim.x)
-            dst[i] = d41x_f4_to_b16x4(s4[i]);
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        __threadfence_system();
-        const unsigned prev = atomicAdd(arrive, 1u);
-        if (prev == gridDim.x - 1) {
-            __threadfence_system();
-            *arrive = 0u;
-            c->epoch = e;
-            if (!d41x_xc_ld(d41x_xc_flag(c, TP_F_ABORT))) {
-                const unsigned wire = ((nfloats * 2u) + 7u) & ~7u;
-                *(unsigned long long*)(slot + wire) = e;
-                c->len_local[e & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e, wire);
-                d41x_xc_st_rel(d41x_xc_flag(c, TP_F_GPU_READY), e);
-            }
-            d41x_xc_stamp(tr, e, D41X_XC_TR_S_DB, d41x_xc_now());
-        }
-    }
-}
-
-extern "C" __global__ void d41x_xc4_stage_b16(tp_dev_ctx* c, const float* src, unsigned nfloats, unsigned* arrive,
-                                              unsigned long long* tr) {
-    const unsigned long long t_in = d41x_xc_now();
-    D41_PDL_ENTRY();
-    const unsigned long long e = c->epoch + 1;
-    const unsigned s = (unsigned)(e & (TP_RING_SLOTS - 1));
-    __shared__ int s_ab;
-    if (threadIdx.x == 0) {
-        s_ab = 0;
-        if (e > TP_RING_SLOTS) {
-            const unsigned long long tgt = e - TP_RING_SLOTS;
-            const unsigned qmask = c->qp_mask ? c->qp_mask[tgt & (TP_QPMASK_SLOTS - 1)] : 0u;
-            const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
-            for (int p = 0; p < (int)c->world && !s_ab; p++) {
-                if (!(qmask & (1u << p))) continue;
-                const unsigned long long* ret = d41x_xc_nway(c, p, TP_NWAY_TX_OFF);
+            if (is_p2p) {
+                s_ab = d41x_p2p_reuse_wait(c, tgt, 1u << (1 - c->rank));
+            } else {
+                const unsigned long long* ret = d41x_xc_flag(c, TP_F_TX_RETIRED);
+                const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
                 if (blockIdx.x == 0 && d41x_xc_ld(ret) < tgt) c->gate_waits += 1;
                 const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
                 unsigned ns = 64, cap = 2048u;
@@ -1425,13 +1611,17 @@ extern "C" __global__ void d41x_xc4_stage_b16(tp_dev_ctx* c, const float* src, u
                     __nanosleep(ns);
                     if (ns < cap) ns <<= 1;
                 }
+                if (!s_ab) asm volatile("fence.acquire.sys;" ::: "memory");
             }
-            if (!s_ab) asm volatile("fence.acquire.sys;" ::: "memory");
         }
-        if (blockIdx.x == 0) { d41x_xc_stamp(tr, e, D41X_XC_TR_S_IN, t_in); d41x_xc_stamp(tr, e, D41X_XC_TR_S_GO, d41x_xc_now()); }
+    }
+    unsigned char* slot = is_p2p ? d41x_p2p_w2_peer_slot(c, e) : (c->send_ring + (size_t)s * c->slot_stride);
+    D41_PDL_WAIT_ONLY();
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        d41x_xc_stamp(tr, e, D41X_XC_TR_S_IN, t_in);
+        d41x_xc_stamp(tr, e, D41X_XC_TR_S_GO, d41x_xc_now());
     }
     __syncthreads();
-    unsigned char* slot = c->send_ring + (size_t)s * c->slot_stride;
     if (!s_ab) {
         const unsigned n4 = nfloats >> 2;
         uint2* dst = (uint2*)slot;
@@ -1441,21 +1631,142 @@ extern "C" __global__ void d41x_xc4_stage_b16(tp_dev_ctx* c, const float* src, u
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        __threadfence_system();
-        const unsigned prev = atomicAdd(arrive, 1u);
-        if (prev == gridDim.x - 1) {
-            __threadfence_system();
-            *arrive = 0u;
-            c->epoch = e;
-            if (c->world > 2 && c->qp_mask)
-                c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = ((1u << c->world) - 1u) & ~(1u << c->rank);
-            if (!d41x_xc_ld(d41x_xc_flag(c, TP_F_ABORT))) {
-                const unsigned wire = ((nfloats * 2u) + 7u) & ~7u;
-                *(unsigned long long*)(slot + wire) = e;
-                c->len_local[e & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e, wire);
-                d41x_xc_st_rel(d41x_xc_flag(c, TP_F_GPU_READY), e);
+        if (is_p2p) {
+            int is_last = 1;
+            if (gridDim.x > 1) {
+                __threadfence_system();
+                is_last = (atomicAdd(arrive, 1u) == gridDim.x - 1);
+                if (is_last) { __threadfence_system(); *arrive = 0u; }
             }
-            d41x_xc_stamp(tr, e, D41X_XC_TR_S_DB, d41x_xc_now());
+            if (is_last) {
+                c->epoch = e;
+                if (!s_ab) {
+                    const unsigned wire = ((nfloats * 2u) + 7u) & ~7u;
+                    d41x_p2p_pub_slot(c, slot, e, wire);
+                } else if (c->p2p && c->p2p->epoch_host) {
+                    d41x_xc_st_rlx(c->p2p->epoch_host, e);
+                }
+                d41x_xc_stamp(tr, e, D41X_XC_TR_S_DB, d41x_xc_now());
+            }
+        } else {
+            __threadfence_system();
+            const unsigned prev = atomicAdd(arrive, 1u);
+            if (prev == gridDim.x - 1) {
+                __threadfence_system();
+                *arrive = 0u;
+                tp_ctx_set_epoch(c, e);
+                if (!d41x_xc_ld(d41x_xc_flag(c, TP_F_ABORT))) {
+                    const unsigned wire = ((nfloats * 2u) + 7u) & ~7u;
+                    *(unsigned long long*)(slot + wire) = e;
+                    c->len_local[e & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e, wire);
+                    d41x_xc_st_rel(d41x_xc_flag(c, TP_F_GPU_READY), e);
+                }
+                d41x_xc_stamp(tr, e, D41X_XC_TR_S_DB, d41x_xc_now());
+            }
+        }
+    }
+}
+
+extern "C" __global__ void d41x_xc4_stage_b16(tp_dev_ctx* c, const float* src, unsigned nfloats, unsigned* arrive,
+                                              unsigned long long* tr) {
+    const unsigned long long t_in = d41x_xc_now();
+    D41_PDL_RELEASE();
+    const unsigned long long e = c->epoch + 1;
+    const unsigned s = (unsigned)(e & (TP_RING_SLOTS - 1));
+    const int is_p2p = d41x_p2p_on(c);
+    const unsigned all_peers = ((1u << c->world) - 1u) & ~(1u << c->rank);
+    __shared__ int s_ab;
+    if (threadIdx.x == 0) {
+        s_ab = 0;
+        if (e > TP_RING_SLOTS) {
+            const unsigned long long tgt = e - TP_RING_SLOTS;
+            const unsigned qmask = c->qp_mask ? c->qp_mask[tgt & (TP_QPMASK_SLOTS - 1)] : all_peers;
+            if (is_p2p) {
+                s_ab = d41x_p2p_reuse_wait(c, tgt, qmask ? qmask : all_peers);
+            } else {
+                const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
+                for (int p = 0; p < (int)c->world && !s_ab; p++) {
+                    if (!(qmask & (1u << p))) continue;
+                    const unsigned long long* ret = d41x_xc_nway(c, p, TP_NWAY_TX_OFF);
+                    if (blockIdx.x == 0 && d41x_xc_ld(ret) < tgt) c->gate_waits += 1;
+                    const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
+                    unsigned ns = 64, cap = 2048u;
+                    while (d41x_xc_ld(ret) < tgt) {
+                        if (d41x_xc_ld(ab)) { s_ab = 1; break; }
+                        if (d41x_xc_now() >= deadline) { d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11); s_ab = 1; break; }
+                        __nanosleep(ns);
+                        if (ns < cap) ns <<= 1;
+                    }
+                }
+                if (!s_ab) asm volatile("fence.acquire.sys;" ::: "memory");
+            }
+        }
+    }
+    unsigned char* slot = c->send_ring + (size_t)s * c->slot_stride;
+    D41_PDL_WAIT_ONLY();
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        d41x_xc_stamp(tr, e, D41X_XC_TR_S_IN, t_in);
+        d41x_xc_stamp(tr, e, D41X_XC_TR_S_GO, d41x_xc_now());
+    }
+    __syncthreads();
+    if (!s_ab) {
+        const unsigned n4 = nfloats >> 2;
+        const float4* s4 = (const float4*)src;
+        if (is_p2p) {
+            const int w = (int)c->world;
+            const int rk = (int)c->rank;
+            const unsigned stride = gridDim.x * blockDim.x;
+            const unsigned tid = blockIdx.x * blockDim.x + threadIdx.x;
+            const TpP2pPeers* p2p = c->p2p;
+            const size_t os_off = ((size_t)rk * (size_t)TP_RING_SLOTS + (size_t)(e & (TP_RING_SLOTS - 1))) * c->slot_stride;
+            for (int step = 1; step < w; step++) {
+                uint2* dst = (uint2*)(p2p->oneshot_recv[(rk + step) % w] + os_off);
+                for (unsigned i = tid; i < n4; i += stride) dst[i] = d41x_f4_to_b16x4(s4[i]);
+            }
+        } else {
+            uint2* dst = (uint2*)slot;
+            for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += gridDim.x * blockDim.x)
+                dst[i] = d41x_f4_to_b16x4(s4[i]);
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        if (is_p2p) {
+            int is_last = 1;
+            if (gridDim.x > 1) {
+                __threadfence_system();
+                is_last = (atomicAdd(arrive, 1u) == gridDim.x - 1);
+                if (is_last) { __threadfence_system(); *arrive = 0u; }
+            }
+            if (is_last) {
+                c->epoch = e;
+                if (c->world > 2 && c->qp_mask)
+                    c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = all_peers;
+                if (!s_ab) {
+                    const unsigned wire = ((nfloats * 2u) + 7u) & ~7u;
+                    d41x_p2p_pub_os(c, e, wire, all_peers);
+                } else if (c->p2p && c->p2p->epoch_host) {
+                    d41x_xc_st_rlx(c->p2p->epoch_host, e);
+                }
+                d41x_xc_stamp(tr, e, D41X_XC_TR_S_DB, d41x_xc_now());
+            }
+        } else {
+            __threadfence_system();
+            const unsigned prev = atomicAdd(arrive, 1u);
+            if (prev == gridDim.x - 1) {
+                __threadfence_system();
+                *arrive = 0u;
+                tp_ctx_set_epoch(c, e);
+                if (c->world > 2 && c->qp_mask)
+                    c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = all_peers;
+                if (!d41x_xc_ld(d41x_xc_flag(c, TP_F_ABORT))) {
+                    const unsigned wire = ((nfloats * 2u) + 7u) & ~7u;
+                    *(unsigned long long*)(slot + wire) = e;
+                    c->len_local[e & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e, wire);
+                    d41x_xc_st_rel(d41x_xc_flag(c, TP_F_GPU_READY), e);
+                }
+                d41x_xc_stamp(tr, e, D41X_XC_TR_S_DB, d41x_xc_now());
+            }
         }
     }
 }
@@ -1467,7 +1778,7 @@ extern "C" __global__ void d41x_xc4d_stage_b16(tp_dev_ctx* c1, tp_dev_ctx* c2, c
     const unsigned nfloats = blockIdx.y ? nf2 : nf1;
     unsigned* arrive = arrive2 + blockIdx.y;
     const unsigned long long t_in = d41x_xc_now();
-    D41_PDL_ENTRY();
+    D41_PDL_RELEASE();
     const unsigned long long e = c->epoch + 1;
     const unsigned s = (unsigned)(e & (TP_RING_SLOTS - 1));
     __shared__ int s_ab;
@@ -1492,10 +1803,14 @@ extern "C" __global__ void d41x_xc4d_stage_b16(tp_dev_ctx* c1, tp_dev_ctx* c2, c
             }
             if (!s_ab) asm volatile("fence.acquire.sys;" ::: "memory");
         }
-        if (blockIdx.x == 0) { d41x_xc_stamp(tr, e, D41X_XC_TR_S_IN, t_in); d41x_xc_stamp(tr, e, D41X_XC_TR_S_GO, d41x_xc_now()); }
+    }
+    unsigned char* slot = c->send_ring + (size_t)s * c->slot_stride;
+    D41_PDL_WAIT_ONLY();
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        d41x_xc_stamp(tr, e, D41X_XC_TR_S_IN, t_in);
+        d41x_xc_stamp(tr, e, D41X_XC_TR_S_GO, d41x_xc_now());
     }
     __syncthreads();
-    unsigned char* slot = c->send_ring + (size_t)s * c->slot_stride;
     if (!s_ab) {
         const unsigned n4 = nfloats >> 2;
         uint2* dst = (uint2*)slot;
@@ -1510,7 +1825,7 @@ extern "C" __global__ void d41x_xc4d_stage_b16(tp_dev_ctx* c1, tp_dev_ctx* c2, c
         if (prev == gridDim.x - 1) {
             __threadfence_system();
             *arrive = 0u;
-            c->epoch = e;
+            tp_ctx_set_epoch(c, e);
             if (c->world > 2 && c->qp_mask)
                 c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = ((1u << c->world) - 1u) & ~(1u << c->rank);
             if (!d41x_xc_ld(d41x_xc_flag(c, TP_F_ABORT))) {
@@ -1538,7 +1853,7 @@ extern "C" __global__ void d41x_xc_collect_b16(tp_dev_ctx* c, float* buf, int n,
     }
     __syncthreads();
     if (s_ab) return;
-    const uint2* p2 = (const uint2*)(c->recv_ring + (size_t)(e & (TP_RING_SLOTS - 1)) * c->slot_stride);
+    const uint2* p2 = (const uint2*)d41x_xc_w2_recv_slot(c, e);
     float4* b4 = (float4*)buf;
     const int n4 = n >> 2, lower = (c->rank == 0), stride = gridDim.x * blockDim.x;
     for (int i0 = blockIdx.x * blockDim.x + threadIdx.x; i0 < n4; i0 += stride * 4) {
@@ -1568,7 +1883,7 @@ extern "C" __global__ void d41x_xcd_stage_b16(tp_dev_ctx* c1, tp_dev_ctx* c2, co
     unsigned* arrive = arrive2 + blockIdx.y;
     unsigned long long* tr_r = blockIdx.y ? nullptr : tr;
     const unsigned long long t_in = d41x_xc_now();
-    D41_PDL_ENTRY();
+    D41_PDL_RELEASE();
     const unsigned long long e = c->epoch + 1;
     const unsigned s = (unsigned)(e & (TP_RING_SLOTS - 1));
     __shared__ int s_ab;
@@ -1589,10 +1904,14 @@ extern "C" __global__ void d41x_xcd_stage_b16(tp_dev_ctx* c1, tp_dev_ctx* c2, co
             }
             if (!s_ab) asm volatile("fence.acquire.sys;" ::: "memory");
         }
-        if (blockIdx.x == 0) { d41x_xc_stamp(tr_r, e, D41X_XC_TR_S_IN, t_in); d41x_xc_stamp(tr_r, e, D41X_XC_TR_S_GO, d41x_xc_now()); }
+    }
+    unsigned char* slot = c->send_ring + (size_t)s * c->slot_stride;
+    D41_PDL_WAIT_ONLY();
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        d41x_xc_stamp(tr_r, e, D41X_XC_TR_S_IN, t_in);
+        d41x_xc_stamp(tr_r, e, D41X_XC_TR_S_GO, d41x_xc_now());
     }
     __syncthreads();
-    unsigned char* slot = c->send_ring + (size_t)s * c->slot_stride;
     if (!s_ab) {
         const unsigned n4 = nfloats >> 2;
         uint2* dst = (uint2*)slot;
@@ -1607,7 +1926,7 @@ extern "C" __global__ void d41x_xcd_stage_b16(tp_dev_ctx* c1, tp_dev_ctx* c2, co
         if (prev == gridDim.x - 1) {
             __threadfence_system();
             *arrive = 0u;
-            c->epoch = e;
+            tp_ctx_set_epoch(c, e);
             if (!d41x_xc_ld(d41x_xc_flag(c, TP_F_ABORT))) {
                 const unsigned wire = ((nfloats * 2u) + 7u) & ~7u;
                 *(unsigned long long*)(slot + wire) = e;
@@ -1638,7 +1957,7 @@ extern "C" __global__ void d41x_xcd_collect_b16(tp_dev_ctx* c1, tp_dev_ctx* c2, 
     }
     __syncthreads();
     if (s_ab) return;
-    const uint2* p2 = (const uint2*)(c->recv_ring + (size_t)(e & (TP_RING_SLOTS - 1)) * c->slot_stride);
+    const uint2* p2 = (const uint2*)d41x_xc_w2_recv_slot(c, e);
     float4* b4 = (float4*)buf;
     const int n4 = n >> 2, lower = (c->rank == 0), stride = gridDim.x * blockDim.x;
     for (int i0 = blockIdx.x * blockDim.x + threadIdx.x; i0 < n4; i0 += stride * 4) {
@@ -1935,27 +2254,33 @@ static __device__ __forceinline__ void d41x_a2a_stage_body(tp_dev_ctx* c, const 
     D41_PDL_ENTRY();
     const unsigned long long e = c->epoch + 1;
     const unsigned s = (unsigned)(e & (TP_RING_SLOTS - 1));
+    const int is_p2p = d41x_p2p_on(c);
+    const unsigned all_peers = ((1u << c->world) - 1u) & ~(1u << c->rank);
     __shared__ int s_ab;
     if (threadIdx.x == 0) {
         s_ab = 0;
         if (e > TP_RING_SLOTS) {
             const unsigned long long tgt = e - TP_RING_SLOTS;
-            const unsigned qmask = c->qp_mask ? c->qp_mask[tgt & (TP_QPMASK_SLOTS - 1)] : 0u;
-            const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
-            for (int p = 0; p < (int)c->world && !s_ab; p++) {
-                if (!(qmask & (1u << p))) continue;
-                const unsigned long long* ret = d41x_xc_nway(c, p, TP_NWAY_TX_OFF);
-                if (blockIdx.x == 0 && d41x_xc_ld(ret) < tgt) c->gate_waits += 1;
-                const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
-                unsigned ns = 64, cap = 2048u;
-                while (d41x_xc_ld(ret) < tgt) {
-                    if (d41x_xc_ld(ab)) { s_ab = 1; break; }
-                    if (d41x_xc_now() >= deadline) { d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11); s_ab = 1; break; }
-                    __nanosleep(ns);
-                    if (ns < cap) ns <<= 1;
+            const unsigned qmask = c->qp_mask ? c->qp_mask[tgt & (TP_QPMASK_SLOTS - 1)] : all_peers;
+            if (is_p2p) {
+                s_ab = d41x_p2p_reuse_wait(c, tgt, qmask ? qmask : all_peers);
+            } else {
+                const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
+                for (int p = 0; p < (int)c->world && !s_ab; p++) {
+                    if (!(qmask & (1u << p))) continue;
+                    const unsigned long long* ret = d41x_xc_nway(c, p, TP_NWAY_TX_OFF);
+                    if (blockIdx.x == 0 && d41x_xc_ld(ret) < tgt) c->gate_waits += 1;
+                    const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
+                    unsigned ns = 64, cap = 2048u;
+                    while (d41x_xc_ld(ret) < tgt) {
+                        if (d41x_xc_ld(ab)) { s_ab = 1; break; }
+                        if (d41x_xc_now() >= deadline) { d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11); s_ab = 1; break; }
+                        __nanosleep(ns);
+                        if (ns < cap) ns <<= 1;
+                    }
                 }
+                if (!s_ab) asm volatile("fence.acquire.sys;" ::: "memory");
             }
-            if (!s_ab) asm volatile("fence.acquire.sys;" ::: "memory");
         }
     }
     __syncthreads();
@@ -1967,9 +2292,12 @@ static __device__ __forceinline__ void d41x_a2a_stage_body(tp_dev_ctx* c, const 
         const unsigned stride = gridDim.x * blockDim.x;
         const int w = (int)c->world;
         const int rk = (int)c->rank;
-        for (int p = 0; p < w; p++) {
+        for (int step = 0; step < w; step++) {
+            const int p = (rk + step) % w;
             const uint4* sp = (const uint4*)(src + (size_t)p * peer_stride + off);
-            uint4* dp = (p == rk) ? (uint4*)dst_self : (uint4*)(slot + (size_t)p * a2a_stride);
+            uint4* dp = (p == rk)
+                ? (uint4*)dst_self
+                : (uint4*)(is_p2p ? d41x_p2p_os_peer_slot(c, p, e) : (slot + (size_t)p * a2a_stride));
             if (!dp || dp == sp) continue;
             for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += stride) dp[i] = sp[i];
         }
@@ -1981,16 +2309,20 @@ static __device__ __forceinline__ void d41x_a2a_stage_body(tp_dev_ctx* c, const 
         if (prev == gridDim.x - 1) {
             __threadfence_system();
             *arrive = 0u;
-            c->epoch = e;
+            tp_ctx_set_epoch(c, e);
             if (c->world > 2 && c->qp_mask)
-                c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = ((1u << c->world) - 1u) & ~(1u << c->rank);
+                c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = all_peers;
             if (!d41x_xc_ld(d41x_xc_flag(c, TP_F_ABORT))) {
-                for (int p = 0; p < (int)c->world; p++) {
-                    if (p == (int)c->rank) continue;
-                    *(unsigned long long*)(slot + (size_t)p * a2a_stride + wire) = e;
+                if (is_p2p) {
+                    d41x_p2p_pub_os(c, e, wire, all_peers);
+                } else {
+                    for (int p = 0; p < (int)c->world; p++) {
+                        if (p == (int)c->rank) continue;
+                        *(unsigned long long*)(slot + (size_t)p * a2a_stride + wire) = e;
+                    }
+                    c->len_local[e & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e, wire) | TP_LEN_FLAG_A2A;
+                    d41x_xc_st_rel(d41x_xc_flag(c, TP_F_GPU_READY), e);
                 }
-                c->len_local[e & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e, wire) | TP_LEN_FLAG_A2A;
-                d41x_xc_st_rel(d41x_xc_flag(c, TP_F_GPU_READY), e);
             }
         }
     }
@@ -2075,7 +2407,7 @@ extern "C" __global__ void d41x_a2a2_collect(tp_dev_ctx* c, unsigned char* dst_p
     }
     __syncthreads();
     if (s_ab) return;
-    const float4* sp = (const float4*)(c->recv_ring + (size_t)(e & (TP_RING_SLOTS - 1)) * c->slot_stride);
+    const float4* sp = (const float4*)d41x_xc_w2_recv_slot(c, e);
     float4* dp = (float4*)dst_peer;
     const unsigned n16 = chunk_bytes >> 4;
     const unsigned stride = gridDim.x * blockDim.x;
@@ -2103,7 +2435,7 @@ extern "C" __global__ void d41x_a2a2d_collect(tp_dev_ctx* c1, tp_dev_ctx* c2, un
     }
     __syncthreads();
     if (s_ab) return;
-    const float4* sp = (const float4*)(c->recv_ring + (size_t)(e & (TP_RING_SLOTS - 1)) * c->slot_stride);
+    const float4* sp = (const float4*)d41x_xc_w2_recv_slot(c, e);
     float4* dp = (float4*)dst_peer;
     const unsigned n16 = chunk_bytes >> 4;
     const unsigned stride = gridDim.x * blockDim.x;
@@ -2128,7 +2460,7 @@ extern "C" __global__ void d41x_a2a2_collect_lag(tp_dev_ctx* c, unsigned char* d
     }
     __syncthreads();
     if (s_ab) return;
-    const float4* sp = (const float4*)(c->recv_ring + (size_t)(e & (TP_RING_SLOTS - 1)) * c->slot_stride);
+    const float4* sp = (const float4*)d41x_xc_w2_recv_slot(c, e);
     float4* dp = (float4*)dst_peer;
     const unsigned n16 = chunk_bytes >> 4;
     const unsigned stride = gridDim.x * blockDim.x;
@@ -2156,7 +2488,7 @@ extern "C" __global__ void d41x_a2a2d_collect_lag(tp_dev_ctx* c1, tp_dev_ctx* c2
     }
     __syncthreads();
     if (s_ab) return;
-    const float4* sp = (const float4*)(c->recv_ring + (size_t)(e & (TP_RING_SLOTS - 1)) * c->slot_stride);
+    const float4* sp = (const float4*)d41x_xc_w2_recv_slot(c, e);
     float4* dp = (float4*)dst_peer;
     const unsigned n16 = chunk_bytes >> 4;
     const unsigned stride = gridDim.x * blockDim.x;
@@ -2221,27 +2553,33 @@ static __device__ __forceinline__ void d41x_a2a_var_stage_body(tp_dev_ctx* c, co
     D41_PDL_ENTRY();
     const unsigned long long e = c->epoch + 1;
     const unsigned s = (unsigned)(e & (TP_RING_SLOTS - 1));
+    const int is_p2p = d41x_p2p_on(c);
+    const unsigned all_peers = ((1u << c->world) - 1u) & ~(1u << c->rank);
     __shared__ int s_ab;
     if (threadIdx.x == 0) {
         s_ab = 0;
         if (e > TP_RING_SLOTS) {
             const unsigned long long tgt = e - TP_RING_SLOTS;
-            const unsigned qmask = c->qp_mask ? c->qp_mask[tgt & (TP_QPMASK_SLOTS - 1)] : 0u;
-            const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
-            for (int p = 0; p < (int)c->world && !s_ab; p++) {
-                if (!(qmask & (1u << p))) continue;
-                const unsigned long long* ret = d41x_xc_nway(c, p, TP_NWAY_TX_OFF);
-                if (blockIdx.x == 0 && d41x_xc_ld(ret) < tgt) c->gate_waits += 1;
-                const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
-                unsigned ns = 64, cap = 2048u;
-                while (d41x_xc_ld(ret) < tgt) {
-                    if (d41x_xc_ld(ab)) { s_ab = 1; break; }
-                    if (d41x_xc_now() >= deadline) { d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11); s_ab = 1; break; }
-                    __nanosleep(ns);
-                    if (ns < cap) ns <<= 1;
+            const unsigned qmask = c->qp_mask ? c->qp_mask[tgt & (TP_QPMASK_SLOTS - 1)] : all_peers;
+            if (is_p2p) {
+                s_ab = d41x_p2p_reuse_wait(c, tgt, qmask ? qmask : all_peers);
+            } else {
+                const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
+                for (int p = 0; p < (int)c->world && !s_ab; p++) {
+                    if (!(qmask & (1u << p))) continue;
+                    const unsigned long long* ret = d41x_xc_nway(c, p, TP_NWAY_TX_OFF);
+                    if (blockIdx.x == 0 && d41x_xc_ld(ret) < tgt) c->gate_waits += 1;
+                    const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
+                    unsigned ns = 64, cap = 2048u;
+                    while (d41x_xc_ld(ret) < tgt) {
+                        if (d41x_xc_ld(ab)) { s_ab = 1; break; }
+                        if (d41x_xc_now() >= deadline) { d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11); s_ab = 1; break; }
+                        __nanosleep(ns);
+                        if (ns < cap) ns <<= 1;
+                    }
                 }
+                if (!s_ab) asm volatile("fence.acquire.sys;" ::: "memory");
             }
-            if (!s_ab) asm volatile("fence.acquire.sys;" ::: "memory");
         }
     }
     __syncthreads();
@@ -2252,34 +2590,56 @@ static __device__ __forceinline__ void d41x_a2a_var_stage_body(tp_dev_ctx* c, co
         const unsigned stride = gridDim.x * blockDim.x;
         const int w = (int)c->world;
         const int rk = (int)c->rank;
-        for (int p = 0; p < w; p++) {
+        for (int step = 0; step < w; step++) {
+            const int p = (rk + step) % w;
             const unsigned plen = spn.len[p];
             const unsigned avail = (sub_off < plen) ? (plen - sub_off) : 0u;
             const unsigned ch = (avail < max_ch) ? avail : max_ch;
             const unsigned n16 = ch >> 4;
             const uint4* sp = (const uint4*)(src + spn.off[p] + sub_off);
-            uint4* dp = (p == rk) ? (uint4*)dst_self : (uint4*)(slot + (size_t)p * a2a_stride);
+            uint4* dp = (p == rk)
+                ? (uint4*)dst_self
+                : (uint4*)(is_p2p ? d41x_p2p_os_peer_slot(c, p, e) : (slot + (size_t)p * a2a_stride));
             if (!dp || dp == sp) continue;
             for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += stride) dp[i] = sp[i];
         }
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        __threadfence_system();
-        const unsigned prev = atomicAdd(arrive, 1u);
-        if (prev == gridDim.x - 1) {
-            __threadfence_system();
-            *arrive = 0u;
-            c->epoch = e;
-            if (c->world > 2 && c->qp_mask)
-                c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = ((1u << c->world) - 1u) & ~(1u << c->rank);
-            if (!d41x_xc_ld(d41x_xc_flag(c, TP_F_ABORT))) {
-                for (int p = 0; p < (int)c->world; p++) {
-                    if (p == (int)c->rank) continue;
-                    *(unsigned long long*)(slot + (size_t)p * a2a_stride + wire) = e;
+        if (is_p2p) {
+            int is_last = 1;
+            if (gridDim.x > 1) {
+                __threadfence_system();
+                is_last = (atomicAdd(arrive, 1u) == gridDim.x - 1);
+                if (is_last) { __threadfence_system(); *arrive = 0u; }
+            }
+            if (is_last) {
+                c->epoch = e;
+                if (c->world > 2 && c->qp_mask)
+                    c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = all_peers;
+                if (!s_ab) {
+                    d41x_p2p_pub_os(c, e, wire, all_peers);
+                } else if (c->p2p && c->p2p->epoch_host) {
+                    d41x_xc_st_rlx(c->p2p->epoch_host, e);
                 }
-                c->len_local[e & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e, wire) | TP_LEN_FLAG_A2A;
-                d41x_xc_st_rel(d41x_xc_flag(c, TP_F_GPU_READY), e);
+            }
+        } else {
+            __threadfence_system();
+            const unsigned prev = atomicAdd(arrive, 1u);
+            if (prev == gridDim.x - 1) {
+                __threadfence_system();
+                *arrive = 0u;
+                tp_ctx_set_epoch(c, e);
+                if (c->world > 2 && c->qp_mask)
+                    c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = all_peers;
+                if (!d41x_xc_ld(d41x_xc_flag(c, TP_F_ABORT))) {
+                    for (int p = 0; p < (int)c->world; p++) {
+                        if (p == (int)c->rank) continue;
+                        *(unsigned long long*)(slot + (size_t)p * a2a_stride + wire) = e;
+                    }
+                    c->len_local[e & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e, wire) | TP_LEN_FLAG_A2A;
+                    d41x_xc_st_rel(d41x_xc_flag(c, TP_F_GPU_READY), e);
+                }
             }
         }
     }
@@ -2308,27 +2668,33 @@ static __device__ __forceinline__ void d41x_a2a_var_stage_b16_body(tp_dev_ctx* c
     D41_PDL_ENTRY();
     const unsigned long long e = c->epoch + 1;
     const unsigned s = (unsigned)(e & (TP_RING_SLOTS - 1));
+    const int is_p2p = d41x_p2p_on(c);
+    const unsigned all_peers = ((1u << c->world) - 1u) & ~(1u << c->rank);
     __shared__ int s_ab;
     if (threadIdx.x == 0) {
         s_ab = 0;
         if (e > TP_RING_SLOTS) {
             const unsigned long long tgt = e - TP_RING_SLOTS;
-            const unsigned qmask = c->qp_mask ? c->qp_mask[tgt & (TP_QPMASK_SLOTS - 1)] : 0u;
-            const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
-            for (int p = 0; p < (int)c->world && !s_ab; p++) {
-                if (!(qmask & (1u << p))) continue;
-                const unsigned long long* ret = d41x_xc_nway(c, p, TP_NWAY_TX_OFF);
-                if (blockIdx.x == 0 && d41x_xc_ld(ret) < tgt) c->gate_waits += 1;
-                const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
-                unsigned ns = 64, cap = 2048u;
-                while (d41x_xc_ld(ret) < tgt) {
-                    if (d41x_xc_ld(ab)) { s_ab = 1; break; }
-                    if (d41x_xc_now() >= deadline) { d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11); s_ab = 1; break; }
-                    __nanosleep(ns);
-                    if (ns < cap) ns <<= 1;
+            const unsigned qmask = c->qp_mask ? c->qp_mask[tgt & (TP_QPMASK_SLOTS - 1)] : all_peers;
+            if (is_p2p) {
+                s_ab = d41x_p2p_reuse_wait(c, tgt, qmask ? qmask : all_peers);
+            } else {
+                const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
+                for (int p = 0; p < (int)c->world && !s_ab; p++) {
+                    if (!(qmask & (1u << p))) continue;
+                    const unsigned long long* ret = d41x_xc_nway(c, p, TP_NWAY_TX_OFF);
+                    if (blockIdx.x == 0 && d41x_xc_ld(ret) < tgt) c->gate_waits += 1;
+                    const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
+                    unsigned ns = 64, cap = 2048u;
+                    while (d41x_xc_ld(ret) < tgt) {
+                        if (d41x_xc_ld(ab)) { s_ab = 1; break; }
+                        if (d41x_xc_now() >= deadline) { d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11); s_ab = 1; break; }
+                        __nanosleep(ns);
+                        if (ns < cap) ns <<= 1;
+                    }
                 }
+                if (!s_ab) asm volatile("fence.acquire.sys;" ::: "memory");
             }
-            if (!s_ab) asm volatile("fence.acquire.sys;" ::: "memory");
         }
     }
     __syncthreads();
@@ -2339,14 +2705,14 @@ static __device__ __forceinline__ void d41x_a2a_var_stage_b16_body(tp_dev_ctx* c
         const unsigned stride = gridDim.x * blockDim.x;
         const int w = (int)c->world;
         const int rk = (int)c->rank;
-        for (int p = 0; p < w; p++) {
-            if (p == rk) continue;
+        for (int step = 1; step < w; step++) {
+            const int p = (rk + step) % w;
             const unsigned plen = spn.len[p];
             const unsigned avail = (sub_off < plen) ? (plen - sub_off) : 0u;
             const unsigned ch = (avail < max_ch) ? avail : max_ch;
             const unsigned n8 = ch >> 3; // 8 BF16 bytes = 4 floats = 1 float4
             const float4* sp = (const float4*)(src + ((size_t)spn.off[p] + (size_t)sub_off) * 2ull);
-            uint2* dp = (uint2*)(slot + (size_t)p * a2a_stride);
+            uint2* dp = (uint2*)(is_p2p ? d41x_p2p_os_peer_slot(c, p, e) : (slot + (size_t)p * a2a_stride));
             for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n8; i += stride) {
                 dp[i] = d41x_f4_to_b16x4(sp[i]);
             }
@@ -2359,16 +2725,20 @@ static __device__ __forceinline__ void d41x_a2a_var_stage_b16_body(tp_dev_ctx* c
         if (prev == gridDim.x - 1) {
             __threadfence_system();
             *arrive = 0u;
-            c->epoch = e;
+            tp_ctx_set_epoch(c, e);
             if (c->world > 2 && c->qp_mask)
-                c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = ((1u << c->world) - 1u) & ~(1u << c->rank);
+                c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = all_peers;
             if (!d41x_xc_ld(d41x_xc_flag(c, TP_F_ABORT))) {
-                for (int p = 0; p < (int)c->world; p++) {
-                    if (p == (int)c->rank) continue;
-                    *(unsigned long long*)(slot + (size_t)p * a2a_stride + wire) = e;
+                if (is_p2p) {
+                    d41x_p2p_pub_os(c, e, wire, all_peers);
+                } else {
+                    for (int p = 0; p < (int)c->world; p++) {
+                        if (p == (int)c->rank) continue;
+                        *(unsigned long long*)(slot + (size_t)p * a2a_stride + wire) = e;
+                    }
+                    c->len_local[e & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e, wire) | TP_LEN_FLAG_A2A;
+                    d41x_xc_st_rel(d41x_xc_flag(c, TP_F_GPU_READY), e);
                 }
-                c->len_local[e & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e, wire) | TP_LEN_FLAG_A2A;
-                d41x_xc_st_rel(d41x_xc_flag(c, TP_F_GPU_READY), e);
             }
         }
     }
@@ -2582,27 +2952,33 @@ static __device__ __forceinline__ void d41x_a2a_var_stage_q8_body(tp_dev_ctx* c,
     D41_PDL_ENTRY();
     const unsigned long long e = c->epoch + 1;
     const unsigned s = (unsigned)(e & (TP_RING_SLOTS - 1));
+    const int is_p2p = d41x_p2p_on(c);
+    const unsigned all_peers = ((1u << c->world) - 1u) & ~(1u << c->rank);
     __shared__ int s_ab;
     if (threadIdx.x == 0) {
         s_ab = 0;
         if (e > TP_RING_SLOTS) {
             const unsigned long long tgt = e - TP_RING_SLOTS;
-            const unsigned qmask = c->qp_mask ? c->qp_mask[tgt & (TP_QPMASK_SLOTS - 1)] : 0u;
-            const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
-            for (int p = 0; p < (int)c->world && !s_ab; p++) {
-                if (!(qmask & (1u << p))) continue;
-                const unsigned long long* ret = d41x_xc_nway(c, p, TP_NWAY_TX_OFF);
-                if (blockIdx.x == 0 && d41x_xc_ld(ret) < tgt) c->gate_waits += 1;
-                const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
-                unsigned ns = 64, cap = 2048u;
-                while (d41x_xc_ld(ret) < tgt) {
-                    if (d41x_xc_ld(ab)) { s_ab = 1; break; }
-                    if (d41x_xc_now() >= deadline) { d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11); s_ab = 1; break; }
-                    __nanosleep(ns);
-                    if (ns < cap) ns <<= 1;
+            const unsigned qmask = c->qp_mask ? c->qp_mask[tgt & (TP_QPMASK_SLOTS - 1)] : all_peers;
+            if (is_p2p) {
+                s_ab = d41x_p2p_reuse_wait(c, tgt, qmask ? qmask : all_peers);
+            } else {
+                const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
+                for (int p = 0; p < (int)c->world && !s_ab; p++) {
+                    if (!(qmask & (1u << p))) continue;
+                    const unsigned long long* ret = d41x_xc_nway(c, p, TP_NWAY_TX_OFF);
+                    if (blockIdx.x == 0 && d41x_xc_ld(ret) < tgt) c->gate_waits += 1;
+                    const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
+                    unsigned ns = 64, cap = 2048u;
+                    while (d41x_xc_ld(ret) < tgt) {
+                        if (d41x_xc_ld(ab)) { s_ab = 1; break; }
+                        if (d41x_xc_now() >= deadline) { d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11); s_ab = 1; break; }
+                        __nanosleep(ns);
+                        if (ns < cap) ns <<= 1;
+                    }
                 }
+                if (!s_ab) asm volatile("fence.acquire.sys;" ::: "memory");
             }
-            if (!s_ab) asm volatile("fence.acquire.sys;" ::: "memory");
         }
     }
     __syncthreads();
@@ -2616,13 +2992,13 @@ static __device__ __forceinline__ void d41x_a2a_var_stage_q8_body(tp_dev_ctx* c,
         const int w = (int)c->world;
         const int rk = (int)c->rank;
         const unsigned e_hash = ((unsigned)e * 2654435761u) ^ ((unsigned)rk * 2246822519u);
-        for (int p = 0; p < w; p++) {
-            if (p == rk) continue;
+        for (int step = 1; step < w; step++) {
+            const int p = (rk + step) % w;
             const unsigned plen = spn.len[p];
             const unsigned avail = (sub_blk < plen) ? (plen - sub_blk) : 0u;
             const unsigned nblk = (avail < max_blk) ? avail : max_blk;
             const float2* sp_base = (const float2*)(src + (size_t)(spn.off[p] + sub_blk) * 256ull);
-            unsigned char* dp_base = slot + (size_t)p * a2a_stride;
+            unsigned char* dp_base = is_p2p ? d41x_p2p_os_peer_slot(c, p, e) : (slot + (size_t)p * a2a_stride);
             for (unsigned b = warp_id; b < nblk; b += n_warps) {
                 unsigned char* dblk = dp_base + (size_t)b * D41X_Q8_BLK_BYTES;
                 float* sc_out = (float*)dblk;
@@ -2662,16 +3038,20 @@ static __device__ __forceinline__ void d41x_a2a_var_stage_q8_body(tp_dev_ctx* c,
         if (prev == gridDim.x - 1) {
             __threadfence_system();
             *arrive = 0u;
-            c->epoch = e;
+            tp_ctx_set_epoch(c, e);
             if (c->world > 2 && c->qp_mask)
-                c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = ((1u << c->world) - 1u) & ~(1u << c->rank);
+                c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = all_peers;
             if (!d41x_xc_ld(d41x_xc_flag(c, TP_F_ABORT))) {
-                for (int p = 0; p < (int)c->world; p++) {
-                    if (p == (int)c->rank) continue;
-                    *(unsigned long long*)(slot + (size_t)p * a2a_stride + wire) = e;
+                if (is_p2p) {
+                    d41x_p2p_pub_os(c, e, wire, all_peers);
+                } else {
+                    for (int p = 0; p < (int)c->world; p++) {
+                        if (p == (int)c->rank) continue;
+                        *(unsigned long long*)(slot + (size_t)p * a2a_stride + wire) = e;
+                    }
+                    c->len_local[e & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e, wire) | TP_LEN_FLAG_A2A;
+                    d41x_xc_st_rel(d41x_xc_flag(c, TP_F_GPU_READY), e);
                 }
-                c->len_local[e & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e, wire) | TP_LEN_FLAG_A2A;
-                d41x_xc_st_rel(d41x_xc_flag(c, TP_F_GPU_READY), e);
             }
         }
     }
@@ -2829,27 +3209,33 @@ static __device__ __forceinline__ void d41x_ag_var_stage_body(tp_dev_ctx* c, con
     D41_PDL_ENTRY();
     const unsigned long long e = c->epoch + 1;
     const unsigned s = (unsigned)(e & (TP_RING_SLOTS - 1));
+    const int is_p2p = d41x_p2p_on(c);
+    const unsigned all_peers = ((1u << c->world) - 1u) & ~(1u << c->rank);
     __shared__ int s_ab;
     if (threadIdx.x == 0) {
         s_ab = 0;
         if (e > TP_RING_SLOTS) {
             const unsigned long long tgt = e - TP_RING_SLOTS;
-            const unsigned qmask = c->qp_mask ? c->qp_mask[tgt & (TP_QPMASK_SLOTS - 1)] : 0u;
-            const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
-            for (int p = 0; p < (int)c->world && !s_ab; p++) {
-                if (!(qmask & (1u << p))) continue;
-                const unsigned long long* ret = d41x_xc_nway(c, p, TP_NWAY_TX_OFF);
-                if (blockIdx.x == 0 && d41x_xc_ld(ret) < tgt) c->gate_waits += 1;
-                const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
-                unsigned ns = 64, cap = 2048u;
-                while (d41x_xc_ld(ret) < tgt) {
-                    if (d41x_xc_ld(ab)) { s_ab = 1; break; }
-                    if (d41x_xc_now() >= deadline) { d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11); s_ab = 1; break; }
-                    __nanosleep(ns);
-                    if (ns < cap) ns <<= 1;
+            const unsigned qmask = c->qp_mask ? c->qp_mask[tgt & (TP_QPMASK_SLOTS - 1)] : all_peers;
+            if (is_p2p) {
+                s_ab = d41x_p2p_reuse_wait(c, tgt, qmask ? qmask : all_peers);
+            } else {
+                const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
+                for (int p = 0; p < (int)c->world && !s_ab; p++) {
+                    if (!(qmask & (1u << p))) continue;
+                    const unsigned long long* ret = d41x_xc_nway(c, p, TP_NWAY_TX_OFF);
+                    if (blockIdx.x == 0 && d41x_xc_ld(ret) < tgt) c->gate_waits += 1;
+                    const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
+                    unsigned ns = 64, cap = 2048u;
+                    while (d41x_xc_ld(ret) < tgt) {
+                        if (d41x_xc_ld(ab)) { s_ab = 1; break; }
+                        if (d41x_xc_now() >= deadline) { d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11); s_ab = 1; break; }
+                        __nanosleep(ns);
+                        if (ns < cap) ns <<= 1;
+                    }
                 }
+                if (!s_ab) asm volatile("fence.acquire.sys;" ::: "memory");
             }
-            if (!s_ab) asm volatile("fence.acquire.sys;" ::: "memory");
         }
     }
     __syncthreads();
@@ -2857,25 +3243,48 @@ static __device__ __forceinline__ void d41x_ag_var_stage_body(tp_dev_ctx* c, con
     const unsigned wire = (max_ch + 7u) & ~7u;
     if (!s_ab) {
         const unsigned ch = (my_avail < max_ch) ? my_avail : max_ch;
-        const unsigned n16 = ch >> 4;
-        const uint4* sp = (const uint4*)src_my;
-        uint4* dp = (uint4*)slot;
-        for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += gridDim.x * blockDim.x) dp[i] = sp[i];
+        if (is_p2p) {
+            d41x_p2p_bcast_u4(c, e, src_my, ch & ~15u);
+        } else {
+            const unsigned n16 = ch >> 4;
+            const uint4* sp = (const uint4*)src_my;
+            uint4* dp = (uint4*)slot;
+            for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += gridDim.x * blockDim.x) dp[i] = sp[i];
+        }
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        __threadfence_system();
-        const unsigned prev = atomicAdd(arrive, 1u);
-        if (prev == gridDim.x - 1) {
+        if (is_p2p) {
+            int is_last = 1;
+            if (gridDim.x > 1) {
+                __threadfence_system();
+                is_last = (atomicAdd(arrive, 1u) == gridDim.x - 1);
+                if (is_last) { __threadfence_system(); *arrive = 0u; }
+            }
+            if (is_last) {
+                c->epoch = e;
+                if (c->world > 2 && c->qp_mask)
+                    c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = all_peers;
+                if (!s_ab) {
+                    d41x_p2p_pub_os(c, e, wire, all_peers);
+                } else if (c->p2p && c->p2p->epoch_host) {
+                    d41x_xc_st_rlx(c->p2p->epoch_host, e);
+                }
+            }
+        } else {
             __threadfence_system();
-            *arrive = 0u;
-            c->epoch = e;
-            if (c->world > 2 && c->qp_mask)
-                c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = ((1u << c->world) - 1u) & ~(1u << c->rank);
-            if (!d41x_xc_ld(d41x_xc_flag(c, TP_F_ABORT))) {
-                *(unsigned long long*)(slot + wire) = e;
-                c->len_local[e & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e, wire);
-                d41x_xc_st_rel(d41x_xc_flag(c, TP_F_GPU_READY), e);
+            const unsigned prev = atomicAdd(arrive, 1u);
+            if (prev == gridDim.x - 1) {
+                __threadfence_system();
+                *arrive = 0u;
+                tp_ctx_set_epoch(c, e);
+                if (c->world > 2 && c->qp_mask)
+                    c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = all_peers;
+                if (!d41x_xc_ld(d41x_xc_flag(c, TP_F_ABORT))) {
+                    *(unsigned long long*)(slot + wire) = e;
+                    c->len_local[e & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e, wire);
+                    d41x_xc_st_rel(d41x_xc_flag(c, TP_F_GPU_READY), e);
+                }
             }
         }
     }
@@ -2966,7 +3375,7 @@ static __device__ __forceinline__ void d41x_xc_sum_bf16_io(
     const int w = (int)c->world;
     const int rk = (int)c->rank;
     if (w == 2) {
-        const uint2* p2 = (const uint2*)(c->recv_ring + (size_t)(e & (TP_RING_SLOTS - 1)) * c->slot_stride);
+        const uint2* p2 = (const uint2*)d41x_xc_w2_recv_slot(c, e);
         const int lower = (rk == 0);
         for (int i0 = tid; i0 < n4; i0 += stride * 4) {
             float4 lo[4], pe[4];
@@ -3064,19 +3473,24 @@ static __device__ __forceinline__ unsigned d41x_xc_poll_wave_os(
     tp_dev_ctx* c, const unsigned char* const* s_p, unsigned long long e, unsigned wire,
     unsigned all_peers, unsigned& done, unsigned long long* rel_arr, bool bcast)
 {
+    const int is_p2p = d41x_p2p_on(c);
     unsigned rem = all_peers & ~done;
     unsigned wave = 0u;
     while (rem) {
         const int p = __ffs(rem) - 1;
         rem &= rem - 1u;
         const unsigned long long* tail = (const unsigned long long*)(s_p[p] + wire);
-        if (d41x_xc_ld(tail) == e) wave |= (1u << p);
+        if ((is_p2p ? d41x_xc_ld_acq(tail) : d41x_xc_ld(tail)) == e) wave |= (1u << p);
     }
     if (wave) {
-        asm volatile("fence.acquire.sys;" ::: "memory");
+        if (!is_p2p) asm volatile("fence.acquire.sys;" ::: "memory");
         done |= wave;
         if (done == all_peers) {
-            d41x_xc_st_rel(d41x_xc_flag(c, TP_F_RX_DONE), e);
+            if (is_p2p) {
+                d41x_p2p_ack_mask(c, all_peers, e);
+            } else {
+                d41x_xc_st_rel(d41x_xc_flag(c, TP_F_RX_DONE), e);
+            }
         }
         if (bcast && rel_arr != nullptr) {
             d41x_xc_st_rel_gpu(rel_arr, (e << 8) | (unsigned long long)done);
@@ -3327,8 +3741,8 @@ extern "C" __global__ void __launch_bounds__(256) d41x_xc_collect_resnorm(
     }
     if (tid < world) {
         if (world == 2) {
-            s_p1[tid] = (tid == rk) ? nullptr : (c1->recv_ring + (size_t)(e1 & (TP_RING_SLOTS - 1)) * c1->slot_stride);
-            if (c2) s_p2[tid] = (tid == rk) ? nullptr : (c2->recv_ring + (size_t)(e2 & (TP_RING_SLOTS - 1)) * c2->slot_stride);
+            s_p1[tid] = (tid == rk) ? nullptr : d41x_xc_w2_recv_slot(c1, e1);
+            if (c2) s_p2[tid] = (tid == rk) ? nullptr : d41x_xc_w2_recv_slot(c2, e2);
         } else {
             s_p1[tid] = (tid == rk) ? nullptr : d41x_xc_os_slot(c1, tid, e1);
             if (c2) s_p2[tid] = (tid == rk) ? nullptr : d41x_xc_os_slot(c2, tid, e2);
@@ -3487,8 +3901,8 @@ extern "C" __global__ void __launch_bounds__(256) d41x_xc_collect_ling32_resnorm
     }
     if (tid < world) {
         if (world == 2) {
-            s_p1[tid] = (tid == rk) ? nullptr : (c1->recv_ring + (size_t)(e1 & (TP_RING_SLOTS - 1)) * c1->slot_stride);
-            if (c2) s_p2[tid] = (tid == rk) ? nullptr : (c2->recv_ring + (size_t)(e2 & (TP_RING_SLOTS - 1)) * c2->slot_stride);
+            s_p1[tid] = (tid == rk) ? nullptr : d41x_xc_w2_recv_slot(c1, e1);
+            if (c2) s_p2[tid] = (tid == rk) ? nullptr : d41x_xc_w2_recv_slot(c2, e2);
         } else {
             s_p1[tid] = (tid == rk) ? nullptr : d41x_xc_os_slot(c1, tid, e1);
             if (c2) s_p2[tid] = (tid == rk) ? nullptr : d41x_xc_os_slot(c2, tid, e2);
@@ -3633,8 +4047,8 @@ extern "C" __global__ void __launch_bounds__(256) d41x_xc_collect_k31_resnorm(
 
     if (tid < world) {
         if (world == 2) {
-            s_p1[tid] = (tid == rk) ? nullptr : (c1->recv_ring + (size_t)(e1 & (TP_RING_SLOTS - 1)) * c1->slot_stride);
-            if (c2) s_p2[tid] = (tid == rk) ? nullptr : (c2->recv_ring + (size_t)(e2 & (TP_RING_SLOTS - 1)) * c2->slot_stride);
+            s_p1[tid] = (tid == rk) ? nullptr : d41x_xc_w2_recv_slot(c1, e1);
+            if (c2) s_p2[tid] = (tid == rk) ? nullptr : d41x_xc_w2_recv_slot(c2, e2);
         } else {
             s_p1[tid] = (tid == rk) ? nullptr : d41x_xc_os_slot(c1, tid, e1);
             if (c2) s_p2[tid] = (tid == rk) ? nullptr : d41x_xc_os_slot(c2, tid, e2);
@@ -3962,8 +4376,8 @@ extern "C" __global__ void __launch_bounds__(256) d41x_xc_collect_k31_attnres(
 
     if (tid < world) {
         if (world == 2) {
-            s_p1[tid] = (tid == rk) ? nullptr : (c1->recv_ring + (size_t)(e1 & (TP_RING_SLOTS - 1)) * c1->slot_stride);
-            if (c2) s_p2[tid] = (tid == rk) ? nullptr : (c2->recv_ring + (size_t)(e2 & (TP_RING_SLOTS - 1)) * c2->slot_stride);
+            s_p1[tid] = (tid == rk) ? nullptr : d41x_xc_w2_recv_slot(c1, e1);
+            if (c2) s_p2[tid] = (tid == rk) ? nullptr : d41x_xc_w2_recv_slot(c2, e2);
         } else {
             s_p1[tid] = (tid == rk) ? nullptr : d41x_xc_os_slot(c1, tid, e1);
             if (c2) s_p2[tid] = (tid == rk) ? nullptr : d41x_xc_os_slot(c2, tid, e2);
@@ -4423,8 +4837,8 @@ extern "C" __global__ void __launch_bounds__(256) d41x_xc_collect_g4_postnorm(
     }
     if (tid < world) {
         if (world == 2) {
-            s_p1[tid] = (tid == rk) ? nullptr : (c1->recv_ring + (size_t)(e1 & (TP_RING_SLOTS - 1)) * c1->slot_stride);
-            if (c2) s_p2[tid] = (tid == rk) ? nullptr : (c2->recv_ring + (size_t)(e2 & (TP_RING_SLOTS - 1)) * c2->slot_stride);
+            s_p1[tid] = (tid == rk) ? nullptr : d41x_xc_w2_recv_slot(c1, e1);
+            if (c2) s_p2[tid] = (tid == rk) ? nullptr : d41x_xc_w2_recv_slot(c2, e2);
         } else {
             s_p1[tid] = (tid == rk) ? nullptr : d41x_xc_os_slot(c1, tid, e1);
             if (c2) s_p2[tid] = (tid == rk) ? nullptr : d41x_xc_os_slot(c2, tid, e2);
@@ -4535,7 +4949,7 @@ static __device__ __forceinline__ void d41x_xc_sum_f32_to_f16(
         return u;
     };
     if (w == 2) {
-        const float4* p4 = (const float4*)(c->recv_ring + (size_t)(e & (TP_RING_SLOTS - 1)) * c->slot_stride);
+        const float4* p4 = (const float4*)d41x_xc_w2_recv_slot(c, e);
         const int lower = (rk == 0);
         for (int i0 = tid; i0 < n4; i0 += stride * 4) {
             float4 lo[4], pe[4];
@@ -4710,7 +5124,11 @@ static __device__ __forceinline__ int d41x_xc_gate_gpu_mask(
     }
     if (!ab_flag) {
         asm volatile("fence.acquire.sys;" ::: "memory");
-        d41x_xc_st_rel(d41x_xc_flag(c, TP_F_RX_DONE), e);
+        if (d41x_p2p_on(c)) {
+            d41x_p2p_ack_mask(c, peer_mask, e);
+        } else {
+            d41x_xc_st_rel(d41x_xc_flag(c, TP_F_RX_DONE), e);
+        }
     }
     if (rel_slot != nullptr && gridDim.x > 1) {
         d41x_xc_st_rel_gpu(rel_slot, ab_flag ? (e | 0x8000000000000000ull) : e);
@@ -4724,36 +5142,56 @@ static __device__ __forceinline__ void d41x_xc8_hier_stage_body(
     D41_PDL_ENTRY();
     const unsigned long long e = c->epoch + 1;
     const unsigned s = (unsigned)(e & (TP_RING_SLOTS - 1));
+    const int is_p2p = d41x_p2p_on(c);
+    const unsigned hmask = d41x_hier8_mask((int)c->rank, hop);
     __shared__ int s_ab;
     if (threadIdx.x == 0) {
         s_ab = 0;
         if (e > TP_RING_SLOTS) {
             const unsigned long long tgt = e - TP_RING_SLOTS;
-            const unsigned qmask = c->qp_mask ? c->qp_mask[tgt & (TP_QPMASK_SLOTS - 1)] : 0u;
-            const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
-            for (int p = 0; p < (int)c->world && !s_ab; p++) {
-                if (!(qmask & (1u << p))) continue;
-                const unsigned long long* ret = d41x_xc_nway(c, p, TP_NWAY_TX_OFF);
-                if (blockIdx.x == 0 && d41x_xc_ld(ret) < tgt) c->gate_waits += 1;
-                const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
-                unsigned ns = 64, cap = 2048u;
-                while (d41x_xc_ld(ret) < tgt) {
-                    if (d41x_xc_ld(ab)) { s_ab = 1; break; }
-                    if (d41x_xc_now() >= deadline) { d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11); s_ab = 1; break; }
-                    __nanosleep(ns);
-                    if (ns < cap) ns <<= 1;
+            const unsigned qmask = c->qp_mask ? c->qp_mask[tgt & (TP_QPMASK_SLOTS - 1)] : hmask;
+            if (is_p2p) {
+                s_ab = d41x_p2p_reuse_wait(c, tgt, qmask ? qmask : hmask);
+            } else {
+                const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
+                for (int p = 0; p < (int)c->world && !s_ab; p++) {
+                    if (!(qmask & (1u << p))) continue;
+                    const unsigned long long* ret = d41x_xc_nway(c, p, TP_NWAY_TX_OFF);
+                    if (blockIdx.x == 0 && d41x_xc_ld(ret) < tgt) c->gate_waits += 1;
+                    const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
+                    unsigned ns = 64, cap = 2048u;
+                    while (d41x_xc_ld(ret) < tgt) {
+                        if (d41x_xc_ld(ab)) { s_ab = 1; break; }
+                        if (d41x_xc_now() >= deadline) { d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11); s_ab = 1; break; }
+                        __nanosleep(ns);
+                        if (ns < cap) ns <<= 1;
+                    }
                 }
+                if (!s_ab) asm volatile("fence.acquire.sys;" ::: "memory");
             }
-            if (!s_ab) asm volatile("fence.acquire.sys;" ::: "memory");
         }
     }
     __syncthreads();
     unsigned char* slot = c->send_ring + (size_t)s * c->slot_stride;
     if (!s_ab) {
         const unsigned n16 = nbytes >> 4;
-        uint4* dst = (uint4*)slot;
         const uint4* s4 = (const uint4*)src;
-        for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += gridDim.x * blockDim.x) dst[i] = s4[i];
+        if (is_p2p) {
+            const int w = (int)c->world;
+            const int rk = (int)c->rank;
+            const TpP2pPeers* p2p = c->p2p;
+            const size_t os_off = ((size_t)rk * (size_t)TP_RING_SLOTS + (size_t)(e & (TP_RING_SLOTS - 1))) * c->slot_stride;
+            for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += gridDim.x * blockDim.x) {
+                const uint4 v = s4[i];
+                for (int step = 1; step < w; step++) {
+                    const int p = (rk + step) % w;
+                    if (hmask & (1u << p)) ((uint4*)(p2p->oneshot_recv[p] + os_off))[i] = v;
+                }
+            }
+        } else {
+            uint4* dst = (uint4*)slot;
+            for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += gridDim.x * blockDim.x) dst[i] = s4[i];
+        }
     }
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -4762,14 +5200,18 @@ static __device__ __forceinline__ void d41x_xc8_hier_stage_body(
         if (prev == gridDim.x - 1) {
             __threadfence_system();
             *arrive = 0u;
-            c->epoch = e;
-            if (c->qp_mask) c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = d41x_hier8_mask((int)c->rank, hop);
+            tp_ctx_set_epoch(c, e);
+            if (c->qp_mask) c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = hmask;
             if (!d41x_xc_ld(d41x_xc_flag(c, TP_F_ABORT))) {
                 const unsigned wire = (nbytes + 7u) & ~7u;
-                const unsigned long long hflag = (hop == 1) ? TP_LEN_FLAG_HIER1 : TP_LEN_FLAG_HIER2;
-                *(unsigned long long*)(slot + wire) = e;
-                c->len_local[e & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e, wire) | hflag;
-                d41x_xc_st_rel(d41x_xc_flag(c, TP_F_GPU_READY), e);
+                if (is_p2p) {
+                    d41x_p2p_pub_os(c, e, wire, hmask);
+                } else {
+                    const unsigned long long hflag = (hop == 1) ? TP_LEN_FLAG_HIER1 : TP_LEN_FLAG_HIER2;
+                    *(unsigned long long*)(slot + wire) = e;
+                    c->len_local[e & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e, wire) | hflag;
+                    d41x_xc_st_rel(d41x_xc_flag(c, TP_F_GPU_READY), e);
+                }
             }
         }
     }
@@ -4934,7 +5376,7 @@ extern "C" __global__ void __launch_bounds__(256) d41x_xc_collect_hc_post(
     auto load_peer4 = [&](int p) -> float4 {
         if (p == rk) return l4;
         const unsigned char* sl = (world == 2)
-            ? (cr->recv_ring + (size_t)(er & (TP_RING_SLOTS - 1)) * cr->slot_stride)
+            ? d41x_xc_w2_recv_slot(cr, er)
             : d41x_xc_os_slot(cr, p, er);
         return wire_bf16 ? d41x_b16x4_to_f4(d41x_xc_ldcv2_u32((const uint2*)sl + i4))
                          : d41x_xc_ldcv4((const float4*)sl + i4);
@@ -5025,27 +5467,33 @@ static __device__ __forceinline__ void d41x_rsag_stage_body(
     D41_PDL_ENTRY();
     const unsigned long long e = c->epoch + 1;
     const unsigned s = (unsigned)(e & (TP_RING_SLOTS - 1));
+    const int is_p2p = d41x_p2p_on(c);
+    const unsigned all_peers = ((1u << c->world) - 1u) & ~(1u << c->rank);
     __shared__ int s_ab;
     if (threadIdx.x == 0) {
         s_ab = 0;
         if (e > TP_RING_SLOTS) {
             const unsigned long long tgt = e - TP_RING_SLOTS;
-            const unsigned qmask = c->qp_mask ? c->qp_mask[tgt & (TP_QPMASK_SLOTS - 1)] : 0u;
-            const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
-            for (int p = 0; p < (int)c->world && !s_ab; p++) {
-                if (!(qmask & (1u << p))) continue;
-                const unsigned long long* ret = d41x_xc_nway(c, p, TP_NWAY_TX_OFF);
-                if (blockIdx.x == 0 && d41x_xc_ld(ret) < tgt) c->gate_waits += 1;
-                const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
-                unsigned ns = 64, cap = 2048u;
-                while (d41x_xc_ld(ret) < tgt) {
-                    if (d41x_xc_ld(ab)) { s_ab = 1; break; }
-                    if (d41x_xc_now() >= deadline) { d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11); s_ab = 1; break; }
-                    __nanosleep(ns);
-                    if (ns < cap) ns <<= 1;
+            const unsigned qmask = c->qp_mask ? c->qp_mask[tgt & (TP_QPMASK_SLOTS - 1)] : all_peers;
+            if (is_p2p) {
+                s_ab = d41x_p2p_reuse_wait(c, tgt, qmask ? qmask : all_peers);
+            } else {
+                const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
+                for (int p = 0; p < (int)c->world && !s_ab; p++) {
+                    if (!(qmask & (1u << p))) continue;
+                    const unsigned long long* ret = d41x_xc_nway(c, p, TP_NWAY_TX_OFF);
+                    if (blockIdx.x == 0 && d41x_xc_ld(ret) < tgt) c->gate_waits += 1;
+                    const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
+                    unsigned ns = 64, cap = 2048u;
+                    while (d41x_xc_ld(ret) < tgt) {
+                        if (d41x_xc_ld(ab)) { s_ab = 1; break; }
+                        if (d41x_xc_now() >= deadline) { d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11); s_ab = 1; break; }
+                        __nanosleep(ns);
+                        if (ns < cap) ns <<= 1;
+                    }
                 }
+                if (!s_ab) asm volatile("fence.acquire.sys;" ::: "memory");
             }
-            if (!s_ab) asm volatile("fence.acquire.sys;" ::: "memory");
         }
     }
     __syncthreads();
@@ -5059,14 +5507,15 @@ static __device__ __forceinline__ void d41x_rsag_stage_body(
         const unsigned tid = blockIdx.x * blockDim.x + threadIdx.x;
         const int w = (int)c->world;
         const int rk = (int)c->rank;
-        for (int p = 0; p < w; p++) {
-            if (p == rk) continue;
+        for (int step = 1; step < w; step++) {
+            const int p = (rk + step) % w;
             const float4* sp = (const float4*)(src + (size_t)p * chunk);
+            unsigned char* dbase = is_p2p ? d41x_p2p_os_peer_slot(c, p, e) : (slot + (size_t)p * a2a_stride);
             if constexpr (B16) {
-                uint2* dp = (uint2*)(slot + (size_t)p * a2a_stride);
+                uint2* dp = (uint2*)dbase;
                 for (unsigned i = tid; i < n4; i += stride) dp[i] = d41x_f4_to_b16x4(sp[i]);
             } else {
-                float4* dp = (float4*)(slot + (size_t)p * a2a_stride);
+                float4* dp = (float4*)dbase;
                 for (unsigned i = tid; i < n4; i += stride) dp[i] = sp[i];
             }
         }
@@ -5078,16 +5527,20 @@ static __device__ __forceinline__ void d41x_rsag_stage_body(
         if (prev == gridDim.x - 1) {
             __threadfence_system();
             *arrive = 0u;
-            c->epoch = e;
+            tp_ctx_set_epoch(c, e);
             if (c->world > 2 && c->qp_mask)
-                c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = ((1u << c->world) - 1u) & ~(1u << c->rank);
+                c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = all_peers;
             if (!d41x_xc_ld(d41x_xc_flag(c, TP_F_ABORT))) {
-                for (int p = 0; p < (int)c->world; p++) {
-                    if (p == (int)c->rank) continue;
-                    *(unsigned long long*)(slot + (size_t)p * a2a_stride + wire) = e;
+                if (is_p2p) {
+                    d41x_p2p_pub_os(c, e, wire, all_peers);
+                } else {
+                    for (int p = 0; p < (int)c->world; p++) {
+                        if (p == (int)c->rank) continue;
+                        *(unsigned long long*)(slot + (size_t)p * a2a_stride + wire) = e;
+                    }
+                    c->len_local[e & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e, wire) | TP_LEN_FLAG_A2A;
+                    d41x_xc_st_rel(d41x_xc_flag(c, TP_F_GPU_READY), e);
                 }
-                c->len_local[e & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e, wire) | TP_LEN_FLAG_A2A;
-                d41x_xc_st_rel(d41x_xc_flag(c, TP_F_GPU_READY), e);
             }
         }
     }
@@ -5103,6 +5556,8 @@ static __device__ __forceinline__ void d41x_rsag_collect_stage_body(
     const unsigned s2 = (unsigned)(e2 & (TP_RING_SLOTS - 1));
     const unsigned eb = B16 ? 2u : 4u;
     const unsigned wire = ((chunk * eb) + 7u) & ~7u;
+    const int is_p2p = d41x_p2p_on(c);
+    const unsigned all_peers = ((1u << c->world) - 1u) & ~(1u << c->rank);
     __shared__ int s_ab;
     if (threadIdx.x == 0) {
         int ab = 0;
@@ -5116,22 +5571,26 @@ static __device__ __forceinline__ void d41x_rsag_collect_stage_body(
                           : d41x_xc_gate_single(c, e1, nullptr);
             if (!ab && e2 > TP_RING_SLOTS) {
                 const unsigned long long tgt = e2 - TP_RING_SLOTS;
-                const unsigned qmask = c->qp_mask ? c->qp_mask[tgt & (TP_QPMASK_SLOTS - 1)] : 0u;
-                const unsigned long long* abp = d41x_xc_flag(c, TP_F_ABORT);
-                for (int p = 0; p < (int)c->world && !ab; p++) {
-                    if (!(qmask & (1u << p))) continue;
-                    const unsigned long long* ret = d41x_xc_nway(c, p, TP_NWAY_TX_OFF);
-                    if (d41x_xc_ld(ret) < tgt) c->gate_waits += 1;
-                    const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
-                    unsigned ns = 64, cap = 2048u;
-                    while (d41x_xc_ld(ret) < tgt) {
-                        if (d41x_xc_ld(abp)) { ab = 1; break; }
-                        if (d41x_xc_now() >= deadline) { d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11); ab = 1; break; }
-                        __nanosleep(ns);
-                        if (ns < cap) ns <<= 1;
+                const unsigned qmask = c->qp_mask ? c->qp_mask[tgt & (TP_QPMASK_SLOTS - 1)] : all_peers;
+                if (is_p2p) {
+                    ab = d41x_p2p_reuse_wait(c, tgt, qmask ? qmask : all_peers);
+                } else {
+                    const unsigned long long* abp = d41x_xc_flag(c, TP_F_ABORT);
+                    for (int p = 0; p < (int)c->world && !ab; p++) {
+                        if (!(qmask & (1u << p))) continue;
+                        const unsigned long long* ret = d41x_xc_nway(c, p, TP_NWAY_TX_OFF);
+                        if (d41x_xc_ld(ret) < tgt) c->gate_waits += 1;
+                        const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
+                        unsigned ns = 64, cap = 2048u;
+                        while (d41x_xc_ld(ret) < tgt) {
+                            if (d41x_xc_ld(abp)) { ab = 1; break; }
+                            if (d41x_xc_now() >= deadline) { d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11); ab = 1; break; }
+                            __nanosleep(ns);
+                            if (ns < cap) ns <<= 1;
+                        }
                     }
+                    if (!ab) asm volatile("fence.acquire.sys;" ::: "memory");
                 }
-                if (!ab) asm volatile("fence.acquire.sys;" ::: "memory");
             }
             if (rel != nullptr && gridDim.x > 1) {
                 d41x_xc_st_rel_gpu(rel, ab ? (e1 | 0x8000000000000000ull) : e1);
@@ -5149,6 +5608,8 @@ static __device__ __forceinline__ void d41x_rsag_collect_stage_body(
     const unsigned tid = blockIdx.x * blockDim.x + threadIdx.x;
     float4* my4 = (float4*)(buf + (size_t)rk * chunk);
     unsigned char* slot2 = c->send_ring + (size_t)s2 * c->slot_stride;
+    const TpP2pPeers* p2p = is_p2p ? c->p2p : nullptr;
+    const size_t os_off2 = ((size_t)rk * (size_t)TP_RING_SLOTS + (size_t)s2) * c->slot_stride;
 
     const unsigned char* P[8];
 #pragma unroll
@@ -5162,6 +5623,16 @@ static __device__ __forceinline__ void d41x_rsag_collect_stage_body(
             return (p == rk) ? my4[i] : d41x_xc_ldcv4((const float4*)P[p] + i);
         }
     };
+    auto store_out = [&](unsigned i, float4 sum) {
+        if constexpr (B16) {
+            uint2 b = d41x_f4_to_b16x4(sum);
+            if (!is_p2p) ((uint2*)slot2)[i] = b;
+            my4[i] = d41x_b16x4_to_f4(b);
+        } else {
+            if (!is_p2p) ((float4*)slot2)[i] = sum;
+            my4[i] = sum;
+        }
+    };
 
     if (w == 8) {
         for (unsigned i = tid; i < n4; i += stride) {
@@ -5173,14 +5644,7 @@ static __device__ __forceinline__ void d41x_rsag_collect_stage_body(
                 ((a[0].y + a[2].y) + (a[4].y + a[6].y)) + ((a[1].y + a[3].y) + (a[5].y + a[7].y)),
                 ((a[0].z + a[2].z) + (a[4].z + a[6].z)) + ((a[1].z + a[3].z) + (a[5].z + a[7].z)),
                 ((a[0].w + a[2].w) + (a[4].w + a[6].w)) + ((a[1].w + a[3].w) + (a[5].w + a[7].w)));
-            if constexpr (B16) {
-                uint2 b = d41x_f4_to_b16x4(sum);
-                ((uint2*)slot2)[i] = b;
-                my4[i] = d41x_b16x4_to_f4(b);
-            } else {
-                ((float4*)slot2)[i] = sum;
-                my4[i] = sum;
-            }
+            store_out(i, sum);
         }
     } else if (w == 4) {
         for (unsigned i = tid; i < n4; i += stride) {
@@ -5188,14 +5652,7 @@ static __device__ __forceinline__ void d41x_rsag_collect_stage_body(
             float4 sum = make_float4(
                 (a0.x + a2.x) + (a1.x + a3.x), (a0.y + a2.y) + (a1.y + a3.y),
                 (a0.z + a2.z) + (a1.z + a3.z), (a0.w + a2.w) + (a1.w + a3.w));
-            if constexpr (B16) {
-                uint2 b = d41x_f4_to_b16x4(sum);
-                ((uint2*)slot2)[i] = b;
-                my4[i] = d41x_b16x4_to_f4(b);
-            } else {
-                ((float4*)slot2)[i] = sum;
-                my4[i] = sum;
-            }
+            store_out(i, sum);
         }
     } else {
         for (unsigned i = tid; i < n4; i += stride) {
@@ -5204,31 +5661,53 @@ static __device__ __forceinline__ void d41x_rsag_collect_stage_body(
                 float4 v = load_p(p, i);
                 sum.x += v.x; sum.y += v.y; sum.z += v.z; sum.w += v.w;
             }
+            store_out(i, sum);
+        }
+    }
+    // Peer-outer, contiguous-inner BAR1 bursts from hot L1/L2 `my4` so PCIe write-combining
+    // coalesces full 256B/512B bursts instead of interleaving tiny stores across peers.
+    if (is_p2p) {
+        for (int step = 1; step < w; step++) {
+            unsigned char* dbase = p2p->oneshot_recv[(rk + step) % w] + os_off2;
             if constexpr (B16) {
-                uint2 b = d41x_f4_to_b16x4(sum);
-                ((uint2*)slot2)[i] = b;
-                my4[i] = d41x_b16x4_to_f4(b);
+                uint2* dp = (uint2*)dbase;
+                for (unsigned i = tid; i < n4; i += stride) dp[i] = d41x_f4_to_b16x4(my4[i]);
             } else {
-                ((float4*)slot2)[i] = sum;
-                my4[i] = sum;
+                float4* dp = (float4*)dbase;
+                for (unsigned i = tid; i < n4; i += stride) dp[i] = my4[i];
             }
         }
     }
 
     __syncthreads();
     if (threadIdx.x == 0) {
-        __threadfence_system();
-        const unsigned prev = atomicAdd(arrive, 1u);
-        if (prev == gridDim.x - 1) {
+        if (is_p2p) {
+            int is_last = 1;
+            if (gridDim.x > 1) {
+                __threadfence_system();
+                is_last = (atomicAdd(arrive, 1u) == gridDim.x - 1);
+                if (is_last) { __threadfence_system(); *arrive = 0u; }
+            }
+            if (is_last) {
+                c->epoch = e2;
+                if (c->world > 2 && c->qp_mask)
+                    c->qp_mask[e2 & (TP_QPMASK_SLOTS - 1)] = all_peers;
+                d41x_p2p_pub_os(c, e2, wire, all_peers);
+            }
+        } else {
             __threadfence_system();
-            *arrive = 0u;
-            c->epoch = e2;
-            if (c->world > 2 && c->qp_mask)
-                c->qp_mask[e2 & (TP_QPMASK_SLOTS - 1)] = ((1u << c->world) - 1u) & ~(1u << c->rank);
-            if (!d41x_xc_ld(d41x_xc_flag(c, TP_F_ABORT))) {
-                *(unsigned long long*)(slot2 + wire) = e2;
-                c->len_local[e2 & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e2, wire);
-                d41x_xc_st_rel(d41x_xc_flag(c, TP_F_GPU_READY), e2);
+            const unsigned prev = atomicAdd(arrive, 1u);
+            if (prev == gridDim.x - 1) {
+                __threadfence_system();
+                *arrive = 0u;
+                tp_ctx_set_epoch(c, e2);
+                if (c->world > 2 && c->qp_mask)
+                    c->qp_mask[e2 & (TP_QPMASK_SLOTS - 1)] = all_peers;
+                if (!d41x_xc_ld(d41x_xc_flag(c, TP_F_ABORT))) {
+                    *(unsigned long long*)(slot2 + wire) = e2;
+                    c->len_local[e2 & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e2, wire);
+                    d41x_xc_st_rel(d41x_xc_flag(c, TP_F_GPU_READY), e2);
+                }
             }
         }
     }
@@ -5403,27 +5882,33 @@ static __device__ __forceinline__ void d41x_rsag_stage_bf16_q8_body(
     D41_PDL_ENTRY();
     const unsigned long long e = c->epoch + 1;
     const unsigned s = (unsigned)(e & (TP_RING_SLOTS - 1));
+    const int is_p2p = d41x_p2p_on(c);
+    const unsigned all_peers = ((1u << c->world) - 1u) & ~(1u << c->rank);
     __shared__ int s_ab;
     if (threadIdx.x == 0) {
         s_ab = 0;
         if (e > TP_RING_SLOTS) {
             const unsigned long long tgt = e - TP_RING_SLOTS;
-            const unsigned qmask = c->qp_mask ? c->qp_mask[tgt & (TP_QPMASK_SLOTS - 1)] : 0u;
-            const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
-            for (int p = 0; p < (int)c->world && !s_ab; p++) {
-                if (!(qmask & (1u << p))) continue;
-                const unsigned long long* ret = d41x_xc_nway(c, p, TP_NWAY_TX_OFF);
-                if (blockIdx.x == 0 && d41x_xc_ld(ret) < tgt) c->gate_waits += 1;
-                const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
-                unsigned ns = 64, cap = 2048u;
-                while (d41x_xc_ld(ret) < tgt) {
-                    if (d41x_xc_ld(ab)) { s_ab = 1; break; }
-                    if (d41x_xc_now() >= deadline) { d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11); s_ab = 1; break; }
-                    __nanosleep(ns);
-                    if (ns < cap) ns <<= 1;
+            const unsigned qmask = c->qp_mask ? c->qp_mask[tgt & (TP_QPMASK_SLOTS - 1)] : all_peers;
+            if (is_p2p) {
+                s_ab = d41x_p2p_reuse_wait(c, tgt, qmask ? qmask : all_peers);
+            } else {
+                const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
+                for (int p = 0; p < (int)c->world && !s_ab; p++) {
+                    if (!(qmask & (1u << p))) continue;
+                    const unsigned long long* ret = d41x_xc_nway(c, p, TP_NWAY_TX_OFF);
+                    if (blockIdx.x == 0 && d41x_xc_ld(ret) < tgt) c->gate_waits += 1;
+                    const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
+                    unsigned ns = 64, cap = 2048u;
+                    while (d41x_xc_ld(ret) < tgt) {
+                        if (d41x_xc_ld(ab)) { s_ab = 1; break; }
+                        if (d41x_xc_now() >= deadline) { d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11); s_ab = 1; break; }
+                        __nanosleep(ns);
+                        if (ns < cap) ns <<= 1;
+                    }
                 }
+                if (!s_ab) asm volatile("fence.acquire.sys;" ::: "memory");
             }
-            if (!s_ab) asm volatile("fence.acquire.sys;" ::: "memory");
         }
     }
     __syncthreads();
@@ -5437,11 +5922,12 @@ static __device__ __forceinline__ void d41x_rsag_stage_bf16_q8_body(
         const unsigned lane = threadIdx.x & 31u;
         const int w = (int)c->world;
         const int rk = (int)c->rank;
-        for (int p = 0; p < w; p++) {
-            if (p == rk) continue;
+        for (int step = 1; step < w; step++) {
+            const int p = (rk + step) % w;
             const uint2* sp = (const uint2*)(src + (size_t)p * chunk);
-            unsigned* dp_q = (unsigned*)(slot + (size_t)p * a2a_stride);
-            unsigned short* dp_s = (unsigned short*)(slot + (size_t)p * a2a_stride + (size_t)nb * 128u);
+            unsigned char* dbase = is_p2p ? d41x_p2p_os_peer_slot(c, p, e) : (slot + (size_t)p * a2a_stride);
+            unsigned* dp_q = (unsigned*)dbase;
+            unsigned short* dp_s = (unsigned short*)(dbase + (size_t)nb * 128u);
             for (unsigned b = warp_id; b < nb; b += n_warps) {
                 const float4 fr = d41x_rht32_fwd4(d41x_b16x4_to_f4(sp[b * 32u + lane]), lane);
                 unsigned short sc_b16;
@@ -5458,16 +5944,20 @@ static __device__ __forceinline__ void d41x_rsag_stage_bf16_q8_body(
         if (prev == gridDim.x - 1) {
             __threadfence_system();
             *arrive = 0u;
-            c->epoch = e;
+            tp_ctx_set_epoch(c, e);
             if (c->world > 2 && c->qp_mask)
-                c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = ((1u << c->world) - 1u) & ~(1u << c->rank);
+                c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = all_peers;
             if (!d41x_xc_ld(d41x_xc_flag(c, TP_F_ABORT))) {
-                for (int p = 0; p < (int)c->world; p++) {
-                    if (p == (int)c->rank) continue;
-                    *(unsigned long long*)(slot + (size_t)p * a2a_stride + wire) = e;
+                if (is_p2p) {
+                    d41x_p2p_pub_os(c, e, wire, all_peers);
+                } else {
+                    for (int p = 0; p < (int)c->world; p++) {
+                        if (p == (int)c->rank) continue;
+                        *(unsigned long long*)(slot + (size_t)p * a2a_stride + wire) = e;
+                    }
+                    c->len_local[e & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e, wire) | TP_LEN_FLAG_A2A;
+                    d41x_xc_st_rel(d41x_xc_flag(c, TP_F_GPU_READY), e);
                 }
-                c->len_local[e & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e, wire) | TP_LEN_FLAG_A2A;
-                d41x_xc_st_rel(d41x_xc_flag(c, TP_F_GPU_READY), e);
             }
         }
     }
@@ -5483,6 +5973,8 @@ static __device__ __forceinline__ void d41x_rsag_collect_stage_bf16_q8_body(
     const unsigned s2 = (unsigned)(e2 & (TP_RING_SLOTS - 1));
     const unsigned nb = chunk >> 7;
     const unsigned wire = ((nb * 130u) + 7u) & ~7u;
+    const int is_p2p = d41x_p2p_on(c);
+    const unsigned all_peers = ((1u << c->world) - 1u) & ~(1u << c->rank);
     __shared__ int s_ab;
     if (threadIdx.x == 0) {
         int ab = 0;
@@ -5496,22 +5988,26 @@ static __device__ __forceinline__ void d41x_rsag_collect_stage_bf16_q8_body(
                           : d41x_xc_gate_single(c, e1, nullptr);
             if (!ab && e2 > TP_RING_SLOTS) {
                 const unsigned long long tgt = e2 - TP_RING_SLOTS;
-                const unsigned qmask = c->qp_mask ? c->qp_mask[tgt & (TP_QPMASK_SLOTS - 1)] : 0u;
-                const unsigned long long* abp = d41x_xc_flag(c, TP_F_ABORT);
-                for (int p = 0; p < (int)c->world && !ab; p++) {
-                    if (!(qmask & (1u << p))) continue;
-                    const unsigned long long* ret = d41x_xc_nway(c, p, TP_NWAY_TX_OFF);
-                    if (d41x_xc_ld(ret) < tgt) c->gate_waits += 1;
-                    const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
-                    unsigned ns = 64, cap = 2048u;
-                    while (d41x_xc_ld(ret) < tgt) {
-                        if (d41x_xc_ld(abp)) { ab = 1; break; }
-                        if (d41x_xc_now() >= deadline) { d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11); ab = 1; break; }
-                        __nanosleep(ns);
-                        if (ns < cap) ns <<= 1;
+                const unsigned qmask = c->qp_mask ? c->qp_mask[tgt & (TP_QPMASK_SLOTS - 1)] : all_peers;
+                if (is_p2p) {
+                    ab = d41x_p2p_reuse_wait(c, tgt, qmask ? qmask : all_peers);
+                } else {
+                    const unsigned long long* abp = d41x_xc_flag(c, TP_F_ABORT);
+                    for (int p = 0; p < (int)c->world && !ab; p++) {
+                        if (!(qmask & (1u << p))) continue;
+                        const unsigned long long* ret = d41x_xc_nway(c, p, TP_NWAY_TX_OFF);
+                        if (d41x_xc_ld(ret) < tgt) c->gate_waits += 1;
+                        const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
+                        unsigned ns = 64, cap = 2048u;
+                        while (d41x_xc_ld(ret) < tgt) {
+                            if (d41x_xc_ld(abp)) { ab = 1; break; }
+                            if (d41x_xc_now() >= deadline) { d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11); ab = 1; break; }
+                            __nanosleep(ns);
+                            if (ns < cap) ns <<= 1;
+                        }
                     }
+                    if (!ab) asm volatile("fence.acquire.sys;" ::: "memory");
                 }
-                if (!ab) asm volatile("fence.acquire.sys;" ::: "memory");
             }
             if (rel != nullptr && gridDim.x > 1) {
                 d41x_xc_st_rel_gpu(rel, ab ? (e1 | 0x8000000000000000ull) : e1);
@@ -5531,6 +6027,8 @@ static __device__ __forceinline__ void d41x_rsag_collect_stage_bf16_q8_body(
     unsigned char* slot2 = c->send_ring + (size_t)s2 * c->slot_stride;
     unsigned* dp2_q = (unsigned*)slot2;
     unsigned short* dp2_s = (unsigned short*)(slot2 + (size_t)nb * 128u);
+    const TpP2pPeers* p2p = is_p2p ? c->p2p : nullptr;
+    const size_t os_off2 = ((size_t)rk * (size_t)TP_RING_SLOTS + (size_t)s2) * c->slot_stride;
 
     __shared__ const unsigned char* s_P[8];
     if (threadIdx.x < 8) {
@@ -5571,8 +6069,16 @@ static __device__ __forceinline__ void d41x_rsag_collect_stage_bf16_q8_body(
         unsigned short sc2_b16;
         float sc2;
         const unsigned q2 = d41x_q8_pack_warp(sum, sc2_b16, sc2);
-        dp2_q[b * 32u + lane] = q2;
-        if (lane == 0) dp2_s[b] = sc2_b16;
+        if (is_p2p) {
+            for (int step = 1; step < w; step++) {
+                unsigned char* dst = p2p->oneshot_recv[(rk + step) % w] + os_off2;
+                ((unsigned*)dst)[b * 32u + lane] = q2;
+                if (lane == 0) ((unsigned short*)(dst + (size_t)nb * 128u))[b] = sc2_b16;
+            }
+        } else {
+            dp2_q[b * 32u + lane] = q2;
+            if (lane == 0) dp2_s[b] = sc2_b16;
+        }
         // Write exact quantized+RHT32_inv result to own slice -> 100% bitwise identical across all W ranks!
         my2[b * 32u + lane] = d41x_f4_to_b16x4(d41x_rht32_inv4(d41x_q8_unpack4(q2, sc2), lane));
     }
@@ -5584,13 +6090,17 @@ static __device__ __forceinline__ void d41x_rsag_collect_stage_bf16_q8_body(
         if (prev == gridDim.x - 1) {
             __threadfence_system();
             *arrive = 0u;
-            c->epoch = e2;
+            tp_ctx_set_epoch(c, e2);
             if (c->world > 2 && c->qp_mask)
-                c->qp_mask[e2 & (TP_QPMASK_SLOTS - 1)] = ((1u << c->world) - 1u) & ~(1u << c->rank);
+                c->qp_mask[e2 & (TP_QPMASK_SLOTS - 1)] = all_peers;
             if (!d41x_xc_ld(d41x_xc_flag(c, TP_F_ABORT))) {
-                *(unsigned long long*)(slot2 + wire) = e2;
-                c->len_local[e2 & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e2, wire);
-                d41x_xc_st_rel(d41x_xc_flag(c, TP_F_GPU_READY), e2);
+                if (is_p2p) {
+                    d41x_p2p_pub_os(c, e2, wire, all_peers);
+                } else {
+                    *(unsigned long long*)(slot2 + wire) = e2;
+                    c->len_local[e2 & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e2, wire);
+                    d41x_xc_st_rel(d41x_xc_flag(c, TP_F_GPU_READY), e2);
+                }
             }
         }
     }
@@ -5682,4 +6192,332 @@ extern "C" __global__ void d41x_rsagd_gather_bf16_q8_pipe(tp_dev_ctx* c1, tp_dev
                                                            unsigned read_back) {
     d41x_rsag_gather_bf16_q8_body(blockIdx.y ? c2 : c1, blockIdx.y ? buf2 : buf1, blockIdx.y ? ch2 : ch1,
                                   gpu_recv, rel2 ? (rel2 + blockIdx.y) : nullptr, read_back);
+}
+
+// =============================================================================
+// Decoupled PDL (`arXiv:2612.16928` §3.3 Fig. 9c): Per-Slice Producer-Overlapped Stage
+// =============================================================================
+// Producer (e.g. `d41x_md_dn`, `glm53_tfq5_moe_post_reduce_bf16_dpdl`, `k31_*_dpdl`,
+// `ergo_expert_norm_combine_fused_dpdl`) fires `griddepcontrol.launch_dependents` at entry
+// and sets `dpdl_rdy[s] = 1` (`st.release.gpu.global.u32`) as each output slice completes.
+// These stage kernels omit `griddepcontrol.wait` at entry, overlap the TX-ring reuse gate,
+// copy each slice into `send_ring` immediately upon `dpdl_rdy[s] == 1` (ringing Rail-0's
+// RDMA doorbell early on dual-rail while producer tail tiles are still executing!), then
+// execute `griddepcontrol.wait` at epilogue before the last CTA zeroes `dpdl_rdy[0..n_slices)`.
+// 0-ULP bit-identical to standard stage; 100% CUDA-graph replay safe; preserves PDL transitivity.
+static __device__ __forceinline__ unsigned d41x_dpdl_ld_acq(const unsigned* p) {
+    unsigned v;
+    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+static __device__ __forceinline__ void d41x_dpdl_st_zero(unsigned* p) {
+    asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" :: "l"(p), "r"(0u) : "memory");
+}
+static __device__ __forceinline__ void d41x_dpdl_wait_slice(tp_dev_ctx* c, const unsigned* rdy,
+                                                            unsigned sl, int& s_ab) {
+    if (threadIdx.x == 0 && !s_ab) {
+        const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
+        unsigned polls = 0u;
+        unsigned long long t0 = 0ull;
+        while (d41x_dpdl_ld_acq(rdy + sl) == 0u) {
+            if (d41x_xc_poll_abort(c, ab, polls, t0)) { s_ab = 1; break; }
+            __nanosleep(64u);
+        }
+    }
+    __syncthreads();
+}
+
+template <bool WORLD_NWAY, bool B16_WIRE>
+static __device__ __forceinline__ void d41x_dpdl_stage_body(
+        tp_dev_ctx* c, const void* src_rail, unsigned nbytes_rail, unsigned rail_off_bytes,
+        unsigned* arrive_rail, unsigned* arrive_all, unsigned* dpdl_rdy,
+        unsigned n_slices, unsigned rows, unsigned row_bytes, unsigned long long* tr) {
+    const unsigned long long t_in = d41x_xc_now();
+    D41_PDL_RELEASE();   // launch collect early; NO griddepcontrol.wait at entry!
+    const unsigned long long e = c->epoch + 1;
+    const unsigned s = (unsigned)(e & (TP_RING_SLOTS - 1));
+    const int is_p2p = d41x_p2p_on(c);
+    const unsigned all_peers = WORLD_NWAY ? (((1u << c->world) - 1u) & ~(1u << c->rank)) : (1u << (1 - c->rank));
+    __shared__ int s_ab;
+    __shared__ int s_last;
+    if (threadIdx.x == 0) {
+        s_ab = 0;
+        if (e > TP_RING_SLOTS) {
+            const unsigned long long tgt = e - TP_RING_SLOTS;
+            if (is_p2p) {
+                const unsigned qmask = (WORLD_NWAY && c->qp_mask) ? c->qp_mask[tgt & (TP_QPMASK_SLOTS - 1)] : all_peers;
+                s_ab = d41x_p2p_reuse_wait(c, tgt, qmask ? qmask : all_peers);
+            } else {
+                const unsigned long long* ab = d41x_xc_flag(c, TP_F_ABORT);
+                if constexpr (WORLD_NWAY) {
+                    const unsigned qmask = c->qp_mask ? c->qp_mask[tgt & (TP_QPMASK_SLOTS - 1)] : 0u;
+                    for (int p = 0; p < (int)c->world && !s_ab; p++) {
+                        if (!(qmask & (1u << p))) continue;
+                        const unsigned long long* ret = d41x_xc_nway(c, p, TP_NWAY_TX_OFF);
+                        if (blockIdx.x == 0 && d41x_xc_ld(ret) < tgt) c->gate_waits += 1;
+                        const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
+                        unsigned ns = 64u, cap = 2048u;
+                        while (d41x_xc_ld(ret) < tgt) {
+                            if (d41x_xc_ld(ab)) { s_ab = 1; break; }
+                            if (d41x_xc_now() >= deadline) { d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11); s_ab = 1; break; }
+                            __nanosleep(ns);
+                            if (ns < cap) ns <<= 1;
+                        }
+                    }
+                } else {
+                    const unsigned long long* ret = d41x_xc_flag(c, TP_F_TX_RETIRED);
+                    if (blockIdx.x == 0 && d41x_xc_ld(ret) < tgt) c->gate_waits += 1;
+                    const unsigned long long deadline = d41x_xc_now() + K1_GATE_WAIT_NS;
+                    unsigned ns = 64u, cap = 2048u;
+                    while (d41x_xc_ld(ret) < tgt) {
+                        if (d41x_xc_ld(ab)) { s_ab = 1; break; }
+                        if (d41x_xc_now() >= deadline) { d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11); s_ab = 1; break; }
+                        __nanosleep(ns);
+                        if (ns < cap) ns <<= 1;
+                    }
+                }
+                if (!s_ab) asm volatile("fence.acquire.sys;" ::: "memory");
+            }
+        }
+        if (blockIdx.x == 0) {
+            d41x_xc_stamp(tr, e, D41X_XC_TR_S_IN, t_in);
+            d41x_xc_stamp(tr, e, D41X_XC_TR_S_GO, d41x_xc_now());
+        }
+    }
+    __syncthreads();
+
+    unsigned char* slot = (!WORLD_NWAY && is_p2p) ? d41x_p2p_w2_peer_slot(c, e) : (c->send_ring + (size_t)s * c->slot_stride);
+    const TpP2pPeers* p2p = (WORLD_NWAY && is_p2p) ? c->p2p : nullptr;
+    const int p2p_w = (int)c->world;
+    const int p2p_rk = (int)c->rank;
+    const size_t p2p_os_off = ((size_t)p2p_rk * (size_t)TP_RING_SLOTS + (size_t)s) * c->slot_stride;
+    const unsigned char* src_b = (const unsigned char*)src_rail;
+    const unsigned rail_end = rail_off_bytes + nbytes_rail;
+
+    if (!s_ab && n_slices > 0u) {
+        if (rows <= 1u) {
+            // Mode 0: contiguous slices of `slice_bytes` covering `[0..row_bytes)` (last slice may be shorter).
+            const unsigned slice_bytes = (row_bytes + n_slices - 1u) / n_slices;
+            const unsigned s_beg = rail_off_bytes / slice_bytes;
+            unsigned s_end = (rail_end + slice_bytes - 1u) / slice_bytes;
+            if (s_end > n_slices) s_end = n_slices;
+            for (unsigned sl = s_beg + blockIdx.x; sl < s_end; sl += gridDim.x) {
+                d41x_dpdl_wait_slice(c, dpdl_rdy, sl, s_ab);
+                if (s_ab) break;
+                const unsigned g_lo = sl * slice_bytes;
+                unsigned g_hi = g_lo + slice_bytes;
+                if (g_hi > row_bytes) g_hi = row_bytes;
+                const unsigned lo = (g_lo > rail_off_bytes) ? g_lo : rail_off_bytes;
+                const unsigned hi = (g_hi < rail_end) ? g_hi : rail_end;
+                if (lo < hi) {
+                    const unsigned off = lo - rail_off_bytes;
+                    const unsigned n16 = (hi - lo) >> 4;
+                    if constexpr (B16_WIRE) {
+                        const float4* s4 = (const float4*)(src_b + off);
+                        if constexpr (WORLD_NWAY) {
+                            if (is_p2p) {
+                                for (int step = 1; step < p2p_w; step++) {
+                                    uint2* dst2 = (uint2*)(p2p->oneshot_recv[(p2p_rk + step) % p2p_w] + p2p_os_off + (off >> 1));
+                                    for (unsigned i = threadIdx.x; i < n16; i += blockDim.x) dst2[i] = d41x_f4_to_b16x4(s4[i]);
+                                }
+                            } else {
+                                uint2* dst2 = (uint2*)(slot + (off >> 1));
+                                for (unsigned i = threadIdx.x; i < n16; i += blockDim.x) dst2[i] = d41x_f4_to_b16x4(s4[i]);
+                            }
+                        } else {
+                            uint2* dst2 = (uint2*)(slot + (off >> 1));
+                            for (unsigned i = threadIdx.x; i < n16; i += blockDim.x) dst2[i] = d41x_f4_to_b16x4(s4[i]);
+                        }
+                    } else {
+                        const uint4* s4 = (const uint4*)(src_b + off);
+                        if constexpr (WORLD_NWAY) {
+                            if (is_p2p) {
+                                for (int step = 1; step < p2p_w; step++) {
+                                    uint4* dst4 = (uint4*)(p2p->oneshot_recv[(p2p_rk + step) % p2p_w] + p2p_os_off + off);
+                                    for (unsigned i = threadIdx.x; i < n16; i += blockDim.x) dst4[i] = s4[i];
+                                }
+                            } else {
+                                uint4* dst4 = (uint4*)(slot + off);
+                                for (unsigned i = threadIdx.x; i < n16; i += blockDim.x) dst4[i] = s4[i];
+                            }
+                        } else {
+                            uint4* dst4 = (uint4*)(slot + off);
+                            for (unsigned i = threadIdx.x; i < n16; i += blockDim.x) dst4[i] = s4[i];
+                        }
+                    }
+                }
+            }
+        } else {
+            // Mode 1: column-block slices `cb in 0..n_slices` (`cb_bytes = row_bytes / n_slices`) across `rows`.
+            const unsigned cb_bytes = row_bytes / n_slices;
+            for (unsigned cb = blockIdx.x; cb < n_slices; cb += gridDim.x) {
+                d41x_dpdl_wait_slice(c, dpdl_rdy, cb, s_ab);
+                if (s_ab) break;
+                const unsigned cb_off = cb * cb_bytes;
+                for (unsigned r = 0u; r < rows; ++r) {
+                    const unsigned g_lo = r * row_bytes + cb_off;
+                    const unsigned g_hi = g_lo + cb_bytes;
+                    const unsigned lo = (g_lo > rail_off_bytes) ? g_lo : rail_off_bytes;
+                    const unsigned hi = (g_hi < rail_end) ? g_hi : rail_end;
+                    if (lo < hi) {
+                        const unsigned off = lo - rail_off_bytes;
+                        const unsigned n16 = (hi - lo) >> 4;
+                        if constexpr (B16_WIRE) {
+                            const float4* s4 = (const float4*)(src_b + off);
+                            if constexpr (WORLD_NWAY) {
+                                if (is_p2p) {
+                                    for (int step = 1; step < p2p_w; step++) {
+                                        uint2* dst2 = (uint2*)(p2p->oneshot_recv[(p2p_rk + step) % p2p_w] + p2p_os_off + (off >> 1));
+                                        for (unsigned i = threadIdx.x; i < n16; i += blockDim.x) dst2[i] = d41x_f4_to_b16x4(s4[i]);
+                                    }
+                                } else {
+                                    uint2* dst2 = (uint2*)(slot + (off >> 1));
+                                    for (unsigned i = threadIdx.x; i < n16; i += blockDim.x) dst2[i] = d41x_f4_to_b16x4(s4[i]);
+                                }
+                            } else {
+                                uint2* dst2 = (uint2*)(slot + (off >> 1));
+                                for (unsigned i = threadIdx.x; i < n16; i += blockDim.x) dst2[i] = d41x_f4_to_b16x4(s4[i]);
+                            }
+                        } else {
+                            const uint4* s4 = (const uint4*)(src_b + off);
+                            if constexpr (WORLD_NWAY) {
+                                if (is_p2p) {
+                                    for (int step = 1; step < p2p_w; step++) {
+                                        uint4* dst4 = (uint4*)(p2p->oneshot_recv[(p2p_rk + step) % p2p_w] + p2p_os_off + off);
+                                        for (unsigned i = threadIdx.x; i < n16; i += blockDim.x) dst4[i] = s4[i];
+                                    }
+                                } else {
+                                    uint4* dst4 = (uint4*)(slot + off);
+                                    for (unsigned i = threadIdx.x; i < n16; i += blockDim.x) dst4[i] = s4[i];
+                                }
+                            } else {
+                                uint4* dst4 = (uint4*)(slot + off);
+                                for (unsigned i = threadIdx.x; i < n16; i += blockDim.x) dst4[i] = s4[i];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        if (is_p2p) {
+            int is_last = 1;
+            if (gridDim.x > 1u) {
+                __threadfence_system();
+                is_last = (atomicAdd(arrive_rail, 1u) == gridDim.x - 1u);
+                if (is_last) { __threadfence_system(); *arrive_rail = 0u; }
+            }
+            if (is_last) {
+                c->epoch = e;
+                if constexpr (WORLD_NWAY) {
+                    if (c->world > 2 && c->qp_mask)
+                        c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = all_peers;
+                }
+                if (!s_ab) {
+                    const unsigned wire_raw = B16_WIRE ? (nbytes_rail >> 1) : nbytes_rail;
+                    const unsigned wire = (wire_raw + 7u) & ~7u;
+                    if constexpr (WORLD_NWAY) {
+                        d41x_p2p_pub_os(c, e, wire, all_peers);
+                    } else {
+                        d41x_p2p_pub_slot(c, slot, e, wire);
+                    }
+                } else if (c->p2p && c->p2p->epoch_host) {
+                    d41x_xc_st_rlx(c->p2p->epoch_host, e);
+                }
+                d41x_xc_stamp(tr, e, D41X_XC_TR_S_DB, d41x_xc_now());
+            }
+        } else {
+            __threadfence_system();
+            const unsigned prev = atomicAdd(arrive_rail, 1u);
+            if (prev == gridDim.x - 1u) {
+                __threadfence_system();
+                *arrive_rail = 0u;
+                tp_ctx_set_epoch(c, e);
+                if constexpr (WORLD_NWAY) {
+                    if (c->world > 2 && c->qp_mask)
+                        c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = all_peers;
+                }
+                if (!d41x_xc_ld(d41x_xc_flag(c, TP_F_ABORT))) {
+                    const unsigned wire_raw = B16_WIRE ? (nbytes_rail >> 1) : nbytes_rail;
+                    const unsigned wire = (wire_raw + 7u) & ~7u;
+                    *(unsigned long long*)(slot + wire) = e;
+                    c->len_local[e & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e, wire);
+                    d41x_xc_st_rel(d41x_xc_flag(c, TP_F_GPU_READY), e);
+                }
+                d41x_xc_stamp(tr, e, D41X_XC_TR_S_DB, d41x_xc_now());
+            }
+        }
+    }
+
+    // Epilogue PDL transitivity barrier: every CTA retires strictly after producer grid exits,
+    // and the final stage CTA resets `dpdl_rdy[0..n_slices)` for CUDA-graph replay safety.
+    D41_PDL_WAIT_ONLY();
+    if (threadIdx.x == 0) {
+        s_last = (atomicAdd(arrive_all, 1u) == gridDim.x * gridDim.y - 1u) ? 1 : 0;
+    }
+    __syncthreads();
+    if (s_last) {
+        for (unsigned k = threadIdx.x; k < n_slices; k += blockDim.x) d41x_dpdl_st_zero(dpdl_rdy + k);
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            *arrive_all = 0u;
+            __threadfence();
+        }
+    }
+}
+
+extern "C" __global__ void d41x_xc_stage_dpdl(
+        tp_dev_ctx* c, const void* src, unsigned nbytes, unsigned* arrive4,
+        unsigned* dpdl_rdy, unsigned n_slices, unsigned rows, unsigned row_bytes, unsigned long long* tr) {
+    d41x_dpdl_stage_body<false, false>(c, src, nbytes, 0u, arrive4, arrive4 + 2, dpdl_rdy, n_slices, rows, row_bytes, tr);
+}
+extern "C" __global__ void d41x_xc4_stage_dpdl(
+        tp_dev_ctx* c, const void* src, unsigned nbytes, unsigned* arrive4,
+        unsigned* dpdl_rdy, unsigned n_slices, unsigned rows, unsigned row_bytes, unsigned long long* tr) {
+    d41x_dpdl_stage_body<true, false>(c, src, nbytes, 0u, arrive4, arrive4 + 2, dpdl_rdy, n_slices, rows, row_bytes, tr);
+}
+extern "C" __global__ void d41x_xcd_stage_dpdl(
+        tp_dev_ctx* c1, tp_dev_ctx* c2, const void* src1, const void* src2,
+        unsigned nb1, unsigned nb2, unsigned* arrive4,
+        unsigned* dpdl_rdy, unsigned n_slices, unsigned rows, unsigned row_bytes, unsigned long long* tr) {
+    d41x_dpdl_stage_body<false, false>(
+        blockIdx.y ? c2 : c1, blockIdx.y ? src2 : src1, blockIdx.y ? nb2 : nb1, blockIdx.y ? nb1 : 0u,
+        arrive4 + blockIdx.y, arrive4 + 2, dpdl_rdy, n_slices, rows, row_bytes, blockIdx.y ? nullptr : tr);
+}
+extern "C" __global__ void d41x_xc4d_stage_dpdl(
+        tp_dev_ctx* c1, tp_dev_ctx* c2, const void* src1, const void* src2,
+        unsigned nb1, unsigned nb2, unsigned* arrive4,
+        unsigned* dpdl_rdy, unsigned n_slices, unsigned rows, unsigned row_bytes, unsigned long long* tr) {
+    d41x_dpdl_stage_body<true, false>(
+        blockIdx.y ? c2 : c1, blockIdx.y ? src2 : src1, blockIdx.y ? nb2 : nb1, blockIdx.y ? nb1 : 0u,
+        arrive4 + blockIdx.y, arrive4 + 2, dpdl_rdy, n_slices, rows, row_bytes, blockIdx.y ? nullptr : tr);
+}
+extern "C" __global__ void d41x_xc_stage_b16_dpdl(
+        tp_dev_ctx* c, const float* src, unsigned nfloats, unsigned* arrive4,
+        unsigned* dpdl_rdy, unsigned n_slices, unsigned rows, unsigned row_bytes, unsigned long long* tr) {
+    d41x_dpdl_stage_body<false, true>(c, src, nfloats * 4u, 0u, arrive4, arrive4 + 2, dpdl_rdy, n_slices, rows, row_bytes, tr);
+}
+extern "C" __global__ void d41x_xc4_stage_b16_dpdl(
+        tp_dev_ctx* c, const float* src, unsigned nfloats, unsigned* arrive4,
+        unsigned* dpdl_rdy, unsigned n_slices, unsigned rows, unsigned row_bytes, unsigned long long* tr) {
+    d41x_dpdl_stage_body<true, true>(c, src, nfloats * 4u, 0u, arrive4, arrive4 + 2, dpdl_rdy, n_slices, rows, row_bytes, tr);
+}
+extern "C" __global__ void d41x_xcd_stage_b16_dpdl(
+        tp_dev_ctx* c1, tp_dev_ctx* c2, const float* src1, const float* src2,
+        unsigned nf1, unsigned nf2, unsigned* arrive4,
+        unsigned* dpdl_rdy, unsigned n_slices, unsigned rows, unsigned row_bytes, unsigned long long* tr) {
+    d41x_dpdl_stage_body<false, true>(
+        blockIdx.y ? c2 : c1, blockIdx.y ? src2 : src1, (blockIdx.y ? nf2 : nf1) * 4u, blockIdx.y ? (nf1 * 4u) : 0u,
+        arrive4 + blockIdx.y, arrive4 + 2, dpdl_rdy, n_slices, rows, row_bytes, blockIdx.y ? nullptr : tr);
+}
+extern "C" __global__ void d41x_xc4d_stage_b16_dpdl(
+        tp_dev_ctx* c1, tp_dev_ctx* c2, const float* src1, const float* src2,
+        unsigned nf1, unsigned nf2, unsigned* arrive4,
+        unsigned* dpdl_rdy, unsigned n_slices, unsigned rows, unsigned row_bytes, unsigned long long* tr) {
+    d41x_dpdl_stage_body<true, true>(
+        blockIdx.y ? c2 : c1, blockIdx.y ? src2 : src1, (blockIdx.y ? nf2 : nf1) * 4u, blockIdx.y ? (nf1 * 4u) : 0u,
+        arrive4 + blockIdx.y, arrive4 + 2, dpdl_rdy, n_slices, rows, row_bytes, blockIdx.y ? nullptr : tr);
 }

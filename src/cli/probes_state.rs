@@ -21,7 +21,8 @@ pub(crate) fn run_probe_q4(args: &[String]) {
     let max_seq_len: usize = gb10_inference::opt_or_arg(args, "--max-seq-len").and_then(|s| s.parse().ok()).unwrap_or(2048);
     let chat = args.iter().any(|a| a == "--chat");
     let t0 = std::time::Instant::now();
-    let (gpu, cfg) = gb10_inference::gpu::GpuModel::load_from_dir(dir).expect("gpu load");
+    let (mut gpu, cfg) = gb10_inference::gpu::GpuModel::load_from_dir(dir).expect("gpu load");
+    gpu.unify_fp8_k32_inplace();
     eprintln!("[probe-q4] loaded in {:.1}s (family {:?}, layers {}, rw {})", t0.elapsed().as_secs_f32(), cfg.family, cfg.num_layers, cfg.resid_width());
     // `--tokens 1,2,3` feeds raw ids (synthetic models have no tokenizer).
     let raw_tokens: Option<Vec<u32>> = parse_arg(args, "--tokens").map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect());
@@ -39,9 +40,9 @@ pub(crate) fn run_probe_q4(args: &[String]) {
     eprintln!("[probe-q4] prompt {} tokens: {:?}", prompt.len(), &prompt[..prompt.len().min(24)]);
     assert!(prompt.len() + max_new + 1 <= max_seq_len, "prompt+gen exceeds --max-seq-len");
     let mut pool = gb10_inference::gpu::Pool::new(gpu.dev().clone());
-    let mut state = gpu.new_batch_state(1, 1, max_seq_len);
+    let mut state = gpu.new_batch_state(1, 1, max_seq_len).expect("alloc batch state");
     let kv_stride = max_seq_len;
-    let mut bufs = gpu.new_decode_buffers(1);
+    let mut bufs = gpu.new_decode_buffers(1).expect("alloc decode buffers");
     let tp = std::time::Instant::now();
     let (first, hout) = gpu.prefill_batch(&mut pool, &prompt, &mut state, 0, kv_stride, 0);
     gpu.sync_stream();
@@ -131,15 +132,16 @@ pub(crate) fn run_probe_state(args: &[String]) {
     let prompt = tokenizer.encode(prompt_text, true).expect("encode");
     println!("GDN state-divergence probe: prompt={} tokens", prompt.len());
 
-    let gpu = if std::path::Path::new(&model_path).is_dir() {
+    let mut gpu = if std::path::Path::new(&model_path).is_dir() {
         let (gpu, _) = load_model_gpu(&model_path, None, 1);
         gpu
     } else {
         let host = gb10_inference::qwen::Model::load(&model_path).expect("load model");
         gb10_inference::gpu::GpuModel::new(&host).expect("gpu init")
     };
+    gpu.unify_fp8_k32_inplace();
     let mut pool = gb10_inference::gpu::Pool::new(gpu.dev().clone());
-    let mut state = gpu.new_batch_state(2, 2, max_seq_len);
+    let mut state = gpu.new_batch_state(2, 2, max_seq_len).expect("alloc batch state");
     let kv_stride = max_seq_len;
 
     // B8/G1 ladder item 7: N=1..8 (was 1..=2). verify_state_diff re-zeros + re-prefills per N.
@@ -173,10 +175,11 @@ pub(crate) fn run_probe_verify_m8(args: &[String]) {
     let prompt = tokenizer.encode(prompt_text, true).expect("encode");
     println!("verify-M8 bucket probe: prompt={} tokens, widths 1..={max_n}, buckets {{2,4,6,8}}", prompt.len());
 
-    let (gpu, _) = load_model_gpu(&dir, None, 1);
+    let (mut gpu, _) = load_model_gpu(&dir, None, 1);
+    gpu.unify_fp8_k32_inplace();
     let mut pool = gb10_inference::gpu::Pool::new(gpu.dev().clone());
     // 2 + max_n state slots: verify lane, decode lane, per-column GDN checkpoints.
-    let mut state = gpu.new_batch_state(2 + max_n, 2 + max_n, max_seq_len);
+    let mut state = gpu.new_batch_state(2 + max_n, 2 + max_n, max_seq_len).expect("alloc batch state");
     let kv_stride = max_seq_len;
 
     let res = gpu.verify_bucket_bitexact(&mut pool, &mut state, &prompt, kv_stride, max_n);
@@ -211,16 +214,17 @@ pub(crate) fn run_probe_reject(args: &[String]) {
     let prompt = tokenizer.encode(prompt_text, true).expect("encode");
     println!("Reject-path probe: prompt={} tokens", prompt.len());
 
-    let gpu = if std::path::Path::new(&model_path).is_dir() {
+    let mut gpu = if std::path::Path::new(&model_path).is_dir() {
         let (gpu, _) = load_model_gpu(&model_path, None, 1);
         gpu
     } else {
         let host = gb10_inference::qwen::Model::load(&model_path).expect("load model");
         gb10_inference::gpu::GpuModel::new(&host).expect("gpu init")
     };
+    gpu.unify_fp8_k32_inplace();
     let mut pool = gb10_inference::gpu::Pool::new(gpu.dev().clone());
     // 3 slots: 0 = MTP slot A, 1 = decode reference B, 2 = checkpoint snapshot.
-    let mut state = gpu.new_batch_state(3, 3, max_seq_len);
+    let mut state = gpu.new_batch_state(3, 3, max_seq_len).expect("alloc batch state");
     let kv_stride = max_seq_len;
     gpu.probe_reject_path(&mut pool, &mut state, &prompt, kv_stride);
 }
@@ -343,15 +347,16 @@ pub(crate) fn run_perplexity(args: &[String]) {
     println!("Perplexity: {} tokens from {}, window={}, max_windows={}",
              toks.len(), text_path, window, max_windows);
 
-    let gpu = if std::path::Path::new(&model_path).is_dir() {
+    let mut gpu = if std::path::Path::new(&model_path).is_dir() {
         let (gpu, _) = load_model_gpu(&model_path, None, 1);
         gpu
     } else {
         let host = gb10_inference::qwen::Model::load(&model_path).expect("load model");
         gb10_inference::gpu::GpuModel::new(&host).expect("gpu init")
     };
+    gpu.unify_fp8_k32_inplace();
     let mut pool = gb10_inference::gpu::Pool::new(gpu.dev().clone());
-    let mut state = gpu.new_batch_state(2, 2, max_seq_len);
+    let mut state = gpu.new_batch_state(2, 2, max_seq_len).expect("alloc batch state");
 
     let mut total_nll = 0.0f64;
     let mut total_tok = 0usize;
@@ -385,7 +390,7 @@ pub(super) fn capture_layers_q4(gpu: &mut gb10_inference::gpu::GpuModel,
     let rw = gpu.cfg().resid_width();
     let nlayers = gpu.cfg().num_layers;
     let kv_stride = n.max(16);
-    let mut state = gpu.new_batch_state(1, 1, kv_stride);
+    let mut state = gpu.new_batch_state(1, 1, kv_stride).expect("alloc batch state");
     let mut named: Vec<(String, Vec<half::bf16>)> = Vec::with_capacity(nlayers + 1);
     for i in 0..=nlayers {
         gpu.zero_slot_state(&mut state, 0, kv_stride);
@@ -432,11 +437,12 @@ pub(crate) fn run_capture_layers(args: &[String]) {
     let n = ids.len();
 
     let (mut gpu, cfg) = load_model_gpu(&dir, None, 1);
+    gpu.unify_fp8_k32_inplace();
     let h = cfg.hidden_size;
     let nlayers = gpu.cfg().num_layers;
     let mut pool = gb10_inference::gpu::Pool::new(gpu.dev().clone());
     let kv_stride = n.max(16);
-    let mut state = gpu.new_batch_state(1, 1, kv_stride);
+    let mut state = gpu.new_batch_state(1, 1, kv_stride).expect("alloc batch state");
 
     let (named, width) = if cfg.is_q4() {
         (capture_layers_q4(&mut gpu, &mut pool, &ids), cfg.resid_width())
@@ -483,7 +489,7 @@ pub(crate) fn run_dump_argmax(args: &[String]) {
 
     let (gpu, _) = load_model_gpu(&model_path, None, 1);
     let mut pool = gb10_inference::gpu::Pool::new(gpu.dev().clone());
-    let mut state = gpu.new_batch_state(2, 2, max_seq_len);
+    let mut state = gpu.new_batch_state(2, 2, max_seq_len).expect("alloc batch state");
 
     // For each fresh window: pred[i] = argmax at position i (the model's greedy token for position i+1).
     // Emit `actual_next_token \t model_argmax` for i in 0..len-1; a blank line marks each window

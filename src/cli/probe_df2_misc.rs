@@ -43,7 +43,7 @@ pub(crate) fn run_probe_df2_lossless(args: &[String]) {
     // KV-cache ranges. Both are big independent allocations; an overlap would corrupt trunk KV on
     // write_kv (the round's write path) with no gate catching it.
     {
-        let mut state = gpu.new_batch_state(1, 2, max_seq_len);
+        let mut state = gpu.new_batch_state(1, 2, max_seq_len).expect("alloc batch state");
         let mut ranges: Vec<(u64, u64)> = round.ring_kv_ptr_ranges();
         for (k, v) in state.k_cache.iter().zip(state.v_cache.iter()) {
             for b in [k, v].into_iter().flatten() {
@@ -188,7 +188,7 @@ pub(crate) fn run_probe_df2_tapcap(args: &[String]) {
     gpu.set_df2_capture(sink.clone());
     assert!(gpu.df2_capture_armed(), "tap capture not armed");
     let mut pool = gb10_inference::gpu::Pool::new(gpu.dev().clone());
-    let mut state = gpu.new_batch_state(1, 2, 4096);
+    let mut state = gpu.new_batch_state(1, 2, 4096).expect("alloc batch state");
     let mut taps: Vec<f32> = Vec::with_capacity(ids.len() * gb10_inference::dflash2::tap_concat_dim());
     for (t, &tok) in ids.iter().enumerate() {
         let hidden = gpu.embed_batch(&[tok]);
@@ -326,7 +326,7 @@ pub(crate) fn run_probe_df2_prime(args: &[String]) {
         .expect("encode");
     let plen = prompt.len();
     let mut pool = gb10_inference::gpu::Pool::new(gpu.dev().clone());
-    let mut state = gpu.new_batch_state(1, 2, max_c);
+    let mut state = gpu.new_batch_state(1, 2, max_c).expect("alloc batch state");
     gpu.set_df2_prime_sink(prime.clone());
     gpu.zero_slot_state(&mut state, 0, max_c);
     let (a0, hout) = gpu.prefill_batch(&mut pool, &prompt, &mut state, 0, max_c, 0);
@@ -341,7 +341,7 @@ pub(crate) fn run_probe_df2_prime(args: &[String]) {
     gpu.set_df2_capture(sink.clone());
     round.reset();
     let mut dcap: Vec<bf16> = Vec::with_capacity(plen * gb10_inference::dflash2::tap_concat_dim());
-    let mut state2 = gpu.new_batch_state(1, 2, max_c);
+    let mut state2 = gpu.new_batch_state(1, 2, max_c).expect("alloc batch state");
     gpu.zero_slot_state(&mut state2, 0, max_c);
     for (t, &tok) in prompt.iter().enumerate() {
         let hidden = gpu.embed_batch(&[tok]);

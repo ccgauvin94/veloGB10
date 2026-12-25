@@ -243,7 +243,7 @@ pub(crate) fn run_probe_df2_round(args: &[String], draft_dir: &str) {
     let mut pool = gb10_inference::gpu::Pool::new(trunk.dev().clone());
     let mut run_capture = |trunk: &gb10_inference::gpu::GpuModel, sink: &std::sync::Arc<Df2TapSink>,
                            logits_out: &mut Vec<f32>| -> Vec<f32> {
-        let mut state = trunk.new_batch_state(1, 2, 4096);
+        let mut state = trunk.new_batch_state(1, 2, 4096).expect("alloc batch state");
         let mut taps: Vec<f32> = Vec::with_capacity(cap_prompt.len() * gb10_inference::dflash2::tap_concat_dim());
         for (t, &tok) in cap_prompt.iter().enumerate() {
             let hidden = trunk.embed_batch(&[tok]);
@@ -277,7 +277,7 @@ pub(crate) fn run_probe_df2_round(args: &[String], draft_dir: &str) {
     check("capture disarmed", !trunk.df2_capture_armed());
     let mut lg3 = Vec::new();
     {
-        let mut state3 = trunk.new_batch_state(1, 2, 4096);
+        let mut state3 = trunk.new_batch_state(1, 2, 4096).expect("alloc batch state");
         for (t, &tok) in cap_prompt.iter().enumerate() {
             let hidden = trunk.embed_batch(&[tok]);
             let out = trunk.forward_batch(&mut pool, hidden, &[t], &mut state3, 4096, 1);

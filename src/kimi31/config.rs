@@ -479,7 +479,12 @@ impl Kimi31Config {
             kda,
             dsa,
             bos_token_id: u(root, "bos_token_id", u(t, "bos_token_id", 163_584)) as u32,
-            eos_token_id: u(root, "eos_token_id", u(t, "eos_token_id", 163_586)) as u32,
+            eos_token_id: {
+                let mut ids = Vec::new();
+                crate::request_opts::parse_eos_value(root.get("eos_token_id"), &mut ids);
+                crate::request_opts::parse_eos_value(t.get("eos_token_id"), &mut ids);
+                ids.first().copied().unwrap_or(163_586)
+            },
             pad_token_id: u(root, "pad_token_id", u(t, "pad_token_id", 163_839)) as u32,
             media_placeholder_token_id: u(root, "media_placeholder_token_id", 163_605) as u32,
             vision,

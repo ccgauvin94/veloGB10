@@ -51,6 +51,95 @@ __device__ __forceinline__ uint32_t ika_e4m3x2_to_f16x2(uint16_t q) {
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(out) : "h"(q));
     return out;
 }
+
+// Inline NVFP4 KV cache (E2M1 + UE4M3 block-16, 72 B/head = 64 B nibbles + 8 B scales).
+// Sentinel in `InkPrepArgs`/`InkAttnArgs`/`InkLaneSlot` `ks`/`vs`:
+//   nullptr        -> FP16 KV (256 B/head)
+//   (uintptr_t)1   -> NVFP4 inline KV (72 B/head, no separate scale plane)
+//   (uintptr_t)>1  -> FP8 E4M3 KV (128 B/head + separate FP32 ks/vs)
+#define IKA_NVFP4_SENTINEL ((uintptr_t)1u)
+#define IKA_NVFP4_HB 72
+
+__device__ __forceinline__ float ika_e2m1_f(uint32_t c) {
+    uint32_t h2;
+    const uint16_t packed = (uint16_t)(c & 0xFu);
+    asm("{ .reg .b8 b0, b1; mov.b16 {b0, b1}, %1; cvt.rn.f16x2.e2m1x2 %0, b0; }"
+        : "=r"(h2) : "h"(packed));
+    return __half2float(*reinterpret_cast<const __half*>(&h2));
+}
+__device__ __forceinline__ uint32_t ika_cvt_e2m1x2_canon(float lo, float hi) {
+    uint32_t b;
+    asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; cvt.u32.u8 %0, q; }"
+        : "=r"(b) : "f"(lo), "f"(hi));
+    b &= 0x77u | (((b & 0x77u) + 0x77u) & 0x88u);
+    return b;
+}
+__device__ __forceinline__ uint8_t ika_f32_to_e4m3_pos(float v) {
+    return (uint8_t)(ika_f32x2_to_e4m3x2(v, 0.0f) & 0xFFu);
+}
+__device__ __forceinline__ float ika_e4m3_to_f32(uint8_t sc) {
+    const uint32_t h2 = ika_e4m3x2_to_f16x2((uint16_t)sc);
+    return __half2float(*reinterpret_cast<const __half*>(&h2));
+}
+__device__ __forceinline__ void ika_nvfp4_unpack4_f16(uint16_t nib4, uint8_t sc_b, __half2& h01, __half2& h23) {
+    const uint32_t sc_r = ika_e4m3x2_to_f16x2((uint16_t)((uint32_t)sc_b | ((uint32_t)sc_b << 8)));
+    const __half2 sc_h2 = *reinterpret_cast<const __half2*>(&sc_r);
+    uint32_t r0, r1;
+    asm("{ .reg .b8 b0, b1; mov.b16 {b0, b1}, %2; "
+        "cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1; }"
+        : "=r"(r0), "=r"(r1) : "h"(nib4));
+    h01 = __hmul2(*reinterpret_cast<const __half2*>(&r0), sc_h2);
+    h23 = __hmul2(*reinterpret_cast<const __half2*>(&r1), sc_h2);
+}
+__device__ __forceinline__ void ika_write_kv_nvfp4(
+    __half* dst_base, unsigned slot, int nkv, int g, int lane,
+    float v0, float v1, float v2, float v3
+) {
+    float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    const uint8_t sc = (amax > 0.f) ? ika_f32_to_e4m3_pos(amax * (1.0f / 6.0f)) : (uint8_t)0;
+    const float s = ika_e4m3_to_f32(sc);
+    const float inv_s = (s > 0.f) ? (1.0f / s) : 0.f;
+    const uint32_t b01 = ika_cvt_e2m1x2_canon(v0 * inv_s, v1 * inv_s);
+    const uint32_t b23 = ika_cvt_e2m1x2_canon(v2 * inv_s, v3 * inv_s);
+    const uint16_t packed2 = (uint16_t)(b01 | (b23 << 8));
+    uint8_t* hdst = reinterpret_cast<uint8_t*>(dst_base)
+        + (size_t)slot * ((size_t)nkv * IKA_NVFP4_HB) + (size_t)g * IKA_NVFP4_HB;
+    *reinterpret_cast<uint16_t*>(hdst + 2 * lane) = packed2;
+    if ((lane & 3) == 0) hdst[64 + (lane >> 2)] = sc;
+}
+template <int KSTR, int VSTR, int NTHREADS>
+__device__ __forceinline__ void ika_stage_kv_nvfp4(
+    __half* dstK, __half* dstV,
+    const __half* kc, const __half* vc,
+    unsigned cap_mask, int nkv, int kvh,
+    int kb_cur, int lo, int hi
+) {
+    const uint8_t* kc8 = reinterpret_cast<const uint8_t*>(kc);
+    const uint8_t* vc8 = reinterpret_cast<const uint8_t*>(vc);
+    const size_t row_b = (size_t)nkv * IKA_NVFP4_HB;
+    const int step = (NTHREADS > 0) ? NTHREADS : (int)blockDim.x;
+    for (int i = threadIdx.x; i < 64 * 32; i += step) {
+        const int r = i >> 5, w4 = i & 31, kp = kb_cur + r;
+        __half2 k01 = __float2half2_rn(0.f), k23 = __float2half2_rn(0.f);
+        __half2 v01 = __float2half2_rn(0.f), v23 = __float2half2_rn(0.f);
+        if (kp >= lo && kp < hi) {
+            const unsigned slot = (unsigned)(kp & cap_mask);
+            const size_t base = (size_t)slot * row_b + (size_t)kvh * IKA_NVFP4_HB;
+            const uint16_t kq = *reinterpret_cast<const uint16_t*>(kc8 + base + 2 * w4);
+            const uint16_t vq = *reinterpret_cast<const uint16_t*>(vc8 + base + 2 * w4);
+            const uint8_t ks = kc8[base + 64 + (w4 >> 2)];
+            const uint8_t vs = vc8[base + 64 + (w4 >> 2)];
+            ika_nvfp4_unpack4_f16(kq, ks, k01, k23);
+            ika_nvfp4_unpack4_f16(vq, vs, v01, v23);
+        }
+        *reinterpret_cast<__half2*>(dstK + r * KSTR + 4 * w4) = k01;
+        *reinterpret_cast<__half2*>(dstK + r * KSTR + 4 * w4 + 2) = k23;
+        *reinterpret_cast<__half2*>(dstV + r * VSTR + 4 * w4) = v01;
+        *reinterpret_cast<__half2*>(dstV + r * VSTR + 4 * w4 + 2) = v23;
+    }
+}
 __device__ __forceinline__ uint32_t ika_bf16x2_to_f16x2(uint32_t b2) {
     const float f0 = fminf(fmaxf(ika_b2f((uint16_t)(b2 & 0xFFFFu)), -65504.f), 65504.f);
     const float f1 = fminf(fmaxf(ika_b2f((uint16_t)(b2 >> 16)), -65504.f), 65504.f);

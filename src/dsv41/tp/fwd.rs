@@ -39,7 +39,7 @@ use crate::dsv41::fwd::receipts;
 use crate::dsv41::fwd::weights::LayerW;
 use crate::dsv41::gpu::{attn, kv, mixers as km};
 use crate::dsv41::load::splits;
-use crate::dsv41::weights::exl3::moe::{moe_ex_ow, MoePath};
+use crate::dsv41::weights::exl3::moe::{moe_ex_ow_dpdl, MoePath};
 use crate::dsv41::weights::{Accum, BackendKind, DenseWeight, DevPtr, MoeWeight, Route, Scratch, Shard};
 use anyhow::{ensure, Context, Result};
 use cudarc::driver::CudaStream;
@@ -116,7 +116,7 @@ impl TpLayer {
         // the shared expert, as KE2's one-expert table
         let (s1, s2, s3) = (w.lin(C::SharedW1)?.0.clone(), w.lin(C::SharedW2)?.0.clone(), w.lin(C::SharedW3)?.0.clone());
         let shared = MoeWeight { layer: l as u16, n_experts: 1, local: 0..1, top_k: 1, dim: cfg.hidden, inter: cfg.moe_inter, swiglu_limit: cfg.swiglu_limit as f32,
-                                 experts: vec![[s1, s2, s3]] };
+                                 experts: vec![[s1, s2, s3]], tfq5: None };
         // Engram wkv (layers 1, 14): the rank's columns c = g * heads + h, h in [eh0, eh0 + neh), g = n-gram order
         let mut engram = Vec::new();
         if let Ok(ew) = w.lin(C::EngramWkv) {
@@ -164,8 +164,8 @@ pub struct Lane {
     pub vl_aligner: Option<Buf>,
 }
 
-/// Lanes one TP model serves at most (THE POSTURE: 4 default, up to 8 concurrent requests; KA addresses 8 per call).
-pub const MAX_LANES: usize = 8;
+/// Lanes one TP model serves at most (THE POSTURE: 4 default, up to 32 concurrent requests; attn addresses up to 32 per call).
+pub const MAX_LANES: usize = 32;
 
 /// The DSpark taps a call writes: call rows `[row0, row0 + n)` -> rows `dst0..` of `buf` (bf16 [..][ld], target t at
 /// column t * dim); `rider`: the call's `main_proj` partial rides layer 39's attention reduce (every row tapped).
@@ -283,6 +283,10 @@ pub struct TpModel<'a> {
     /// leg P7SP: whether this rank's loaded shard holds `hc_*_fn` whole on every trunk layer, and the cluster-agreed flag
     pub(super) hc_whole_local: bool,
     pub(super) hc_whole_agreed: Option<bool>,
+    /// Shared CUDA VMM pool backing per-lane KV source caches (`--kv-pool lazy|full`; declared AFTER `lanes` for clean drop order).
+    pub vmm_pool: Option<crate::kv_vmm::planes::PlanePool>,
+    /// Phase 3 tiered MoE expert streaming runtime (`None` = 100% VRAM resident, `0.00%` overhead).
+    pub moe_tier: Option<Arc<crate::moe_tier::MoeTierManager>>,
 }
 
 pub const HEAD_MAX: usize = super::frame::MAX_ROWS;
@@ -302,8 +306,21 @@ impl<'a> TpModel<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(g: &'a Gpu, cs: &'a CudaStream, cfg: &'a Dsv41Config, comm: &'a TpComm, src: &RankSrc, engram_dir: &std::path::Path, hash_dir: &std::path::Path,
                max_rows: usize, max_seq: usize, cache_mib: usize, n_lanes: usize, log: &mut dyn FnMut(String)) -> Result<TpModel<'a>> {
+        Self::new_with_vmm(g, cs, cfg, comm, src, engram_dir, hash_dir, max_rows, max_seq, cache_mib, n_lanes, false, log)
+    }
+
+    /// Serving loader: same as [`Self::new`], optionally backing per-lane KV sources (`kv_main`, `iq`, `is`)
+    /// with the shared CUDA VMM pool when `--kv-pool lazy|full` is requested.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_vmm(g: &'a Gpu, cs: &'a CudaStream, cfg: &'a Dsv41Config, comm: &'a TpComm, src: &RankSrc, engram_dir: &std::path::Path, hash_dir: &std::path::Path,
+                        max_rows: usize, max_seq: usize, cache_mib: usize, n_lanes: usize, allow_vmm: bool, log: &mut dyn FnMut(String)) -> Result<TpModel<'a>> {
         ensure!((1..=MAX_LANES).contains(&n_lanes), "lanes {n_lanes} (1..={MAX_LANES})");
         let (world, rank) = (comm.world(), comm.rank());
+        if allow_vmm && world > 1 {
+            crate::kv_vmm::note_tp_role();
+            // DSV4.1 KV sources (`kv_main`, `iq`, `is`) are 100% replicated across every rank for all TP worlds.
+            crate::kv_vmm::note_tp_shards(true);
+        }
         ensure!(src.world() == world && src.rank == rank, "the shard is rank {} of {}, the link rank {rank} of {world}", src.rank, src.world());
         let rg = Ranges::of(cfg, world, rank);
         crate::dsv41::weights::exl3::prepare()?;
@@ -314,27 +331,93 @@ impl<'a> TpModel<'a> {
         let t0 = std::time::Instant::now();
         let mut layers = Vec::with_capacity(cfg.layers);
         let mut bytes = 0u64;
-        let total: u64 = (0..cfg.layers).filter(|&l| src.has_layer(l)).map(|l| src.layer_bytes(l)).sum();
-        let prog = crate::dsv41::load::progress(crate::dsv41::load::Phase::Upload, Some((rank, world)), total.max(1));
-        for l in 0..cfg.layers {
-            if !src.has_layer(l) { layers.push(None); continue; }
-            let w = src.load_layer(g, l).with_context(|| format!("rank {rank}: layer {l}"))?;
-            bytes += w.bytes;
-            let tl = TpLayer::new(w, cfg, &rg, world)?;
-            if let Some((mw, BackendKind::Exl3)) = tl.w.moe.as_ref() {
-                crate::dsv41::weights::exl3::moe::prepare_moe(mw)?;
+        let allow_tfq5_tier_boot = !src.c.tfq5_layers.is_empty()
+            && (world == 1
+                || crate::moe_tier::MoeTierOpts::from_cli()
+                    .map_or(true, |o| o.mode != crate::moe_tier::ExpertTierMode::Vram && o.ep_enabled()));
+        let (glob, vision, moe_tier) = if allow_tfq5_tier_boot {
+            // Phase 3 + 4.2 dense-first boot for VeloQ1 TFQ5 packs (`TP=1` and EP-sharded `TP>=2`):
+            // load all non-MoE dense weights (embed/head/vision + per-layer attention/mHC/shared)
+            // and evict page cache BEFORE sizing `MoeTierManager`, so L1 VRAM gets every spare byte
+            // while guaranteeing exact headroom for KV + Engram + DSpark + CUDA graphs + watchdog!
+            let glob = src.load_global(g)?;
+            bytes += glob.bytes;
+            let vision = src.load_vision(g)?;
+            if let Some(ref v) = vision { bytes += v.bytes; }
+            let mut raw_layers: Vec<Option<LayerW>> = Vec::with_capacity(cfg.layers);
+            for l in 0..cfg.layers {
+                if !src.has_layer(l) { raw_layers.push(None); continue; }
+                let w = src.load_layer_dense_only(g, l).with_context(|| format!("rank {rank}: dense layer {l}"))?;
+                bytes += w.bytes;
+                raw_layers.push(Some(w));
             }
-            if tl.w.lin(C::SharedW1).map_or(false, |w| w.1 == BackendKind::Exl3) {
-                crate::dsv41::weights::exl3::moe::prepare_moe(&tl.shared)?;
+            g.sync()?;
+            src.evict_page_cache();
+            super::mem::trim(&g.dev);
+            let eff_lane_b = if allow_vmm {
+                (n_lanes as u64).saturating_mul(super::mem::lane_bytes(cfg, max_rows.max(HEAD_MAX), 4096usize.min(max_seq)))
+                    + crate::kv_vmm::pool_bytes_from_opts().unwrap_or(8usize << 30) as u64
+            } else {
+                (n_lanes as u64).saturating_mul(super::mem::lane_bytes(cfg, max_rows.max(HEAD_MAX), max_seq))
+            };
+            let ws_b = crate::dsv41::load::fit::workspace(cfg, world, max_rows, cache_mib as u64);
+            let dspark_b: u64 = src.c.tfq5_layers.iter()
+                .filter(|(&l, _)| (l as usize) >= cfg.layers && (l as usize) < cfg.total_layers())
+                .map(|(_, t)| t.rank_device_bytes(world, rank))
+                .sum();
+            let is_uma = crate::memwatch::is_integrated_uma();
+            let total_mem = crate::memwatch::mem_available_bytes().unwrap_or(64u64 << 30);
+            let uma_floor = if is_uma {
+                super::mem::floor().max(12u64 << 30)
+            } else {
+                super::mem::floor()
+            };
+            let reserve = eff_lane_b
+                .saturating_add(ws_b)
+                .saturating_add(dspark_b)
+                .saturating_add(uma_floor)
+                .saturating_add(4u64 << 30) // pinned TFQ5 scales/su/sv/rx2 across 40 layers + safety margin
+                .max(crate::moe_tier::opts::default_vram_reserve_bytes(is_uma, total_mem));
+            let tier_mgr = src.init_tfq5_tier(g, Some(reserve))?;
+            for (l, opt_w) in raw_layers.into_iter().enumerate() {
+                let Some(mut w) = opt_w else { layers.push(None); continue; };
+                let prev_b = w.bytes;
+                src.attach_trunk_tfq5(g, &mut w).with_context(|| format!("rank {rank}: layer {l} TFQ5"))?;
+                bytes += w.bytes.saturating_sub(prev_b);
+                let tl = TpLayer::new(w, cfg, &rg, world)?;
+                if let Some((mw, BackendKind::Exl3)) = tl.w.moe.as_ref() {
+                    crate::dsv41::weights::exl3::moe::prepare_moe(mw)?;
+                }
+                if tl.w.lin(C::SharedW1).map_or(false, |w| w.1 == BackendKind::Exl3) {
+                    crate::dsv41::weights::exl3::moe::prepare_moe(&tl.shared)?;
+                }
+                layers.push(Some(tl));
             }
-            layers.push(Some(tl));
-            prog.set(bytes);
-        }
-        prog.finish();
-        let glob = src.load_global(g)?;
-        bytes += glob.bytes;
-        let vision = src.load_vision(g)?;
-        if let Some(ref v) = vision { bytes += v.bytes; }
+            (glob, vision, tier_mgr)
+        } else {
+            let total: u64 = (0..cfg.layers).filter(|&l| src.has_layer(l)).map(|l| src.layer_bytes(l)).sum();
+            let prog = crate::dsv41::load::progress(crate::dsv41::load::Phase::Upload, Some((rank, world)), total.max(1));
+            for l in 0..cfg.layers {
+                if !src.has_layer(l) { layers.push(None); continue; }
+                let w = src.load_layer(g, l).with_context(|| format!("rank {rank}: layer {l}"))?;
+                bytes += w.bytes;
+                let tl = TpLayer::new(w, cfg, &rg, world)?;
+                if let Some((mw, BackendKind::Exl3)) = tl.w.moe.as_ref() {
+                    crate::dsv41::weights::exl3::moe::prepare_moe(mw)?;
+                }
+                if tl.w.lin(C::SharedW1).map_or(false, |w| w.1 == BackendKind::Exl3) {
+                    crate::dsv41::weights::exl3::moe::prepare_moe(&tl.shared)?;
+                }
+                layers.push(Some(tl));
+                prog.set(bytes);
+            }
+            prog.finish();
+            let glob = src.load_global(g)?;
+            bytes += glob.bytes;
+            let vision = src.load_vision(g)?;
+            if let Some(ref v) = vision { bytes += v.bytes; }
+            (glob, vision, None)
+        };
         let vis_desc = match &vision {
             Some(v) => format!(" + vision ViT {}L + aligner ({:.2} GB)", v.vis.layers, v.bytes as f64 / 1e9),
             None => String::new(),
@@ -363,7 +446,7 @@ impl<'a> TpModel<'a> {
             let io = match EngramIo::open(&g.dev, layout, c) {
                 Ok(io) => io,
                 // world 1 on a box that does not hold every head (a slice check): the Engram points are skipped, said here
-                Err(e) if world == 1 => { log(format!("rank 0 (world 1): Engram runtime NOT open ({e:#}); the Engram points are skipped")); return Self::finish_new(f, spare, comm, cs, k, cfg, rg, layers, glob, vision, None, None, 0, 0, max_rows, max_seq, bytes, src, scr, n_lanes); }
+                Err(e) if world == 1 => { log(format!("rank 0 (world 1): Engram runtime NOT open ({e:#}); the Engram points are skipped")); return Self::finish_new(f, spare, comm, cs, k, cfg, rg, layers, glob, vision, None, None, 0, 0, max_rows, max_seq, bytes, src, scr, n_lanes, allow_vmm, moe_tier); }
                 Err(e) => return Err(e.context(format!("Engram runtime on heads {heads:?} in {}", engram_dir.display()))),
             };
             n_own = io.n_own();
@@ -372,13 +455,14 @@ impl<'a> TpModel<'a> {
             eio = Some(io);
             hasher = Some(EngramHasher::from_model_dir(hash_dir)?.context("Engram hasher")?);
         }
-        Self::finish_new(f, spare, comm, cs, k, cfg, rg, layers, glob, vision, eio, hasher, eio_max, n_own, max_rows, max_seq, bytes, src, scr, n_lanes)
+        Self::finish_new(f, spare, comm, cs, k, cfg, rg, layers, glob, vision, eio, hasher, eio_max, n_own, max_rows, max_seq, bytes, src, scr, n_lanes, allow_vmm, moe_tier)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn finish_new(f: Fwd<'a>, spare: Bump, comm: &'a TpComm, cs: &'a CudaStream, k: TpfKernels, cfg: &'a Dsv41Config, rg: Ranges, layers: Vec<Option<TpLayer>>, glob: Global,
                   vision: Option<crate::dsv41::vision::tower::VisionWeights>, eio: Option<EngramIo>, hasher: Option<EngramHasher>, eio_max: usize, n_own: usize,
-                  max_rows: usize, max_seq: usize, bytes: u64, src: &RankSrc, scr: Buf, n_lanes: usize) -> Result<TpModel<'a>> {
+                  max_rows: usize, max_seq: usize, bytes: u64, src: &RankSrc, scr: Buf, n_lanes: usize, allow_vmm: bool,
+                  moe_tier: Option<Arc<crate::moe_tier::MoeTierManager>>) -> Result<TpModel<'a>> {
         let g = f.g;
         let (world, rank) = (comm.world(), comm.rank());
         let h = cfg.hidden;
@@ -388,8 +472,21 @@ impl<'a> TpModel<'a> {
         let eout = g.buf((2 * eio_max.max(1) * n_own.max(1) * 256 * 2).max(256))?;
         let vl_mask_buf = g.buf(max_rows.max(256))?;
         // the lanes (leg FW): each holds its windows, its KV-source caches and its Engram hash state
+        let mut vmm_pool = if allow_vmm {
+            let floor = 4096usize.min(max_seq);
+            crate::kv_vmm::planes::PlanePool::from_opts(g.dev.clone(), n_lanes, max_seq, floor)?
+        } else {
+            None
+        };
         let mut lanes = Vec::with_capacity(n_lanes);
-        for _ in 0..n_lanes { lanes.push(Self::new_lane(g, cfg, max_rows, max_seq)?); }
+        if let Some(ref mut pool) = vmm_pool {
+            for l in 0..n_lanes {
+                lanes.push(Self::new_lane_on_pool(g, cfg, max_rows, max_seq, pool, l)?);
+            }
+            pool.seal_and_map_floor()?;
+        } else {
+            for _ in 0..n_lanes { lanes.push(Self::new_lane(g, cfg, max_rows, max_seq)?); }
+        }
         let lane_buf = g.buf(max_rows.max(HEAD_MAX) * 4)?;
         let rk = super::graph::RowKeys { on: crate::opts::lookup("dsv41-graph-keys").and_then(crate::opts::get).as_deref() != Some("split"),
                                          seg: g.buf(2 * n_lanes.max(1) * 4)?, lid: g.buf(max_rows.max(HEAD_MAX) * 4)?, live: false };
@@ -418,7 +515,66 @@ impl<'a> TpModel<'a> {
                      taps: None, main_proj: None, last: None, win_lo: 0, kc_freq, gm: false, gtab: None, graphs: None, logit_tap: None, weights_bytes: bytes, scr_buf: scr,
                      mix_cnt, err_w, zrows, pd1: super::pd1::Pd1::new(world)?, pf_ahead: Vec::new(), tail_merge: 0,
                      eng_in_graph: crate::opts::lookup("dsv41-engram-in-graph").and_then(crate::opts::get).as_deref() != Some("off"), eng_pending: None,
-                     pa1: super::pa1::Pa1::new(g, world, max_rows, whole)?, wide_stash: HashMap::new(), hc_whole_local: whole, hc_whole_agreed: None })
+                     pa1: super::pa1::Pa1::new(g, world, max_rows, whole)?, wide_stash: HashMap::new(), hc_whole_local: whole, hc_whole_agreed: None, vmm_pool, moe_tier })
+    }
+
+    /// Allocate one lane with its positional KV-source planes (`kv_main`, `iq`, `is`) reserved on `pool`
+    /// (2 MiB-aligned per-slot planes), keeping the tiny 134-slot SWA rings and frontier rings owned.
+    fn new_lane_on_pool(
+        g: &Gpu,
+        cfg: &Dsv41Config,
+        max_rows: usize,
+        max_seq: usize,
+        pool: &mut crate::kv_vmm::planes::PlanePool,
+        slot: usize,
+    ) -> Result<Lane> {
+        let hd = cfg.head_dim;
+        let lin_rows = max_rows + cfg.window;
+        let mut win = Vec::with_capacity(cfg.layers);
+        for _ in 0..cfg.layers {
+            let slots = cfg.swa_slots();
+            win.push(Window { ring_q: g.buf(slots * hd)?, ring_s: g.buf(slots * hd / 32)?, lin_q: g.buf(lin_rows * hd)?, lin_s: g.buf(lin_rows * hd / 32)?, lin_base: 0, rows: lin_rows });
+        }
+        let mut srcs = HashMap::new();
+        let mut kv_sources = cfg.kv_sources.clone();
+        kv_sources.sort_unstable();
+        for s in kv_sources {
+            let ratio = cfg.ratio(s);
+            let div = ratio.max(1) as usize;
+            let cap = max_seq / div + 2;
+            let rr = cfg.frontier_rows(ratio);
+            let kv_addr = pool.reserve_slot_linear(slot, 1, cap, 288, div, false)?;
+            let iq_addr = pool.reserve_slot_linear(slot, 1, cap, 64, div, false)?;
+            let is_addr = pool.reserve_slot_linear(slot, 1, cap, 4, div, false)?;
+            let kv_main = Buf::from_vmm(unsafe { crate::kv_vmm::planes::KvBuf::from_vmm(&g.dev, kv_addr, cap * 288) });
+            let iq = Buf::from_vmm(unsafe { crate::kv_vmm::planes::KvBuf::from_vmm(&g.dev, iq_addr, cap * 64) });
+            let is = Buf::from_vmm(unsafe { crate::kv_vmm::planes::KvBuf::from_vmm(&g.dev, is_addr, cap * 4) });
+            srcs.insert(s, SrcState {
+                layer: s,
+                ratio,
+                n_groups: 0,
+                kv_main,
+                iq,
+                is,
+                front: if ratio >= 2 { Some((g.buf(rr * hd * 4)?, g.buf(rr * hd * 4)?)) } else { None },
+                latent: g.buf((max_rows + 1) * hd * 2)?,
+            });
+        }
+        Ok(Lane {
+            pos: 0,
+            win,
+            src: srcs,
+            hash: NgramHashState::new(),
+            cap_rows: max_rows,
+            max_seq,
+            hist: Vec::new(),
+            temp: 0.0,
+            seed: 0,
+            kind: crate::dsv41::ced::schedule::StateKind::Full,
+            vl_types: Vec::new(),
+            vl_row_ops: Vec::new(),
+            vl_aligner: None,
+        })
     }
 
     /// One lane's state: per layer the SWA window (ring of 134 slots + linear rows for a prefill call), per KV
@@ -1092,6 +1248,14 @@ impl<'a> TpModel<'a> {
     // ------------------------------------------------------------------ FFN (inner width)
     /// Routed + shared experts of the rank's inner slices -> FP32 partial `y` [rows][dim] (overwritten).
     pub fn ffn_core(&mut self, l: usize, fin: u64, rows: usize, ids: u64, wts: u64, y: u64) -> Result<()> {
+        let _ = self.ffn_core_dpdl(l, fin, rows, ids, wts, y, 0)?;
+        Ok(())
+    }
+
+    /// `ffn_core` with optional Decoupled PDL ready-flag pointer (`dpdl_rdy != 0`); returns `true`
+    /// iff the EXL3 decode MoE down kernel published `dpdl_rdy[0..dim/128) = 1`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ffn_core_dpdl(&mut self, l: usize, fin: u64, rows: usize, ids: u64, wts: u64, y: u64, dpdl_rdy: u64) -> Result<bool> {
         let d = self.cfg.hidden;
         let lay = self.layers[l].as_ref().context("layer not loaded")?;
         let (mw, bk) = lay.w.moe.as_ref().context("no routed experts")?;
@@ -1101,8 +1265,12 @@ impl<'a> TpModel<'a> {
             BackendKind::Exl3 => {
                 // leg PF1: y is OVERWRITTEN (the decode kernels' combine writes 0 + sum; any other path zeroes y first itself), so no
                 // memset node sits between the router and the MoE call
-                let cls = moe_ex_ow(&self.f.g.l(), mw, Some(&lay.shared), &bf16(fin, rows, d, d), &route, &f32a(y, rows, d, d), s, MoePath::Auto, true)?;
+                let (cls, dpdl_pub) = moe_ex_ow_dpdl(
+                    &self.f.g.l(), mw, Some(&lay.shared), &bf16(fin, rows, d, d), &route, &f32a(y, rows, d, d), s,
+                    MoePath::Auto, true, dpdl_rdy,
+                )?;
                 receipts::count("tp.moe.routed+shared (inner slices)", BackendKind::Exl3, if rows <= 32 { "d41x_md_{prep,gu,dn} (fused shared)" } else { "d41x_mp_{plan,gu,dn,combine} (fused shared)" }, rows, cls);
+                return Ok(dpdl_pub);
             }
             BackendKind::Native => {
                 // Native MXFP4 routed experts overwrite `y` directly (accumulate = false), then the FP8 inner-sliced
@@ -1178,9 +1346,65 @@ impl<'a> TpModel<'a> {
                     self.f.b.off = mark;
                 }
             }
+            BackendKind::Tfq5 => {
+                // Variable-rate Asym-TFQ5 routed experts overwrite `y` directly (accumulate = false),
+                // then the inner-sliced shared expert (native FP8 fused path when native, generic otherwise)
+                // adds its FP32 partial directly into `y` before the FFN reduce.
+                use crate::dsv41::weights::native::{dense as ndense, fp8 as nfp8};
+                use crate::dsv41::weights::tfq5;
+                let cls = tfq5::moe_overwrite(&self.f.g.l(), mw, &bf16(fin, rows, d, d), &route, &f32a(y, rows, d, d), s)?;
+                receipts::count(
+                    "tp.moe.routed (Asym-TFQ5 inner slices)",
+                    BackendKind::Tfq5,
+                    if rows <= tfq5::launch::DECODE_MAX_ROWS {
+                        "d41_tfq5_moe_{plan_dec,prep_w13,w13_grouped,swiglu_prep_w2,w2_grouped,post_combine_f32}"
+                    } else {
+                        "d41_tfq5_moe_{plan_w64,*_fp8,post_combine_f32}"
+                    },
+                    rows,
+                    cls,
+                );
+                let (sw1, sw3, sw2) = (lay.w.lin(C::SharedW1)?.clone(), lay.w.lin(C::SharedW3)?.clone(), lay.w.lin(C::SharedW2)?.clone());
+                let ns = match &sw1.0.shard { Shard::Out(r) => (r.end - r.start) as usize, _ => self.cfg.moe_inter };
+                let shared_fp8 = sw1.1 == BackendKind::Native && sw3.1 == BackendKind::Native && sw2.1 == BackendKind::Native;
+                let mark = self.f.b.off;
+                if shared_fp8 && (rows <= tfq5::launch::DECODE_MAX_ROWS || self.f.wide_min == 0 || rows >= self.f.wide_min) {
+                    let (fq, fs) = (self.f.b.take(rows * d)?, self.f.b.take(rows * (d / 32))?);
+                    nfp8::quantize(&self.f.g.l(), &bf16(fin, rows, d, d), DevPtr(fq), DevPtr(fs))?;
+                    let (g1, g3) = (self.f.b.take(rows * ns * 2)?, self.f.b.take(rows * ns * 2)?);
+                    let (hq, hs) = (self.f.b.take(rows * ns)?, self.f.b.take(rows * (ns / 32))?);
+                    if rows <= tfq5::launch::DECODE_MAX_ROWS && self.f.wide_min == 0 {
+                        let (y1, y3) = (bf16(g1, rows, ns, ns), bf16(g3, rows, ns, ns));
+                        let seg1 = ndense::seg_quantised_ld(&sw1.0, DevPtr(fq), DevPtr(fs), d, d / 32, rows, &y1, Accum::Overwrite)?;
+                        let seg3 = ndense::seg_quantised_ld(&sw3.0, DevPtr(fq), DevPtr(fs), d, d / 32, rows, &y3, Accum::Overwrite)?;
+                        let cls_g = nfp8::gemv_group_quantised(&self.f.g.l(), &[seg1, seg3], rows, false)?;
+                        receipts::count("tp.moe.shared_w1+w3 (native FP8 grouped)", BackendKind::Native, "d41_fp8_gemv_grp_m1n*k8_bf16", rows, cls_g);
+                        nfp8::swiglu_quant(&self.f.g.l(), DevPtr(g1), DevPtr(g3), ns, ns, rows, ns, self.cfg.swiglu_limit as f32, DevPtr(hq), DevPtr(hs))?;
+                        receipts::kernel("tp.moe.shared_swiglu_quant (native FP8 fused)", "d41_fp8_swiglu_quant", rows);
+                        let cls_2 = ndense::dense_quantised_ld(&self.f.g.l(), &sw2.0, DevPtr(hq), DevPtr(hs), ns, ns / 32, rows, &f32a(y, rows, d, d), Accum::Add)?;
+                        receipts::count("tp.moe.shared_w2 (native FP8, pre-quantised fp32 add)", BackendKind::Native, "d41_fp8_gemv_f32", rows, cls_2);
+                    } else {
+                        let cls1 = ndense::dense_quantised_ld(&self.f.g.l(), &sw1.0, DevPtr(fq), DevPtr(fs), d, d / 32, rows, &bf16(g1, rows, ns, ns), Accum::Overwrite)?;
+                        let cls3 = ndense::dense_quantised_ld(&self.f.g.l(), &sw3.0, DevPtr(fq), DevPtr(fs), d, d / 32, rows, &bf16(g3, rows, ns, ns), Accum::Overwrite)?;
+                        receipts::count("tp.moe.shared_w1 (native FP8, shared quant)", BackendKind::Native, "d41_fp8_gemm_bf16", rows, cls1);
+                        receipts::count("tp.moe.shared_w3 (native FP8, shared quant)", BackendKind::Native, "d41_fp8_gemm_bf16", rows, cls3);
+                        nfp8::swiglu_quant(&self.f.g.l(), DevPtr(g1), DevPtr(g3), ns, ns, rows, ns, self.cfg.swiglu_limit as f32, DevPtr(hq), DevPtr(hs))?;
+                        receipts::kernel("tp.moe.shared_swiglu_quant (native FP8 fused)", "d41_fp8_swiglu_quant", rows);
+                        let cls2 = ndense::dense_quantised_ld(&self.f.g.l(), &sw2.0, DevPtr(hq), DevPtr(hs), ns, ns / 32, rows, &f32a(y, rows, d, d), Accum::Add)?;
+                        receipts::count("tp.moe.shared_w2 (native FP8, pre-quantised fp32 add)", BackendKind::Native, "d41_fp8_gemm_f32", rows, cls2);
+                    }
+                } else {
+                    let (g1, g3, act) = (self.f.b.take(rows * ns * 2)?, self.f.b.take(rows * ns * 2)?, self.f.b.take(rows * ns * 2)?);
+                    self.lin_w("tp.moe.shared_w1 (inner slice)", &sw1, &bf16(fin, rows, d, d), &bf16(g1, rows, ns, ns), Accum::Overwrite)?;
+                    self.lin_w("tp.moe.shared_w3 (inner slice)", &sw3, &bf16(fin, rows, d, d), &bf16(g3, rows, ns, ns), Accum::Overwrite)?;
+                    glue::swiglu(self.f.g, g1, g3, act, ns, rows, ns, self.cfg.swiglu_limit as f32)?;
+                    self.lin_w("tp.moe.shared_w2 (inner slice, fp32 add)", &sw2, &bf16(act, rows, ns, ns), &f32a(y, rows, d, d), Accum::Add)?;
+                }
+                self.f.b.off = mark;
+            }
             BackendKind::Plain => anyhow::bail!("layer {l}: plain MoE is not supported in TP forward"),
         }
-        Ok(())
+        Ok(false)
     }
 
     // ------------------------------------------------------------------ Engram
@@ -1548,6 +1772,11 @@ impl<'a> TpModel<'a> {
             // PA1 (TP1 / TP2): the mix (both K slices) + Sinkhorn on the side stream, joined before this sublayer's hc_post
             let side_a = self.pa1_mix_side(l, true, self.layers[l].as_ref().unwrap().mix_a, h, rows)?;
             if side_a.is_none() { self.mix_partial(self.layers[l].as_ref().unwrap().mix_a, h, rows, fa + (rows * d * 4) as u64)?; }
+            let want_tier_pf = self.moe_tier.as_ref().is_some_and(|m| m.lookahead_enabled())
+                && rows <= crate::dsv41::weights::tfq5::launch::DECODE_MAX_ROWS
+                && self.layers[l].as_ref().is_some_and(|tl| {
+                    matches!(tl.w.moe.as_ref(), Some((mw, BackendKind::Tfq5)) if mw.tfq5.as_ref().is_some_and(|t| t.tier_layer.is_some()))
+                });
             let ain = {
                 let lw = &self.layers[l].as_ref().unwrap().w;
                 let n = lw.param(C::AttnNorm)?.clone();
@@ -1555,7 +1784,7 @@ impl<'a> TpModel<'a> {
                     && lw.lin(C::AttnWqA).is_ok_and(|w| w.1 == BackendKind::Native)
                     && lw.lin(C::AttnWkv).is_ok_and(|w| w.1 == BackendKind::Native);
                 if nat_front {
-                    let need_bf16 = compressed && (cfg.kv_source_of(l) == Some(l) || cfg.index_source_of(l) == Some(l));
+                    let need_bf16 = want_tier_pf || (compressed && (cfg.kv_source_of(l) == Some(l) || cfg.index_source_of(l) == Some(l)));
                     let (y, yq, ys) = self.hc_pre_norm_fp8(h, pre, 24, &n, rows, side_a.is_some() && l > 0, need_bf16)?;
                     self.pd1.ain_fp8 = Some((l, yq, ys));
                     y
@@ -1567,6 +1796,17 @@ impl<'a> TpModel<'a> {
                     self.f.hc_pre_norm(h, pre, 24, &n, rows)?
                 }
             };
+            // Phase 3 pre-attention lookahead prefetch for tiered DSv4.1 TFQ5 layers:
+            // read-only FfnNorm proxy (0-ULP exact, zero mutation of `h`/`pre`), overlaps L's
+            // Ring B NVMe/L2 expert reads with MLA + DSA + Engram!
+            if want_tier_pf && ain != 0 {
+                let ffn_n = self.layers[l].as_ref().unwrap().w.param(C::FfnNorm)?.clone();
+                let fin_pf = self.f.hc_pre_norm(h, pre, 24, &ffn_n, rows)?;
+                let (pf_rid, _) = self.f.router(&self.layers[l].as_ref().unwrap().w, fin_pf, rows)?;
+                if let Some((mw, BackendKind::Tfq5)) = self.layers[l].as_ref().unwrap().w.moe.as_ref() {
+                    crate::dsv41::weights::tfq5::prefetch_tier(&self.f.g.l(), mw, pf_rid, rows)?;
+                }
+            }
             self.pd1_front(l, ain, rows, compressed && cfg.kv_source_of(l) == Some(l))?;   // PD1: wq_a + wkv (+ compressor) in one launch
             let qr = self.q_lora(l, ain, rows)?;
             self.window(l, ain, rows, compressed)?;
@@ -1638,7 +1878,12 @@ impl<'a> TpModel<'a> {
                 }
             };
             let (rid, rw) = self.f.router(&self.layers[l].as_ref().unwrap().w, fin, rows)?;
-            self.ffn_core(l, fin, rows, rid, rw, fb)?;
+            let ffn_dpdl_rdy = if side_f.is_some() && extra == 0 && rows <= 32 && d % 128 == 0 && pf_after {
+                self.comm.dpdl_rdy_for_act(rows * d, d / 128).unwrap_or(0)
+            } else {
+                0
+            };
+            let ffn_dpdl_pub = self.ffn_core_dpdl(l, fin, rows, rid, rw, fb, ffn_dpdl_rdy)?;
             if !pf_after { self.pd1_pf(2, l, rows)?; }   // PD1 site C: the next layer's attention weights (an Engram layer's wkv; the head after the last)
             if engram_next {
                 self.engram_decode_pending()?;   // leg PH1: the call's decode step, at its first reader
@@ -1647,13 +1892,27 @@ impl<'a> TpModel<'a> {
                 self.engram_partial(l + 1, e + (li * stride) as u64, rows, fb + (rows * (d + MIX_STRIDE) * 4) as u64)?;
             }
             let (rec_f, h_out) = if let Some(r) = side_f {
-                if extra == 0 && self.comm.can_fuse_hc_post(rows * d) && self.comm.stage_act_only(self.cs, fb, rows * d)? {
+                let staged_hc = if extra == 0 && self.comm.can_fuse_hc_post(rows * d) {
+                    if ffn_dpdl_pub {
+                        self.comm.stage_act_only_dpdl(self.cs, fb, rows * d, d / 128, rows, d)?
+                    } else {
+                        self.comm.stage_act_only(self.cs, fb, rows * d)?
+                    }
+                } else {
+                    false
+                };
+                if staged_hc {
                     if pf_after { self.pd1_pf(2, l, rows)?; }
                     self.pa1_join()?;
                     let ho = self.hc_post_collect(fb, xm, r, rows)?;
                     (r, ho)
                 } else {
-                    self.reduce_act(fb, rows * if extra == 0 { d } else { d + MIX_STRIDE + extra })?;
+                    if ffn_dpdl_pub && extra == 0 {
+                        let ok = self.comm.all_reduce_act_dpdl(self.cs, fb, rows * d, d / 128, rows, d)?;
+                        ensure!(ok, "dsv41 dpdl act reduce mismatch after ffn_dpdl_pub");
+                    } else {
+                        self.reduce_act(fb, rows * if extra == 0 { d } else { d + MIX_STRIDE + extra })?;
+                    }
                     if pf_after { self.pd1_pf(2, l, rows)?; }
                     self.pa1_join()?;
                     let ho = self.hc_post_f32(fb, xm, r, rows)?;

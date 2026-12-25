@@ -19,8 +19,26 @@ impl Exl3Scheduler {
         // kernels when a longer lane shares the step — a lane's bits must not depend on its
         // neighbours. Everything below indexes rows through this one list. Under TP every rank
         // orders from the same lockstep positions.
+        // Micro-batch by 16 so 17..=32 active lanes reuse the exact 1..=16 forward_step
+        // scratch, kernels, and CUDA graphs with zero M>16 regression on 1..=16.
         let ordered = self.regime_ordered(slots);
         let slots: &[usize] = &ordered;
+        let total = slots.len();
+        let mut total_ms = 0.0f64;
+        for chunk in slots.chunks(16) {
+            total_ms += self.step_plain_chunk(chunk, sync_head)?;
+        }
+        if sync_head {
+            self.learn_shared_ms(total, total_ms);
+            // S-C4XOVER: a shared plain step delivers one token to every busy lane;
+            // fold it into the shared arm's measured rate (2+ lanes: a lone-lane
+            // sync step is a reprobe control, not the shared arm at work).
+            if total >= 2 { self.arm_acc(ARM_SHARED, total as f64, total_ms); }
+        }
+        Ok(())
+    }
+
+    fn step_plain_chunk(&mut self, slots: &[usize], sync_head: bool) -> Result<f64> {
         // S-B9-REL-MTPREPROBE: an MTP-off lane under the re-probe policy keeps the SAME
         // head sync an armed lane gets — prime its row p from the saved tap BEFORE the step
         // (the 1-layer head row a control round would write) and snapshot the step's tap
@@ -129,26 +147,14 @@ impl Exl3Scheduler {
         // S-B9: one agreed ms for the step (the HEAD's under TP — a rank-local clock must
         // never drive a decision), reused by the shared estimate and the off-lane sampler.
         let own_ms = t_round.elapsed().as_secs_f64() * 1e3;
-        let plain_ms_head;
-        if self.tp.is_some() {
+        let plain_ms_head = if self.tp.is_some() {
             // TP-C: lockstep on the batched plain step's emitted ids (no wall-clock decision here)
             let w: Vec<u32> = ids.iter().map(|&x| x as u32).collect();
             let (ms, _, _) = self.tp_round("plain-step", 0, slots.len(), &w, own_ms, 0.0, false, false)?;
-            if sync_head {
-                self.learn_shared_ms(slots.len(), ms);
-                // S-C4XOVER: a shared plain step delivers one token to every busy lane;
-                // fold it into the shared arm's measured rate (2+ lanes: a lone-lane
-                // sync step is a reprobe control, not the shared arm at work).
-                if slots.len() >= 2 { self.arm_acc(ARM_SHARED, slots.len() as f64, ms); }
-            }
-            plain_ms_head = ms;
+            ms
         } else {
-            if sync_head {
-                self.learn_shared_ms(slots.len(), own_ms);
-                if slots.len() >= 2 { self.arm_acc(ARM_SHARED, slots.len() as f64, own_ms); }
-            }
-            plain_ms_head = own_ms;
-        }
+            own_ms
+        };
         if let Some(g) = self.gate.as_mut() { g.plain += slots.len() as u64; }
         if sync_head || self.reprobe_on {
             let model = self.model.clone();
@@ -216,7 +222,7 @@ impl Exl3Scheduler {
                 let lane = self.lanes[s].as_mut().unwrap();
                 if lane.generated >= lane.max_new {
                     (true, "length")
-                } else if self.eos.contains(&t) && !lane.ignore_eos && lane.generated >= lane.min_new {
+                } else if self.eos.contains(&t) && crate::request_opts::eos_stop_allowed(lane.generated - 1, lane.min_new, lane.ignore_eos) {
                     (true, "stop")
                 } else if let Some(sm) = lane.schema.clone().filter(|_| lane.schema_armed) {
                     // W2-EXL3: a schema turn ends at the end of its JSON document. The loop
@@ -269,7 +275,7 @@ impl Exl3Scheduler {
                 self.model.dhead_request_report(); // DHEADP fallback line (penalized requests) + DHEAD XCHECK lines (when on)
             }
         }
-        Ok(())
+        Ok(plain_ms_head)
     }
 
     pub(super) fn run(mut self, mut rx: UnboundedReceiver<BatchRequest>) {

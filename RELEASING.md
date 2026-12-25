@@ -1,117 +1,104 @@
-# RELEASING.md — how VeloEngine public releases are cut
+# RELEASING.md — how VeloEngine public releases are cut (`v0.9.0+`)
 
 **Rule: this public repository is updated ONLY from stable builds.** Development happens in the
 private repo. When a stable build is cut there and is green on every gate, the curated file set
 below is synced here, reviewed, committed (the commit message names the stable build), and pushed.
 There are no WIP commits on this repo's `main`.
 
-**Second rule: the dev repo is never modified for release cosmetics.** The public tree carries a
-small, documented scrub delta (§"Public-side scrub") applied to the synced copies only.
+**Second rule: commit the clean release tree BEFORE baking release binaries (`TUNE_GIT_DIRTY=0`).**
+`build.rs` embeds git cleanliness into `--version`; building on a dirty tree produces
+`+ uncommitted changes` and causes `velo_inference --update` to reject the binary.
 
-## What this repo contains — the curated set, and only the curated set
+## What this repo contains — the curated set
 
-- `Cargo.toml`, `Cargo.lock`, `build.rs`
-- `src/` (all `*.rs`) + `src/ptx/{gpu_batch,gpu_kernels}.ptx` (checked-in kernels for nvcc-less builds)
-- `kernels/*.cu` (**the full set build.rs compiles** — syncing only `gpu_{batch,kernels}.cu` once shipped a public build whose embedded `exl3_bench.ptx` was compiled from a stale `exl3_bench.cu` and failed at module load; found cutting v0.7.5, 2026-10-22), `native/{net_shim.c,tp_doorbell.h}`
+- `Cargo.toml`, `Cargo.lock`, `build.rs`, `THIRD_PARTY_NOTICES.txt`, `install.sh`
+- `src/` (all `*.rs` + `src/tq_consts/*.bin`) + `src/ptx/*.ptx` (all embedded Blackwell PTX modules)
+- `kernels/` (**full recursive tree via `rsync -a --delete kernels/`**, including every
+  `kernels/*/*.cuh` subdirectory header — never `cp kernels/*.cu` alone)
+- `native/{net_shim.c,tp_doorbell.h}`
+- `data/ep_deal/*.json`, `tests/fixtures/loop_detect_vectors.txt`, `tools/dsv41_ref/engram_layout_1017.json`
+  (compile-time `include_str!` / `include_bytes!` inputs for `cargo build` and `cargo test --lib`)
 - `benches/`
-- `scripts/{convert_model.py, quantize_nvfp4.py, derive_gdn4.sh, gate.py, profile.sh, run_tp_node.sh, run_tp_server.sh}`
-- `README.md`, `assets/`, `.gitignore`, this file
+- `scripts/{convert_model.py, quantize_nvfp4.py, convert_loyal_gguf.py, derive_gdn4.sh, gate.py, profile.sh, run_tp_node.sh, run_tp_server.sh, check_ptx_symbol_parity.py, cross_build_x86.sh, build_x86_release.sh, build_aarch64_release.sh, rustc_remap.sh}`
+- `.cargo/config.toml` (`[build] rustc-wrapper = "scripts/rustc_remap.sh"` so release binaries never
+  embed build-host directory paths)
+- `README.md`, `CHANGELOG.md`, `CREDITS.md`, `LICENSE`, `docs/`, `assets/`, `.gitignore`, this file
 
-Deliberately **not** included: model weights or quantized artifacts (distributed separately),
-`target/`, `tests/` (their fixtures point at lab-local model paths — a candidate for a later
-env-var fixture cleanup), internal working docs (AGENTS.md, HANDOFF.md, ROADMAP.md, session
-notes), lab-specific run presets and TP gate scripts, experimental subprojects (`mtp_finetune/`,
-`tp_prototypes/`, `quant/`, `ref/`), and **binaries** (they ship as Release assets, see below —
-never committed to git history).
+Deliberately **not** included: model weights or quantized packs (distributed via Hugging Face),
+`target/`, lab-specific run presets, internal working notes, and **binaries** (which ship strictly
+as GitHub Release assets).
 
-## Cutting a source release (runbook)
+## Cutting a source & dual-architecture binary release (`v0.9.0+` runbook)
 
-1. Stable build in the dev repo is green: full gate suite + smoke test.
-2. Sync the curated set (from the dev repo root):
+1. Verify the stable build in the dev repo is green on every gate (`check_ptx_symbol_parity.py`,
+   `parity_guards::`, `family_caps::`, `self_update::`, `logq::`, `opts::tests::`).
+2. Sync the curated set from the dev repo root:
 
    ```bash
-   PUB=/path/to/VeloEngine   # the public repo working copy
-   cp Cargo.toml Cargo.lock build.rs "$PUB/"
+   PUB=/path/to/VeloEngine
+   cp -f Cargo.toml Cargo.lock build.rs THIRD_PARTY_NOTICES.txt "$PUB/"
    rsync -a --delete --exclude='ptx/' src/ "$PUB/src/"
-   rsync -a src/ptx/gpu_batch.ptx src/ptx/gpu_kernels.ptx "$PUB/src/ptx/"
+   rsync -a --delete src/ptx/ "$PUB/src/ptx/"
+   rsync -a --delete kernels/ "$PUB/kernels/"
    rsync -a --delete benches/ "$PUB/benches/"
-   cp kernels/*.cu "$PUB/kernels/"
-   cp native/net_shim.c native/tp_doorbell.h "$PUB/native/"
-   cp scripts/{convert_model.py,quantize_nvfp4.py,derive_gdn4.sh,gate.py,profile.sh,run_tp_node.sh,run_tp_server.sh} "$PUB/scripts/"
+   mkdir -p "$PUB/native" "$PUB/data/ep_deal" "$PUB/tests/fixtures" "$PUB/tools/dsv41_ref"
+   cp -f native/net_shim.c native/tp_doorbell.h "$PUB/native/"
+   cp -f data/ep_deal/*.json "$PUB/data/ep_deal/"
+   cp -f tests/fixtures/loop_detect_vectors.txt "$PUB/tests/fixtures/"
+   cp -f tools/dsv41_ref/engram_layout_1017.json "$PUB/tools/dsv41_ref/"
+   cp -f scripts/{convert_model.py,quantize_nvfp4.py,convert_loyal_gguf.py,derive_gdn4.sh,gate.py,profile.sh,run_tp_node.sh,run_tp_server.sh,check_ptx_symbol_parity.py,cross_build_x86.sh,build_x86_release.sh,build_aarch64_release.sh} "$PUB/scripts/"
    ```
 
-   (`rsync -a --delete` on src/benches keeps this repo an exact mirror of the curated set;
-   README.md, RELEASING.md, LICENSE and assets/ are maintained here, not synced.)
-3. **Public-side scrub** — the dev repo's `src/main.rs` help text/comments carry lab-specific
-   examples; the public copy replaces them. Re-apply after every sync (currently 4 lines):
-   - `--model-dir /home/user/models/...` → `/models/...` (two help examples)
-   - `--nodes <peer-ip>:29500` → `--nodes <peer-ip>:29500` (help example + two code comments)
-4. Re-scrub check: `grep -rn "192\.168\.\|/home/" "$PUB" -l` must return nothing.
-5. Review: `git -C "$PUB" status && git -C "$PUB" diff --stat`.
-6. Commit as `release: <stable-build-sha> — <one-line headline>` and push. Tag to match the
-   binary release (`vX.Y.Z`).
+3. **Scrub & PTX parity check before committing:**
+   ```bash
+   cd "$PUB"
+   find "$PUB/src" -name '*.rs' -exec sed -i -E 's|/mnt/nas/(SSD|HDD)/models|/models|g' {} +
+   ! grep -rnE "192\.168\.|/home/|/mnt/nas|gx[0-9]+-|/wt/" Cargo.toml build.rs install.sh README.md CHANGELOG.md src/ kernels/ native/ scripts/ docs/
+   python3 scripts/check_ptx_symbol_parity.py
+   ```
+4. **Commit cleanly FIRST (`TUNE_GIT_DIRTY=0`):**
+   ```bash
+   git -C "$PUB" status && git -C "$PUB" diff --stat
+   # Commit as `release: vX.Y.Z — <headline>` and tag `vX.Y.Z`
+   ```
 
-## Build-host paths in the binary (v0.7.4)
+## Baking the Prebuilt Binary Releases (`aarch64-sm121` & Intel/AMD `x86_64-sm120f`)
 
-A release binary must not carry the build host's directories (panic locations of the cargo
-registry dependencies, and of our own modules, are absolute paths: `<cargo home>/registry/src/...`
-and `<checkout>/src/...`). Stable cargo has no `trim-paths`, and a committed
-`--remap-path-prefix=<absolute path>=...` would put that very path into the public tree, so the
-public tree carries two small files instead (public side only; the dev source is not changed):
+Starting in `v0.9.0`, every GitHub Release ships **both** Blackwell architectures under a unified
+bundle root (`veloengine/bin/velo_inference`, plus `veloengine/lib/libcublas*.so.13` on `x86_64`)
+with a shared `SHA256SUMS` (+ `SHA256SUMS.txt`) and `PROVENANCE.txt`:
 
-- `.cargo/config.toml`: `[build] rustc-wrapper = "scripts/rustc_remap.sh"` (a path relative to the
-  directory that holds `.cargo`);
-- `scripts/rustc_remap.sh`: execs the real rustc with one extra `--remap-path-prefix`, derived from
-  the directory cargo runs rustc in (no environment variable is read): a crates.io dependency runs
-  in `<registry>/src/<index>/<crate>-<version>`, so `<registry>/src/<index>` becomes
-  `/cargo/registry`; a workspace crate runs in the checkout root, which becomes empty (`src/x.rs`).
+| Asset | Target Hardware | Contents & Linkage |
+| :--- | :--- | :--- |
+| `veloengine-vX.Y.Z-linux-aarch64-sm121.tar.gz` | **NVIDIA GB10 / DGX Spark** (`aarch64`, `sm_121a`) | `veloengine/{bin/velo_inference, scripts/*, THIRD_PARTY_NOTICES.txt}`; static `libcudart_static.a`, uses DGX OS CUDA 13 cuBLAS. |
+| `veloengine-vX.Y.Z-linux-x86_64-sm120f.tar.gz` | **NVIDIA RTX / RTX PRO Blackwell (`PREVIEW - BETA`)** (`x86_64`, `sm_120f`) | `veloengine/{bin/velo_inference, lib/libcublas.so.13, lib/libcublasLt.so.13, scripts/*, THIRD_PARTY_NOTICES.txt}`; static `libcudart_static.a`, `RUNPATH=$ORIGIN/../lib:$ORIGIN/lib:/usr/local/cuda/lib64`, **`GLIBC <= 2.35`** (runs on Ubuntu 22.04+, Debian 12+, bare R580+ driver hosts, and CUDA 12.x containers with zero system CUDA 13 install). |
 
-Nothing else about the build changes (same flags, same code; `--remap-path-prefix` does not
-enter the binary's behaviour). Check on every release binary, and on the built binary rather than
-the tree:
+### 1. Bake `aarch64-sm121` (on the GB10 release host, clean git tree)
 
 ```bash
-strings -a target/release/velo_inference | grep -c -E "/home/|192\.168\.|<host>|/wt/"   # must print 0
+./scripts/build_aarch64_release.sh vX.Y.Z --build
 ```
 
-(`rust_infer` in `"owned_by":"rust_infer"` of `/v1/models` is an API field and `/tmp/...` names
-are diagnostic dump files; neither is a build-host path.) A user's own `RUSTC_WRAPPER` (sccache
-and the like) overrides the config key: the remap is then absent, which is cosmetic only.
+### 2. Bake Intel / AMD `x86_64-sm120f` (two supported options)
 
-## Binary releases (GitHub Releases)
+- **Option A — Cross-bake directly on the `aarch64` GB10 release host (recommended):**
+  Uses `cargo-zigbuild` (`--target x86_64-unknown-linux-gnu.2.35`, `-C target-cpu=x86-64-v3`,
+  `--no-default-features`) against `~/.cache/cuda-13.0-x86_64` (`libcudart_static.a`,
+  `stubs/libcuda.so`, `libcublas.so.13`, `libcublasLt.so.13`):
+  ```bash
+  ./scripts/cross_build_x86.sh vX.Y.Z
+  ```
+- **Option B — Native `x86_64` container build (`nvidia/cuda:13.0.0-devel-ubuntu22.04` + pinned `rustc 1.100.1`):**
+  ```bash
+  eval "$(./scripts/build_x86_release.sh vX.Y.Z --print-docker)"
+  ```
 
-Prebuilt binaries ship as **Release assets** (the GitHub-native way — git history stays
-source-only). Per release, three files:
+Both scripts automatically enforce:
+1. `0` dynamic `libcudart.so` `NEEDED` entries (`readelf -d`).
+2. `RUNPATH` contains `$ORIGIN/../lib` (`readelf -d`).
+3. Maximum `GLIBC_*` version symbol `<= GLIBC_2.35` (`readelf -V`).
+4. `0` build-host paths (`/home/`, `192.168.`, `/wt/`, hostnames) in `strings -a`.
+5. Automatic merge of both tarballs' SHA-256 digests into `dist/releases/vX.Y.Z/SHA256SUMS` and `SHA256SUMS.txt`.
 
-- `veloengine-vX.Y.Z-linux-aarch64-sm121.tar.gz` — `velo_inference` + `run_tp_{node,server}.sh`.
-  Kernels are EMBEDDED in the binary (EMB1): nothing at runtime reads PTX from disk
-  (strace-verified 2026-10-26: 420 opens on a boot from a binary-only dir, 0 .ptx).
-- `SHA256SUMS` (and a `.txt` copy) — checksum of the tarball (`sha256sum -c` to verify)
-- `PROVENANCE.txt` — build date/toolchain, source stable-build sha, gate status, contents
-
-Asset name grammar: `veloengine-<tag>-linux-<arch>-<sm>.tar.gz` (`aarch64-sm121` for GB10/DGX
-Spark; `x86_64-sm120f` for the x86 fallback). `install.sh` and `--update` also still accept the
-legacy `velogb10-<tag>-gb10-sm121.tar.gz` for releases cut before the binary rename.
-
-Cut from the deployed stable build:
-
-```bash
-REL=veloengine-releases/vX.Y.Z
-mkdir -p "$REL/veloengine"
-cp /path/to/stable_build/velo_inference "$REL/veloengine/"
-cp scripts/run_tp_{node,server}.sh "$REL/veloengine/"
-(cd "$REL" && tar czf veloengine-vX.Y.Z-linux-aarch64-sm121.tar.gz veloengine \
-   && sha256sum veloengine-vX.Y.Z-linux-aarch64-sm121.tar.gz > SHA256SUMS \
-   && cp SHA256SUMS SHA256SUMS.txt)
-# write PROVENANCE.txt, then attach all to the GitHub Release
-```
-
-Upload via the repo's **Releases → Draft a new release** page (or `gh release create` where the
-CLI exists). Optional hardening for later: sign `SHA256SUMS.txt` (GPG/cosign) and/or GitHub
-artifact attestations once Actions are in use.
-
-## Access
-
-Pushes use a repo-scoped SSH **deploy key** (write access), not a personal account. The key on the
-release machine lives at `~/.ssh/velogb10_deploy` with the `github-velogb10` host alias in
-`~/.ssh/config`; the remote is `git@github-velogb10:<owner>/VeloEngine.git`.
+Verify `cd dist/releases/vX.Y.Z && sha256sum -c SHA256SUMS`, write `PROVENANCE.txt`, and attach
+both `.tar.gz` bundles, `SHA256SUMS`, `SHA256SUMS.txt`, and `PROVENANCE.txt` to the GitHub Release.

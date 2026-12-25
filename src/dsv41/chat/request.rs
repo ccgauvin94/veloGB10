@@ -22,6 +22,10 @@ pub struct ThinkingRequest<'a> {
     pub reasoning_effort: Option<&'a Json>,
     /// A request-level boolean (`thinking` / `enable_thinking` as a top-level field).
     pub thinking: Option<bool>,
+    /// Optional top-level `drop_thinking` boolean (defaults to `true` per `encoding.py`).
+    pub drop_thinking: Option<&'a Json>,
+    /// Optional top-level `preserve_thinking` boolean (inverse alias for `drop_thinking`).
+    pub preserve_thinking: Option<&'a Json>,
     /// The server's `--reasoning-effort` default.
     pub server_effort: Option<&'a Json>,
     /// The server default for thinking (`--thinking on|off`); `None` = on, the model's trained default.
@@ -33,6 +37,8 @@ pub struct ResolvedThinking {
     pub mode: ThinkingMode,
     /// The effort for `EncodeOptions::reasoning_effort`, aliases already mapped to the strict forms.
     pub effort: Option<Json>,
+    /// Whether to strip reasoning traces from turns before the last user message (`true` by default).
+    pub drop_thinking: bool,
 }
 
 fn bool_of(v: Option<&Json>, what: &str) -> Result<Option<bool>, ChatError> {
@@ -43,22 +49,45 @@ fn bool_of(v: Option<&Json>, what: &str) -> Result<Option<bool>, ChatError> {
     }
 }
 
-/// OpenAI effort names onto the strict ones, as the release template maps them. `none`, `off`, and
-/// `no_think` are "75, and thinking off unless set explicitly".
+/// OpenAI effort names (and numeric `0` / `"0"`) onto the strict ones, as the release template
+/// maps them. `0`, `"0"`, `none`, `off`, `no_think`, `disabled`, and `false` are "75, and thinking
+/// off unless set explicitly" (aligned with `crate::reasoning_opts`).
 fn lenient_effort(e: &Json) -> (Json, bool /* none */) {
-    if let Json::Str(s) = e {
-        // INT12: `medium` is 62, the pack's own chat template (`effort_map` in chat_template.jinja: low 50, medium 62, high 75,
-        // xhigh 75, max 100) and the external reference agree; it was mapped to high (75). `xhigh` / `minimal`: owner decisions
-        if s == "medium" { return (Json::Num("62".to_string()), false); }
-        let (mapped, none) = match s.as_str() {
-            "none" | "off" | "no_think" => ("high", true),
-            "minimal" => ("low", false),
-            "xhigh" => ("high", false),
-            other => (other, false),
-        };
-        return (Json::Str(mapped.to_string()), none);
+    match e {
+        Json::Bool(false) => (Json::Str("high".to_string()), true),
+        Json::Bool(true) => (Json::Str("high".to_string()), false),
+        Json::Num(n) => {
+            if let Ok(x) = n.trim().parse::<f64>() {
+                if x == 0.0 {
+                    return (Json::Str("high".to_string()), true);
+                }
+                if n.contains('.') && x > 0.0 && x <= 1.0 {
+                    let pct = (x * 100.0).round().clamp(1.0, 100.0) as u64;
+                    return (Json::Num(pct.to_string()), false);
+                }
+            }
+            (e.clone(), false)
+        }
+        Json::Str(s) => {
+            let k = s.trim().to_ascii_lowercase();
+            // INT12: `medium` is 62, the pack's own chat template (`effort_map` in chat_template.jinja: low 50, medium 62, high 75,
+            // xhigh 75, max 100) and the external reference agree; it was mapped to high (75). `xhigh` / `minimal`: owner decisions
+            if k == "medium" { return (Json::Num("62".to_string()), false); }
+            if matches!(
+                crate::reasoning_opts::parse_effort_str(&k),
+                Ok(Some(crate::reasoning_opts::EffortLevel::None))
+            ) {
+                return (Json::Str("high".to_string()), true);
+            }
+            let (mapped, none) = match k.as_str() {
+                "minimal" => ("low", false),
+                "xhigh" => ("high", false),
+                _ => (s.as_str(), false),
+            };
+            (Json::Str(mapped.to_string()), none)
+        }
+        _ => (e.clone(), false),
     }
-    (e.clone(), false)
 }
 
 /// Order of precedence (first present wins):
@@ -73,7 +102,12 @@ pub fn resolve_thinking(req: &ThinkingRequest<'_>) -> Result<ResolvedThinking, C
         }
     }
     let kget = |name: &str| kw.and_then(|k| get(k, name));
-    let effort_src = [kget("reasoning_effort"), req.reasoning_effort, req.server_effort]
+    let effort_src = [
+        kget("reasoning_effort"),
+        kget("thinking_effort"),
+        req.reasoning_effort,
+        req.server_effort,
+    ]
         .into_iter()
         .flatten()
         .find(|v| !matches!(v, Json::Null) && !matches!(v, Json::Str(s) if s.is_empty()));
@@ -105,7 +139,20 @@ pub fn resolve_thinking(req: &ThinkingRequest<'_>) -> Result<ResolvedThinking, C
     } else {
         ThinkingMode::Thinking
     };
-    Ok(ResolvedThinking { mode, effort })
+    // History reasoning retention: explicit `drop_thinking` (kwargs > top-level), else inverted
+    // `preserve_thinking` (kwargs > top-level), else official `encoding.py` default (`true`).
+    let drop_thinking = if let Some(b) = bool_of(kget("drop_thinking"), "chat_template_kwargs.drop_thinking")? {
+        b
+    } else if let Some(b) = bool_of(req.drop_thinking, "drop_thinking")? {
+        b
+    } else if let Some(b) = bool_of(kget("preserve_thinking"), "chat_template_kwargs.preserve_thinking")? {
+        !b
+    } else if let Some(b) = bool_of(req.preserve_thinking, "preserve_thinking")? {
+        !b
+    } else {
+        true
+    };
+    Ok(ResolvedThinking { mode, effort, drop_thinking })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,15 +199,57 @@ pub struct PreparedTools {
 /// `tool_choice: "none"` hides the tools from the prompt unless `--keep-tools-when-tool-choice-none`
 /// is set; even then no call is ever read out of the reply ("none" means none). A named choice
 /// restricts the parser to that tool.
+fn canonicalize_dsv4_json(v: &Json) -> Json {
+    match v {
+        Json::Object(entries) => {
+            let mut out: Vec<(String, Json)> = entries
+                .iter()
+                .map(|(k, val)| (k.clone(), canonicalize_dsv4_json(val)))
+                .collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            Json::Object(out)
+        }
+        Json::Array(arr) => Json::Array(arr.iter().map(canonicalize_dsv4_json).collect()),
+        other => other.clone(),
+    }
+}
+
+fn canonicalize_dsv4_tools(arr: &[Json]) -> Vec<Json> {
+    let mut keyed: Vec<(String, Json)> = arr
+        .iter()
+        .map(|t| {
+            let c = canonicalize_dsv4_json(t);
+            let k = c
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Json::as_str)
+                .or_else(|| c.get("name").and_then(Json::as_str))
+                .unwrap_or("")
+                .to_string();
+            (k, c)
+        })
+        .collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    keyed.into_iter().map(|(_, v)| v).collect()
+}
+
 pub fn prepare_tools(tools: Option<&Json>, choice: &ToolChoice, keep_tools_when_none: bool) -> Result<PreparedTools, ChatError> {
     let Some(tools) = tools.filter(|t| matches!(t, Json::Array(a) if !a.is_empty())) else {
         return Ok(PreparedTools { prompt_tools: None, catalogue: None });
     };
     let cat = Catalogue::from_openai_tools(tools)?;
+    let canon_tools = || -> Json {
+        if let Json::Array(arr) = tools {
+            if crate::prefix_audit::Mode::canon_enabled() {
+                return Json::Array(canonicalize_dsv4_tools(arr));
+            }
+        }
+        tools.clone()
+    };
     Ok(match choice {
-        ToolChoice::None => PreparedTools { prompt_tools: if keep_tools_when_none { Some(tools.clone()) } else { None }, catalogue: None },
-        ToolChoice::Named(n) => PreparedTools { prompt_tools: Some(tools.clone()), catalogue: Some(cat.only(n)) },
-        ToolChoice::Auto | ToolChoice::Required => PreparedTools { prompt_tools: Some(tools.clone()), catalogue: Some(cat) },
+        ToolChoice::None => PreparedTools { prompt_tools: if keep_tools_when_none { Some(canon_tools()) } else { None }, catalogue: None },
+        ToolChoice::Named(n) => PreparedTools { prompt_tools: Some(canon_tools()), catalogue: Some(cat.only(n)) },
+        ToolChoice::Auto | ToolChoice::Required => PreparedTools { prompt_tools: Some(canon_tools()), catalogue: Some(cat) },
     })
 }
 
@@ -168,5 +257,5 @@ pub fn prepare_tools(tools: Option<&Json>, choice: &ToolChoice, keep_tools_when_
 /// `</think>` (id `special::THINK_END_ID`) when the count is reached; the request value wins over the
 /// server default.
 pub fn thinking_token_budget(request: Option<u64>, server_default: Option<u64>) -> Option<u64> {
-    request.or(server_default).filter(|n| *n > 0)
+    request.or(server_default)
 }

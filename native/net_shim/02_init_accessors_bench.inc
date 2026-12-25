@@ -98,33 +98,73 @@ static void* host_alloc_with_retry(size_t bytes) {
     return NULL;
 }
 
-// C36: allocate RDMA/GPU ring arena on 2 MiB THP hugepages (mmap + MADV_HUGEPAGE + cudaHostRegister),
-// cutting CX-7 MTT and Grace/GB10 TLB entries by 512x vs 4 KiB cudaHostAlloc. Falls back cleanly to
-// cudaHostAlloc on any error or when bytes < 2 MiB.
+// Hardening: call ibv_fork_init() once before creating any verbs context/MR so libibverbs
+// marks every registered MR fork-safe (MADV_DONTFORK) globally.
+static pthread_once_t g_ibv_fork_once = PTHREAD_ONCE_INIT;
+static void ensure_ibv_fork_init_cb(void) {
+    int rc = ibv_fork_init();
+    if (rc != 0) {
+        LOGE("warn: ibv_fork_init() returned %d (%s)", rc, strerror(rc));
+    }
+}
+static inline void ensure_ibv_fork_init(void) {
+    pthread_once(&g_ibv_fork_once, ensure_ibv_fork_init_cb);
+}
+
+// C36 + Production Hardening: allocate RDMA/GPU ring arena on 2 MiB THP hugepages bracketed by
+// explicit 2 MiB PROT_NONE guard regions on BOTH sides, marked MADV_DONTFORK + MADV_DONTDUMP,
+// and mlock()-pinned BEFORE cudaHostRegister + ibv_reg_mr so Linux kswapd / reclaim / fork COW
+// can NEVER swap, migrate, split, or silently corrupt hbuf[0..512] under host memory pressure.
+// Fails closed to cudaHostAlloc (NVIDIA-driver-pinned) if any step (mprotect, MADV_DONTFORK,
+// mlock, or cudaHostRegister) fails — never leaves an unlocked anonymous mmap exposed to kswapd.
 static void* host_alloc_thp_mapped(size_t bytes, int* out_mmap, size_t* out_map_bytes) {
     *out_mmap = 0;
     *out_map_bytes = 0;
     const size_t HP = 2u << 20;
     if (bytes >= HP) {
         size_t map_bytes = (bytes + HP - 1u) & ~(HP - 1u);
-        void* raw = mmap(NULL, map_bytes + HP, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        // Reserve map_bytes + 3*HP: [<=HP align slack][HP pre-guard][map_bytes RW][HP post-guard][slack]
+        size_t total_res = map_bytes + 3u * HP;
+        void* raw = mmap(NULL, total_res, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (raw != MAP_FAILED) {
             uintptr_t base = (uintptr_t)raw;
-            uintptr_t aligned = (base + HP - 1u) & ~(uintptr_t)(HP - 1u);
-            size_t head = (size_t)(aligned - base);
-            size_t tail = (base + map_bytes + HP) - (aligned + map_bytes);
+            uintptr_t guard_lo = (base + HP - 1u) & ~(uintptr_t)(HP - 1u);
+            uintptr_t aligned = guard_lo + HP;
+            uintptr_t guard_hi_end = aligned + map_bytes + HP;
+            size_t head = (size_t)(guard_lo - base);
+            size_t tail = (size_t)((base + total_res) - guard_hi_end);
             if (head) munmap(raw, head);
-            if (tail) munmap((void*)(aligned + map_bytes), tail);
+            if (tail) munmap((void*)guard_hi_end, tail);
             void* p = (void*)aligned;
-            (void)madvise(p, map_bytes, MADV_HUGEPAGE);
-            memset(p, 0, map_bytes);
-            cudaError_t err = cudaHostRegister(p, map_bytes, cudaHostRegisterMapped | cudaHostRegisterPortable);
-            if (err == cudaSuccess) {
-                *out_mmap = 1;
-                *out_map_bytes = map_bytes;
-                return p;
+            if (mprotect(p, map_bytes, PROT_READ | PROT_WRITE) != 0) {
+                LOGE("host_alloc_thp_mapped: mprotect(%zu) failed (%s); falling back to cudaHostAlloc",
+                     map_bytes, strerror(errno));
+                munmap((void*)guard_lo, map_bytes + 2u * HP);
+            } else if (madvise(p, map_bytes, MADV_DONTFORK) != 0) {
+                LOGE("host_alloc_thp_mapped: MADV_DONTFORK(%zu) failed (%s); falling back to cudaHostAlloc",
+                     map_bytes, strerror(errno));
+                munmap((void*)guard_lo, map_bytes + 2u * HP);
+            } else {
+                (void)madvise(p, map_bytes, MADV_HUGEPAGE);
+                (void)madvise(p, map_bytes, MADV_DONTDUMP);
+                memset(p, 0, map_bytes);
+                if (mlock(p, map_bytes) != 0) {
+                    LOGE("host_alloc_thp_mapped: mlock(%zu) failed (%s); falling back to cudaHostAlloc",
+                         map_bytes, strerror(errno));
+                    munmap((void*)guard_lo, map_bytes + 2u * HP);
+                } else {
+                    cudaError_t err = cudaHostRegister(p, map_bytes, cudaHostRegisterMapped | cudaHostRegisterPortable);
+                    if (err == cudaSuccess) {
+                        *out_mmap = 1;
+                        *out_map_bytes = map_bytes;
+                        return p;
+                    }
+                    LOGE("host_alloc_thp_mapped: cudaHostRegister(%zu) failed (%s); falling back to cudaHostAlloc",
+                         map_bytes, cudaGetErrorString(err));
+                    munlock(p, map_bytes);
+                    munmap((void*)guard_lo, map_bytes + 2u * HP);
+                }
             }
-            munmap(p, map_bytes);
         }
     }
     void* p = host_alloc_with_retry(bytes);
@@ -135,8 +175,10 @@ static void* host_alloc_thp_mapped(size_t bytes, int* out_mmap, size_t* out_map_
 static void host_free_mapped(void* p, int is_mmap, size_t map_bytes) {
     if (!p) return;
     if (is_mmap) {
+        const size_t HP = 2u << 20;
         cudaHostUnregister(p);
-        munmap(p, map_bytes);
+        munlock(p, map_bytes);
+        munmap((char*)p - HP, map_bytes + 2u * HP);
     } else {
         cudaFreeHost(p);
     }
@@ -193,6 +235,7 @@ static NetCtx* net_init_world2(int rank, const char* peer_ip, int tcp_port, cons
         LOGE("TP RACE PROBE ON: rank %d holds every epoch release by %u ms and watches the withheld "
              "slot for a host exchange frame (issue #10 fault injection; test-only)", c->rank, c->probe_hold_ms);
 
+    ensure_ibv_fork_init();
     int n=0; struct ibv_device** devs = ibv_get_device_list(&n);
     if (!devs || n<=0){ LOGE("get_device_list"); return NULL; }
     struct ibv_device* dev=NULL;
@@ -401,6 +444,7 @@ static NetCtx* net_init_nway(int rank, int world, const char* const* peer_ips,
              (unsigned long long)c->diag_send, (unsigned long long)c->diag_recv,
              (unsigned long long)TP_DIAG_RING_EPOCHS);
 
+    ensure_ibv_fork_init();
     int n=0; struct ibv_device** devs = ibv_get_device_list(&n);
     if (!devs || n<=0){ LOGE("get_device_list"); return NULL; }
     struct ibv_device* dev=NULL;

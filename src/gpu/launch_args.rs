@@ -47,15 +47,16 @@ pub(crate) fn pack_nh(nh: usize, hd: usize, nkv: usize) -> i32 {
     ((nh << 20) | (hd << 10) | nkv) as i32
 }
 
-/// `bs_packed` = stride(bits 0-19) | ns_grid(20-25) | batch(26-31) | q_pitch(32-51), a u64 (the
-/// splitk family unpacks `& 0xFFFFF`, `(>> 20) & 0x3F`, `(>> 26) & 0x3F`, `(>> 32) & 0xFFFFF`).
+/// `bs_packed` = stride(bits 0-19) | ns_grid(20-25) | q_pitch(32-51) | batch(52-59), a u64 (the
+/// splitk family unpacks `& 0xFFFFF`, `(>> 20) & 0x3F`, `(>> 32) & 0xFFFFF`, `(>> 52) & 0xFF`).
 /// `stride` is the KV cache's positions per slot, i.e. the served window (< 2^20 = 1,048,576, matching
-/// `exl3_forward::MAX_POS_PACKED` and `pack_qsa_geom`).
-pub(crate) fn pack_bs(stride: usize, ns_grid: usize, batch: usize, q_pitch: usize) -> u64 {
-    assert!(stride < (1 << 20) && ns_grid < (1 << 6) && batch < (1 << 6) && q_pitch < (1 << 20),
-            "bs_packed field overflow (stride {stride} and q_pitch {q_pitch} < 2^20, ns_grid {ns_grid} and \
-             batch {batch} < 2^6) - lower --max-seq-len");
-    ((q_pitch as u64) << 32) | ((batch as u64) << 26) | ((ns_grid as u64) << 20) | (stride as u64)
+/// `exl3_forward::MAX_POS_PACKED` and `pack_qsa_geom`). `batch` is 8 bits (< 256, keeping bit 63 clear
+/// for signed `long long` shifts in CUDA), supporting `MAX_VERIFY = 64` and wide multi-lane batches.
+pub fn pack_bs(stride: usize, ns_grid: usize, batch: usize, q_pitch: usize) -> u64 {
+    assert!(stride < (1 << 20) && ns_grid < (1 << 6) && batch < (1 << 8) && q_pitch < (1 << 20),
+            "bs_packed field overflow (stride {stride} and q_pitch {q_pitch} < 2^20, ns_grid {ns_grid} < 2^6, \
+             batch {batch} < 2^8) - lower --max-seq-len");
+    ((batch as u64) << 52) | ((q_pitch as u64) << 32) | ((ns_grid as u64) << 20) | (stride as u64)
 }
 
 /// `stride_nkv` = kv_stride(bits 0-19) | nkv(20-31) for rmsnorm_rope_kvwrite_b / _q4_b (`& 0xFFFFF`,

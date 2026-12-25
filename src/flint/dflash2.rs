@@ -37,7 +37,7 @@ use std::sync::{Arc, Mutex};
 /// rollback margin for `PrefixCache` partial hits while costing only `80 MiB` per lane across 5 layers.
 pub const DF2_RING_CAP: usize = 4096;
 pub const DF2_MAX_SPLITS: usize = 4;
-const DF2_GRAPH_CAP: usize = 32;
+const DF2_GRAPH_CAP: usize = 64;
 
 pub struct Df2LayerWeights {
     pub in_norm: CudaSlice<u16>,
@@ -150,6 +150,8 @@ pub struct Df2Lane {
     pub pos: usize,
     pub kc: Vec<CudaSlice<u16>>,
     pub vc: Vec<CudaSlice<u16>>,
+    /// Optional UMA-HiDraft pre-RoPE FP8 archive + rolling Q=8 score ring (allocated when `max_seq_len > sliding_window`).
+    pub hidraft: Option<crate::hidraft::HidraftRingArchive>,
 }
 
 pub struct Df2Snap {
@@ -529,6 +531,22 @@ impl FlintDFlash2 {
     }
 
     pub fn new_lane(&self) -> Result<Df2Lane> {
+        self.new_lane_with_ctx(0, 0)
+    }
+
+    pub fn estimate_lanes_bytes(&self, n_lanes: usize, max_seq_len: usize) -> u64 {
+        let nl = n_lanes.max(1);
+        let ring_bytes = (DF2_RING_CAP * self.geom.num_kv_heads * self.geom.head_dim * 2 * 2 * self.geom.n_layers) as u64;
+        let bytes_per_tok = self.geom.n_layers * self.geom.num_kv_heads * (self.geom.head_dim * 2 + 4);
+        let mut total = (nl as u64).saturating_mul(ring_bytes);
+        for lane_idx in 0..nl {
+            let cap = crate::hidraft::archive_cap_for_slot(max_seq_len, lane_idx, bytes_per_tok);
+            total = total.saturating_add((cap as u64).saturating_mul(bytes_per_tok as u64));
+        }
+        total
+    }
+
+    pub fn new_lane_with_ctx(&self, lane_idx: usize, max_seq_len: usize) -> Result<Df2Lane> {
         let elems = DF2_RING_CAP * self.geom.num_kv_heads * self.geom.head_dim;
         let mut kc = Vec::with_capacity(self.geom.n_layers);
         let mut vc = Vec::with_capacity(self.geom.n_layers);
@@ -536,13 +554,34 @@ impl FlintDFlash2 {
             kc.push(self.dev.alloc_zeros::<u16>(elems)?);
             vc.push(self.dev.alloc_zeros::<u16>(elems)?);
         }
-        Ok(Df2Lane { pos: 0, kc, vc })
+        let sw = self.geom.sliding_window.max(2048);
+        let bytes_per_tok = self.geom.n_layers * self.geom.num_kv_heads * (self.geom.head_dim * 2 + 4);
+        let cap = crate::hidraft::archive_cap_for_slot(max_seq_len, lane_idx, bytes_per_tok);
+        let hidraft = if cap > 0 {
+            crate::hidraft::HidraftRingArchive::new(
+                &self.dev,
+                1,
+                self.geom.n_layers,
+                self.geom.num_kv_heads,
+                self.geom.head_dim,
+                cap,
+                sw,
+                crate::hidraft::window_plan(sw),
+            )?
+        } else {
+            None
+        };
+        Ok(Df2Lane { pos: 0, kc, vc, hidraft })
     }
 
     pub fn new_lanes(&self, n_lanes: usize) -> Result<Vec<Df2Lane>> {
+        self.new_lanes_with_ctx(n_lanes, 0)
+    }
+
+    pub fn new_lanes_with_ctx(&self, n_lanes: usize, max_seq_len: usize) -> Result<Vec<Df2Lane>> {
         let mut out = Vec::with_capacity(n_lanes.max(1));
-        for _ in 0..n_lanes.max(1) {
-            out.push(self.new_lane()?);
+        for i in 0..n_lanes.max(1) {
+            out.push(self.new_lane_with_ctx(i, max_seq_len)?);
         }
         self.dev.synchronize()?;
         Ok(out)
@@ -592,6 +631,32 @@ impl FlintDFlash2 {
             }
         }
         lane.pos = pos;
+        if let Some(ref mut hd) = lane.hidraft {
+            if pos == 0 {
+                hd.reset_lane(0);
+            } else {
+                hd.mark_incomplete(0);
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy `src`'s live context ring into `dst` at `reuse` (used by active-lane `/btw` forks).
+    pub fn copy_lane(&self, src: &Df2Lane, dst: &mut Df2Lane, reuse: usize) -> Result<()> {
+        let k = FlintKernels::global(&self.dev)?;
+        let bytes = DF2_RING_CAP * self.geom.num_kv_heads * self.geom.head_dim * 2;
+        for li in 0..self.geom.n_layers {
+            k.dtod_async(dp(&dst.kc[li]), dp(&src.kc[li]), bytes)?;
+            k.dtod_async(dp(&dst.vc[li]), dp(&src.vc[li]), bytes)?;
+        }
+        if let Some(ref mut d_hd) = dst.hidraft {
+            if let Some(ref s_hd) = src.hidraft {
+                d_hd.copy_from_single(k.stream.get(), s_hd, reuse)?;
+            } else {
+                d_hd.mark_incomplete(0);
+            }
+        }
+        dst.pos = reuse;
         Ok(())
     }
 
@@ -631,6 +696,16 @@ impl FlintDFlash2 {
 
         for (li, lw) in self.layers.iter().enumerate() {
             k.linear_gemm(&lw.kv_ctx, dp(&dfw.ctx_th), 0, dp(&dfw.ctx_kv), 0, rows, 0)?;
+            if let Some(ref hd) = lane.hidraft {
+                let k_ptr = dp(&dfw.ctx_kv);
+                let v_ptr = k_ptr + (nkv * self.geom.head_dim * 2) as u64;
+                let stride = 2 * nkv * self.geom.head_dim;
+                hd.archive_layer_kv(
+                    &self.dev, k.stream.get(), li, rows, k_ptr, v_ptr, stride, stride,
+                    crate::hidraft::HidraftDtype::Bf16, dp(&lw.k_norm),
+                    crate::hidraft::HidraftNormDtype::Bf16, 0, 0, p0, 0, eps,
+                )?;
+            }
             k.launch(
                 "flint_df2_ctx_kv_write",
                 ((2 * nkv) as u32, rows as u32, 1),
@@ -661,7 +736,29 @@ impl FlintDFlash2 {
         rows: usize,
         p0: usize,
     ) -> Result<()> {
-        self.commit_ctx_from_ptr(dfw, lane, dp(&ws.df2_taps), rows, p0)
+        self.commit_ctx_from_ptr(dfw, lane, dp(&ws.df2_taps), rows, p0)?;
+        let scored = ws.hidraft_scored_rows.load(std::sync::atomic::Ordering::Relaxed);
+        if scored > 0 {
+            if let (Some(ref trk), Some(ref mut hd)) = (ws.hidraft.as_ref(), lane.hidraft.as_mut()) {
+                let k = FlintKernels::global(&self.dev)?;
+                let n = rows.min(scored);
+                let commits: Vec<(i32, usize)> = (0..n).map(|r| (r as i32, 0usize)).collect();
+                hd.commit_scores(&self.dev, k.stream.get(), trk.stage_ptr(), trk.page_stride, &commits)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Commit a single stage score row `stage_col` into `lane`'s HiDraft rolling Q=8 score ring.
+    pub fn commit_hidraft_row(&self, ws: &Work, lane: &mut Df2Lane, stage_col: usize) -> Result<()> {
+        let scored = ws.hidraft_scored_rows.load(std::sync::atomic::Ordering::Relaxed);
+        if stage_col < scored {
+            if let (Some(ref trk), Some(ref mut hd)) = (ws.hidraft.as_ref(), lane.hidraft.as_mut()) {
+                let k = FlintKernels::global(&self.dev)?;
+                hd.commit_scores(&self.dev, k.stream.get(), trk.stage_ptr(), trk.page_stride, &[(stage_col as i32, 0)])?;
+            }
+        }
+        Ok(())
     }
 
     pub fn launch_backbone_ops(
@@ -952,7 +1049,7 @@ impl FlintDFlash2 {
         g: &GpuModel,
         ws: &Work,
         dfw: &mut Df2Work,
-        lane: &Df2Lane,
+        lane: &mut Df2Lane,
         anchor: u32,
         p0: usize,
         cap: usize,
@@ -964,10 +1061,22 @@ impl FlintDFlash2 {
         let l_steps = cap.clamp(1, max_l);
         let k = FlintKernels::global(&self.dev)?;
 
+        let eff_p0 = if let Some(ref mut hd) = lane.hidraft {
+            let rk: Vec<u64> = lane.kc.iter().map(dp).collect();
+            let rv: Vec<u64> = lane.vc.iter().map(dp).collect();
+            hd.repack_or_restore_lane(
+                &self.dev, k.stream.get(), 0, p0, &rk, &rv, None, None,
+                DF2_RING_CAP, dp(&self.inv_freq), 0.0,
+                crate::hidraft::HidraftRingOut::Bf16, false,
+            )?.unwrap_or(p0)
+        } else {
+            p0
+        };
+
         let mut blk_ids = vec![self.geom.mask_token_id; self.block];
         blk_ids[0] = anchor;
         let meta: [u32; 6] = [
-            p0 as u32,
+            eff_p0 as u32,
             l_steps as u32,
             temperature.to_bits(),
             seed as u32,
@@ -977,7 +1086,7 @@ impl FlintDFlash2 {
         k.htod_async(&blk_ids, dp(&dfw.d_blk_ids))?;
         k.htod_async(&meta, dp(&dfw.d_meta))?;
 
-        let ns = df2_splits(p0);
+        let ns = df2_splits(eff_p0);
         let mut captured_graph = false;
 
         if g.tp.is_none() {

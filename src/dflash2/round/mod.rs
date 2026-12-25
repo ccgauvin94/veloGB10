@@ -65,6 +65,19 @@ pub fn ring() -> usize { crate::dflash2::sliding_window() } // 2048 for both shi
 #[inline]
 pub fn ring_stride() -> usize { ring() + block() }
 
+/// Scratch column capacity for packed multi-lane DWarp-v2 drafting and inject (`MAX_VERIFY = 64`),
+/// enabling 1x batched draft + 1x sparse LM-head + 1x packed inject across `c = 2..=32` lanes.
+#[inline]
+pub(super) fn packed_col_cap() -> usize {
+    block().max(crate::gpu::MAX_VERIFY)
+}
+
+/// Scratch mask-slot capacity for packed multi-lane DWarp-v2 drafting (`MAX_VERIFY = 64`).
+#[inline]
+pub(super) fn packed_m_cap() -> usize {
+    levels().max(crate::gpu::MAX_VERIFY)
+}
+
 fn d<T>(s: &CudaSlice<T>) -> u64 {
     *s.device_ptr()
 }
@@ -198,10 +211,29 @@ pub fn df2_inter_span(inter: usize, rank: usize, world: usize) -> Option<(usize,
 /// path); the plain-BF16 trunk class (`/path/to/models/Qwen3.8-27B-BF16` — the S5F2 L0 dtype
 /// diagnostic) borrows the raw bf16 tensors (the `gemm_binv_b` / `embed_gather_b` path).
 /// The round's embed/head launches dispatch on the variant.
+/// Target-head rescore backend for `BorrowedW::Screen2Bit` (ST-SPEC-047).
+#[derive(Clone, Copy, Debug)]
+pub enum Screen2BitRescore {
+    Nvfp4(Nvfp4Ptrs),
+    Bf12 { buf: u64, esc_off: u64, esc_kv: u64, e_base: u32 },
+    Fp8 { data: u64, row_scale: u64 },
+    Mx8 { data: u64, blk_scale: u64 },
+    Bf16 { ptr: u64 },
+}
+
+/// Full-vocab 2-bit symmetric Lloyd-Max draft head screen + exact Top-512 target rescore.
+#[derive(Clone, Copy, Debug)]
+pub struct Screen2BitPtrs {
+    pub w2: u64,
+    pub s2: u64,
+    pub rescore: Screen2BitRescore,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum BorrowedW {
     Nvfp4(Nvfp4Ptrs),
     Fp8 { data: u64, row_scale: u64 },
+    Mx8 { data: u64, blk_scale: u64 },
     Bf16 { ptr: u64 },
     /// F8-CATCHUP two-stage draft head: coarse NVFP4-mma pass (0.68 GB) -> top-256 shortlist ->
     /// EXACT bf16 re-rank of the shortlist rows against the ORIGINAL hiddens. Downstream
@@ -213,6 +245,9 @@ pub enum BorrowedW {
     /// tokens). Cuts draft lm_head DRAM read 509 MiB -> 136 MiB (3.74x smaller); verify ALWAYS
     /// runs the full exact target lm_head (100% lossless).
     ShortlistNvfp4 { q: Nvfp4Ptrs, rows: usize, split: usize, shift: usize },
+    /// ST-SPEC-047: Full-vocab 2-bit Lloyd-Max Tensor-Core screen (~128 MB for 248K vocab)
+    /// + exact Top-512 rescore against the live target `lm_head`. 0 multilingual blindspot!
+    Screen2Bit(Screen2BitPtrs),
 }
 
 macro_rules! klaunch {
@@ -323,6 +358,55 @@ impl Drop for EvTimer {
     }
 }
 
+/// Output of Phase B single-pass conditional beam-search draft tree (`df2_ctree_build_b`).
+#[derive(Clone, Debug)]
+pub struct CTreeOut {
+    /// Tree node tokens (`len = n_actual <= 32`; `tokens[0] == anchor`).
+    pub tokens: Vec<u32>,
+    /// Topological DFS parent indices (`parent[0] == -1`, `0 <= parent[r] < r`).
+    pub parent: Vec<i32>,
+    /// Per-depth shortlist IDs `[L * sel_k]` (populated at `temp > 0` for exact SpecTree verify).
+    pub cand_tok: Vec<i32>,
+    /// Per-node normalized nucleus draft probabilities `[n_actual * sel_k]` (populated at `temp > 0`).
+    pub q_prob: Vec<f32>,
+    /// Maximum draft depth reached (`1..=L`).
+    pub max_depth: usize,
+    /// Predicted expected acceptance length (`1 + sum exp(cum_logp)` at `T=0`, or node count at `T>0`).
+    pub exp_tau: f32,
+    /// Shortlist width (`16` or `64`).
+    pub sel_k: usize,
+}
+
+impl CTreeOut {
+    /// Returns true if the tree contains any multi-child fork (not a pure single chain).
+    #[inline]
+    pub fn has_branch(&self) -> bool {
+        self.parent.iter().enumerate().any(|(c, &p)| c > 0 && p != c as i32 - 1 && p != -1)
+    }
+}
+
+/// Optional shortlist-restricted gated recurrent selector sidecar (`r = 256`, FP8 E4M3 tables).
+/// Loaded from `--df2-rec-head-path` or `<draft-dir>/rec_shortlist_head.safetensors`.
+pub(super) struct RecShortlistDev {
+    pub(super) w_gi_u: CudaSlice<bf16>,       // [512, hidden] row-major bf16
+    pub(super) b_gi: CudaSlice<f32>,          // [512] f32
+    pub(super) _tok_gi_fp8: CudaSlice<u8>,    // [vocab, 512] F8_E4M3
+    pub(super) _tok_gi_scale: CudaSlice<f32>, // [vocab, 2] f32
+    pub(super) _tok_out_fp8: CudaSlice<u8>,   // [vocab, 256] F8_E4M3
+    pub(super) _tok_out_scale: CudaSlice<f32>,// [vocab] f32
+    pub(super) gi_f32: CudaSlice<f32>,        // [packed_m_cap(), 512] f32 persistent scratch
+    pub(super) _s_root: CudaSlice<f32>,       // [256] f32 root state s_0 for single-pass Branch-B
+    pub(super) rec_ptrs: CudaSlice<u64>,      // [8] fixed device pointer table (CUDA-graph safe)
+    pub(super) additive: bool,
+}
+
+impl Df2Round {
+    /// True when the shortlist-restricted gated recurrent selector sidecar is active.
+    pub fn has_rec_head(&self) -> bool {
+        self.rec_head.is_some()
+    }
+}
+
 /// The integrated DFlash2 draft round.
 pub struct Df2Round {
     pub dev: Arc<CudaDevice>,
@@ -408,6 +492,8 @@ pub struct Df2Round {
     // head + selector scratch
     logits: CudaSlice<bf16>,     // [vocab(), 7] col-major
     coarse_idx: CudaSlice<u32>,  // [7, 256] the TwoStage shortlist (ids per token column)
+    sl512_ids: CudaSlice<i32>,   // [levels(), 512] ST-SPEC-047 2-bit screen top-512 ids
+    sl512_vals: CudaSlice<f32>,  // [levels(), 512] ST-SPEC-047 exact rescored logits
     h2d_stage: CudaSlice<i32>,   // [2*block()+2] merged per-replay inputs (toks|pos|ntot|anchor)
     out_vals: CudaSlice<f32>,    // [7*16]
     out_ids: CudaSlice<u32>,     // [7*16]
@@ -494,15 +580,44 @@ pub struct Df2Round {
     /// Milestone 5 (Item #8): Optional `NarrowSpec` DWarp-v3 adapters (`d_draft < d_trunk`, e.g. 512 vs 2048)
     /// + load-time folded `lm_head` (`W_lm_head @ head_proj` when BF16 head borrowed).
     narrow: Option<NarrowSpecDev>,
+    /// Optional shortlist-restricted gated recurrent selector sidecar (`rec_shortlist_head.safetensors`,
+    /// `--df2-rec-head auto|on|off`, `--df2-rec-head-path <file>`). Fixed-address GPU buffers (CUDA-graph safe).
+    rec_head: Option<RecShortlistDev>,
     /// Milestone 5 (Item #8): Optional `DFly2` QSA selected-KV sharing pointers from trunk's last FA layer.
     dfly2_qsa_sel_ptr: u64,
     dfly2_qsa_pos_ptr: u64,
+    /// Phase B: tiny persistent scratch (~8.5 KiB) for single-pass conditional beam-search tree (`df2_ctree_build_b`).
+    ctree_tok: CudaSlice<i32>,
+    ctree_par: CudaSlice<i32>,
+    ctree_q: CudaSlice<f32>,
+    ctree_meta: CudaSlice<i32>,
+    ctree_ctrl: CudaSlice<u32>,
     /// Phase P3: Lazily allocated persistent scratch (~250 KiB) for batched multi-lane DWarp-v2
     /// draft + zero-copy packed inject (`p = 2..=8`, 0 B ring-swap copies).
     packed: Option<packed::PackedBatchScratch>,
+    /// Zero-copy pinned DEVICEMAP step-input/output ring (`--dma-bypass auto|on|off`).
+    dma_ring: std::sync::OnceLock<parking_lot::Mutex<crate::dma_bypass::StepUploadRing>>,
+    /// High-SM split-K FP32 partials (`[1024 * 1024]` = 4 MiB) for `gemm_mma_fp4_splitk[_n32|_n64]_b`
+    /// on discrete Blackwell GPUs (`sms > 48`), zero allocation on 48-SM GB10.
+    splitk_partials: Option<CudaSlice<f32>>,
     /// Phase P5: cuBLAS handle bound to `self.stream` for BF16 Tensor-Core `prime_window` GEMMs
     /// (`fc_prime` + `k/v_proj` + `delta_down`, replacing scalar `gemm_tiled_b`: 46.8 ms -> ~3 ms!).
     blas: cudarc::cublas::CudaBlas,
+    // UMA-HiDraft (`--hidraft auto|on|off`): `cudaMalloc` pre-RoPE OCP FP8 E4M3 drafter archive
+    // (`233 GB/s`, never `cudaHostRegister`) + rolling Q=8 committed page-score ring + selector.
+    arch_k_fp8: Vec<CudaSlice<u8>>,
+    arch_k_sc: Vec<CudaSlice<u16>>,
+    arch_v_fp8: Vec<CudaSlice<u8>>,
+    arch_v_sc: Vec<CudaSlice<u16>>,
+    arch_cap: usize,
+    hd_score_ring: Option<CudaSlice<f32>>,
+    hd_pos: Option<CudaSlice<i32>>,
+    hd_acc_cols: Option<CudaSlice<i32>>,
+    hd_page_stride: usize,
+    hd_q_total: usize,
+    hd_arch_slot: Option<usize>,
+    hd_arch_complete: bool,
+    hd_repacked_nprev: Option<usize>,
 }
 
 pub(super) struct NarrowSpecDev {
@@ -519,14 +634,24 @@ pub struct SavedSlotRing {
     pub(super) k_ring: Vec<CudaSlice<bf16>>,
     pub(super) v_ring: Vec<CudaSlice<bf16>>,
     pub(super) delta_ring: Option<CudaSlice<bf16>>,
+    /// Host-RAM Tier-2 backing (`0 B` GPU VRAM): flat pinned Host-RAM slab holding
+    /// `[k_ring[0..nl], v_ring[0..nl], optional delta_ring]` contiguously.
+    pub(super) host_slab: Option<crate::moe_tier::slab::PinnedHostBuf>,
+    pub(super) host_kv_bytes: usize,
+    pub(super) host_dr_bytes: usize,
     pub(super) ring_len: usize,
 }
 
 impl SavedSlotRing {
     /// Committed prefix frontier (`nprev`) stored in this snapshot.
     pub fn ring_len(&self) -> usize { self.ring_len }
-    /// Total GPU device bytes owned by this DWarp ring snapshot.
+    /// True iff this DWarp ring snapshot is stored in Host-RAM Tier-2 (`0 B` GPU VRAM).
+    pub fn is_host(&self) -> bool { self.host_slab.is_some() }
+    /// Total bytes owned by this DWarp ring snapshot (GPU VRAM or Host-RAM Tier-2).
     pub fn bytes(&self) -> u64 {
+        if let Some(slab) = &self.host_slab {
+            return slab.len() as u64;
+        }
         use cudarc::driver::DeviceSlice;
         let kv: u64 = self.k_ring.iter().chain(self.v_ring.iter()).map(|s| (s.len() * 2) as u64).sum();
         let dr: u64 = self.delta_ring.as_ref().map_or(0, |s| (s.len() * 2) as u64);
@@ -705,6 +830,24 @@ struct BlkScratch {
 // moves across a tokio spawn boundary; nothing else touches the round.
 unsafe impl Send for Df2Round {}
 
+impl Df2Round {
+    /// Lazily initialized 1-CTA `DEVICEMAP` DMA-bypass step-input/output ring (`--dma-bypass`).
+    /// 256 KiB payload per slot × 8 slots = 2 MiB pinned host RAM (covers up to `MAX_PACKED_LANES=32`
+    /// `samp_h_lanes` + pointer tables + all packed/ragged metadata in ONE 1-CTA launch).
+    pub(super) fn dma_ring(&self) -> &parking_lot::Mutex<crate::dma_bypass::StepUploadRing> {
+        self.dma_ring.get_or_init(|| {
+            let sf = self.bk["dma_bypass_scatter_b"].clone();
+            let gf = self.bk["dma_bypass_gather_b"].clone();
+            parking_lot::Mutex::new(crate::dma_bypass::StepUploadRing::new(
+                &self.dev,
+                256 * 1024,
+                sf,
+                gf,
+            ))
+        })
+    }
+}
+
 mod load;
 mod state;
 mod inject;
@@ -712,6 +855,7 @@ mod draft;
 mod packed;
 mod dumps;
 
+pub use draft::verify_ctree_exact;
 pub use packed::{PackedDraftLaneIn, PackedDraftLaneOut, PackedInjectLane};
 
 #[cfg(test)]

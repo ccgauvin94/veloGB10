@@ -495,11 +495,77 @@ __device__ __forceinline__ void xq_k_norm_rope(float* kbuf, float* red, const __
 // q4k: 4-bit K/V (docs/KV_CACHE_Q4K.md) — the q8 H32 basis and per-32 f16 scale, 4-bit codes two
 // dims per byte (144 B per row at hd=256).
 #define XQ_KV_Q4K 5
+// nvfp4: unrotated 4-bit E2M1 K/V with per-16 UE4M3 scales (same wire layout as Trunk NVFP4 KV:
+// [hd/2 E2M1 nibble bytes][hd/16 E4M3 scale bytes], padded to 16 B -> 144 B at hd=256, 80 B at hd=128).
+#define XQ_KV_NVFP4 6
 #define XQ_R32 0.17677669529663688110f   // 1/sqrt(32), the reference implementation's r32
 struct XqKv { char* k; char* v; long long rb; int fmt; int hd; };
 __device__ __forceinline__ int xq_kv_fmt(int mpf) { return (int)(((unsigned)mpf) >> 28); }
+__device__ __forceinline__ bool xq_kv_is_h32(int fmt) { return fmt >= XQ_KV_Q8 && fmt <= XQ_KV_Q4K; }
+__device__ __forceinline__ float xq_e2m1_f(unsigned c) {
+    unsigned h2;
+    const unsigned short packed = (unsigned short)(c & 0xFu);
+    asm("{ .reg .b8 b0, b1; mov.b16 {b0, b1}, %1; cvt.rn.f16x2.e2m1x2 %0, b0; }"
+        : "=r"(h2) : "h"(packed));
+    return __half2float(*reinterpret_cast<const __half*>(&h2));
+}
+__device__ __forceinline__ __half2 xq_e4m3_bcast_h2(unsigned char b) {
+    unsigned h2;
+    const unsigned short packed = (unsigned short)((unsigned)b | ((unsigned)b << 8));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(packed));
+    return *reinterpret_cast<const __half2*>(&h2);
+}
+__device__ __forceinline__ float2 xq_e2m1x2_scaled_f2(unsigned char byte, __half2 sc_h2) {
+    unsigned r0;
+    const unsigned short packed = (unsigned short)byte;
+    asm("{ .reg .b8 b0, b1; mov.b16 {b0, b1}, %1; cvt.rn.f16x2.e2m1x2 %0, b0; }"
+        : "=r"(r0) : "h"(packed));
+    return __half22float2(__hmul2(*reinterpret_cast<const __half2*>(&r0), sc_h2));
+}
+__device__ __forceinline__ void xq_e2m1x4_scaled_f32(unsigned short nib4, __half2 sc_h2, float* dst) {
+    unsigned r0, r1;
+    asm("{ .reg .b8 b0, b1; mov.b16 {b0, b1}, %2; "
+        "cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1; }"
+        : "=r"(r0), "=r"(r1) : "h"(nib4));
+    const float2 f01 = __half22float2(__hmul2(*reinterpret_cast<const __half2*>(&r0), sc_h2));
+    const float2 f23 = __half22float2(__hmul2(*reinterpret_cast<const __half2*>(&r1), sc_h2));
+    dst[0] = f01.x; dst[1] = f01.y; dst[2] = f23.x; dst[3] = f23.y;
+}
+__device__ __forceinline__ void xq_e2m1x8_scaled_f32(unsigned w, __half2 sc_h2, float* dst) {
+    unsigned r0, r1, r2, r3;
+    asm("{ .reg .b8 b0, b1, b2, b3; mov.b32 {b0, b1, b2, b3}, %4; "
+        "cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1; "
+        "cvt.rn.f16x2.e2m1x2 %2, b2; cvt.rn.f16x2.e2m1x2 %3, b3; }"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(w));
+    const float2 f0 = __half22float2(__hmul2(*reinterpret_cast<const __half2*>(&r0), sc_h2));
+    const float2 f1 = __half22float2(__hmul2(*reinterpret_cast<const __half2*>(&r1), sc_h2));
+    const float2 f2 = __half22float2(__hmul2(*reinterpret_cast<const __half2*>(&r2), sc_h2));
+    const float2 f3 = __half22float2(__hmul2(*reinterpret_cast<const __half2*>(&r3), sc_h2));
+    dst[0] = f0.x; dst[1] = f0.y; dst[2] = f1.x; dst[3] = f1.y;
+    dst[4] = f2.x; dst[5] = f2.y; dst[6] = f3.x; dst[7] = f3.y;
+}
+__device__ __forceinline__ unsigned char xq_cvt_e2m1x2_canon(float lo, float hi) {
+    unsigned b;
+    asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; cvt.u32.u8 %0, q; }"
+        : "=r"(b) : "f"(lo), "f"(hi));
+    b &= 0x77u | (((b & 0x77u) + 0x77u) & 0x88u);
+    return (unsigned char)b;
+}
+__device__ __forceinline__ float xq_e4m3_f(unsigned char b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    unsigned h2;
+    const unsigned short packed = (unsigned short)b;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(packed));
+    return __half2float(*reinterpret_cast<const __half*>(&h2));
+#else
+    return float(*reinterpret_cast<const __nv_fp8_e4m3*>(&b));
+#endif
+}
+__device__ __forceinline__ unsigned char xq_f32_to_e4m3(float v) {
+    return (unsigned char)__nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
+}
 __device__ __forceinline__ long long xq_kv_rowb(int fmt, int hd) {
-    if (fmt == XQ_KV_Q4K) return (long long)(((hd / 2 + hd / 16) + 15) & ~15);
+    if (fmt == XQ_KV_Q4K || fmt == XQ_KV_NVFP4) return (long long)(((hd / 2 + hd / 16) + 15) & ~15);
     return fmt == XQ_KV_F32 ? 4LL * hd : (fmt == XQ_KV_F16 ? 2LL * hd : (fmt == XQ_KV_FP8
         ? (long long)hd + 16 : (long long)hd + (long long)(((hd >> 4) + 15) & ~15)));
 }
@@ -538,12 +604,17 @@ __device__ __forceinline__ float xq_q8_sm(const char* row, int hd, int g) {
 __device__ __forceinline__ float xq_kv_ld(const char* row, int fmt, int hd, int d) {
     if (fmt == XQ_KV_F32) return reinterpret_cast<const float*>(row)[d];
     if (fmt == XQ_KV_F16) return __half2float(reinterpret_cast<const __half*>(row)[d]);
+    if (fmt == XQ_KV_NVFP4) {
+        const float s = xq_e4m3_f(reinterpret_cast<const unsigned char*>(row + hd / 2)[d >> 4]);
+        const unsigned c = (reinterpret_cast<const unsigned char*>(row)[d >> 1] >> ((d & 1) * 4)) & 0xFu;
+        return __fmul_rn(xq_e2m1_f(c), s);
+    }
     if (fmt == XQ_KV_Q4K) {
         const float sm = __fmul_rn(__half2float(reinterpret_cast<const __half*>(row + hd / 2)[d >> 5]), 0.125f);
         const int c = (reinterpret_cast<const unsigned char*>(row)[d >> 1] >> ((d & 1) * 4)) & 0xF;
         return __fmaf_rn((float)(c - 8), sm, 0.5f * sm);
     }
-    if (fmt >= XQ_KV_Q8) {
+    if (xq_kv_is_h32(fmt)) {
         const float sm = xq_q8_sm(row, hd, d >> 5);
         return xq_q8v((unsigned)reinterpret_cast<const unsigned char*>(row)[d], 0, sm, 0.5f * sm);
     }
@@ -562,13 +633,17 @@ __device__ __forceinline__ void xq_kv_ld8(float* o, const char* row, int fmt, in
         const __half* h = reinterpret_cast<const __half*>(&u);
         #pragma unroll
         for (int i = 0; i < 8; i++) o[i] = __half2float(h[i]);
+    } else if (fmt == XQ_KV_NVFP4) {
+        const unsigned u = *reinterpret_cast<const unsigned*>(row + (d0 >> 1));
+        const __half2 sc_h2 = xq_e4m3_bcast_h2(reinterpret_cast<const unsigned char*>(row + hd / 2)[d0 >> 4]);
+        xq_e2m1x8_scaled_f32(u, sc_h2, o);
     } else if (fmt == XQ_KV_Q4K) {
         const unsigned u = *reinterpret_cast<const unsigned*>(row + (d0 >> 1));
         const float sm = __fmul_rn(__half2float(reinterpret_cast<const __half*>(row + hd / 2)[d0 >> 5]), 0.125f);
         const float hs = 0.5f * sm;
         #pragma unroll
         for (int i = 0; i < 8; i++) o[i] = __fmaf_rn((float)((int)((u >> (4 * i)) & 0xF) - 8), sm, hs);
-    } else if (fmt >= XQ_KV_Q8) {
+    } else if (xq_kv_is_h32(fmt)) {
         const uint2 u = *reinterpret_cast<const uint2*>(row + d0);
         const float sm = xq_q8_sm(row, hd, d0 >> 5);
         const float hs = 0.5f * sm;
@@ -610,12 +685,26 @@ __device__ __forceinline__ void xq_kv_put_q8(char* row, int fmt, int hd, int tid
     reinterpret_cast<unsigned char*>(row)[tid] = (unsigned char)q;
     if (lane == 0) reinterpret_cast<__half*>(row + hd)[tid >> 5] = __float2half_rn(s);
 }
+// NVFP4 row write, warp-local per-16-dim block (sub-warp XOR 1/2/4/8 stays strictly inside [0..15] / [16..31]).
+__device__ __forceinline__ void xq_kv_put_nvfp4(char* row, int hd, int tid, float x) {
+    float amax = fabsf(x);
+    #pragma unroll
+    for (int o = 1; o < 16; o <<= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const unsigned char sc = amax > 0.0f ? xq_f32_to_e4m3(amax / 6.0f) : 0u;
+    const float s = sc ? xq_e4m3_f(sc) : 0.0f;
+    const float inv_s = s > 0.0f ? (1.0f / s) : 0.0f;
+    const float xs = x * inv_s;
+    const float xs_hi = __shfl_xor_sync(0xffffffffu, xs, 1);
+    if ((tid & 1) == 0) reinterpret_cast<unsigned char*>(row)[tid >> 1] = xq_cvt_e2m1x2_canon(xs, xs_hi);
+    if ((tid & 15) == 0) reinterpret_cast<unsigned char*>(row + hd / 2)[tid >> 4] = sc;
+}
 // Block-wide row write: blockDim == hd threads, EVERY thread calls once, thread tid owns dim tid.
 // fp8: e4m3(x / s) with the row scale s = absmax / 448 (satfinite), stored after the values.
 __device__ __forceinline__ void xq_kv_put(char* row, int fmt, int hd, int tid, float x) {
     if (fmt == XQ_KV_F32) { reinterpret_cast<float*>(row)[tid] = x; return; }
     if (fmt == XQ_KV_F16) { reinterpret_cast<__half*>(row)[tid] = __float2half_rn(x); return; }
-    if (fmt >= XQ_KV_Q8) { xq_kv_put_q8(row, fmt, hd, tid, x); return; }
+    if (fmt == XQ_KV_NVFP4) { xq_kv_put_nvfp4(row, hd, tid, x); return; }
+    if (xq_kv_is_h32(fmt)) { xq_kv_put_q8(row, fmt, hd, tid, x); return; }
     __shared__ float xq_kv_amax[32];
     float a = fabsf(x);
     #pragma unroll
@@ -629,9 +718,9 @@ __device__ __forceinline__ void xq_kv_put(char* row, int fmt, int hd, int tid, f
     if (tid == 0) *reinterpret_cast<float*>(row + hd) = sc;
     __syncthreads();   // xq_kv_amax is reused by the next row
 }
-// q8: the attention q/output basis change (identity for f32/f16/fp8 — no op is emitted there).
+// q8: the attention q/output basis change (identity for f32/f16/fp8/nvfp4 — no op is emitted there).
 __device__ __forceinline__ float xq_kv_rot(float v, int fmt, int lane) {
-    return fmt >= XQ_KV_Q8 ? xq_h32r(v, lane) : v;
+    return xq_kv_is_h32(fmt) ? xq_h32r(v, lane) : v;
 }
 // WP25 --probe-exl3-kvq: rows through the SERVED helpers, no model. Grid n rows, block hd.
 // rows = n cache rows (xq_kv_rowb bytes each); deq = xq_kv_ld (cache basis), deq8 = xq_kv_ld8
@@ -820,7 +909,7 @@ extern "C" __global__ void xq_attn_decode(__half* __restrict__ attn,
     __syncthreads();
     qv = qbuf[tid];
     const int kvf = xq_kv_fmt(max_pos);
-    if (kvf >= XQ_KV_Q8) { qv = xq_h32r(qv, tid & 31); qbuf[tid] = qv; }  // WP25 q8: rotated basis
+    if (xq_kv_is_h32(kvf)) { qv = xq_h32r(qv, tid & 31); qbuf[tid] = qv; }  // WP25 q8: rotated basis
     // ---- k: rmsnorm (1+w), rope, cache write (shared fn = bit-identical to the sweep)
     xq_k_norm_rope(kbuf, red, kp + (long long)kvh * hd, kn_w, c, s, tid, hd, rdim, eps);
     __syncthreads();

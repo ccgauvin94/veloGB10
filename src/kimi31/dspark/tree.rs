@@ -510,6 +510,176 @@ where
     }
 }
 
+/// Exact `KL = 0` Coupled Leviathan + Deterministic-Sibling Rescue tree verification at `T > 0`.
+///
+/// At any node `cur` where the primary child `c0` was sampled from a neural proposal distribution
+/// `q = node_draft_dists[cur]`:
+///   1. Test `c0` via exact coupled Leviathan: accept `d0 = tree.tokens[c0]` with probability
+///      `min(1, p(d0) / q(d0))`, descending to `c0`.
+///   2. On reject, form the exact normalized residual `p_res(v) = max(0, p(v) - q(v)) / Z`.
+///      Sample `X ~ p_res` using exact `SetExact` partitioning over any deterministic sibling
+///      children (`children[1..]`, e.g. CopySpan branch B): if `X` hits a sibling `ck`, rescue
+///      onto `ck` and continue verifying down that branch; otherwise emit `X` and stop.
+///
+/// At nodes with `node_draft_dists[cur] == None` (e.g. inside a deterministic CopySpan branch),
+/// falls back directly to exact `SetExact` on `p = target_dists[cur]` over `children`.
+///
+/// Proof of zero-KL exactness:
+///   `P(emit = v) = q(v) * min(1, p(v)/q(v)) + Z * (max(0, p(v) - q(v)) / Z) = p(v)` identically!
+pub fn verify_tree_coupled_leviathan<R>(
+    tree: &SpecTree,
+    target_dists: &[&[(u32, f32)]],
+    node_draft_dists: &[Option<&[(u32, f32)]>],
+    mut next_uniform: R,
+) -> TreeVerifyOutcome
+where
+    R: FnMut() -> f64,
+{
+    debug_assert!(tree.validate());
+    debug_assert_eq!(target_dists.len(), tree.len());
+    debug_assert_eq!(node_draft_dists.len(), tree.len());
+
+    let sample_set_exact = |dist: &[(u32, f64)], children: &[usize], next_u: &mut R| -> u32 {
+        if children.is_empty() {
+            let u = next_u().clamp(0.0, 1.0 - 1e-15);
+            let mut acc = 0.0f64;
+            let mut picked = dist.last().map_or(0, |x| x.0);
+            for &(tok, p) in dist {
+                acc += p.max(0.0);
+                if u < acc {
+                    picked = tok;
+                    break;
+                }
+            }
+            return picked;
+        }
+        let mut child_probs: Vec<(u32, f64)> = Vec::with_capacity(children.len());
+        let mut p_set = 0.0f64;
+        for &c in children {
+            let ctok = tree.tokens[c];
+            if child_probs.iter().any(|&(t, _)| t == ctok) {
+                continue;
+            }
+            let cp = dist
+                .iter()
+                .find(|&&(t, _)| t == ctok)
+                .map(|&(_, p)| p.max(0.0))
+                .unwrap_or(0.0);
+            p_set += cp;
+            child_probs.push((ctok, cp));
+        }
+        let u = next_u().clamp(0.0, 1.0 - 1e-15);
+        if u < p_set {
+            let mut acc = 0.0f64;
+            let mut picked = child_probs.last().unwrap().0;
+            for &(ctok, cp) in &child_probs {
+                acc += cp;
+                if u < acc {
+                    picked = ctok;
+                    break;
+                }
+            }
+            picked
+        } else {
+            let rem_mass: f64 = dist
+                .iter()
+                .filter(|&&(t, _)| !child_probs.iter().any(|&(ct, _)| ct == t))
+                .map(|&(_, p)| p.max(0.0))
+                .sum();
+            if rem_mass <= 0.0 {
+                child_probs.last().map_or_else(|| dist.first().map_or(0, |x| x.0), |x| x.0)
+            } else {
+                let target_u =
+                    ((u - p_set) / (1.0 - p_set).max(1e-15)).clamp(0.0, 1.0 - 1e-15) * rem_mass;
+                let mut acc = 0.0f64;
+                let mut picked = dist[0].0;
+                for &(tok, p) in dist {
+                    if child_probs.iter().any(|&(ct, _)| ct == tok) {
+                        continue;
+                    }
+                    picked = tok;
+                    acc += p.max(0.0);
+                    if target_u < acc {
+                        break;
+                    }
+                }
+                picked
+            }
+        }
+    };
+
+    let mut cur = 0usize;
+    let mut accepted_path = vec![0usize];
+    let mut emitted_tokens = Vec::new();
+
+    loop {
+        let dist_f32 = target_dists[cur];
+        let children = tree.children_of(cur);
+
+        let chosen_tok = if let (Some(&c0), Some(q_dist)) = (children.first(), node_draft_dists[cur]) {
+            let d0 = tree.tokens[c0];
+            let p_d0 = dist_f32
+                .iter()
+                .find(|&&(t, _)| t == d0)
+                .map(|&(_, p)| p.max(0.0) as f64)
+                .unwrap_or(0.0);
+            let q_d0 = q_dist
+                .iter()
+                .find(|&&(t, _)| t == d0)
+                .map(|&(_, q)| q.max(0.0) as f64)
+                .unwrap_or(0.0);
+            let ratio = if q_d0 > 0.0 { (p_d0 / q_d0).min(1.0) } else { 0.0 };
+            let u0 = next_uniform().clamp(0.0, 1.0 - 1e-15);
+            if u0 < ratio {
+                d0
+            } else {
+                let mut res: Vec<(u32, f64)> = Vec::with_capacity(dist_f32.len());
+                let mut z = 0.0f64;
+                for &(tok, pf) in dist_f32 {
+                    let pv = pf.max(0.0) as f64;
+                    let qv = q_dist
+                        .iter()
+                        .find(|&&(qt, _)| qt == tok)
+                        .map(|&(_, q)| q.max(0.0) as f64)
+                        .unwrap_or(0.0);
+                    let r = (pv - qv).max(0.0);
+                    if r > 0.0 {
+                        res.push((tok, r));
+                        z += r;
+                    }
+                }
+                if z > 0.0 {
+                    for x in res.iter_mut() {
+                        x.1 /= z;
+                    }
+                    sample_set_exact(&res, &children[1..], &mut next_uniform)
+                } else {
+                    let p64: Vec<(u32, f64)> = dist_f32.iter().map(|&(t, p)| (t, p.max(0.0) as f64)).collect();
+                    sample_set_exact(&p64, &children[1..], &mut next_uniform)
+                }
+            }
+        } else {
+            let p64: Vec<(u32, f64)> = dist_f32.iter().map(|&(t, p)| (t, p.max(0.0) as f64)).collect();
+            sample_set_exact(&p64, &children, &mut next_uniform)
+        };
+
+        emitted_tokens.push(chosen_tok);
+        if let Some(next_child) = children.into_iter().find(|&c| tree.tokens[c] == chosen_tok) {
+            cur = next_child;
+            accepted_path.push(cur);
+        } else {
+            break;
+        }
+    }
+
+    let accepted_drafts = accepted_path.len() - 1;
+    TreeVerifyOutcome {
+        accepted_path,
+        emitted_tokens,
+        accepted_drafts,
+    }
+}
+
 // =============================================================================
 // 2-Slot DFS Tree-KDA Op-List Planner (Exact Mirror of `k31_dfs_build_schedule`)
 // =============================================================================
@@ -928,5 +1098,74 @@ mod tests {
         // Recycle subtree rooted at child `10` (which has children `20`, `21`, ...)
         let rec = t2.recycle_subtree(0, 10, MAX_TREE_NODES).expect("recycle child 10");
         assert!(rec.validate() && rec.tokens[0] == 10 && rec.len() >= 3);
+    }
+
+    #[test]
+    fn coupled_leviathan_tree_with_copy_sibling_is_kl_zero_exact() {
+        // Target distribution p at root over 4 tokens: {10: 0.35, 20: 0.30, 30: 0.25, 40: 0.10}
+        let p_root: [(u32, f32); 4] = [(10, 0.35), (20, 0.30), (30, 0.25), (40, 0.10)];
+        // DSpark proposal distribution q at root: {10: 0.50, 20: 0.10, 30: 0.30, 40: 0.10}
+        // Note: on token 20, p > q -> positive residual mass = 0.20, which deterministic sibling `20` rescues!
+        let q_root: [(u32, f32); 4] = [(10, 0.50), (20, 0.10), (30, 0.30), (40, 0.10)];
+        // Child distributions (terminal leaves)
+        let p_leaf: [(u32, f32); 2] = [(99, 0.6), (100, 0.4)];
+
+        let mut counts = std::collections::HashMap::<u32, usize>::new();
+        let mut rng: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next_u = || -> f64 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((rng >> 11) as f64 + 0.5) / ((1u64 << 53) as f64)
+        };
+        let mut dspark_acc = 0usize;
+        let mut sibling_rescue = 0usize;
+        const TRIALS: usize = 200_000;
+        for _ in 0..TRIALS {
+            // Draw DSpark primary child d0 ~ q_root
+            let uq = next_u();
+            let mut acc_q = 0.0;
+            let mut d0 = q_root[3].0;
+            for &(t, q) in &q_root {
+                acc_q += q as f64;
+                if uq < acc_q { d0 = t; break; }
+            }
+            // Build tree: root 0 -> child 1 (d0, DSpark spine) + deterministic CopySpan sibling 20 (if d0 != 20)
+            let mut tree = SpecTree::from_linear(1, &[d0], &[0.5]);
+            let mut has_sib = false;
+            if d0 != 20 {
+                let _ = tree.fuse_chain(&[20], 0.70, MAX_TREE_NODES);
+                has_sib = true;
+            }
+            let dists: Vec<&[(u32, f32)]> = (0..tree.len())
+                .map(|idx| if idx == 0 { &p_root[..] } else { &p_leaf[..] })
+                .collect();
+            let mut node_q: Vec<Option<&[(u32, f32)]>> = vec![None; tree.len()];
+            node_q[0] = Some(&q_root[..]);
+            let out = verify_tree_coupled_leviathan(&tree, &dists, &node_q, &mut next_u);
+            let tok0 = out.emitted_tokens[0];
+            *counts.entry(tok0).or_insert(0) += 1;
+            if out.accepted_drafts >= 1 {
+                if out.accepted_path[1] == 1 {
+                    dspark_acc += 1;
+                } else if has_sib {
+                    sibling_rescue += 1;
+                }
+            }
+        }
+        // Verify exact KL=0 marginal P(tok0 = v) == p_root(v)!
+        for &(tok, true_p) in &p_root {
+            let emp = *counts.get(&tok).unwrap_or(&0) as f64 / TRIALS as f64;
+            assert!(
+                (emp - true_p as f64).abs() < 4e-3,
+                "CoupledLeviathan tree marginal mismatch tok={tok}: emp={emp:.5} true={true_p:.5}"
+            );
+        }
+        // Expected coupled DSpark accept = sum_v min(p, q) = 0.35 + 0.10 + 0.25 + 0.10 = 0.80!
+        // Expected CopySpan sibling rescue on token 20 = P(d0 != 20) * (p(20)-q(20)) / 1? Wait:
+        // Specifically P(reject) = 0.20, and residual mass is 100% on token 20! So whenever d0 != 20 and rejected,
+        // token 20 is rescued 100% of the time (~0.20 * 1.0 = 0.20)! Total accept rate = ~100%!
+        let d_rate = dspark_acc as f64 / TRIALS as f64;
+        let s_rate = sibling_rescue as f64 / TRIALS as f64;
+        assert!((d_rate - 0.80).abs() < 1e-2, "DSpark coupled rate={d_rate:.4}, expected ~0.80");
+        assert!(s_rate > 0.15, "CopySpan sibling rescue rate={s_rate:.4}, expected ~0.20");
     }
 }

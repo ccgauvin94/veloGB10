@@ -72,16 +72,45 @@ pub(super) fn parse_reasoning_field(val: Option<&serde_json::Value>) -> Result<P
             enable_thinking: Some(false),
             budget: None,
         }),
-        serde_json::Value::String(s) => Ok(ParsedReasoning {
-            effort: Some(s.trim().to_ascii_lowercase()),
-            enable_thinking: None,
-            budget: None,
-        }),
+        serde_json::Value::Number(n) => {
+            let x = n.as_f64().ok_or("'reasoning' must be a finite number")?;
+            if !(0.0..=1.0).contains(&x) {
+                return Err(format!("'reasoning' numeric value {x} is out of range (expected 0..=1.0)"));
+            }
+            let lvl = crate::reasoning_opts::parse_effort_number(x)?;
+            Ok(ParsedReasoning {
+                effort: Some(lvl.as_openai_str().to_string()),
+                enable_thinking: if lvl.is_off() { Some(false) } else { None },
+                budget: None,
+            })
+        }
+        serde_json::Value::String(_) => {
+            let eff = crate::reasoning_opts::normalize_effort_value_to_str(v)?;
+            Ok(ParsedReasoning {
+                effort: eff,
+                enable_thinking: None,
+                budget: None,
+            })
+        }
         serde_json::Value::Object(o) => {
             let effort = match o.get("effort") {
                 None | Some(serde_json::Value::Null) => None,
-                Some(serde_json::Value::String(s)) => Some(s.trim().to_ascii_lowercase()),
-                Some(_) => return Err("'reasoning.effort' must be a string".into()),
+                Some(ev @ serde_json::Value::String(_)) => {
+                    crate::reasoning_opts::normalize_effort_value_to_str(ev)?
+                }
+                Some(serde_json::Value::Bool(b)) => {
+                    Some(if *b { "high" } else { "none" }.to_string())
+                }
+                Some(serde_json::Value::Number(n)) => {
+                    let x = n.as_f64().ok_or("'reasoning.effort' must be a finite number")?;
+                    if !(0.0..=1.0).contains(&x) {
+                        return Err(format!(
+                            "'reasoning.effort' numeric value {x} is out of range (expected 0..=1.0)"
+                        ));
+                    }
+                    Some(crate::reasoning_opts::parse_effort_number(x)?.as_openai_str().to_string())
+                }
+                Some(_) => return Err("'reasoning.effort' must be a string or number in 0..=1".into()),
             };
             let enable_thinking = match o.get("enabled") {
                 None | Some(serde_json::Value::Null) => None,
@@ -112,17 +141,37 @@ pub(super) fn parse_reasoning_field(val: Option<&serde_json::Value>) -> Result<P
     }
 }
 
-/// Extract and remove `chat_template_kwargs.reasoning_effort` (if present) so it goes through
-/// the same validation and family normalization as top-level `reasoning_effort` and never leaves
-/// an unnormalized OpenAI value (like `"medium"` or `"none"`) in the Jinja context.
+/// Extract and remove `chat_template_kwargs.reasoning_effort` / `thinking_effort` (if present)
+/// so it goes through the same validation and family normalization as top-level `reasoning_effort`
+/// and never leaves an unnormalized OpenAI value (like `"medium"` or `"none"`) in the Jinja context.
 pub(super) fn take_ctk_reasoning_effort(ctk: Option<&mut serde_json::Value>) -> Result<Option<String>, String> {
     let Some(obj) = ctk.and_then(|v| v.as_object_mut()) else {
         return Ok(None);
     };
-    match obj.remove("reasoning_effort") {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::String(s)) => Ok(Some(s.trim().to_ascii_lowercase())),
-        Some(_) => Err("'chat_template_kwargs.reasoning_effort' must be a string".into()),
+    let primary = obj.remove("reasoning_effort");
+    let alias = obj.remove("thinking_effort");
+    let chosen = primary
+        .filter(|v| !v.is_null())
+        .or_else(|| alias.filter(|v| !v.is_null()));
+    match chosen {
+        None => Ok(None),
+        Some(v) => crate::reasoning_opts::normalize_effort_value_to_str(&v),
+    }
+}
+
+/// Extract and remove `chat_template_kwargs.thinking` (bool, string, or
+/// `{"type": "enabled"|"disabled", "budget_tokens": N}`) so clients sending
+/// `chat_template_kwargs: {"thinking": false}` get identical handling on trunk models as on
+/// standalone families using `crate::reasoning_opts`.
+pub(super) fn take_ctk_thinking_switch(
+    ctk: Option<&mut serde_json::Value>,
+) -> Result<(Option<bool>, Option<usize>), String> {
+    let Some(obj) = ctk.and_then(|v| v.as_object_mut()) else {
+        return Ok((None, None));
+    };
+    match obj.remove("thinking") {
+        None | Some(serde_json::Value::Null) => Ok((None, None)),
+        Some(v) => crate::reasoning_opts::parse_thinking_switch(Some(&v)),
     }
 }
 
@@ -160,6 +209,7 @@ pub(super) fn resolve_reasoning_effort(tokenizer: &QwenTokenizer, req_effort: Op
     let (_, think_close_tag, _) = tokenizer.think_tags();
     let hy_family = think_close_tag != "</think>";
     let q4_vocab = tokenizer.qwen4_effort_vocab;
+    let naive_vocab = tokenizer.naive_effort_vocab;
     req_effort.or(server_default).map(|e| {
         let n = if q4_vocab {
             // Qwen4 native template vocabulary: ('xhigh', 'high', 'low', 'off').
@@ -168,6 +218,17 @@ pub(super) fn resolve_reasoning_effort(tokenizer: &QwenTokenizer, req_effort: Op
                 "high" | "medium" => "high",
                 "low" => "low",
                 "no_think" | "none" | "minimal" | "off" | "" => "off",
+                other => other,
+            }
+        } else if naive_vocab {
+            // Native `['low', 'high']` (default `'max'`) `Reasoning Effort:` vocabulary (e.g. Naive-N0.5).
+            // Must preserve `"high"` and `"max"` verbatim so `"high"` is not rewritten to `"xhigh"`
+            // (which misses `['low', 'high']` and silently promotes to `Max`).
+            match e {
+                "xhigh" | "max" => "max",
+                "high" | "medium" => "high",
+                "low" | "minimal" => "low",
+                "no_think" | "none" | "off" | "" => "no_think",
                 other => other,
             }
         } else {
@@ -298,6 +359,29 @@ pub(super) fn apply_force_line(messages: &mut [crate::tokenizer::ChatMessage], l
     }
 }
 
+pub(super) fn validate_tool_choice(tool_choice: Option<&serde_json::Value>) -> Result<(), String> {
+    match tool_choice {
+        None | Some(serde_json::Value::Null) => Ok(()),
+        Some(serde_json::Value::String(s)) => match s.as_str() {
+            "auto" | "none" | "required" => Ok(()),
+            other => Err(format!(
+                "'tool_choice' {other:?} must be one of \"auto\", \"none\", \"required\", or a function object"
+            )),
+        },
+        Some(o @ serde_json::Value::Object(_)) => {
+            if o.pointer("/function/name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty())
+            {
+                Ok(())
+            } else {
+                Err("'tool_choice' object must specify {\"type\": \"function\", \"function\": {\"name\": ...}}".into())
+            }
+        }
+        Some(_) => Err("'tool_choice' must be a string or a function object".into()),
+    }
+}
+
 pub(super) fn tool_choice_decision<'a>(
     tool_choice: Option<&serde_json::Value>,
     tools: Option<&'a [serde_json::Value]>,
@@ -361,6 +445,18 @@ mod reasoning_param_tests {
         assert!(parse_reasoning_field(Some(&json!({"enabled": false, "effort": "high"}))).is_err());
         assert!(parse_reasoning_field(Some(&json!({"effort": 123}))).is_err());
         assert!(parse_reasoning_field(Some(&json!(42))).is_err());
+        assert_eq!(
+            parse_reasoning_field(Some(&json!(0))).unwrap(),
+            ParsedReasoning { effort: Some("none".into()), enable_thinking: Some(false), budget: None }
+        );
+        assert_eq!(
+            parse_reasoning_field(Some(&json!({"effort": 0}))).unwrap(),
+            ParsedReasoning { effort: Some("none".into()), enable_thinking: None, budget: None }
+        );
+        assert_eq!(
+            parse_reasoning_field(Some(&json!({"effort": "0"}))).unwrap(),
+            ParsedReasoning { effort: Some("none".into()), enable_thinking: None, budget: None }
+        );
     }
 
     #[test]
@@ -369,6 +465,55 @@ mod reasoning_param_tests {
         assert_eq!(take_ctk_reasoning_effort(Some(&mut ctk)).unwrap().as_deref(), Some("low"));
         assert!(ctk.get("reasoning_effort").is_none());
         assert_eq!(ctk.get("enable_thinking"), Some(&json!(true)));
+        let mut ctk0 = json!({"reasoning_effort": 0});
+        assert_eq!(take_ctk_reasoning_effort(Some(&mut ctk0)).unwrap().as_deref(), Some("none"));
+        // thinking_effort alias is also extracted and removed
+        let mut ctk_te = json!({"thinking_effort": "xhigh", "preserve_thinking": true});
+        assert_eq!(take_ctk_reasoning_effort(Some(&mut ctk_te)).unwrap().as_deref(), Some("xhigh"));
+        assert!(ctk_te.get("thinking_effort").is_none());
+        assert_eq!(ctk_te.get("preserve_thinking"), Some(&json!(true)));
+    }
+
+    #[test]
+    fn take_ctk_thinking_switch_extracts_and_removes() {
+        let mut ctk = json!({"thinking": false, "preserve_thinking": true});
+        assert_eq!(take_ctk_thinking_switch(Some(&mut ctk)).unwrap(), (Some(false), None));
+        assert!(ctk.get("thinking").is_none());
+        assert_eq!(ctk.get("preserve_thinking"), Some(&json!(true)));
+
+        let mut ctk_obj = json!({"thinking": {"type": "enabled", "budget_tokens": 2048}});
+        assert_eq!(take_ctk_thinking_switch(Some(&mut ctk_obj)).unwrap(), (Some(true), Some(2048)));
+        assert!(ctk_obj.get("thinking").is_none());
+
+        let mut ctk_bad = json!({"thinking": 42});
+        assert!(take_ctk_thinking_switch(Some(&mut ctk_bad)).is_err());
+    }
+
+    #[test]
+    fn naive_effort_vocab_preserves_high_and_max() {
+        let naive_tok_path = std::path::Path::new(
+            "/models/NaiveAI/Naive-N0.5-Flash-main/tokenizer.json",
+        );
+        if !naive_tok_path.is_file() {
+            return;
+        }
+        let tok = QwenTokenizer::from_file(&naive_tok_path.to_string_lossy()).unwrap();
+        assert!(tok.naive_effort_vocab, "Naive-N0.5 effort vocab should be detected");
+        assert!(!tok.qwen4_effort_vocab);
+        assert_eq!(resolve_reasoning_effort(&tok, Some("high"), None).as_deref(), Some("high"));
+        assert_eq!(resolve_reasoning_effort(&tok, Some("medium"), None).as_deref(), Some("high"));
+        assert_eq!(resolve_reasoning_effort(&tok, Some("low"), None).as_deref(), Some("low"));
+        assert_eq!(resolve_reasoning_effort(&tok, Some("max"), None).as_deref(), Some("max"));
+        assert_eq!(resolve_reasoning_effort(&tok, Some("xhigh"), None).as_deref(), Some("max"));
+        assert_eq!(resolve_reasoning_effort(&tok, Some("none"), None).as_deref(), Some("no_think"));
+        let msgs = vec![crate::tokenizer::ChatMessage::user("hi")];
+        let rendered = tok
+            .apply_chat_template(&msgs, None, Some("high"), None, crate::tokenizer::ThinkingMode::Auto)
+            .unwrap();
+        assert!(
+            rendered.contains("Reasoning Effort: High"),
+            "Naive-N0.5 must render High (not Max) for reasoning_effort=high: {rendered}"
+        );
     }
 }
 

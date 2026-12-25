@@ -37,9 +37,15 @@ struct KvSlabPool {
 impl KvSlabPool {
     fn new(n_lanes: usize, total_slots: usize) -> Self {
         let n_lanes = n_lanes.clamp(1, MAX_LANES);
+        let raw = (total_slots / n_lanes).max(1);
+        let block_cap = if raw >= crate::kimi31::model::state::DSA_PAGE_SIZE {
+            (raw / crate::kimi31::model::state::DSA_PAGE_SIZE) * crate::kimi31::model::state::DSA_PAGE_SIZE
+        } else {
+            raw
+        };
         Self {
             n_lanes,
-            block_cap: (total_slots / n_lanes).max(1),
+            block_cap,
             owners: [None; MAX_LANES],
         }
     }
@@ -94,7 +100,14 @@ fn cadence_draft_cap(active_decode_lanes: usize) -> usize {
         3 => 5,     // waterfill caps total_m <= 16 (3 + 13 = 16, 1 MMA tile)
         4 => 4,     // waterfill caps total_m <= 16 (4 + 12 = 16, 1 MMA tile)
         5 => 3,     // waterfill caps total_m <= 16 (5 + 11 = 16, 1 MMA tile)
-        _ => if c8_total_m_cap() > 16 { 3 } else { 2 },
+        6..=15 => {
+            if c8_total_m_cap() > 16 {
+                3
+            } else {
+                2
+            }
+        }
+        _ => 0,     // 16..=32 lanes: plain batched decode inside MAX_VERIFY = 32
     }
 }
 
@@ -210,7 +223,9 @@ pub(super) struct BatchedEngine {
     pub dspark_depth_override: Option<usize>,
     pub dspark_survival_thresh: f32,
     pub total_kv_slots: usize,
+    pub lane_stride: usize,
     pub alive: Arc<AtomicBool>,
+    pub vmm_pool: Option<crate::kv_vmm::planes::PlanePool>,
 }
 
 impl BatchedEngine {
@@ -271,6 +286,16 @@ impl BatchedEngine {
         self.run_chunk_lane_vision(lane, tokens, topk_k, penalties, schema_bits, &[], None)
     }
 
+    fn run_log_softmax_stats(&mut self, rows: usize, probe_ids: &[i32]) -> Result<Vec<(f64, Option<f32>)>> {
+        if let Some(ref mut tp) = self.model.tp {
+            tp.broadcast_op(&Op::LogSoftmaxStats {
+                rows,
+                probe_ids: probe_ids.to_vec(),
+            })?;
+        }
+        self.model.gather_log_softmax_stats(rows, probe_ids)
+    }
+
     fn run_chunk_lane_vision(
         &mut self,
         lane: usize,
@@ -306,11 +331,37 @@ impl BatchedEngine {
         res
     }
 
-    fn run_save_prefix_lane(&mut self, lane: usize, slot: usize, toks: Vec<u32>, img_digest: u64, pinned: bool) -> Result<()> {
-        if let Some(ref mut tp) = self.model.tp {
-            tp.broadcast_op(&Op::SavePrefixLane { lane, slot })?;
+    #[allow(clippy::too_many_arguments)]
+    fn run_save_prefix_lane(
+        &mut self,
+        lane: usize,
+        slot: usize,
+        cascaded: Vec<usize>,
+        toks: Vec<u32>,
+        img_digest: u64,
+        pinned: bool,
+        row_start: usize,
+        parent_slot: Option<usize>,
+        depth: usize,
+    ) -> Result<()> {
+        if !cascaded.is_empty() {
+            if let Some(ref mut tp) = self.model.tp {
+                tp.broadcast_op(&Op::EvictPrefix { slots: cascaded })?;
+            }
         }
-        if let Ok(snap) = Snap::capture(&self.model.dev, self.model.k, &self.states[lane], toks, img_digest) {
+        if let Some(ref mut tp) = self.model.tp {
+            tp.broadcast_op(&Op::SavePrefixLane { lane, slot, row_start, parent_slot })?;
+        }
+        if let Ok(snap) = Snap::capture_from(
+            &self.model.dev,
+            self.model.k,
+            &self.states[lane],
+            toks,
+            img_digest,
+            row_start,
+            parent_slot,
+            depth,
+        ) {
             if pinned {
                 self.prefix_cache.store_slot_pinned(slot, snap, true);
             } else {
@@ -325,11 +376,7 @@ impl BatchedEngine {
         if let Some(ref mut tp) = self.model.tp {
             tp.broadcast_op(&Op::RestorePrefixLane { lane, slot })?;
         }
-        if let Some(snap) = self.prefix_cache.get(slot) {
-            snap.restore(self.model.k, &mut self.states[lane])?;
-            return Ok(true);
-        }
-        Ok(false)
+        self.prefix_cache.restore_slot(slot, self.model.k, &mut self.states[lane])
     }
 
     fn run_commit_and_propose_packed(
@@ -460,32 +507,54 @@ impl BatchedEngine {
     }
 
     /// Admit `job` onto free `lane_id` with allocated KV slab `(kv_base, cap)`.
-    fn admit_lane(&mut self, lane_id: usize, kv_base: usize, cap: usize, job: PendingJob) -> Result<ActiveLane> {
+    /// When `forked_reuse` is `Some((pos, pinned))`, the lane's KDA + DSpark + zero-copy aliased DSA KV
+    /// have already been restored by `Op::VmmFork`.
+    fn admit_lane(
+        &mut self,
+        lane_id: usize,
+        kv_base: usize,
+        cap: usize,
+        forked_reuse: Option<(usize, bool)>,
+        job: PendingJob,
+    ) -> Result<ActiveLane> {
         let t_start = Instant::now();
-        self.run_reset_lane(lane_id, kv_base, cap)?;
-
         let mut prefix_hit = 0usize;
         let mut prefix_hit_pinned = false;
-        if self.prefix_on {
-            let job_vis = job.vision.as_deref();
-            let job_dig = job.img_digest;
-            if let Some((slot, pos, pinned)) = self
-                .prefix_cache
-                .lookup_with_pin_prefix_digest(&job.prompt_ids, |len| job_vis.map_or(job_dig, |v| v.digest_up_to(len)))
-            {
-                if pos > 0 && pos < job.prompt_ids.len() && pos <= cap && self.run_restore_prefix_lane(lane_id, slot)? {
-                    prefix_hit = pos;
-                    prefix_hit_pinned = pinned;
-                    PREFIX_HITS.fetch_add(1, Relaxed);
-                    if pinned {
-                        PREFIX_PINNED_HITS.fetch_add(1, Relaxed);
+        if let Some((pos, pinned)) = forked_reuse {
+            prefix_hit = pos;
+            prefix_hit_pinned = pinned;
+            PREFIX_HITS.fetch_add(1, Relaxed);
+            if pinned {
+                PREFIX_PINNED_HITS.fetch_add(1, Relaxed);
+            }
+            PREFIX_PINNED_SLOTS.store(self.prefix_cache.pinned_count() as u64, Relaxed);
+        } else {
+            self.run_reset_lane(lane_id, kv_base, cap)?;
+            if self.prefix_on {
+                let job_vis = job.vision.as_deref();
+                let job_dig = job.img_digest;
+                if let Some((slot, pos, pinned)) = self
+                    .prefix_cache
+                    .lookup_with_pin_prefix_digest(&job.prompt_ids, |len| job_vis.map_or(job_dig, |v| v.digest_up_to(len)))
+                {
+                    if pos > 0 && pos < job.prompt_ids.len() && pos <= cap && self.run_restore_prefix_lane(lane_id, slot)? {
+                        prefix_hit = pos;
+                        prefix_hit_pinned = pinned;
+                        PREFIX_HITS.fetch_add(1, Relaxed);
+                        if pinned {
+                            PREFIX_PINNED_HITS.fetch_add(1, Relaxed);
+                        }
+                        PREFIX_PINNED_SLOTS.store(self.prefix_cache.pinned_count() as u64, Relaxed);
                     }
-                    PREFIX_PINNED_SLOTS.store(self.prefix_cache.pinned_count() as u64, Relaxed);
                 }
             }
         }
 
-        let topk_k = job.cfg.sample.required_rank_topk();
+        let topk_k = if job.cfg.logprobs.is_some() {
+            job.cfg.sample.required_rank_topk().max(64)
+        } else {
+            job.cfg.sample.required_rank_topk()
+        };
         let gpu_pen_active = job.cfg.sample.has_penalties();
         let cpu_sample_after_gpu = if gpu_pen_active {
             job.cfg.sample.without_penalties()
@@ -592,15 +661,29 @@ impl BatchedEngine {
             next_sys_saved = true;
             let sys_slice = &al.prompt_ids[..target_end];
             let sys_dig = al.vision.as_deref().map_or(al.img_digest, |v| v.digest_up_to(target_end));
-            if let Some(slot) = self.prefix_cache.pick_slot_with_pin(sys_slice, sys_dig, true) {
-                self.run_save_prefix_lane(al.lane_id, slot, sys_slice.to_vec(), sys_dig, true)?;
+            let p_cand = self.prefix_cache.best_parent_prefix_digest(
+                sys_slice,
+                |n| al.vision.as_deref().map_or(al.img_digest, |v| v.digest_up_to(n)),
+                self.states[al.lane_id].kv_mode,
+            );
+            let keep_p = p_cand.map(|(ps, _, _)| ps);
+            let (row_start, depth) = p_cand.map_or((0usize, 0usize), |(_, r, d)| (r, d));
+            if let Some((slot, cascaded)) = self.prefix_cache.pick_slot_keeping(sys_slice, sys_dig, true, keep_p) {
+                self.run_save_prefix_lane(al.lane_id, slot, cascaded, sys_slice.to_vec(), sys_dig, true, row_start, keep_p, depth)?;
             }
         } else if hit_frontier && end_pos == target_end {
             next_frontier_saved = true;
             let f_slice = &al.prompt_ids[..target_end];
             let f_dig = al.vision.as_deref().map_or(al.img_digest, |v| v.digest_up_to(target_end));
-            if let Some(slot) = self.prefix_cache.pick_slot(f_slice, f_dig) {
-                self.run_save_prefix_lane(al.lane_id, slot, f_slice.to_vec(), f_dig, false)?;
+            let p_cand = self.prefix_cache.best_parent_prefix_digest(
+                f_slice,
+                |n| al.vision.as_deref().map_or(al.img_digest, |v| v.digest_up_to(n)),
+                self.states[al.lane_id].kv_mode,
+            );
+            let keep_p = p_cand.map(|(ps, _, _)| ps);
+            let (row_start, depth) = p_cand.map_or((0usize, 0usize), |(_, r, d)| (r, d));
+            if let Some((slot, cascaded)) = self.prefix_cache.pick_slot_keeping(f_slice, f_dig, false, keep_p) {
+                self.run_save_prefix_lane(al.lane_id, slot, cascaded, f_slice.to_vec(), f_dig, false, row_start, keep_p, depth)?;
             }
         }
 
@@ -613,14 +696,27 @@ impl BatchedEngine {
             return Ok(None);
         }
 
+        // Capture per-length VL digests before releasing vision state so PFXPOOL2 parent matching works across VL turns!
+        let p_cand = if self.prefix_on && al.prompt_ids.len() >= 64 && al.prefix_hit < al.prompt_ids.len() {
+            self.prefix_cache.best_parent_prefix_digest(
+                &al.prompt_ids,
+                |n| al.vision.as_deref().map_or(al.img_digest, |v| v.digest_up_to(n)),
+                self.states[al.lane_id].kv_mode,
+            )
+        } else {
+            None
+        };
+
         // Release decoded image patches / temp references immediately once prefill finishes
         al.encoded_imgs.clear();
         al.vision = None;
 
         // Save completed prompt checkpoint into multi-turn PrefixCache
         if self.prefix_on && al.prompt_ids.len() >= 64 && al.prefix_hit < al.prompt_ids.len() {
-            if let Some(slot) = self.prefix_cache.pick_slot(&al.prompt_ids, al.img_digest) {
-                self.run_save_prefix_lane(al.lane_id, slot, al.prompt_ids.clone(), al.img_digest, false)?;
+            let keep_p = p_cand.map(|(ps, _, _)| ps);
+            let (row_start, depth) = p_cand.map_or((0usize, 0usize), |(_, r, d)| (r, d));
+            if let Some((slot, cascaded)) = self.prefix_cache.pick_slot_keeping(&al.prompt_ids, al.img_digest, false, keep_p) {
+                self.run_save_prefix_lane(al.lane_id, slot, cascaded, al.prompt_ids.clone(), al.img_digest, false, row_start, keep_p, depth)?;
             }
         }
 
@@ -633,6 +729,12 @@ impl BatchedEngine {
 
         let raw_first = sample_from_candidates(&cands, &al.cpu_sample_after_gpu, &HashMap::new(), &mut al.rng);
         let first_tok = crate::think_budget::filter_tok(&mut al.cfg.think_budget, raw_first);
+        let first_lp = if let Some(top_n) = al.cfg.logprobs {
+            let st = self.run_log_softmax_stats(1, &[first_tok as i32])?;
+            Some(super::build_kimi_logprob(&cands, st[0].0, st[0].1, first_tok, top_n as usize))
+        } else {
+            None
+        };
         let limit = al
             .cfg
             .max_tokens
@@ -653,7 +755,10 @@ impl BatchedEngine {
         };
 
         // Check immediate termination before emitting token 0 (limit == 0 or immediate EOS)
-        if limit == 0 || self.tok.is_stop(first_tok) {
+        if limit == 0
+            || (self.tok.is_stop(first_tok)
+                && crate::request_opts::eos_stop_allowed(0, al.cfg.min_tokens, al.cfg.ignore_eos))
+        {
             let end = if limit == 0 { StopEnd::Length } else { StopEnd::Eos };
             TOKENS_IN.fetch_add(al.prompt_ids.len() as u64, Relaxed);
             return Ok(Some(GenStats {
@@ -694,7 +799,12 @@ impl BatchedEngine {
         let sstep = al.schema_guard.as_mut().map(|g| g.step(first_tok, &piece));
         let out_p = stop_matcher.push(&piece);
         let mut immediate_end: Option<StopEnd> = None;
-        if !out_p.is_empty() && al.tx.send(EngineEvent::Piece(out_p)).is_err() {
+        if let Some(lp) = first_lp {
+            if al.tx.send(EngineEvent::Logprob(lp)).is_err() {
+                immediate_end = Some(StopEnd::Eos);
+            }
+        }
+        if immediate_end.is_none() && !out_p.is_empty() && al.tx.send(EngineEvent::Piece(out_p)).is_err() {
             immediate_end = Some(StopEnd::Eos);
         } else if stop_matcher.stopped {
             immediate_end = Some(StopEnd::StopSeq);
@@ -805,6 +915,7 @@ impl BatchedEngine {
             let al = active[si].as_mut().unwrap();
             let lane_id = al.lane_id;
             let schema_armed = al.schema_guard.as_ref().is_some_and(|g| g.is_armed());
+            let has_lp = al.cfg.logprobs.is_some();
             let (pc, ptc, next_tok, max_rem, cprop) = match &mut al.phase {
                 LanePhase::Decode {
                     next_tok,
@@ -824,11 +935,18 @@ impl BatchedEngine {
                             - pending_commit.map_or(0, |(k, t)| t - k)
                     };
                     let rem_ctx = self.states[lane_id].max_seq_len.saturating_sub(eff_seq + 1);
-                    let mr = rem_gen.min(rem_ctx).min(cad_cap);
-                    let cp = if self.mtp_on && !schema_armed && mr > 0 {
+                    let mr = if has_lp {
+                        0
+                    } else {
+                        crate::think_budget::clamp_drafts(
+                            rem_gen.min(rem_ctx).min(cad_cap),
+                            al.cfg.think_budget.as_ref(),
+                        )
+                    };
+                    let cp = if self.mtp_on && !schema_armed && !has_lp && mr > 0 {
                         copy_span
                             .as_mut()
-                            .and_then(|cs| cs.propose((*draft_cap).min(mr)))
+                            .and_then(|cs| cs.propose_with((*draft_cap).min(mr), self.copy_rec.as_mut()))
                     } else {
                         None
                     };
@@ -837,7 +955,7 @@ impl BatchedEngine {
                 _ => unreachable!(),
             };
             max_rems[di] = max_rem;
-            let use_dspark = self.mtp_on && !schema_armed && max_rem > 0 && self.model.dspark.is_some();
+            let use_dspark = self.mtp_on && !schema_armed && !has_lp && max_rem > 0 && self.model.dspark.is_some();
             want_dspark[di] = use_dspark;
             copy_props[di] = cprop;
             let prop_arg = if use_dspark {
@@ -917,11 +1035,10 @@ impl BatchedEngine {
                 )
             };
             let max_rem = max_rems[0];
-            // W7c: Invoke branching `SpecTree` on greedy (`T == 0`, exact `TreeVerifyMode::Greedy`)
-            // whenever CopySpan produces a divergent branch alongside DSpark (53+ tok/s on edits!).
-            // Sampled (`T > 0`) stays on linear coupled Leviathan rejection sampling + CopySpan
-            // arbitration (`CurveK::prefer_copy_span`), never downgrading to uncoupled `SetExact`!
-            if is_greedy && !schema_armed && max_rem >= 2 && copy_props[0].is_some() {
+            // W7c: Invoke lossless branching `SpecTree` on BOTH greedy (`T == 0`, exact `TreeVerifyMode::Greedy`)
+            // AND sampled (`T > 0`, exact `KL = 0` `verify_tree_coupled_leviathan` preserving full DSpark coupled
+            // Leviathan acceptance + CopySpan residual rescue!) whenever CopySpan produces a divergent branch!
+            if !schema_armed && max_rem >= 2 && copy_props[0].is_some() {
                 if let Some(dprop) = dspark_props.get(&lane_id) {
                     let (next_tok, chosen_k) = match &mut active[si].as_mut().unwrap().phase {
                         LanePhase::Decode { next_tok, curve_k, .. } => {
@@ -996,18 +1113,31 @@ impl BatchedEngine {
                                 .collect();
                             let dist_refs: Vec<&[(u32, f32)]> =
                                 target_dists.iter().map(|v| v.as_slice()).collect();
-                            let vmode = if is_greedy {
-                                crate::kimi31::dspark::tree::TreeVerifyMode::Greedy
+                            let outcome = if is_greedy {
+                                crate::kimi31::dspark::tree::verify_tree_lossless(
+                                    &tree,
+                                    &dist_refs,
+                                    crate::kimi31::dspark::tree::TreeVerifyMode::Greedy,
+                                    base_pos as u64,
+                                    || al.rng.next_f32() as f64,
+                                )
                             } else {
-                                crate::kimi31::dspark::tree::TreeVerifyMode::SetExact
+                                // Map DSpark neural proposal distributions onto spine nodes `0..chosen_k`
+                                // (`node_idx = j` proposes child `j + 1` with `dprop.draft_dists[j]`).
+                                // CopySpan branch nodes stay `None` (exact `SetExact` on target `p`).
+                                let mut node_q: Vec<Option<&[(u32, f32)]>> = vec![None; tree.len()];
+                                for j in 0..chosen_k.min(dprop.draft_dists.len()) {
+                                    if j < tree.len() && !dprop.draft_dists[j].is_empty() {
+                                        node_q[j] = Some(dprop.draft_dists[j].as_slice());
+                                    }
+                                }
+                                crate::kimi31::dspark::tree::verify_tree_coupled_leviathan(
+                                    &tree,
+                                    &dist_refs,
+                                    &node_q,
+                                    || al.rng.next_f32() as f64,
+                                )
                             };
-                            let outcome = crate::kimi31::dspark::tree::verify_tree_lossless(
-                                &tree,
-                                &dist_refs,
-                                vmode,
-                                base_pos as u64,
-                                || al.rng.next_f32() as f64,
-                            );
 
                             let mut done_end: Option<StopEnd> = None;
                             let mut commit_path = outcome.accepted_path.clone();
@@ -1038,7 +1168,14 @@ impl BatchedEngine {
                                     for j in 0..outcome.accepted_drafts {
                                         let d_raw = outcome.emitted_tokens[j];
                                         let d_tok = crate::think_budget::filter_tok(&mut al.cfg.think_budget, d_raw);
-                                        if d_tok != d_raw || self.tok.is_stop(d_tok) {
+                                        if d_tok != d_raw
+                                            || (self.tok.is_stop(d_tok)
+                                                && crate::request_opts::eos_stop_allowed(
+                                                    *generated,
+                                                    al.cfg.min_tokens,
+                                                    al.cfg.ignore_eos,
+                                                ))
+                                        {
                                             commit_path.truncate(j + 1);
                                             override_bonus = Some(d_tok);
                                             break;
@@ -1123,7 +1260,13 @@ impl BatchedEngine {
                                         });
                                         let bonus_tok =
                                             crate::think_budget::filter_tok(&mut al.cfg.think_budget, bonus_raw);
-                                        if self.tok.is_stop(bonus_tok) {
+                                        if self.tok.is_stop(bonus_tok)
+                                            && crate::request_opts::eos_stop_allowed(
+                                                *generated,
+                                                al.cfg.min_tokens,
+                                                al.cfg.ignore_eos,
+                                            )
+                                        {
                                             done_end = Some(StopEnd::Eos);
                                         } else {
                                             *nt = bonus_tok;
@@ -1187,9 +1330,19 @@ impl BatchedEngine {
         }
 
         // 2. W2c+W7c: Waterfill draft allocation pinned to `total_m <= 16` (1 MMA tile across TFQ5 MoE +
-        //    NVFP4 `ks8` + BF12 + `BatchDSpark`, yielding ~1 pinned CUDA graph shape per concurrency!).
-        let wf_alloc: Option<Vec<usize>> = if n_dec >= 2 && self.dspark_depth_override.is_none() {
+        //    NVFP4 `ks8` + BF12 + `BatchDSpark`, yielding ~1 pinned CUDA graph shape per concurrency!)
+        //    and bounded cleanly to `MAX_VERIFY` (32) up to 32 concurrent lanes (`16..=32` -> 0 drafts).
+        let max_verify = crate::kimi31::model::state::MAX_VERIFY;
+        let m_cap_budget = if n_dec >= 16 {
+            n_dec
+        } else if n_dec >= 5 {
+            c8_total_m_cap().max(n_dec).min(max_verify)
+        } else {
+            16
+        };
+        let wf_alloc: Option<Vec<usize>> = if n_dec >= 2 && n_dec < max_verify && self.dspark_depth_override.is_none() {
             let empty_slice: &[f32] = &[];
+            let default_cal: &[f64] = &[1.0; 7];
             let prob_slices: Vec<&[f32]> = dec_slots
                 .iter()
                 .map(|&si| {
@@ -1197,10 +1350,17 @@ impl BatchedEngine {
                     dspark_props.get(&lid).map_or(empty_slice, |p| p.probs.as_slice())
                 })
                 .collect();
-            let m_cap = if n_dec >= 5 { c8_total_m_cap() } else { 16 };
-            Some(crate::kimi31::dspark::waterfill_draft_alloc(
-                m_cap,
+            let cal_slices: Vec<&[f64]> = dec_slots
+                .iter()
+                .map(|&si| match &active[si].as_ref().unwrap().phase {
+                    LanePhase::Decode { curve_k, .. } => curve_k.cal_slice(),
+                    _ => default_cal,
+                })
+                .collect();
+            Some(crate::kimi31::dspark::waterfill_draft_alloc_budgetspec(
+                m_cap_budget,
                 &prob_slices,
+                &cal_slices,
                 &max_rems,
                 self.dspark_survival_thresh.min(0.10),
             ))
@@ -1227,6 +1387,11 @@ impl BatchedEngine {
         let mut any_pen = false;
         let mut any_schema = false;
         let mut total_m = 0usize;
+        let mut rem_draft_budget = if n_dec >= 2 {
+            m_cap_budget.saturating_sub(n_dec)
+        } else {
+            max_verify.saturating_sub(n_dec)
+        };
 
         for (di, &si) in dec_slots.iter().enumerate() {
             let al = active[si].as_mut().unwrap();
@@ -1250,69 +1415,72 @@ impl BatchedEngine {
                 _ => unreachable!(),
             };
 
-            let max_rem = max_rems[di];
+            let max_rem = max_rems[di].min(rem_draft_budget);
             let mut draft_kind = DraftKind::None;
             let mut drafts: Vec<u32> = Vec::new();
             let mut dspark_probs: Vec<f32> = Vec::new();
             let mut draft_dists: Vec<Option<Vec<(u32, f32)>>> = Vec::new();
             let mut chosen_copy: Option<crate::copy_span::Proposal> = None;
 
-            if let Some(dprop) = dspark_props.get(&lane_id) {
-                let max_k = self
-                    .dspark_depth_override
-                    .unwrap_or(dprop.tokens.len())
-                    .min(dprop.tokens.len())
-                    .min(max_rem);
-                let k = if let Some(ref wf) = wf_alloc {
-                    wf[di].min(max_k)
-                } else if self.dspark_depth_override.is_some() {
-                    max_k
-                } else {
-                    curve_k.choose_dspark_k(&dprop.probs, max_k, self.dspark_survival_thresh)
-                };
-                if let Some(ref cprop) = copy_props[di] {
-                    if curve_k.prefer_copy_span(cprop) {
-                        let c_lim = wf_alloc.as_ref().map_or(cprop.tokens.len(), |wf| wf[di].max(1)).min(max_rem);
-                        if c_lim > 0 {
-                            draft_kind = DraftKind::CopySpan;
-                            drafts = cprop.tokens[..cprop.tokens.len().min(c_lim)].to_vec();
-                            chosen_copy = copy_props[di].clone();
+            if max_rem > 0 {
+                if let Some(dprop) = dspark_props.get(&lane_id) {
+                    let max_k = self
+                        .dspark_depth_override
+                        .unwrap_or(dprop.tokens.len())
+                        .min(dprop.tokens.len())
+                        .min(max_rem);
+                    let k = if let Some(ref wf) = wf_alloc {
+                        wf[di].min(max_k)
+                    } else if self.dspark_depth_override.is_some() {
+                        max_k
+                    } else {
+                        curve_k.choose_dspark_k(&dprop.probs, max_k, self.dspark_survival_thresh)
+                    };
+                    if let Some(ref cprop) = copy_props[di] {
+                        if curve_k.prefer_copy_span(cprop) {
+                            let c_lim = wf_alloc.as_ref().map_or(cprop.tokens.len(), |wf| wf[di].max(1)).min(max_rem);
+                            if c_lim > 0 {
+                                draft_kind = DraftKind::CopySpan;
+                                drafts = cprop.tokens[..cprop.tokens.len().min(c_lim)].to_vec();
+                                chosen_copy = copy_props[di].clone();
+                            }
                         }
                     }
-                }
-                if drafts.is_empty() && k > 0 {
-                    draft_kind = DraftKind::Dspark;
-                    drafts = dprop.tokens[..k].to_vec();
-                    dspark_probs = dprop.probs[..k].to_vec();
-                    if !dprop.draft_dists.is_empty() {
-                        draft_dists = dprop.draft_dists[..k].iter().cloned().map(Some).collect();
+                    if drafts.is_empty() && k > 0 {
+                        draft_kind = DraftKind::Dspark;
+                        drafts = dprop.tokens[..k].to_vec();
+                        dspark_probs = dprop.probs[..k].to_vec();
+                        if !dprop.draft_dists.is_empty() {
+                            draft_dists = dprop.draft_dists[..k].iter().cloned().map(Some).collect();
+                        }
+                    }
+                } else if let Some(ref cprop) = copy_props[di] {
+                    let c_lim = cprop.tokens.len().min(max_rem);
+                    if c_lim > 0 {
+                        draft_kind = DraftKind::CopySpan;
+                        drafts = cprop.tokens[..c_lim].to_vec();
+                        chosen_copy = copy_props[di].clone();
                     }
                 }
-            } else if let Some(ref cprop) = copy_props[di] {
-                draft_kind = DraftKind::CopySpan;
-                drafts = cprop.tokens.clone();
-                chosen_copy = copy_props[di].clone();
-            }
 
-            if drafts.is_empty()
-                && self.mtp_on
-                && !schema_armed
-                && max_rem > 0
-                && self.suffix_drafter_on
-                && ctx_tokens.len() >= crate::suffix_draft::DEFAULT_MIN_CTX_N
-            {
-                let qs = ctx_tokens.len().saturating_sub(crate::suffix_draft::MAX_SUFFIX_N);
-                let ext = crate::suffix_draft::extend_from_ctx(
-                    ctx_tokens,
-                    &ctx_tokens[qs..],
-                    crate::suffix_draft::DEFAULT_MIN_CTX_N,
-                    draft_cap.min(max_rem),
-                );
-                if !ext.is_empty() {
-                    draft_kind = DraftKind::Suffix;
-                    drafts = ext;
+                if drafts.is_empty()
+                    && self.mtp_on
+                    && !schema_armed
+                    && self.suffix_drafter_on
+                    && ctx_tokens.len() >= crate::suffix_draft::DEFAULT_MIN_CTX_N
+                {
+                    let ext = crate::suffix_draft::propose_from_ctx(
+                        ctx_tokens,
+                        draft_cap.min(max_rem),
+                        self.copy_rec.as_ref(),
+                    );
+                    if !ext.is_empty() {
+                        draft_kind = DraftKind::Suffix;
+                        drafts = ext;
+                    }
                 }
             }
+            rem_draft_budget = rem_draft_budget.saturating_sub(drafts.len());
 
             let mut vtoks = Vec::with_capacity(1 + drafts.len());
             vtoks.push(next_tok);
@@ -1387,13 +1555,61 @@ impl BatchedEngine {
         let verify_cands = self.run_verify_packed(&packed_lanes, batch_topk_k, pen_sp.as_ref(), sm_pack)?;
         let verify_ms = t_round.elapsed().as_secs_f64() * 1e3;
 
+        // 4b. Pre-sample any `m_l == 1` lanes with `logprobs.is_some()` so we run ONE batched GPU stats pass!
+        let any_batch_lp = plans
+            .iter()
+            .any(|pl| pl.m_l == 1 && active[pl.slot_idx].as_ref().unwrap().cfg.logprobs.is_some());
+        let mut pre_lp_toks: Vec<Option<(u32, crate::request_opts::TokenLogprob)>> = vec![None; plans.len()];
+        if any_batch_lp {
+            let mut probe_ids = vec![-1i32; total_m];
+            let mut chosen_map: Vec<Option<(usize, u32, usize)>> = vec![None; plans.len()];
+            for (pi, pl) in plans.iter().enumerate() {
+                if pl.m_l == 1 {
+                    let al = active[pl.slot_idx].as_mut().unwrap();
+                    if let Some(top_n) = al.cfg.logprobs {
+                        let bonus_row = &verify_cands[pl.row_off];
+                        let raw = if !pl.used_schema_mask
+                            && al.schema_guard.as_ref().is_some_and(|g| g.is_armed())
+                        {
+                            let g = al.schema_guard.as_ref().unwrap();
+                            let filt: Vec<(u32, f32)> = bonus_row
+                                .iter()
+                                .copied()
+                                .filter(|&(id, _)| g.is_token_allowed(id))
+                                .collect();
+                            if !filt.is_empty() {
+                                sample_from_candidates(&filt, &al.cpu_sample_after_gpu, &HashMap::new(), &mut al.rng)
+                            } else if let Some(ft) = g.forced_token() {
+                                ft
+                            } else {
+                                sample_from_candidates(bonus_row, &al.cpu_sample_after_gpu, &HashMap::new(), &mut al.rng)
+                            }
+                        } else {
+                            sample_from_candidates(bonus_row, &al.cpu_sample_after_gpu, &HashMap::new(), &mut al.rng)
+                        };
+                        let ft = crate::think_budget::filter_tok(&mut al.cfg.think_budget, raw);
+                        probe_ids[pl.row_off] = ft as i32;
+                        chosen_map[pi] = Some((pl.row_off, ft, top_n as usize));
+                    }
+                }
+            }
+            let stats_all = self.run_log_softmax_stats(total_m, &probe_ids)?;
+            for (pi, cm) in chosen_map.into_iter().enumerate() {
+                if let Some((roff, ft, top_n)) = cm {
+                    let (lse, plog) = stats_all[roff];
+                    pre_lp_toks[pi] = Some((ft, super::build_kimi_logprob(&verify_cands[roff], lse, plog, ft, top_n)));
+                }
+            }
+        }
+
         // 5. Independent per-lane lossless Leviathan rejection sampling, token streaming & completion!
         let mut finished: Vec<(usize, GenStats)> = Vec::new();
         let mut cleanup_commits: Vec<(usize, usize, usize, Option<(u32, Option<sample::DsparkSampleCfg>)>)> = Vec::new();
 
-        for pl in plans {
+        for (pi, pl) in plans.into_iter().enumerate() {
             let al = active[pl.slot_idx].as_mut().unwrap();
             let row_slice = &verify_cands[pl.row_off..pl.row_off + pl.m_l];
+            let mut pre_lp = pre_lp_toks[pi].take();
 
             let mut done_end: Option<StopEnd> = None;
             let (kept, total) = match &mut al.phase {
@@ -1539,34 +1755,41 @@ impl BatchedEngine {
 
                     // Sample bonus/replacement token and emit it right now if not stopped!
                     if done_end.is_none() {
-                        let candidate_tok = match next_from_verify {
-                            Some(t) => t,
-                            None => {
-                                let bonus_row = &row_slice[accepted];
-                                let raw = if !pl.used_schema_mask
-                                    && al.schema_guard.as_ref().is_some_and(|g| g.is_armed())
-                                {
-                                    let g = al.schema_guard.as_ref().unwrap();
-                                    let filt: Vec<(u32, f32)> = bonus_row
-                                        .iter()
-                                        .copied()
-                                        .filter(|&(id, _)| g.is_token_allowed(id))
-                                        .collect();
-                                    if !filt.is_empty() {
-                                        sample_from_candidates(&filt, &al.cpu_sample_after_gpu, &HashMap::new(), &mut al.rng)
-                                    } else if let Some(ft) = g.forced_token() {
-                                        ft
-                                    } else {
-                                        sample_from_candidates(bonus_row, &al.cpu_sample_after_gpu, &HashMap::new(), &mut al.rng)
-                                    }
+                        let (candidate_tok, candidate_lp) = if let Some((ft, lp)) = pre_lp.take() {
+                            (ft, Some(lp))
+                        } else if let Some(t) = next_from_verify {
+                            (t, None)
+                        } else {
+                            let bonus_row = &row_slice[accepted];
+                            let raw = if !pl.used_schema_mask
+                                && al.schema_guard.as_ref().is_some_and(|g| g.is_armed())
+                            {
+                                let g = al.schema_guard.as_ref().unwrap();
+                                let filt: Vec<(u32, f32)> = bonus_row
+                                    .iter()
+                                    .copied()
+                                    .filter(|&(id, _)| g.is_token_allowed(id))
+                                    .collect();
+                                if !filt.is_empty() {
+                                    sample_from_candidates(&filt, &al.cpu_sample_after_gpu, &HashMap::new(), &mut al.rng)
+                                } else if let Some(ft) = g.forced_token() {
+                                    ft
                                 } else {
                                     sample_from_candidates(bonus_row, &al.cpu_sample_after_gpu, &HashMap::new(), &mut al.rng)
-                                };
-                                crate::think_budget::filter_tok(&mut al.cfg.think_budget, raw)
-                            }
+                                }
+                            } else {
+                                sample_from_candidates(bonus_row, &al.cpu_sample_after_gpu, &HashMap::new(), &mut al.rng)
+                            };
+                            (crate::think_budget::filter_tok(&mut al.cfg.think_budget, raw), None)
                         };
 
-                        if self.tok.is_stop(candidate_tok) {
+                        if self.tok.is_stop(candidate_tok)
+                            && crate::request_opts::eos_stop_allowed(
+                                *generated,
+                                al.cfg.min_tokens,
+                                al.cfg.ignore_eos,
+                            )
+                        {
                             done_end = Some(StopEnd::Eos);
                         } else {
                             *next_tok = candidate_tok;
@@ -1579,7 +1802,12 @@ impl BatchedEngine {
                             let piece = self.tok.decode(&[candidate_tok], false).unwrap_or_default();
                             let sstep = al.schema_guard.as_mut().map(|g| g.step(candidate_tok, &piece));
                             let out_p = stop_matcher.push(&piece);
-                            if !out_p.is_empty() && al.tx.send(EngineEvent::Piece(out_p)).is_err() {
+                            if let Some(lp) = candidate_lp {
+                                if al.tx.send(EngineEvent::Logprob(lp)).is_err() {
+                                    done_end = Some(StopEnd::Eos);
+                                }
+                            }
+                            if done_end.is_none() && !out_p.is_empty() && al.tx.send(EngineEvent::Piece(out_p)).is_err() {
                                 done_end = Some(StopEnd::Eos);
                             } else if stop_matcher.stopped {
                                 done_end = Some(StopEnd::StopSeq);
@@ -1689,19 +1917,61 @@ impl BatchedEngine {
     }
 }
 
+fn kimi31_pick_vmm_victims(
+    pool: &crate::kv_vmm::planes::PlanePool,
+    active: &[Option<ActiveLane>],
+    lane_last_used: &[u64],
+    exclude_a: usize,
+    exclude_b: Option<usize>,
+    need_pages: usize,
+) -> Result<Option<Vec<usize>>> {
+    let free_now = pool.free_pages();
+    if free_now >= need_pages {
+        return Ok(Some(Vec::new()));
+    }
+    let floor = pool.floor_extent();
+    let mut cands: Vec<(u64, usize)> = (0..active.len())
+        .filter(|&l| {
+            active[l].is_none()
+                && l != exclude_a
+                && exclude_b != Some(l)
+                && (pool.high_water_rows(l) > floor || pool.mapped_rows(l) > floor)
+        })
+        .map(|l| (lane_last_used.get(l).copied().unwrap_or(0), l))
+        .collect();
+    cands.sort_unstable();
+    let mut victims = Vec::new();
+    for (_, l) in cands {
+        victims.push(l);
+        if free_now + pool.victims_pages_freed(&victims)? >= need_pages {
+            return Ok(Some(victims));
+        }
+    }
+    Ok(None)
+}
+
 pub(super) fn spawn_batched_worker(mut eng: BatchedEngine, mut rx: mpsc::UnboundedReceiver<PendingJob>) {
     std::thread::Builder::new()
         .name("kimi31-batched-engine".into())
         .spawn(move || {
-            crate::cpu_affinity::pin_worker();
+            if !crate::cpu_affinity::pin_tp1_launch_core(5) {
+                crate::cpu_affinity::pin_worker();
+            }
             crate::kv_vmm::note_tp_role();
             let n_lanes = eng.states.len();
             let mut slab_pool = KvSlabPool::new(n_lanes, eng.total_kv_slots);
             let mut active: Vec<Option<ActiveLane>> = (0..n_lanes).map(|_| None).collect();
+            let mut lane_toks: Vec<(Vec<u32>, u64)> = (0..n_lanes).map(|_| (Vec::new(), 0u64)).collect();
+            let mut lane_last_used: Vec<u64> = vec![0u64; n_lanes];
+            let mut vmm_clock: u64 = 0;
             let mut queue: Vec<PendingJob> = Vec::new();
             let mut rr_prefill = 0usize;
 
             loop {
+                crate::metrics::kv_publish((0..n_lanes).map(|i| {
+                    let u = if active[i].is_some() { eng.states[i].seq_len } else { 0 };
+                    (u, 0)
+                }));
                 let any_active = active.iter().any(Option::is_some);
                 if !any_active && queue.is_empty() {
                     ACTIVE_LANES.store(0, Relaxed);
@@ -1721,7 +1991,10 @@ pub(super) fn spawn_batched_worker(mut eng: BatchedEngine, mut rx: mpsc::Unbound
                     }
                     let sched_pol = crate::kelly_sched::sched_policy();
                     loop {
-                        let Some(free_slot) = active.iter().position(Option::is_none) else {
+                        let Some(free_slot) = (0..n_lanes)
+                            .filter(|&i| active[i].is_none())
+                            .min_by_key(|&i| lane_last_used[i])
+                        else {
                             break;
                         };
                         if queue.is_empty() {
@@ -1731,22 +2004,165 @@ pub(super) fn spawn_batched_worker(mut eng: BatchedEngine, mut rx: mpsc::Unbound
                             (queue[i].prompt_ids.len() + queue[i].cfg.max_tokens.min(4096), queue[i].arrival)
                         })
                         .unwrap_or(0);
-                        let block_cap = slab_pool.block_cap;
                         let p_len = queue[pick].prompt_ids.len();
-                        let need = if p_len + 2048 <= block_cap {
-                            block_cap
+                        let (kv_base, cap, forked_reuse) = if eng.vmm_pool.is_some() {
+                            let kv_b = free_slot * eng.lane_stride;
+                            let lane_cap = eng.total_kv_slots;
+                            let mut forked: Option<(usize, bool)> = None;
+                            if eng.vmm_pool.as_ref().is_some_and(|p| p.is_lazy()) {
+                                let want = (p_len + 64).min(lane_cap);
+                                let st = eng.model.k.stream;
+                                let mut prepared = false;
+                                if eng.prefix_on {
+                                    let job_vis = queue[pick].vision.as_deref();
+                                    let job_dig = queue[pick].img_digest;
+                                    let p_ref = &queue[pick].prompt_ids;
+                                    if let Some((snap_slot, pos, pinned)) = eng
+                                        .prefix_cache
+                                        .lookup_with_pin_prefix_digest(p_ref, |len| job_vis.map_or(job_dig, |v| v.digest_up_to(len)))
+                                    {
+                                        let dig_at = job_vis.map_or(job_dig, |v| v.digest_up_to(pos));
+                                        let src_cand = (pos > 0 && pos < p_len && pos <= lane_cap).then(|| {
+                                            (0..n_lanes).find(|&s| {
+                                                s != free_slot
+                                                    && lane_toks[s].1 == dig_at
+                                                    && lane_toks[s].0.len() >= pos
+                                                    && lane_toks[s].0[..pos] == p_ref[..pos]
+                                            })
+                                        }).flatten();
+                                        if let Some(src) = src_cand {
+                                            let pool = eng.vmm_pool.as_ref().unwrap();
+                                            let need = pool.fork_pages_needed(src, free_slot, pos, want).unwrap_or(usize::MAX);
+                                            if let Ok(Some(victims)) = kimi31_pick_vmm_victims(pool, &active, &lane_last_used, free_slot, Some(src), need) {
+                                                for &v in &victims { lane_toks[v].0.clear(); }
+                                                let fork_ok: Result<()> = (|| {
+                                                    if let Some(ref mut tp) = eng.model.tp {
+                                                        tp.broadcast_op(&Op::VmmFork {
+                                                            src,
+                                                            dst: free_slot,
+                                                            snap_slot,
+                                                            reuse: pos,
+                                                            want,
+                                                            victims: victims.clone(),
+                                                        })?;
+                                                    }
+                                                    let pool = eng.vmm_pool.as_ref().unwrap();
+                                                    for &v in &victims {
+                                                        pool.truncate(v, 0, st)?;
+                                                        crate::kv_vmm::EVICTIONS.fetch_add(1, Relaxed);
+                                                    }
+                                                    let plan = pool.alias_fork(src, free_slot, pos, st)?;
+                                                    if let Err(e) = pool.ensure(free_slot, want) {
+                                                        pool.alias_rollback(free_slot, &plan, st);
+                                                        return Err(e);
+                                                    }
+                                                    pool.copy_fork_tail(&plan, st)?;
+                                                    pool.note_fork();
+                                                    let src_b = eng.states[src].kv_base;
+                                                    let dst_b = eng.states[free_slot].kv_base;
+                                                    for d in eng.states[free_slot].dsa.iter() {
+                                                        d.copy_sidecars(eng.model.k, src_b, dst_b, pos)?;
+                                                    }
+                                                    let _ = eng.prefix_cache.restore_kda_and_dspark_chain(snap_slot, eng.model.k, &mut eng.states[free_slot])?;
+                                                    crate::drprintln!(
+                                                        "[kv-vmm] active-lane fork (kimi31): slot {src} -> {free_slot}, reuse {pos} of {p_len} tokens, \
+                                                         {} pages aliased, {:.1} MiB tail copied",
+                                                        plan.shared_pages(),
+                                                        plan.copy_bytes() as f64 / (1024.0 * 1024.0)
+                                                    );
+                                                    Ok(())
+                                                })();
+                                                match fork_ok {
+                                                    Ok(()) => {
+                                                        forked = Some((pos, pinned));
+                                                        prepared = true;
+                                                    }
+                                                    Err(e) => {
+                                                        crate::boot_report::warn(&format!("kimi31 vmm fork failed: {e:#}"));
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if !prepared {
+                                    let pool = eng.vmm_pool.as_ref().unwrap();
+                                    let need = pool.net_pages_needed(free_slot, want, 0).unwrap_or(usize::MAX);
+                                    match kimi31_pick_vmm_victims(pool, &active, &lane_last_used, free_slot, None, need) {
+                                        Ok(Some(victims)) => {
+                                            for &v in &victims { lane_toks[v].0.clear(); }
+                                            let prep_res: Result<()> = (|| {
+                                                if let Some(ref mut tp) = eng.model.tp {
+                                                    tp.broadcast_op(&Op::VmmPrepare {
+                                                        lane: free_slot,
+                                                        keep: 0,
+                                                        want,
+                                                        victims: victims.clone(),
+                                                    })?;
+                                                }
+                                                let pool = eng.vmm_pool.as_ref().unwrap();
+                                                for &v in &victims {
+                                                    pool.truncate(v, 0, st)?;
+                                                    crate::kv_vmm::EVICTIONS.fetch_add(1, Relaxed);
+                                                }
+                                                pool.privatize_past(free_slot, 0, st)?;
+                                                pool.ensure(free_slot, want)?;
+                                                Ok(())
+                                            })();
+                                            if let Err(e) = prep_res {
+                                                crate::boot_report::warn(&format!("kimi31 vmm prepare failed: {e:#}"));
+                                                break;
+                                            }
+                                        }
+                                        Ok(None) => {
+                                            if active.iter().any(Option::is_some) {
+                                                break;
+                                            }
+                                            let job = queue.remove(pick);
+                                            let free_p = eng.vmm_pool.as_ref().map_or(0, |p| p.free_pages());
+                                            let _ = job.tx.send(EngineEvent::Err(format!(
+                                                "kv-vmm: pool too small for kimi31 prompt of {p_len} tokens (need {need} pages, {free_p} free) — raise --kv-pool-gb"
+                                            )));
+                                            continue;
+                                        }
+                                        Err(e) => {
+                                            crate::boot_report::warn(&format!("kimi31 vmm victim pick failed: {e:#}"));
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            (kv_b, lane_cap, forked)
                         } else {
-                            (p_len + queue[pick].cfg.max_tokens.min(8192)).min(eng.total_kv_slots)
-                        };
-                        let Some((kv_base, cap)) = slab_pool.try_alloc(free_slot, need) else {
-                            // Slab temporarily occupied by active lanes; wait until a lane frees blocks!
-                            break;
+                            let block_cap = slab_pool.block_cap;
+                            let need = if p_len + 2048 <= block_cap {
+                                block_cap
+                            } else {
+                                (p_len + queue[pick].cfg.max_tokens.min(8192)).min(eng.total_kv_slots)
+                            };
+                            let Some((kv_base, cap)) = slab_pool.try_alloc(free_slot, need) else {
+                                // Slab temporarily occupied by active lanes; wait until a lane frees blocks!
+                                break;
+                            };
+                            (kv_base, cap, None)
                         };
                         let job = queue.remove(pick);
-                        match eng.admit_lane(free_slot, kv_base, cap, job) {
-                            Ok(al) => active[free_slot] = Some(al),
+                        vmm_clock += 1;
+                        lane_last_used[free_slot] = vmm_clock;
+                        lane_toks[free_slot].0.clear();
+                        match eng.admit_lane(free_slot, kv_base, cap, forked_reuse, job) {
+                            Ok(al) => {
+                                if let Some((pos, _)) = forked_reuse {
+                                    let dig = al.vision.as_deref().map_or(al.img_digest, |v| v.digest_up_to(pos));
+                                    lane_toks[free_slot] = (al.prompt_ids[..pos.min(al.prompt_ids.len())].to_vec(), dig);
+                                }
+                                active[free_slot] = Some(al);
+                            }
                             Err(e) => {
-                                slab_pool.release(free_slot);
+                                if eng.vmm_pool.is_none() {
+                                    slab_pool.release(free_slot);
+                                }
                                 crate::boot_report::warn(&format!("kimi31 admit_lane error: {e:#}"));
                                 break;
                             }
@@ -1775,15 +2191,100 @@ pub(super) fn spawn_batched_worker(mut eng: BatchedEngine, mut rx: mpsc::Unbound
                     let mut al = active[idx].take().unwrap();
                     match eng.step_prefill_chunk(&mut al, decode_active) {
                         Ok(Some(stats)) => {
+                            let kept = eng.states[idx].seq_len.min(al.prompt_ids.len());
+                            let dig = al.vision.as_deref().map_or(al.img_digest, |v| v.digest_up_to(kept));
+                            lane_toks[idx] = (al.prompt_ids[..kept].to_vec(), dig);
+                            vmm_clock += 1;
+                            lane_last_used[idx] = vmm_clock;
                             let _ = al.tx.send(EngineEvent::Done(stats));
-                            slab_pool.release(idx);
+                            if eng.vmm_pool.is_none() {
+                                slab_pool.release(idx);
+                            }
                         }
                         Ok(None) => {
+                            let kept = eng.states[idx].seq_len.min(al.prompt_ids.len());
+                            let dig = al.vision.as_deref().map_or(al.img_digest, |v| v.digest_up_to(kept));
+                            lane_toks[idx] = (al.prompt_ids[..kept].to_vec(), dig);
                             active[idx] = Some(al);
                         }
                         Err(e) => {
+                            lane_toks[idx].0.clear();
                             let _ = al.tx.send(EngineEvent::Err(format!("{e:#}")));
-                            slab_pool.release(idx);
+                            if eng.vmm_pool.is_none() {
+                                slab_pool.release(idx);
+                            }
+                        }
+                    }
+                }
+
+                // 2b. Under `--kv-pool lazy`, ensure every active decoding lane has mapped private headroom!
+                if eng.vmm_pool.as_ref().is_some_and(|p| p.is_lazy()) {
+                    let st = eng.model.k.stream;
+                    for idx in 0..n_lanes {
+                        if !matches!(active[idx].as_ref().map(|x| &x.phase), Some(LanePhase::Decode { .. })) {
+                            continue;
+                        }
+                        let cur_pos = eng.states[idx].seq_len;
+                        let want = (cur_pos + 64).min(eng.states[idx].max_seq_len);
+                        let (need_grow, need_cow, need_pages) = {
+                            let pool = eng.vmm_pool.as_ref().unwrap();
+                            let ng = pool.mapped_rows(idx) < pool.extent_rows(want);
+                            let nc = pool.needs_privatize(idx, cur_pos).unwrap_or(false);
+                            let np = if ng || nc {
+                                pool.net_pages_needed(idx, want, cur_pos)
+                                    .unwrap_or(0)
+                                    .max(pool.cow_pages_needed(idx, cur_pos).unwrap_or(0))
+                            } else {
+                                0
+                            };
+                            (ng, nc, np)
+                        };
+                        if need_grow || need_cow {
+                            let victims_opt = {
+                                let pool = eng.vmm_pool.as_ref().unwrap();
+                                kimi31_pick_vmm_victims(pool, &active, &lane_last_used, idx, None, need_pages)
+                            };
+                            match victims_opt {
+                                Ok(Some(victims)) => {
+                                    for &v in &victims { lane_toks[v].0.clear(); }
+                                    let res: Result<()> = (|| {
+                                        if let Some(ref mut tp) = eng.model.tp {
+                                            tp.broadcast_op(&Op::VmmPrepare {
+                                                lane: idx,
+                                                keep: cur_pos,
+                                                want,
+                                                victims: victims.clone(),
+                                            })?;
+                                        }
+                                        let pool = eng.vmm_pool.as_ref().unwrap();
+                                        for &v in &victims {
+                                            pool.truncate(v, 0, st)?;
+                                            crate::kv_vmm::EVICTIONS.fetch_add(1, Relaxed);
+                                        }
+                                        pool.privatize_past(idx, cur_pos, st)?;
+                                        pool.ensure(idx, want)?;
+                                        Ok(())
+                                    })();
+                                    if res.is_err() {
+                                        if let Some(mut al) = active[idx].take() {
+                                            crate::kv_vmm::LENGTH_ENDS.fetch_add(1, Relaxed);
+                                            vmm_clock += 1;
+                                            lane_last_used[idx] = vmm_clock;
+                                            let stats = eng.finalize_decode_lane(&mut al, StopEnd::Length);
+                                            let _ = al.tx.send(EngineEvent::Done(stats));
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    if let Some(mut al) = active[idx].take() {
+                                        crate::kv_vmm::LENGTH_ENDS.fetch_add(1, Relaxed);
+                                        vmm_clock += 1;
+                                        lane_last_used[idx] = vmm_clock;
+                                        let stats = eng.finalize_decode_lane(&mut al, StopEnd::Length);
+                                        let _ = al.tx.send(EngineEvent::Done(stats));
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1793,17 +2294,24 @@ pub(super) fn spawn_batched_worker(mut eng: BatchedEngine, mut rx: mpsc::Unbound
                     Ok(done_list) => {
                         for (slot_idx, stats) in done_list {
                             if let Some(al) = active[slot_idx].take() {
+                                vmm_clock += 1;
+                                lane_last_used[slot_idx] = vmm_clock;
                                 let _ = al.tx.send(EngineEvent::Done(stats));
                             }
-                            slab_pool.release(slot_idx);
+                            if eng.vmm_pool.is_none() {
+                                slab_pool.release(slot_idx);
+                            }
                         }
                     }
                     Err(e) => {
                         let msg = format!("{e:#}");
                         for idx in 0..n_lanes {
                             if let Some(al) = active[idx].take() {
+                                lane_toks[idx].0.clear();
                                 let _ = al.tx.send(EngineEvent::Err(msg.clone()));
-                                slab_pool.release(idx);
+                                if eng.vmm_pool.is_none() {
+                                    slab_pool.release(idx);
+                                }
                             }
                         }
                     }
@@ -1814,4 +2322,29 @@ pub(super) fn spawn_batched_worker(mut eng: BatchedEngine, mut rx: mpsc::Unbound
             super::SERVING.store(0, Relaxed);
         })
         .expect("spawn kimi31-batched-engine thread");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batched_schedule_bounds_up_to_32_lanes() {
+        for n in 16..=32 {
+            assert_eq!(cadence_draft_cap(n), 0);
+        }
+        assert_eq!(cadence_draft_cap(1), 7);
+        assert_eq!(cadence_draft_cap(4), 4);
+        assert_eq!(cadence_draft_cap(5), 3);
+
+        let pool = KvSlabPool::new(32, 131_072);
+        assert_eq!(pool.n_lanes, 32);
+        assert_eq!(pool.block_cap, 4096);
+        assert_eq!(pool.block_cap % crate::kimi31::model::state::DSA_PAGE_SIZE, 0);
+
+        let unaligned = KvSlabPool::new(24, 131_072);
+        assert_eq!(unaligned.n_lanes, 24);
+        assert_eq!(unaligned.block_cap, 5376);
+        assert_eq!(unaligned.block_cap % crate::kimi31::model::state::DSA_PAGE_SIZE, 0);
+    }
 }

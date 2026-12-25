@@ -161,12 +161,9 @@ __device__ __forceinline__ void d41fw_compress_body(d41_kc_compress_args a, cons
     am = fmaxf(am, 6.0f * 0.001953125f);
     const unsigned sb = d41_e4m3_byte(__fdiv_rn(am, 6.0f));
     const float sc = d41_e4m3(sb);
-    unsigned code[4];
-#pragma unroll
-    for (int c = 0; c < 4; ++c) code[c] = d41_e2m1_code(d41_clamp6(__fdiv_rn(y[c], sc)));
     unsigned char* rec = a.kv_main + (size_t)g * sizeof(d41_kv_main_row);
-    rec[2 * t] = (unsigned char)(code[0] | (code[1] << 4));
-    rec[2 * t + 1] = (unsigned char)(code[2] | (code[3] << 4));
+    rec[2 * t]     = d41_cvt_e2m1x2_canon(__fdiv_rn(y[0], sc), __fdiv_rn(y[1], sc));
+    rec[2 * t + 1] = d41_cvt_e2m1x2_canon(__fdiv_rn(y[2], sc), __fdiv_rn(y[3], sc));
     if ((t & 3) == 0) rec[256 + (t >> 2)] = (unsigned char)sb;
 }
 extern "C" __global__ void __launch_bounds__(D41_KC_THREADS) d41fw_compress_seg(d41_kc_compress_args a, const int* pos0) {
@@ -223,12 +220,9 @@ __device__ __forceinline__ void d41fw_index_k_body(d41_kc_index_args a, const in
     am = fmaxf(am, 6.0f * __uint_as_float(0x00800000u));
     const unsigned sb = d41_pow2ceil_byte(__fmul_rn(am, 1.0f / 6.0f));
     const float sc = d41_pow2_of_byte(sb);
-    unsigned code[4];
-#pragma unroll
-    for (int c = 0; c < 4; ++c) code[c] = d41_e2m1_code(d41_clamp6(__fdiv_rn(y[c], sc)));
     unsigned char* q = a.q_plane + (size_t)g * sizeof(d41_index_k_q);
-    q[2 * lane] = (unsigned char)(code[0] | (code[1] << 4));
-    q[2 * lane + 1] = (unsigned char)(code[2] | (code[3] << 4));
+    q[2 * lane]     = d41_cvt_e2m1x2_canon(__fdiv_rn(y[0], sc), __fdiv_rn(y[1], sc));
+    q[2 * lane + 1] = d41_cvt_e2m1x2_canon(__fdiv_rn(y[2], sc), __fdiv_rn(y[3], sc));
     if ((lane & 7) == 0) a.s_plane[(size_t)g * sizeof(d41_index_k_s) + (lane >> 3)] = (unsigned char)sb;
 }
 extern "C" __global__ void __launch_bounds__(128) d41fw_index_k_seg(d41_kc_index_args a, const int* pos0, int rows) {

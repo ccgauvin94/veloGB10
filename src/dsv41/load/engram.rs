@@ -47,15 +47,20 @@ fn cli_value(name: &str) -> Option<String> {
 }
 
 /// The directory the packed heads live in on this box.
+///
+/// When `source` is known, always isolate by `fp8-<index_tag(source)>` so two DeepSeek-V4.1
+/// releases with different Engram weights (e.g. 1017 vs 1214) never silently alias each other.
 pub fn engram_dir(source: Option<&Path>) -> PathBuf {
     if let Some(d) = cli_value("--engram-dir") { return PathBuf::from(d); }
     let root = home().join("dsv41").join("engram");
+    if let Some(tag) = source.and_then(|s| index_tag(s).ok()) {
+        return root.join(format!("fp8-{tag}"));
+    }
     let mut existing: Vec<PathBuf> = std::fs::read_dir(&root).map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path())
         .filter(|p| p.file_name().map_or(false, |n| n.to_string_lossy().starts_with("fp8-")) && p.is_dir()).collect()).unwrap_or_default();
     existing.sort();
     if let Some(p) = existing.into_iter().next() { return p; }
-    let tag = source.and_then(|s| index_tag(s).ok()).unwrap_or_else(|| "unknown".into());
-    root.join(format!("fp8-{tag}"))
+    root.join("fp8-unknown")
 }
 
 /// First 8 hex of the native index's sha256 (a stable name for "these tables").
@@ -269,5 +274,22 @@ mod tests {
         let e = find_source(&d).unwrap_err().to_string();
         assert!(e.contains("--engram-source") && e.contains("native FP8 checkpoint"), "{e}");
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn engram_dir_isolates_distinct_sources_by_index_tag() {
+        let base = std::env::temp_dir().join(format!("ls_engiso_{}", std::process::id()));
+        let a = base.join("src_a");
+        let b = base.join("src_b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("model.safetensors.index.json"), br#"{"weight_map":{"a":"1"}}"#).unwrap();
+        std::fs::write(b.join("model.safetensors.index.json"), br#"{"weight_map":{"b":"2"}}"#).unwrap();
+        let da = engram_dir(Some(&a));
+        let db = engram_dir(Some(&b));
+        assert_ne!(da, db, "distinct sources must not share one fp8-* engram_dir");
+        assert!(da.file_name().unwrap().to_string_lossy().starts_with("fp8-"));
+        assert!(db.file_name().unwrap().to_string_lossy().starts_with("fp8-"));
+        std::fs::remove_dir_all(&base).ok();
     }
 }

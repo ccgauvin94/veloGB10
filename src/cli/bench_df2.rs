@@ -30,6 +30,7 @@ pub(crate) fn run_bench_df2_sample(args: &[String]) {
     let prompt = tokenizer.encode(prompt_text, true).expect("encode");
 
     let (mut gpu, _) = load_model_gpu(&trunk_dir, None, 1);
+    gpu.unify_fp8_k32_inplace();
     let df2 = load_df2_round(&mut gpu, max_seq_len);
     let (mut round, sink, prime) = match df2 {
         Some(x) => x,
@@ -40,7 +41,7 @@ pub(crate) fn run_bench_df2_sample(args: &[String]) {
     // round must be exercised with real taps to be the honest engine path.
     gpu.set_df2_prime_sink(prime.clone());
     let mut pool = gb10_inference::gpu::Pool::new(gpu.dev().clone());
-    let mut state = gpu.new_batch_state(3, 3, max_seq_len);
+    let mut state = gpu.new_batch_state(3, 3, max_seq_len).expect("alloc batch state");
     let plen = prompt.len();
     gpu.zero_slot_state(&mut state, 0, max_seq_len);
     let (a0, hout) = gpu.prefill_batch(&mut pool, &prompt, &mut state, 0, max_seq_len, 0);
@@ -114,6 +115,7 @@ pub(crate) fn run_bench_df2_sample_realq(args: &[String]) {
     let prompt = tokenizer.encode(prompt_text, true).expect("encode");
 
     let (mut gpu, _) = load_model_gpu(&trunk_dir, None, 1);
+    gpu.unify_fp8_k32_inplace();
     let df2 = load_df2_round(&mut gpu, max_seq_len);
     let (mut round, sink, prime) = match df2 {
         Some(x) => x,
@@ -121,7 +123,7 @@ pub(crate) fn run_bench_df2_sample_realq(args: &[String]) {
     };
     gpu.set_df2_prime_sink(prime.clone());
     let mut pool = gb10_inference::gpu::Pool::new(gpu.dev().clone());
-    let mut state = gpu.new_batch_state(3, 3, max_seq_len);
+    let mut state = gpu.new_batch_state(3, 3, max_seq_len).expect("alloc batch state");
     let plen = prompt.len();
     let mw = gpu.mtp_hidden_width();
     // Prefill once with prime sink armed so `prime.taps` holds real trunk taps before priming the ring.
@@ -488,4 +490,167 @@ pub(crate) fn run_bench_df2_matrix(args: &[String]) {
     std::fs::write(&out_path, &json).expect("write matrix out");
     println!("[matrix] wrote {out_path}");
     println!("RESULT: MATRIX_CELLS_DONE");
+}
+
+/// Minimal NumPy `.npy` (v1/v2) 2D `<i4` reader (zero extra crates).
+fn read_npy_i32_2d(path: &std::path::Path) -> (usize, usize, Vec<i32>) {
+    let raw = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    assert!(raw.len() >= 10 && &raw[0..6] == b"\x93NUMPY", "{}: not a .npy file", path.display());
+    let major = raw[6];
+    let (hdr_len, hdr_off) = if major == 1 {
+        (u16::from_le_bytes([raw[8], raw[9]]) as usize, 10usize)
+    } else {
+        (u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize, 12usize)
+    };
+    let hdr = std::str::from_utf8(&raw[hdr_off..hdr_off + hdr_len]).expect("npy header utf8");
+    assert!(hdr.contains("<i4") || hdr.contains("|i4"), "{}: expected int32 dtype, got {hdr}", path.display());
+    let si = hdr.find("'shape':").expect("npy shape") + "'shape':".len();
+    let rest = &hdr[si..];
+    let lp = rest.find('(').expect("shape (");
+    let rp = rest[lp..].find(')').expect("shape )");
+    let dims: Vec<usize> = rest[lp + 1..lp + rp]
+        .split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<usize>().expect("dim usize"))
+        .collect();
+    assert_eq!(dims.len(), 2, "{}: expected 2D shape, got {dims:?}", path.display());
+    let data_bytes = &raw[hdr_off + hdr_len..];
+    let n_elem = dims[0] * dims[1];
+    assert_eq!(data_bytes.len(), n_elem * 4, "{}: byte size mismatch", path.display());
+    let data = gb10_inference::podread::pod_vec::<i32>(data_bytes);
+    (dims[0], dims[1], data)
+}
+
+/// `--df2-dump-calib <calib.npy> --model-dir <trunk> --draft-dir <dwarp> --out <dir> [--calib-start S] [--calib-count N]`
+///
+/// Captures exact trunk taps (`[19,23,27,31,35]` via `Df2PrimeSink`) and post-final-norm hidden
+/// states (`hfinal [N, L, H]`) for quantized target models (e.g. VeloQ2) so offline OPQSpec
+/// PQD-NVFP4 calibration and P2 target-matched DWarp fine-tuning train against exact live target
+/// taps and full-vocab logits (`hfinal @ lm_head^T`). When `--calib-start 0`, also emits
+/// `parity_ref.safetensors` from live GPU `Df2Round::draft_round_full` on seq 0 (`c = 64`).
+pub(crate) fn run_df2_dump_calib(args: &[String]) {
+    use safetensors::{Dtype, tensor::TensorView};
+    let calib_path = parse_arg(args, "--df2-dump-calib").expect("--df2-dump-calib <calib.npy> required");
+    let trunk_dir = parse_arg(args, "--model-dir").expect("--df2-dump-calib needs --model-dir <trunk>");
+    let draft_dir = gb10_inference::opt_or_arg(args, "--draft-dir").expect("--df2-dump-calib needs --draft-dir <dwarp>");
+    let out_dir = parse_arg(args, "--out").expect("--df2-dump-calib needs --out <dir>");
+    let start: usize = parse_arg(args, "--calib-start").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let req_count: Option<usize> = parse_arg(args, "--calib-count").and_then(|s| s.parse().ok());
+
+    let (n_seqs, seq_len, all_toks) = read_npy_i32_2d(std::path::Path::new(calib_path));
+    assert!(start < n_seqs, "--calib-start {start} >= n_seqs {n_seqs}");
+
+    if gb10_inference::nemochonk::serve::is_nemochonk_pack(&trunk_dir) {
+        gb10_inference::nemochonk::dflash2::run_df2_dump_calib_nemochonk(
+            args,
+            calib_path,
+            &all_toks,
+            n_seqs,
+            seq_len,
+            std::path::Path::new(&trunk_dir),
+            std::path::Path::new(&draft_dir),
+            std::path::Path::new(out_dir),
+            start,
+            req_count,
+        )
+        .unwrap_or_else(|e| panic!("nemochonk --df2-dump-calib failed: {e:#}"));
+        return;
+    }
+
+    gb10_inference::dflash2::install_geom_from_dir(&draft_dir)
+        .unwrap_or_else(|e| panic!("--draft-dir {draft_dir}: {e:#}"));
+    gb10_inference::dflash2::pin_geom();
+    let count = req_count.unwrap_or(n_seqs - start).min(n_seqs - start);
+    let end = start + count;
+    std::fs::create_dir_all(out_dir).expect("create --out dir");
+
+    println!("[df2-dump-calib] calib={calib_path} ({n_seqs}x{seq_len}) range=[{start}..{end}) ({count} seqs) -> {out_dir}");
+    let (mut gpu, _) = load_model_gpu(trunk_dir, None, 1);
+    gpu.unify_fp8_k32_inplace();
+    let h = gpu.cfg().hidden_size;
+    let rw = gpu.cfg().resid_width();
+    let tap_dim = gb10_inference::dflash2::tap_concat_dim();
+    let kv_stride = seq_len + 64;
+    let prime = std::sync::Arc::new(gb10_inference::dflash2::capture::Df2PrimeSink::new_with_hfinal(
+        gpu.dev(), seq_len, h,
+    ));
+    gpu.set_df2_prime_sink(prime.clone());
+    let mut pool = gb10_inference::gpu::Pool::new(gpu.dev().clone());
+    let mut state = gpu.new_batch_state(1, 1, kv_stride).expect("alloc 1-slot state");
+
+    let mut tok_bytes = Vec::<u8>::with_capacity(count * seq_len * 4);
+    let mut tap_bytes = Vec::<u8>::with_capacity(count * seq_len * tap_dim * 2);
+    let mut hf_bytes = Vec::<u8>::with_capacity(count * seq_len * h * 2);
+
+    let t0 = std::time::Instant::now();
+    for (idx, si) in (start..end).enumerate() {
+        let row_i32 = &all_toks[si * seq_len..(si + 1) * seq_len];
+        let prompt: Vec<u32> = row_i32.iter().map(|&t| t as u32).collect();
+        gpu.zero_slot_state(&mut state, 0, kv_stride);
+        let (_next_tok, hout) = gpu.prefill_batch(&mut pool, &prompt, &mut state, 0, kv_stride, 0);
+        pool.release_bf16(hout, rw * seq_len);
+        gpu.sync_stream();
+
+        let taps_h: Vec<half::bf16> = gpu.dev().dtoh_sync_copy(&prime.taps).expect("dtoh prime.taps");
+        let hf_h: Vec<half::bf16> = gpu.dev().dtoh_sync_copy(prime.hfinal.as_ref().unwrap()).expect("dtoh prime.hfinal");
+        tok_bytes.extend_from_slice(bytemuck::cast_slice(row_i32));
+        tap_bytes.extend_from_slice(bytemuck::cast_slice(&taps_h[..seq_len * tap_dim]));
+        hf_bytes.extend_from_slice(bytemuck::cast_slice(&hf_h[..seq_len * h]));
+
+        if idx == 0 && start == 0 {
+            // Emit exact live-CUDA Df2Round parity reference on seq 0 prefix c = 64!
+            if let Some((mut round, _sink, _p2)) = load_df2_round(&mut gpu, kv_stride) {
+                let c_ref = 64usize.min(seq_len - 1);
+                let anchor = prompt[c_ref];
+                let mut ref_tensors: Vec<(String, Dtype, Vec<usize>, Vec<u8>)> = Vec::new();
+                for (tag, temp, top_p) in [("t0", 0.0f32, 1.0f32), ("t1", 1.0f32, 0.95f32)] {
+                    round.reset();
+                    round.set_dwarp_cond(temp, top_p, &[]);
+                    round.prime_window(&prime.taps, c_ref, 0).expect("parity prime");
+                    round.refresh_block_pos().expect("parity refresh");
+                    let rout = round.draft_round_full(anchor).expect("parity round");
+                    let conf = round.dwarp_conf_probs().unwrap_or_default();
+                    let blk = gb10_inference::dflash2::block();
+                    let lv = gb10_inference::dflash2::levels();
+                    let rdim = gb10_inference::dflash2::selector_rank();
+                    ref_tensors.push((format!("h_final_{tag}"), Dtype::F32, vec![blk, h],
+                        bytemuck::cast_slice(&rout.h_final).to_vec()));
+                    if let Some(hp) = rout.hp {
+                        ref_tensors.push((format!("hp_{tag}"), Dtype::F32, vec![lv, rdim],
+                            bytemuck::cast_slice(&hp).to_vec()));
+                    }
+                    ref_tensors.push((format!("tokens_{tag}"), Dtype::I32, vec![lv],
+                        bytemuck::cast_slice(&rout.tokens).to_vec()));
+                    if !conf.is_empty() {
+                        ref_tensors.push((format!("conf_{tag}"), Dtype::F32, vec![conf.len()],
+                            bytemuck::cast_slice(&conf).to_vec()));
+                    }
+                }
+                let views: Vec<(String, TensorView<'_>)> = ref_tensors.iter()
+                    .map(|(n, dt, sh, b)| (n.clone(), TensorView::new(*dt, sh.clone(), b).expect("ref view")))
+                    .collect();
+                let rpath = std::path::Path::new(out_dir).join("parity_ref.safetensors");
+                safetensors::serialize_to_file(views, None, &rpath).expect("write parity_ref");
+                println!("[df2-dump-calib] wrote live CUDA Df2Round parity reference -> {}", rpath.display());
+            }
+        }
+        if (idx + 1) % 8 == 0 || idx + 1 == count {
+            let dt = t0.elapsed().as_secs_f64();
+            let tps = ((idx + 1) * seq_len) as f64 / dt.max(1e-6);
+            println!("[df2-dump-calib] {}/{count} seqs ({:.1}s, {:.0} tok/s)", idx + 1, dt, tps);
+        }
+    }
+
+    let shard_path = std::path::Path::new(out_dir).join(format!("shard_{start:04}_{count:04}.safetensors"));
+    let views = vec![
+        ("tokens".to_string(), TensorView::new(Dtype::I32, vec![count, seq_len], &tok_bytes).expect("tok view")),
+        ("taps".to_string(), TensorView::new(Dtype::BF16, vec![count, seq_len, tap_dim], &tap_bytes).expect("tap view")),
+        ("hfinal".to_string(), TensorView::new(Dtype::BF16, vec![count, seq_len, h], &hf_bytes).expect("hf view")),
+    ];
+    safetensors::serialize_to_file(views, None, &shard_path).expect("write shard");
+    println!("[df2-dump-calib] DONE: wrote {} ({:.2} GiB) in {:.1}s",
+             shard_path.display(),
+             (tok_bytes.len() + tap_bytes.len() + hf_bytes.len()) as f64 / (1024.0 * 1024.0 * 1024.0),
+             t0.elapsed().as_secs_f64());
 }

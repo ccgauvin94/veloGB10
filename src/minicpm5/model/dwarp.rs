@@ -159,6 +159,8 @@ pub struct MiniCpm5DwarpGpu {
     vn_pad: usize,
     /// Online SPMD confidence calibration offset (updated identically on all ranks!).
     pub conf_bias_offset: f32,
+    /// Optional UMA-HiDraft pre-RoPE FP8 archive + rolling Q=8 score ring (allocated when `max_seq_len > 4096`).
+    pub hidraft: Option<crate::hidraft::HidraftRingArchive>,
 }
 
 impl MiniCpm5DwarpGpu {
@@ -260,13 +262,65 @@ impl MiniCpm5DwarpGpu {
             d_hist_toks: dev.alloc_zeros(2048)?,
             vn_pad,
             conf_bias_offset: 0.0,
+            hidraft: None,
         })
+    }
+
+    /// Initialize UMA-HiDraft pre-RoPE FP8 archive (`W = 4096 = 56*64 + 512`) when `max_seq_len > 4096`.
+    pub fn init_hidraft(&mut self, max_seq_len: usize) -> Result<()> {
+        let plan = crate::hidraft::window_plan(DWARP_RING_CAP);
+        self.hidraft = crate::hidraft::HidraftRingArchive::new(
+            &self.dev,
+            self.max_lanes,
+            self.weights.cfg.num_hidden_layers,
+            self.weights.rank.kv_hn,
+            self.weights.cfg.head_dim,
+            max_seq_len,
+            DWARP_RING_CAP,
+            plan,
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_hidraft_incomplete(&mut self, lane_id: usize) {
+        if let Some(ref mut hd) = self.hidraft {
+            hd.mark_incomplete(lane_id);
+        }
+    }
+
+    /// Commit accepted decode/verify page score rows from `engine.hidraft` into the per-lane Q=8 ring.
+    pub fn commit_hidraft_scores(
+        &mut self,
+        engine: &crate::minicpm5::model::forward::MiniCpm5GpuEngine,
+        commits: &[(usize, Vec<i32>, Vec<i32>)],
+    ) -> Result<()> {
+        if engine.hidraft_scored_rows == 0 || engine.hidraft_scored_stride == 0 || commits.is_empty() {
+            return Ok(());
+        }
+        if let (Some(ref trk), Some(ref mut hd)) = (engine.hidraft.as_ref(), self.hidraft.as_mut()) {
+            let mut pairs: Vec<(i32, usize)> = Vec::new();
+            for (r0, pos, lns) in commits {
+                for (i, &ln) in lns.iter().enumerate() {
+                    let col = *r0 + i;
+                    if i < pos.len() && col < engine.hidraft_scored_rows && ln >= 0 {
+                        pairs.push((col as i32, ln as usize));
+                    }
+                }
+            }
+            if !pairs.is_empty() {
+                hd.commit_scores(&self.dev, self.kernels.stream, trk.stage_ptr(), engine.hidraft_scored_stride, &pairs)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn reset_lane(&mut self, lane_id: usize) -> Result<()> {
         if lane_id < self.max_lanes {
             self.lane_ctx_len_host[lane_id] = 0;
             self.kernels.htod_async(&self.lane_ctx_len_host, *self.d_lane_ctx_len.device_ptr())?;
+            if let Some(ref mut hd) = self.hidraft {
+                hd.reset_lane(lane_id);
+            }
         }
         Ok(())
     }
@@ -291,6 +345,38 @@ impl MiniCpm5DwarpGpu {
             self.kernels.htod_async(&self.lane_ctx_len_host, *self.d_lane_ctx_len.device_ptr())?;
         }
         Ok(())
+    }
+
+    /// Copy `src`'s 5-layer DWarp 4K context KV ring into `dst` and set `dst`'s `ctx_len = reuse_len`
+    /// (used by zero-copy active-lane `/btw` forks under `--kv-pool lazy`).
+    pub fn copy_lane(&mut self, src: usize, dst: usize, reuse_len: usize) -> Result<()> {
+        ensure!(src < self.max_lanes && dst < self.max_lanes && src != dst, "dwarp copy_lane invalid {src} -> {dst}");
+        let nkv = self.weights.rank.kv_hn;
+        let hd = self.weights.cfg.head_dim;
+        let ring_bytes = DWARP_RING_CAP * nkv * hd * 2;
+        let src_len = self.lane_ctx_len_host[src].max(0) as usize;
+        let copy_rows = if src_len <= DWARP_RING_CAP {
+            reuse_len.min(src_len)
+        } else {
+            DWARP_RING_CAP
+        };
+        let copy_bytes = copy_rows * nkv * hd * 2;
+        if copy_bytes > 0 {
+            self.kernels.bind_ctx()?;
+            let st = self.kernels.stream;
+            let src_off = (src * ring_bytes) as u64;
+            let dst_off = (dst * ring_bytes) as u64;
+            for (k, v) in self.ctx_k.iter().zip(self.ctx_v.iter()) {
+                let rk = unsafe { cudarc::driver::sys::cuMemcpyDtoDAsync_v2(*k.device_ptr() + dst_off, *k.device_ptr() + src_off, copy_bytes, st) };
+                ensure!(rk == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "dwarp copy_lane k: {rk:?}");
+                let rv = unsafe { cudarc::driver::sys::cuMemcpyDtoDAsync_v2(*v.device_ptr() + dst_off, *v.device_ptr() + src_off, copy_bytes, st) };
+                ensure!(rv == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "dwarp copy_lane v: {rv:?}");
+            }
+        }
+        if let Some(ref mut hd) = self.hidraft {
+            hd.copy_lane(self.kernels.stream, src, dst, reuse_len)?;
+        }
+        self.set_lane_ctx_len(dst, reuse_len as i32)
     }
 
     /// Commit `count` new target 5-layer taps (`taps5_bf16[count, 5, H]`) into per-lane DWarp KV rings!
@@ -352,6 +438,18 @@ impl MiniCpm5DwarpGpu {
                 *self.d_sk_partial.device_ptr(), *self.d_sk_done.device_ptr(),
                 2 * nkv * hd, count, 0,
             )?;
+            if let Some(ref hd_arch) = self.hidraft {
+                let k_ptr = *self.d_ctx_kv_f32.device_ptr();
+                let v_ptr = k_ptr + (nkv * hd * 4) as u64;
+                let stride = 2 * nkv * hd;
+                hd_arch.archive_layer_kv(
+                    &self.dev, st, l, count, k_ptr, v_ptr, stride, stride,
+                    crate::hidraft::HidraftDtype::F32, *layer.k_norm.device_ptr(),
+                    crate::hidraft::HidraftNormDtype::Bf16,
+                    *self.d_commit_pos.device_ptr(), *self.d_commit_lane.device_ptr(),
+                    0, 0, eps,
+                )?;
+            }
             let mut ka = KArgs::new();
             ka.ptr(*self.d_ctx_kv_f32.device_ptr())
                 .ptr(*layer.k_norm.device_ptr())
@@ -455,11 +553,44 @@ impl MiniCpm5DwarpGpu {
         let mut press = vec![0.0f32; num_lanes];
         let mut seeds = vec![0u64; num_lanes];
 
+        let mut hd_eff_for_lane: Vec<Option<usize>> = vec![None; self.max_lanes];
+        if let Some(ref mut hd_arch) = self.hidraft {
+            let nl = self.ctx_k.len();
+            let nkv_l = self.weights.rank.kv_hn;
+            let hd_l = self.weights.cfg.head_dim;
+            let lane_bytes = (DWARP_RING_CAP * nkv_l * hd_l * 2) as u64;
+            let mut rk = vec![0u64; nl];
+            let mut rv = vec![0u64; nl];
+            let st_r = self.kernels.stream;
+            let inv_p = *self.weights.inv_freq.device_ptr();
+            for req in reqs {
+                if req.lane_id < self.max_lanes && hd_eff_for_lane[req.lane_id].is_none() {
+                    let loff = (req.lane_id as u64) * lane_bytes;
+                    for li in 0..nl {
+                        rk[li] = *self.ctx_k[li].device_ptr() + loff;
+                        rv[li] = *self.ctx_v[li].device_ptr() + loff;
+                    }
+                    hd_eff_for_lane[req.lane_id] = hd_arch.repack_or_restore_lane(
+                        &self.dev, st_r, req.lane_id, req.anchor_pos,
+                        &rk, &rv, None, None, DWARP_RING_CAP, inv_p, 0.0,
+                        crate::hidraft::HidraftRingOut::Bf16, false,
+                    )?;
+                }
+            }
+        }
+
         let mut any_edit = false;
         let mut any_commit = false;
         for (li, req) in reqs.iter().enumerate() {
             let b = req.block_len.clamp(1, 16);
             let r0 = row_tok.len() as i32;
+            let eff_anchor_pos = req
+                .lane_id
+                .lt(&self.max_lanes)
+                .then(|| hd_eff_for_lane[req.lane_id])
+                .flatten()
+                .unwrap_or(req.anchor_pos);
+            let pos_delta = eff_anchor_pos as i32 - req.anchor_pos as i32;
             blk_r0[li] = r0;
             blk_len[li] = b as i32;
             anchors[li] = req.anchor_tok as i32;
@@ -473,7 +604,7 @@ impl MiniCpm5DwarpGpu {
             seeds[li] = req.rng_seed;
             // Physical-lane arrays indexed by `row_lane[row] == req.lane_id` (used by `encode_sampling`, `block_in`, `attn`!)
             if req.lane_id < self.max_lanes {
-                self.lane_ctx_len_host[req.lane_id] = req.anchor_pos as i32;
+                self.lane_ctx_len_host[req.lane_id] = eff_anchor_pos as i32;
                 phys_blk_r0[req.lane_id] = r0;
                 phys_blk_len[req.lane_id] = b as i32;
                 phys_temp[req.lane_id] = req.temp;
@@ -482,7 +613,8 @@ impl MiniCpm5DwarpGpu {
             for s in 0..b {
                 row_tok.push(if s == 0 { req.anchor_tok as i32 } else { MINICPM5_DWARP_MASK_ID as i32 });
                 row_depth.push(req.custom_depths.get(s).copied().unwrap_or(s as i32));
-                row_pos.push(req.custom_pos.get(s).copied().unwrap_or((req.anchor_pos + s) as i32));
+                let raw_pos = req.custom_pos.get(s).copied().unwrap_or((req.anchor_pos + s) as i32);
+                row_pos.push(raw_pos + pos_delta);
                 row_lane.push(req.lane_id as i32);
                 intra_mask.push(req.intra_mask.get(s).copied().unwrap_or(0xFFFF));
 
@@ -899,6 +1031,7 @@ impl MiniCpm5DwarpGpu {
                 tree_mode: any_commit,
                 vp_top_s: true,
                 num_lanes,
+                hd_stride: 0,
             };
             let me_ptr: *const Self = self;
             self.graphs.replay_or_capture(st, key, || unsafe { do_draft_body(&*me_ptr) })?;
@@ -906,14 +1039,17 @@ impl MiniCpm5DwarpGpu {
             do_draft_body(self)?;
         }
 
-        // Read back compact batched outputs (tiny: ~2 KB for c=1, ~32 KB for c=32!)
-        let out_drafts = self.kernels.dtoh_sync::<i32>(*self.d_out_drafts.device_ptr(), num_lanes * 16)?;
-        let out_lens = self.kernels.dtoh_sync::<i32>(*self.d_out_lens.device_ptr(), num_lanes)?;
-        let out_confs = self.kernels.dtoh_sync::<f32>(*self.d_out_confs.device_ptr(), num_lanes * 16)?;
-        let out_sp_cnt = self.kernels.dtoh_sync::<i32>(*self.d_out_sparse_cnt.device_ptr(), num_lanes * 16)?;
+        // ST-PTX-028: ONE single `host_wait::stream_wait` per draft step (distinct `#[track_caller]` site,
+        // so `host_wait::SITES` predicts exact draft duration cleanly instead of being poisoned by 4x 0-us
+        // back-to-back syncs!), followed by stream-ordered `dtoh_after_sync` (zero NULL-stream barriers!).
+        self.kernels.sync()?;
+        let out_drafts = self.kernels.dtoh_after_sync::<i32>(*self.d_out_drafts.device_ptr(), num_lanes * 16)?;
+        let out_lens = self.kernels.dtoh_after_sync::<i32>(*self.d_out_lens.device_ptr(), num_lanes)?;
+        let out_confs = self.kernels.dtoh_after_sync::<f32>(*self.d_out_confs.device_ptr(), num_lanes * 16)?;
+        let out_sp_cnt = self.kernels.dtoh_after_sync::<i32>(*self.d_out_sparse_cnt.device_ptr(), num_lanes * 16)?;
         let any_sampled = reqs.iter().any(|r| r.temp > 1e-6);
         let out_sp = if any_sampled {
-            self.kernels.dtoh_sync::<u64>(*self.d_out_sparse.device_ptr(), num_lanes * 16 * 64)?
+            self.kernels.dtoh_after_sync::<u64>(*self.d_out_sparse.device_ptr(), num_lanes * 16 * 64)?
         } else {
             Vec::new()
         };
@@ -1005,14 +1141,19 @@ impl MiniCpm5SpecController {
     }
 
     pub fn reset_lane(&mut self, lane_id: usize) -> Result<()> {
-        if lane_id < self.carry_edit.len() {
-            self.carry_edit[lane_id].clear();
-            self.ema_accept[lane_id] = 3.5;
-        }
+        self.reset_lane_state_only(lane_id);
         if let Some(ref mut d) = self.dwarp {
             d.reset_lane(lane_id)?;
         }
         Ok(())
+    }
+
+    /// Reset carry-over edit and acceptance EMA for `lane_id` without clearing a forked DWarp ring.
+    pub fn reset_lane_state_only(&mut self, lane_id: usize) {
+        if lane_id < self.carry_edit.len() {
+            self.carry_edit[lane_id].clear();
+            self.ema_accept[lane_id] = 3.5;
+        }
     }
 
     /// Adaptive single-lane dual-block policy (TP-aware for E=160, k=16 coupon-collector physics!):

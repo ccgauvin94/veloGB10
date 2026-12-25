@@ -208,6 +208,24 @@ impl MiniCpm5Rank {
         (self.moe_ni_blk_hi - self.moe_ni_blk_lo) * 128
     }
 
+    /// True iff every TP rank in `0..world` owns the exact same number of KV heads
+    /// (required for lockstep `--kv-pool lazy` page tables across ranks).
+    pub fn kv_heads_uniform(cfg: &MiniCpm5Config, world: usize) -> bool {
+        if world <= 1 {
+            return true;
+        }
+        let Ok((_, _, _, first_kv, _, _, _)) =
+            split_attention_heads(cfg.num_attention_heads, cfg.num_key_value_heads, world, 0)
+        else {
+            return false;
+        };
+        (1..world).all(|r| {
+            split_attention_heads(cfg.num_attention_heads, cfg.num_key_value_heads, world, r)
+                .map(|(_, _, _, kv, _, _, _)| kv == first_kv)
+                .unwrap_or(false)
+        })
+    }
+
     /// Deterministic LPT Dyn-EP owner assignment (EXACT CPU mirror of `mc5_moe_plan_tiles` in `40_router_dynep.cuh`!).
     pub fn dyn_ep_assign_owners(exp_cnt: &[usize], tp_size: usize) -> Vec<usize> {
         let e_cnt = exp_cnt.len();

@@ -348,7 +348,7 @@ pub(super) fn moe_weight(ex: &[Ex], layer: u16, top_k: usize, rank_slice: &dyn F
         let sh2 = if lo == 0 && hi == 2304 { Shard::Whole } else { Shard::In(lo..hi) };
         [x.l[0].dense("w1", 2304, 5120, sh13.clone()), x.l[1].dense("w2", 5120, 2304, sh2), x.l[2].dense("w3", 2304, 5120, sh13)]
     }).collect::<Vec<_>>();
-    MoeWeight { layer, n_experts: ex.len(), local: 0..ex.len(), top_k, dim: 5120, inter: 2304, swiglu_limit: 10.0, experts }
+    MoeWeight { layer, n_experts: ex.len(), local: 0..ex.len(), top_k, dim: 5120, inter: 2304, swiglu_limit: 10.0, experts, tfq5: None }
 }
 /// host reference of one expert on one row (f64 chain mirroring the kernels' fp16 / bf16 rounding points), f32 output [5120]
 pub(super) fn ref_expert(x: &[f32], e: &Ex, wgt: f32, limit: f32) -> Vec<f64> {

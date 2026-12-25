@@ -19,10 +19,13 @@ use super::super::config::Dsv41Config;
 use super::super::fwd::dev::{Buf, Gpu};
 use super::super::fwd::weights::{LayerW, LinKey};
 use super::super::load::plan::{self, Hold, PlanOpts, Placement};
+use super::super::weights::tfq5::{self, D41PwV5Gpu};
 use super::super::weights::{BackendKind, DenseWeight, DevPtr, DevTensor, MoeWeight, Shard, WeightPlan};
+use crate::vmm_arena::VmmArena;
 use anyhow::{ensure, Context, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 /// Where a rank's bytes come from.
 pub struct RankSrc {
@@ -37,6 +40,10 @@ pub struct RankSrc {
     plan: WeightPlan,
     /// Persistent-fd + io_uring shard streamer (UMA-bounded 512 MiB prefetch window).
     reader: crate::exl3::ShardReader,
+    pw_v5: OnceLock<Arc<D41PwV5Gpu>>,
+    vmm: OnceLock<Option<Arc<VmmArena>>>,
+    /// Phase 3 tiered MoE streaming runtime + per-layer pinned metadata (TP=1 only when MoE exceeds VRAM).
+    moe_tier: OnceLock<Option<(Arc<crate::moe_tier::MoeTierManager>, HashMap<usize, crate::moe_tier::MoeTierLayerMeta>)>>,
     /// how the bytes were found (the boot receipt)
     pub how: String,
 }
@@ -58,7 +65,8 @@ impl RankSrc {
         );
         let how = format!("shard dir {} (world {}, rank {}, split {}, attention whole {}, Engram wkv whole {})", dir.display(), m.world, m.rank,
                           m.expert_split, m.attn_whole, m.engram_wkv_whole);
-        Ok(RankSrc { dir: dir.to_path_buf(), c, cfg, opts, rank: m.rank, holds: None, by_key, plan, reader, how })
+        Ok(RankSrc { dir: dir.to_path_buf(), c, cfg, opts, rank: m.rank, holds: None, by_key, plan, reader,
+                     pw_v5: OnceLock::new(), vmm: OnceLock::new(), moe_tier: OnceLock::new(), how })
     }
 
     /// The whole pack, read through the rank's plan (strided reads; the head's fallback when no stage exists).
@@ -76,7 +84,142 @@ impl RankSrc {
             crate::exl3::PREFETCH_WINDOW_UMA,
         );
         Ok(RankSrc { dir: dir.to_path_buf(), c, cfg, opts, rank, holds: Some(holds), by_key, plan, reader,
+                     pw_v5: OnceLock::new(), vmm: OnceLock::new(), moe_tier: OnceLock::new(),
                      how: format!("the pack {} read through the rank's plan (no local stage)", dir.display()) })
+    }
+
+    fn tfq5_pw(&self, g: &Gpu) -> Result<Arc<D41PwV5Gpu>> {
+        if let Some(p) = self.pw_v5.get() { return Ok(p.clone()); }
+        let p = D41PwV5Gpu::load(g, &self.dir)?;
+        let _ = self.pw_v5.set(p.clone());
+        Ok(p)
+    }
+
+    fn tfq5_vmm(&self, g: &Gpu) -> Option<&Arc<VmmArena>> {
+        self.vmm.get_or_init(|| VmmArena::new(&g.dev).ok()).as_ref()
+    }
+
+    /// Phase 3: probe and initialize neutral 3-tier MoE expert streaming for `TP=1` trunk TFQ5
+    /// layers (`0..self.cfg.layers`) after non-MoE dense weights have been loaded and page cache
+    /// evicted. Returns `Ok(None)` when resident VRAM fits (`0.00%` overhead) or at `TP > 1`.
+    pub fn init_tfq5_tier(
+        &self,
+        g: &Gpu,
+        vram_reserve_override: Option<u64>,
+    ) -> Result<Option<Arc<crate::moe_tier::MoeTierManager>>> {
+        if let Some(existing) = self.moe_tier.get() {
+            return Ok(existing.as_ref().map(|(m, _)| Arc::clone(m)));
+        }
+        if self.c.tfq5_layers.is_empty() {
+            let _ = self.moe_tier.set(None);
+            return Ok(None);
+        }
+        let tier_opts = crate::moe_tier::MoeTierOpts::from_cli()?;
+        let mut tier_paths: Vec<(usize, PathBuf)> = self
+            .c
+            .tfq5_layers
+            .iter()
+            .filter(|(&l, _)| (l as usize) < self.cfg.layers)
+            .map(|(&l, t)| (l as usize, t.path.clone()))
+            .collect();
+        tier_paths.sort_by_key(|(l, _)| *l);
+        if tier_paths.is_empty() {
+            let _ = self.moe_tier.set(None);
+            return Ok(None);
+        }
+        let first_l = tier_paths[0].0;
+        let (n_routed, top_k) = self.cfg.moe_of(first_l);
+        if self.opts.world > 1 && (!tier_opts.ep_enabled() || n_routed % self.opts.world != 0) {
+            let _ = self.moe_tier.set(None);
+            return Ok(None);
+        }
+        let ep_range = if self.opts.world > 1 {
+            let n_loc = n_routed / self.opts.world;
+            Some((self.rank * n_loc, (self.rank + 1) * n_loc))
+        } else {
+            None
+        };
+        let init = crate::moe_tier::MoeTierManager::try_init_tfp5_ep_range(
+            &g.dev,
+            self.tfq5_vmm(g),
+            &tier_paths,
+            self.cfg.hidden,
+            self.cfg.moe_inter,
+            top_k,
+            vram_reserve_override,
+            ep_range,
+            &tier_opts,
+        )?;
+        match init {
+            Some((mgr, metas)) => {
+                let by_layer: HashMap<usize, crate::moe_tier::MoeTierLayerMeta> =
+                    metas.into_iter().map(|m| (m.layer_idx, m)).collect();
+                let mgr_ret = Arc::clone(&mgr);
+                let _ = self.moe_tier.set(Some((mgr, by_layer)));
+                Ok(Some(mgr_ret))
+            }
+            None => {
+                let _ = self.moe_tier.set(None);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Load trunk layer `l` dense weights only (skipping trunk TFQ5 MoE so `TpModel::new_with_vmm`
+    /// can size `MoeTierManager` against exact post-dense free VRAM before attaching MoE layers).
+    pub fn load_layer_dense_only(&self, g: &Gpu, l: usize) -> Result<LayerW> {
+        self.load_layer_inner(g, l, true)
+    }
+
+    /// Attach trunk TFQ5 MoE weights (either tiered via `from_tfq5_tier` or resident via
+    /// `load_tfq5_layer`) onto a `LayerW` previously loaded with [`Self::load_layer_dense_only`].
+    pub fn attach_trunk_tfq5(&self, g: &Gpu, lw: &mut LayerW) -> Result<()> {
+        let l = lw.layer;
+        if l >= self.cfg.layers {
+            return Ok(());
+        }
+        let Some(tfq_info) = self.c.tfq5_layers.get(&(l as u16)) else {
+            return Ok(());
+        };
+        let (n_routed, top_k) = self.cfg.moe_of(l);
+        let pw = self.tfq5_pw(g)?;
+        let (tfq, local_range) = if let Some(Some((mgr, by_layer))) = self.moe_tier.get() {
+            let meta = by_layer
+                .get(&l)
+                .with_context(|| format!("dsv41 tiered TFQ5 missing metadata for layer {l}"))?;
+            let r = meta.ep_e0..(meta.ep_e0 + meta.e_local);
+            (tfq5::from_tfq5_tier(g, l, meta, pw, Arc::clone(mgr))?, r)
+        } else {
+            (
+                tfq5::load_tfq5_layer(
+                    g,
+                    &tfq_info.path,
+                    l,
+                    self.opts.world,
+                    self.rank,
+                    n_routed,
+                    self.cfg.hidden,
+                    self.cfg.moe_inter,
+                    pw,
+                    self.tfq5_vmm(g),
+                )?,
+                0..n_routed,
+            )
+        };
+        lw.bytes += tfq.bytes;
+        let mw = MoeWeight {
+            layer: l as u16,
+            n_experts: n_routed,
+            local: local_range,
+            top_k,
+            dim: self.cfg.hidden,
+            inter: self.cfg.moe_inter,
+            swiglu_limit: self.cfg.swiglu_limit as f32,
+            experts: Vec::new(),
+            tfq5: Some(tfq),
+        };
+        lw.moe = Some((mw, BackendKind::Tfq5));
+        Ok(())
     }
 
     /// Stop background shard prefetch threads and evict Linux page cache for all opened shards.
@@ -88,8 +231,11 @@ impl RankSrc {
 
     /// The bytes this rank reads for trunk layer `l` (the load progress total).
     pub fn layer_bytes(&self, l: usize) -> u64 {
-        self.c.entries.iter().enumerate().filter(|(_, e)| e.layer == Some(l as u16) && e.class != C::EngramTable)
-            .map(|(i, e)| match &self.holds { None => e.bytes, Some(h) => h.get(&(i as u32)).map_or(0, |h| h.bytes) }).sum()
+        let st_b: u64 = self.c.entries.iter().enumerate().filter(|(_, e)| e.layer == Some(l as u16) && e.class != C::EngramTable)
+            .map(|(i, e)| match &self.holds { None => e.bytes, Some(h) => h.get(&(i as u32)).map_or(0, |h| h.bytes) }).sum();
+        let tfq_b = self.c.tfq5_layers.get(&(l as u16))
+            .map_or(0, |t| t.rank_device_bytes(self.opts.world, self.rank));
+        st_b + tfq_b
     }
 
     /// Does this source hold trunk layer `l` (a slice pack holds some)?
@@ -175,6 +321,10 @@ impl RankSrc {
 
     /// Load trunk layer `l` as this rank holds it.
     pub fn load_layer(&self, g: &Gpu, l: usize) -> Result<LayerW> {
+        self.load_layer_inner(g, l, false)
+    }
+
+    fn load_layer_inner(&self, g: &Gpu, l: usize, skip_trunk_tfq5: bool) -> Result<LayerW> {
         ensure!(l < self.cfg.total_layers(), "layer {l}: the pack has {} trunk layers and {} DSpark stages", self.cfg.layers, self.cfg.dspark_stages);
         let c = &self.c;
         let ents: Vec<usize> = (0..c.entries.len()).filter(|&i| c.entries[i].layer == Some(l as u16) && c.entries[i].class != C::EngramTable).collect();
@@ -241,7 +391,38 @@ impl RankSrc {
             }
         }
         let (n_routed, top_k) = self.cfg.moe_of(l);
-        let moe = if native_moe {
+        let moe = if let Some(tfq_info) = c.tfq5_layers.get(&(l as u16)) {
+            if skip_trunk_tfq5 && l < self.cfg.layers {
+                None
+            } else {
+                let pw = self.tfq5_pw(g)?;
+                let (tfq, local_range) = if l < self.cfg.layers {
+                    if let Some(Some((mgr, by_layer))) = self.moe_tier.get() {
+                        let meta = by_layer
+                            .get(&l)
+                            .with_context(|| format!("dsv41 tiered TFQ5 missing metadata for layer {l}"))?;
+                        let r = meta.ep_e0..(meta.ep_e0 + meta.e_local);
+                        (tfq5::from_tfq5_tier(g, l, meta, pw, Arc::clone(mgr))?, r)
+                    } else {
+                        (
+                            tfq5::load_tfq5_layer(g, &tfq_info.path, l, self.opts.world, self.rank, n_routed, self.cfg.hidden, self.cfg.moe_inter, pw, self.tfq5_vmm(g))?,
+                            0..n_routed,
+                        )
+                    }
+                } else {
+                    (
+                        tfq5::load_tfq5_layer(g, &tfq_info.path, l, self.opts.world, self.rank, n_routed, self.cfg.hidden, self.cfg.moe_inter, pw, self.tfq5_vmm(g))?,
+                        0..n_routed,
+                    )
+                };
+                bytes += tfq.bytes;
+                let mw = MoeWeight {
+                    layer: l as u16, n_experts: n_routed, local: local_range, top_k, dim: self.cfg.hidden, inter: self.cfg.moe_inter,
+                    swiglu_limit: self.cfg.swiglu_limit as f32, experts: Vec::new(), tfq5: Some(tfq),
+                };
+                Some((mw, BackendKind::Tfq5))
+            }
+        } else if native_moe {
             let (mw, bufs) = self.load_native_moe_layer(g, &ents, l, n_routed, top_k)?;
             bytes += bufs.iter().map(|b| b.bytes as u64).sum::<u64>();
             arena.extend(bufs);
@@ -256,7 +437,7 @@ impl RankSrc {
                 ex.push([a.context("w1")?, b.context("w2")?, d.context("w3")?]);
             }
             Some((MoeWeight { layer: l as u16, n_experts: n_routed, local: 0..n_routed, top_k, dim: self.cfg.hidden, inter: self.cfg.moe_inter,
-                              swiglu_limit: self.cfg.swiglu_limit as f32, experts: ex }, moe_backend.context("experts without a backend")?))
+                              swiglu_limit: self.cfg.swiglu_limit as f32, experts: ex, tfq5: None }, moe_backend.context("experts without a backend")?))
         };
         // Evict page cache immediately for any per-layer shard file (e.g. seg/L<NN>.safetensors)
         // whose entries all belong to this layer so UMA MemAvailable stays high even at TP2 (~99 GB).
@@ -343,7 +524,7 @@ impl RankSrc {
              DenseWeight { key: format!("layers.{l}.ffn.experts.{e}.w3"), class: C::ExpertW3, layer: Some(l as u16), sub: Some(e as u16), format: fmt.clone(), out: inter, inn: dim, shard: sh13.clone(), tensors: vec![] }]
         }).collect();
         let mw = MoeWeight { layer: l as u16, n_experts: n_routed, local: 0..n_routed, top_k, dim: self.cfg.hidden, inter: self.cfg.moe_inter,
-                             swiglu_limit: self.cfg.swiglu_limit as f32, experts };
+                             swiglu_limit: self.cfg.swiglu_limit as f32, experts, tfq5: None };
         Ok((mw, vec![d13, d2]))
     }
 

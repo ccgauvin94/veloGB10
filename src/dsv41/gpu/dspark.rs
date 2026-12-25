@@ -40,7 +40,7 @@ pub const FNS: &[&str] = &[
     "d41_ds_sizes", "d41_ds_vpart", "d41_ds_vrank", "d41_ds_vmerge", "d41_ds_accept", "d41_ds_kv_rows", "d41_ds_kv_rows3", "d41_ds_setup", "d41_ds_rep", "d41_ds_main",
     "d41_ds_mstep_l2", "d41_ds_mstep_l4", "d41_ds_vscan", "d41_ds_vfin", "d41_ds_conf",
     "d41_ds_plain_r8", "d41_ds_plain_r16", "d41_ds_plain_r24", "d41_ds_plain_r32",
-    "d41_ds_mbias", "d41_ds_mbias_r4", "d41_ds_mc_admit",
+    "d41_ds_mbias", "d41_ds_mbias_r4", "d41_ds_mc_admit", "d41_log_softmax_top21",
 ];
 
 /// DSpark block rows per lane (the trained block; DeepSeek's `DEEPINFER_USE_NEXTN_DECODE` default).
@@ -108,6 +108,21 @@ pub struct Lane {
     pub trow0_p1: i32,
 }
 unsafe impl DeviceRepr for Lane {}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LogprobArgs {
+    pub row: u64,
+    pub out: u64,
+    pub vlocal: i32,
+    pub v0: i32,
+    pub probe_id: i32,
+    pub top_n: i32,
+    pub suppress_eos: i32,
+    pub pad: i32,
+    pub stop_ids: [i32; 4],
+}
+unsafe impl DeviceRepr for LogprobArgs {}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

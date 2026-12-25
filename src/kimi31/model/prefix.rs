@@ -18,10 +18,12 @@ use cudarc::driver::{CudaDevice, CudaSlice, DeviceSlice};
 use std::sync::Arc;
 
 /// K16 StateTier resting KDA snapshot: per-(h, dk) row-wise symmetric INT8 + BF16 scale
-/// (`13.79 MiB/rank` vs `54.3 MiB/rank` FP32 = `3.94x` smaller, `>42 dB` SNR, canonical across TP ranks).
+/// (`3.94x` smaller, `>42 dB` SNR) for fast-decay layers, upgraded with memory-length `c(tau_h, W)^2`
+/// (`arXiv:2612.12939` §5) lossless FP32 retention on long-memory retrieval layers (`tau_h >= 1000`).
 struct KdaSnap {
-    rec_q: CudaSlice<i8>,
-    rec_sc: CudaSlice<u16>,
+    rec_fp32: Option<CudaSlice<f32>>,
+    rec_q: Option<CudaSlice<i8>>,
+    rec_sc: Option<CudaSlice<u16>>,
     q_conv: CudaSlice<u16>,
     k_conv: CudaSlice<u16>,
     v_conv: CudaSlice<u16>,
@@ -39,6 +41,8 @@ struct DsaSnap {
 
 struct DsparkSnap {
     ctx_len: usize,
+    arch_start: usize,
+    arch_rows: usize,
     k_ring: Vec<CudaSlice<u16>>,
     v_ring: Vec<CudaSlice<u16>>,
     k_arch_fp8: Vec<CudaSlice<u8>>,
@@ -47,9 +51,13 @@ struct DsparkSnap {
     v_arch_sc: Vec<CudaSlice<u16>>,
 }
 
-/// One cached prefix checkpoint sized tightly to `pos` tokens (avoiding `max_seq_len` over-allocation).
+/// One cached prefix checkpoint sized tightly to delta rows `[row_start..pos)` (`PFXPOOL2`).
 pub struct Snap {
     pub pos: usize,
+    /// `PFXPOOL2`: leading DSA KV / indexer / FreeLong archive rows `[0..row_start)` live in `parent_slot`.
+    pub row_start: usize,
+    pub parent_slot: Option<usize>,
+    pub depth: usize,
     pub tokens: Vec<u32>,
     /// Deterministic VL vision-splice digest (`0` for text-only).
     pub img_digest: u64,
@@ -68,35 +76,63 @@ impl Snap {
         tokens: Vec<u32>,
         img_digest: u64,
     ) -> Result<Self> {
+        Self::capture_from(dev, k, state, tokens, img_digest, 0, None, 0)
+    }
+
+    /// Capture a `PFXPOOL2` snapshot holding full leaf KDA + DSpark rings and ONLY delta rows
+    /// `[row_start..state.seq_len)` of the 24 DSA KV/indexer layers and FreeLong FP8 archive.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_from(
+        dev: &Arc<CudaDevice>,
+        k: &Kimi31Kernels,
+        state: &SeqState,
+        tokens: Vec<u32>,
+        img_digest: u64,
+        row_start: usize,
+        parent_slot: Option<usize>,
+        depth: usize,
+    ) -> Result<Self> {
         let pos = state.seq_len;
         ensure!(pos > 0 && pos <= state.max_seq_len, "kimi31 prefix capture invalid pos={pos}");
+        let row_start = row_start.min(pos);
+        let n_rows = pos - row_start;
 
         let mut kda = Vec::with_capacity(state.kda.len());
         for s in &state.kda {
             let n_rec = s.recurrent.len();
-            let rows = n_rec / 128;
-            let rec_q = dev.alloc_zeros::<i8>(n_rec)?;
-            let rec_sc = dev.alloc_zeros::<u16>(rows.max(1))?;
             let q_conv = dev.alloc_zeros::<u16>(s.q_conv.len())?;
             let k_conv = dev.alloc_zeros::<u16>(s.k_conv.len())?;
             let v_conv = dev.alloc_zeros::<u16>(s.v_conv.len())?;
-            if rows > 0 {
-                k.launch(
-                    "k31_kda_snap_pack_i8",
-                    (rows as u32, 1, 1),
-                    (128, 1, 1),
-                    0,
-                    KArgs::new()
-                        .v(dp(&s.recurrent))
-                        .v(dp(&rec_q))
-                        .v(dp(&rec_sc))
-                        .v(rows as i32),
-                )?;
-            }
+            let (rec_fp32, rec_q, rec_sc) = if s.fp32_snap {
+                let dst = dev.alloc_zeros::<f32>(n_rec.max(1))?;
+                if n_rec > 0 {
+                    k.dtod_async(dp(&dst), dp(&s.recurrent), n_rec * 4)?;
+                }
+                (Some(dst), None, None)
+            } else {
+                let rows = n_rec / 128;
+                let rq = dev.alloc_zeros::<i8>(n_rec.max(1))?;
+                let rsc = dev.alloc_zeros::<u16>(rows.max(1))?;
+                if rows > 0 {
+                    k.launch(
+                        "k31_kda_snap_pack_i8",
+                        (rows as u32, 1, 1),
+                        (128, 1, 1),
+                        0,
+                        KArgs::new()
+                            .v(dp(&s.recurrent))
+                            .v(dp(&rq))
+                            .v(dp(&rsc))
+                            .v(rows as i32),
+                    )?;
+                }
+                (None, Some(rq), Some(rsc))
+            };
             k.dtod_async(dp(&q_conv), dp(&s.q_conv), s.q_conv.len() * 2)?;
             k.dtod_async(dp(&k_conv), dp(&s.k_conv), s.k_conv.len() * 2)?;
             k.dtod_async(dp(&v_conv), dp(&s.v_conv), s.v_conv.len() * 2)?;
             kda.push(KdaSnap {
+                rec_fp32,
                 rec_q,
                 rec_sc,
                 q_conv,
@@ -105,46 +141,56 @@ impl Snap {
             });
         }
 
-        let kv_b = state.kv_base;
+        let kv_b = state.kv_base + row_start;
         let mut dsa = Vec::with_capacity(state.dsa.len());
         for d in state.dsa.iter() {
             let (kv_cache, kv_cache_bf12, kv_cache_nvfp4, kv_base) = match state.kv_mode {
                 DsaKvMode::Bf16 => {
                     let src = d.kv_cache.as_ref().expect("bf16 kv_cache");
-                    let dst = dev.alloc_zeros::<u16>(pos * 576)?;
-                    k.dtod_async(dp(&dst), dp(src) + (kv_b * 576 * 2) as u64, pos * 576 * 2)?;
+                    let dst = dev.alloc_zeros::<u16>((n_rows * 576).max(1))?;
+                    if n_rows > 0 {
+                        k.dtod_async(dp(&dst), dp(src) + (kv_b * 576 * 2) as u64, n_rows * 576 * 2)?;
+                    }
                     (Some(dst), None, None, None)
                 }
                 DsaKvMode::Bf12 => {
                     let src12 = d.kv_cache_bf12.as_ref().expect("bf12 kv_cache");
                     let srcb = d.kv_base.as_ref().expect("bf12 kv_base");
-                    let dst12 = dev.alloc_zeros::<u8>(pos * 864)?;
-                    let dstb = dev.alloc_zeros::<u16>(pos)?;
-                    k.dtod_async(dp(&dst12), dp(src12) + (kv_b * 864) as u64, pos * 864)?;
-                    k.dtod_async(dp(&dstb), dp(srcb) + (kv_b * 2) as u64, pos * 2)?;
+                    let dst12 = dev.alloc_zeros::<u8>((n_rows * 864).max(1))?;
+                    let dstb = dev.alloc_zeros::<u16>(n_rows.max(1))?;
+                    if n_rows > 0 {
+                        k.dtod_async(dp(&dst12), dp(src12) + (kv_b * 864) as u64, n_rows * 864)?;
+                        k.dtod_async(dp(&dstb), dp(srcb) + (kv_b * 2) as u64, n_rows * 2)?;
+                    }
                     (None, Some(dst12), None, Some(dstb))
                 }
                 DsaKvMode::Nvfp4Mla => {
                     let src4 = d.kv_cache_nvfp4.as_ref().expect("nvfp4 kv_cache");
                     let srcb = d.kv_base.as_ref().expect("nvfp4 kv_base");
-                    let dst4 = dev.alloc_zeros::<u8>(pos * 384)?;
-                    let dstb = dev.alloc_zeros::<u16>(pos)?;
-                    k.dtod_async(dp(&dst4), dp(src4) + (kv_b * 384) as u64, pos * 384)?;
-                    k.dtod_async(dp(&dstb), dp(srcb) + (kv_b * 2) as u64, pos * 2)?;
+                    let dst4 = dev.alloc_zeros::<u8>((n_rows * 384).max(1))?;
+                    let dstb = dev.alloc_zeros::<u16>(n_rows.max(1))?;
+                    if n_rows > 0 {
+                        k.dtod_async(dp(&dst4), dp(src4) + (kv_b * 384) as u64, n_rows * 384)?;
+                        k.dtod_async(dp(&dstb), dp(srcb) + (kv_b * 2) as u64, n_rows * 2)?;
+                    }
                     (None, None, Some(dst4), Some(dstb))
                 }
             };
             let (idx_k_cache, idx_k_cache_i8, idx_k_scale) =
                 if let (Some(ref src_i8), Some(ref src_sc)) = (&d.idx_k_cache_i8, &d.idx_k_scale) {
-                    let dst_i8 = dev.alloc_zeros::<i8>(pos * 128)?;
-                    let dst_sc = dev.alloc_zeros::<u16>(pos)?;
-                    k.dtod_async(dp(&dst_i8), dp(src_i8) + (kv_b * 128) as u64, pos * 128)?;
-                    k.dtod_async(dp(&dst_sc), dp(src_sc) + (kv_b * 2) as u64, pos * 2)?;
+                    let dst_i8 = dev.alloc_zeros::<i8>((n_rows * 128).max(1))?;
+                    let dst_sc = dev.alloc_zeros::<u16>(n_rows.max(1))?;
+                    if n_rows > 0 {
+                        k.dtod_async(dp(&dst_i8), dp(src_i8) + (kv_b * 128) as u64, n_rows * 128)?;
+                        k.dtod_async(dp(&dst_sc), dp(src_sc) + (kv_b * 2) as u64, n_rows * 2)?;
+                    }
                     (None, Some(dst_i8), Some(dst_sc))
                 } else {
                     let src_bf = d.idx_k_cache.as_ref().expect("bf16 idx_k_cache");
-                    let dst_bf = dev.alloc_zeros::<u16>(pos * 128)?;
-                    k.dtod_async(dp(&dst_bf), dp(src_bf) + (kv_b * 128 * 2) as u64, pos * 128 * 2)?;
+                    let dst_bf = dev.alloc_zeros::<u16>((n_rows * 128).max(1))?;
+                    if n_rows > 0 {
+                        k.dtod_async(dp(&dst_bf), dp(src_bf) + (kv_b * 128 * 2) as u64, n_rows * 128 * 2)?;
+                    }
                     (Some(dst_bf), None, None)
                 };
             dsa.push(DsaSnap {
@@ -170,21 +216,25 @@ impl Snap {
                 v_ring.push(vd);
             }
             let n_arch = ds.ctx_len.min(ds.max_seq_len);
+            let arch_start = row_start.min(n_arch);
+            let arch_rows = n_arch - arch_start;
             let kv_dim = ds.kv_heads_local * ds.head_dim;
             let mut k_arch_fp8 = Vec::with_capacity(ds.k_arch_fp8.len());
             let mut k_arch_sc = Vec::with_capacity(ds.k_arch_sc.len());
             let mut v_arch_fp8 = Vec::with_capacity(ds.v_arch_fp8.len());
             let mut v_arch_sc = Vec::with_capacity(ds.v_arch_sc.len());
-            if n_arch > 0 {
+            if arch_rows > 0 {
+                let fp8_off = (arch_start * kv_dim) as u64;
+                let sc_off = (arch_start * ds.kv_heads_local * 2) as u64;
                 for l in 0..ds.k_arch_fp8.len() {
-                    let kf = dev.alloc_zeros::<u8>(n_arch * kv_dim)?;
-                    let ks = dev.alloc_zeros::<u16>(n_arch * ds.kv_heads_local)?;
-                    let vf = dev.alloc_zeros::<u8>(n_arch * kv_dim)?;
-                    let vs = dev.alloc_zeros::<u16>(n_arch * ds.kv_heads_local)?;
-                    k.dtod_async(dp(&kf), dp(&ds.k_arch_fp8[l]), n_arch * kv_dim)?;
-                    k.dtod_async(dp(&ks), dp(&ds.k_arch_sc[l]), n_arch * ds.kv_heads_local * 2)?;
-                    k.dtod_async(dp(&vf), dp(&ds.v_arch_fp8[l]), n_arch * kv_dim)?;
-                    k.dtod_async(dp(&vs), dp(&ds.v_arch_sc[l]), n_arch * ds.kv_heads_local * 2)?;
+                    let kf = dev.alloc_zeros::<u8>(arch_rows * kv_dim)?;
+                    let ks = dev.alloc_zeros::<u16>(arch_rows * ds.kv_heads_local)?;
+                    let vf = dev.alloc_zeros::<u8>(arch_rows * kv_dim)?;
+                    let vs = dev.alloc_zeros::<u16>(arch_rows * ds.kv_heads_local)?;
+                    k.dtod_async(dp(&kf), dp(&ds.k_arch_fp8[l]) + fp8_off, arch_rows * kv_dim)?;
+                    k.dtod_async(dp(&ks), dp(&ds.k_arch_sc[l]) + sc_off, arch_rows * ds.kv_heads_local * 2)?;
+                    k.dtod_async(dp(&vf), dp(&ds.v_arch_fp8[l]) + fp8_off, arch_rows * kv_dim)?;
+                    k.dtod_async(dp(&vs), dp(&ds.v_arch_sc[l]) + sc_off, arch_rows * ds.kv_heads_local * 2)?;
                     k_arch_fp8.push(kf);
                     k_arch_sc.push(ks);
                     v_arch_fp8.push(vf);
@@ -193,6 +243,8 @@ impl Snap {
             }
             Some(DsparkSnap {
                 ctx_len: ds.ctx_len,
+                arch_start,
+                arch_rows,
                 k_ring,
                 v_ring,
                 k_arch_fp8,
@@ -207,6 +259,9 @@ impl Snap {
         k.sync()?;
         Ok(Self {
             pos,
+            row_start,
+            parent_slot,
+            depth,
             tokens,
             img_digest,
             kv_mode: state.kv_mode,
@@ -216,87 +271,149 @@ impl Snap {
         })
     }
 
-    /// Restore this cached prefix into `state` via stream-ordered async D2D copies.
-    pub fn restore(&self, k: &Kimi31Kernels, state: &mut SeqState) -> Result<()> {
+    /// Restore ONLY delta DSA KV/indexer rows `[lo..hi)` from `self` into `state`.
+    pub fn restore_dsa_rows(&self, k: &Kimi31Kernels, state: &mut SeqState, lo: usize, hi: usize) -> Result<()> {
+        if hi <= lo {
+            return Ok(());
+        }
+        ensure!(self.kv_mode == state.kv_mode, "kimi31 prefix restore kv_mode mismatch");
+        ensure!(
+            lo >= self.row_start && hi <= self.pos && hi <= state.max_seq_len,
+            "kimi31 restore_dsa_rows: [{lo}..{hi}) out of snap [{}, {}) / max {}",
+            self.row_start,
+            self.pos,
+            state.max_seq_len
+        );
+        let rel = lo - self.row_start;
+        let n_rows = hi - lo;
+        let kv_b = state.kv_base + lo;
+        for (dst, src) in state.dsa.iter().zip(self.dsa.iter()) {
+            if let (Some(d), Some(s)) = (&dst.kv_cache, &src.kv_cache) {
+                k.dtod_async(dp(d) + (kv_b * 576 * 2) as u64, dp(s) + (rel * 576 * 2) as u64, n_rows * 576 * 2)?;
+            }
+            if let (Some(d), Some(s)) = (&dst.kv_cache_bf12, &src.kv_cache_bf12) {
+                k.dtod_async(dp(d) + (kv_b * 864) as u64, dp(s) + (rel * 864) as u64, n_rows * 864)?;
+            }
+            if let (Some(d), Some(s)) = (&dst.kv_cache_nvfp4, &src.kv_cache_nvfp4) {
+                k.dtod_async(dp(d) + (kv_b * 384) as u64, dp(s) + (rel * 384) as u64, n_rows * 384)?;
+            }
+            if let (Some(d), Some(s)) = (&dst.kv_base, &src.kv_base) {
+                k.dtod_async(dp(d) + (kv_b * 2) as u64, dp(s) + (rel * 2) as u64, n_rows * 2)?;
+            }
+            if let (Some(d), Some(s)) = (&dst.idx_k_cache, &src.idx_k_cache) {
+                k.dtod_async(dp(d) + (kv_b * 128 * 2) as u64, dp(s) + (rel * 128 * 2) as u64, n_rows * 128 * 2)?;
+            }
+            if let (Some(d), Some(s)) = (&dst.idx_k_cache_i8, &src.idx_k_cache_i8) {
+                k.dtod_async(dp(d) + (kv_b * 128) as u64, dp(s) + (rel * 128) as u64, n_rows * 128)?;
+            }
+            if let (Some(d), Some(s)) = (&dst.idx_k_scale, &src.idx_k_scale) {
+                k.dtod_async(dp(d) + (kv_b * 2) as u64, dp(s) + (rel * 2) as u64, n_rows * 2)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Restore ONLY delta DSpark FreeLong FP8 archive rows `[lo..hi)` from `self` into `state.dspark`.
+    pub fn restore_dspark_arch_rows(&self, k: &Kimi31Kernels, state: &mut SeqState, lo: usize, hi: usize) -> Result<()> {
+        if hi <= lo {
+            return Ok(());
+        }
+        if let (Some(ref mut dst_ds), Some(ref src_ds)) = (&mut state.dspark, &self.dspark) {
+            if src_ds.arch_rows == 0 || hi > dst_ds.max_seq_len {
+                return Ok(());
+            }
+            let a_lo = lo.max(src_ds.arch_start);
+            let a_hi = hi.min(src_ds.arch_start + src_ds.arch_rows);
+            if a_hi <= a_lo {
+                return Ok(());
+            }
+            let arel = a_lo - src_ds.arch_start;
+            let an = a_hi - a_lo;
+            let kv_dim = dst_ds.kv_heads_local * dst_ds.head_dim;
+            let dst_fp8 = (a_lo * kv_dim) as u64;
+            let src_fp8 = (arel * kv_dim) as u64;
+            let dst_sc = (a_lo * dst_ds.kv_heads_local * 2) as u64;
+            let src_sc = (arel * dst_ds.kv_heads_local * 2) as u64;
+            for l in 0..src_ds.k_arch_fp8.len().min(dst_ds.k_arch_fp8.len()) {
+                k.dtod_async(dp(&dst_ds.k_arch_fp8[l]) + dst_fp8, dp(&src_ds.k_arch_fp8[l]) + src_fp8, an * kv_dim)?;
+                k.dtod_async(dp(&dst_ds.k_arch_sc[l]) + dst_sc, dp(&src_ds.k_arch_sc[l]) + src_sc, an * dst_ds.kv_heads_local * 2)?;
+                k.dtod_async(dp(&dst_ds.v_arch_fp8[l]) + dst_fp8, dp(&src_ds.v_arch_fp8[l]) + src_fp8, an * kv_dim)?;
+                k.dtod_async(dp(&dst_ds.v_arch_sc[l]) + dst_sc, dp(&src_ds.v_arch_sc[l]) + src_sc, an * dst_ds.kv_heads_local * 2)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Rebuild W4 Certified Page Pruning bounds across `[kv_base .. kv_base + self.pos)` and restore
+    /// leaf KDA recurrent/conv state + DSpark SWA rings + metadata.
+    pub fn restore_leaf_and_bounds(&self, k: &Kimi31Kernels, state: &mut SeqState, rebuild_bounds: bool) -> Result<()> {
         ensure!(self.kv_mode == state.kv_mode, "kimi31 prefix restore kv_mode mismatch");
         ensure!(self.pos <= state.max_seq_len, "kimi31 prefix pos {} > max_seq_len {}", self.pos, state.max_seq_len);
         for (dst, src) in state.kda.iter().zip(self.kda.iter()) {
-            let rows = src.rec_q.len() / 128;
-            if rows > 0 {
-                k.launch(
-                    "k31_kda_snap_unpack_i8",
-                    (rows as u32, 1, 1),
-                    (128, 1, 1),
-                    0,
-                    KArgs::new()
-                        .v(dp(&src.rec_q))
-                        .v(dp(&src.rec_sc))
-                        .v(dp(&dst.recurrent))
-                        .v(rows as i32),
-                )?;
+            if let Some(ref fp32) = src.rec_fp32 {
+                let n = dst.recurrent.len();
+                if n > 0 {
+                    k.dtod_async(dp(&dst.recurrent), dp(fp32), n * 4)?;
+                }
+            } else if let (Some(ref rq), Some(ref rsc)) = (&src.rec_q, &src.rec_sc) {
+                let rows = dst.recurrent.len() / 128;
+                if rows > 0 {
+                    k.launch(
+                        "k31_kda_snap_unpack_i8",
+                        (rows as u32, 1, 1),
+                        (128, 1, 1),
+                        0,
+                        KArgs::new()
+                            .v(dp(rq))
+                            .v(dp(rsc))
+                            .v(dp(&dst.recurrent))
+                            .v(rows as i32),
+                    )?;
+                }
             }
             k.dtod_async(dp(&dst.q_conv), dp(&src.q_conv), src.q_conv.len() * 2)?;
             k.dtod_async(dp(&dst.k_conv), dp(&src.k_conv), src.k_conv.len() * 2)?;
             k.dtod_async(dp(&dst.v_conv), dp(&src.v_conv), src.v_conv.len() * 2)?;
         }
-        let kv_b = state.kv_base;
-        let p0 = kv_b / super::state::DSA_PAGE_SIZE;
-        let p1 = (kv_b + self.pos) / super::state::DSA_PAGE_SIZE;
-        for (dst, src) in state.dsa.iter().zip(self.dsa.iter()) {
-            if let (Some(d), Some(s)) = (&dst.kv_cache, &src.kv_cache) {
-                k.dtod_async(dp(d) + (kv_b * 576 * 2) as u64, dp(s), s.len() * 2)?;
-            }
-            if let (Some(d), Some(s)) = (&dst.kv_cache_bf12, &src.kv_cache_bf12) {
-                k.dtod_async(dp(d) + (kv_b * 864) as u64, dp(s), s.len())?;
-            }
-            if let (Some(d), Some(s)) = (&dst.kv_cache_nvfp4, &src.kv_cache_nvfp4) {
-                k.dtod_async(dp(d) + (kv_b * 384) as u64, dp(s), s.len())?;
-            }
-            if let (Some(d), Some(s)) = (&dst.kv_base, &src.kv_base) {
-                k.dtod_async(dp(d) + (kv_b * 2) as u64, dp(s), s.len() * 2)?;
-            }
-            if let (Some(d), Some(s)) = (&dst.idx_k_cache, &src.idx_k_cache) {
-                k.dtod_async(dp(d) + (kv_b * 128 * 2) as u64, dp(s), s.len() * 2)?;
-            }
-            if let (Some(d), Some(s)) = (&dst.idx_k_cache_i8, &src.idx_k_cache_i8) {
-                k.dtod_async(dp(d) + (kv_b * 128) as u64, dp(s), s.len())?;
-            }
-            if let (Some(d), Some(s)) = (&dst.idx_k_scale, &src.idx_k_scale) {
-                k.dtod_async(dp(d) + (kv_b * 2) as u64, dp(s), s.len() * 2)?;
-            }
-            // Rebuild W4 Certified Page Pruning bounds `[p0..p1)` for the restored KV prefix so
-            // slab reuse / cross-lane restores never feed stale or zero bounds into `k31_dsa_page_ub`.
-            if p1 > p0 && p1 <= dst.max_pages {
+        if rebuild_bounds {
+            let kv_b = state.kv_base;
+            let p0 = kv_b / super::state::DSA_PAGE_SIZE;
+            let p1 = (kv_b + self.pos) / super::state::DSA_PAGE_SIZE;
+            if p1 > p0 {
                 let n_p = (p1 - p0) as u32;
-                if let (Some(ref idx_i8), Some(ref idx_sc)) = (&dst.idx_k_cache_i8, &dst.idx_k_scale) {
-                    k.launch(
-                        "k31_dsa_page_bounds_build_i8",
-                        (n_p, 1, 1),
-                        (128, 1, 1),
-                        0,
-                        KArgs::new()
-                            .v(dp(idx_i8))
-                            .v(dp(idx_sc))
-                            .v(dp(&dst.idx_page_bounds))
-                            .v(0u64)
-                            .v(p0 as i32)
-                            .v(0i32)
-                            .v(dst.max_pages as i32),
-                    )?;
-                } else if let Some(ref idx_bf) = dst.idx_k_cache {
-                    k.launch(
-                        "k31_dsa_page_bounds_build",
-                        (n_p, 1, 1),
-                        (128, 1, 1),
-                        0,
-                        KArgs::new()
-                            .v(dp(idx_bf))
-                            .v(dp(&dst.idx_page_bounds))
-                            .v(0u64)
-                            .v(p0 as i32)
-                            .v(0i32)
-                            .v(dst.max_pages as i32),
-                    )?;
+                for dst in state.dsa.iter() {
+                    if p1 <= dst.max_pages {
+                        if let (Some(ref idx_i8), Some(ref idx_sc)) = (&dst.idx_k_cache_i8, &dst.idx_k_scale) {
+                            k.launch(
+                                "k31_dsa_page_bounds_build_i8",
+                                (n_p, 1, 1),
+                                (128, 1, 1),
+                                0,
+                                KArgs::new()
+                                    .v(dp(idx_i8))
+                                    .v(dp(idx_sc))
+                                    .v(dp(&dst.idx_page_bounds))
+                                    .v(0u64)
+                                    .v(p0 as i32)
+                                    .v(0i32)
+                                    .v(dst.max_pages as i32),
+                            )?;
+                        } else if let Some(ref idx_bf) = dst.idx_k_cache {
+                            k.launch(
+                                "k31_dsa_page_bounds_build",
+                                (n_p, 1, 1),
+                                (128, 1, 1),
+                                0,
+                                KArgs::new()
+                                    .v(dp(idx_bf))
+                                    .v(dp(&dst.idx_page_bounds))
+                                    .v(0u64)
+                                    .v(p0 as i32)
+                                    .v(0i32)
+                                    .v(dst.max_pages as i32),
+                            )?;
+                        }
+                    }
                 }
             }
         }
@@ -307,23 +424,6 @@ impl Snap {
             for (dv, sv) in dst_ds.v_ring.iter().zip(src_ds.v_ring.iter()) {
                 k.dtod_async(dp(dv), dp(sv), sv.len() * 2)?;
             }
-            // Guard FreeLong archive restore against restoring a >block_cap Lane-0 snapshot onto a
-            // smaller Lane 1..7 DSpark archive (FreeLong checks `arch_cap >= ctx_len` and falls
-            // back cleanly to the SWA ring when `ctx_len > dst_ds.max_seq_len`).
-            if src_ds.ctx_len <= dst_ds.max_seq_len {
-                for l in 0..src_ds.k_arch_fp8.len().min(dst_ds.k_arch_fp8.len()) {
-                    if src_ds.k_arch_fp8[l].len() <= dst_ds.k_arch_fp8[l].len()
-                        && src_ds.k_arch_sc[l].len() <= dst_ds.k_arch_sc[l].len()
-                        && src_ds.v_arch_fp8[l].len() <= dst_ds.v_arch_fp8[l].len()
-                        && src_ds.v_arch_sc[l].len() <= dst_ds.v_arch_sc[l].len()
-                    {
-                        k.dtod_async(dp(&dst_ds.k_arch_fp8[l]), dp(&src_ds.k_arch_fp8[l]), src_ds.k_arch_fp8[l].len())?;
-                        k.dtod_async(dp(&dst_ds.k_arch_sc[l]), dp(&src_ds.k_arch_sc[l]), src_ds.k_arch_sc[l].len() * 2)?;
-                        k.dtod_async(dp(&dst_ds.v_arch_fp8[l]), dp(&src_ds.v_arch_fp8[l]), src_ds.v_arch_fp8[l].len())?;
-                        k.dtod_async(dp(&dst_ds.v_arch_sc[l]), dp(&src_ds.v_arch_sc[l]), src_ds.v_arch_sc[l].len() * 2)?;
-                    }
-                }
-            }
             dst_ds.ctx_len = src_ds.ctx_len;
         }
         state.seq_len = self.pos;
@@ -333,11 +433,36 @@ impl Snap {
         Ok(())
     }
 
+    /// Restore this cached prefix into `state` via stream-ordered async D2D copies.
+    pub fn restore(&self, k: &Kimi31Kernels, state: &mut SeqState) -> Result<()> {
+        ensure!(self.row_start == 0, "kimi31 Snap::restore called on delta snap (row_start={}); use PrefixCache::restore_slot", self.row_start);
+        self.restore_dsa_rows(k, state, 0, self.pos)?;
+        if let Some(ref ds) = self.dspark {
+            self.restore_dspark_arch_rows(k, state, 0, ds.ctx_len)?;
+        }
+        self.restore_leaf_and_bounds(k, state, true)
+    }
+
+    /// Restore ONLY KDA recurrent/conv states + optional DSpark rings/archive from `self` into `state`
+    /// (used by `--kv-pool lazy` active-lane `/btw` forks where all 24 DSA KV + indexer slabs are aliased zero-copy!).
+    pub fn restore_kda_and_dspark_only(&self, k: &Kimi31Kernels, state: &mut SeqState) -> Result<()> {
+        if let Some(ref ds) = self.dspark {
+            self.restore_dspark_arch_rows(k, state, self.row_start, ds.ctx_len)?;
+        }
+        self.restore_leaf_and_bounds(k, state, false)
+    }
+
     /// Total GPU device bytes owned by this snapshot (used for live UMA pressure eviction).
     pub fn bytes(&self) -> u64 {
         let mut b = 0u64;
         for s in &self.kda {
-            b += (s.rec_q.len() + s.rec_sc.len() * 2 + (s.q_conv.len() + s.k_conv.len() + s.v_conv.len()) * 2) as u64;
+            let rec_b = if let Some(ref f) = s.rec_fp32 {
+                f.len() * 4
+            } else {
+                s.rec_q.as_ref().map_or(0, |q| q.len())
+                    + s.rec_sc.as_ref().map_or(0, |sc| sc.len() * 2)
+            };
+            b += (rec_b + (s.q_conv.len() + s.k_conv.len() + s.v_conv.len()) * 2) as u64;
         }
         for d in &self.dsa {
             if let Some(ref s) = d.kv_cache {
@@ -515,7 +640,10 @@ impl PrefixCache {
         }
         let (slot, pos) = best?;
         self.tick += 1;
-        self.lru[slot] = self.tick;
+        let t = self.tick;
+        for s in self.chain_slots(slot) {
+            self.lru[s] = t;
+        }
         self.hits[slot] = self.hits[slot].saturating_add(1);
         if !self.pinned[slot] && self.hits[slot] >= 2 && self.pinned_count() < self.max_pinned {
             self.pinned[slot] = true;
@@ -527,16 +655,131 @@ impl PrefixCache {
         self.slots.get(slot).and_then(|s| s.as_ref())
     }
 
+    pub fn chain_slots(&self, slot: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut cur = Some(slot);
+        while let Some(s) = cur {
+            if out.len() > crate::prefix_pool::PFXPOOL2_MAX_DEPTH + 2 || out.contains(&s) {
+                break;
+            }
+            out.push(s);
+            cur = self.slots.get(s).and_then(|x| x.as_ref()).and_then(|sn| sn.parent_slot);
+        }
+        out
+    }
+
+    pub fn descendants_of(&self, root: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        for i in 0..self.slots.len() {
+            if i != root && self.slots[i].is_some() && self.chain_slots(i).contains(&root) {
+                out.push(i);
+            }
+        }
+        out
+    }
+
+    pub fn row_parts(&self, slot: usize, target_pos: usize) -> Option<Vec<(usize, usize, usize)>> {
+        let mut out = Vec::new();
+        let mut cur = slot;
+        let mut hi = target_pos;
+        let mut hops = 0usize;
+        while hi > 0 {
+            if hops > crate::prefix_pool::PFXPOOL2_MAX_DEPTH + 2 {
+                return None;
+            }
+            hops += 1;
+            let sn = self.slots.get(cur)?.as_ref()?;
+            let lo = if sn.parent_slot.is_some() { sn.row_start.min(hi) } else { 0 };
+            if hi > lo {
+                out.push((cur, lo, hi));
+            }
+            if lo == 0 {
+                out.reverse();
+                return Some(out);
+            }
+            hi = lo;
+            cur = sn.parent_slot?;
+        }
+        out.reverse();
+        Some(out)
+    }
+
+    /// Find the deepest compatible strict-prefix parent slot for `prompt` using per-length VL digest.
+    /// Returns `(parent_slot, row_start, child_depth)`.
+    pub fn best_parent_prefix_digest(
+        &self,
+        prompt: &[u32],
+        digest_for_len: impl Fn(usize) -> u64,
+        kv_mode: DsaKvMode,
+    ) -> Option<(usize, usize, usize)> {
+        let mut best: Option<(usize, usize, usize)> = None;
+        for (i, s) in self.slots.iter().enumerate() {
+            let Some(sn) = s else { continue };
+            if sn.pos < 64
+                || sn.pos >= prompt.len()
+                || sn.kv_mode != kv_mode
+                || sn.depth + 1 > crate::prefix_pool::PFXPOOL2_MAX_DEPTH
+            {
+                continue;
+            }
+            if sn.img_digest == digest_for_len(sn.pos)
+                && prompt[..sn.pos] == sn.tokens[..sn.pos]
+                && best.map_or(true, |(_, br, _)| sn.pos > br)
+            {
+                best = Some((i, sn.pos, sn.depth + 1));
+            }
+        }
+        best
+    }
+
+    /// Restore a slot's full `PFXPOOL2` ancestor-to-leaf DSA KV + indexer + FreeLong archive + leaf KDA/rings.
+    pub fn restore_slot(&self, slot: usize, k: &Kimi31Kernels, state: &mut SeqState) -> Result<bool> {
+        let Some(leaf) = self.get(slot) else {
+            return Ok(false);
+        };
+        let Some(parts) = self.row_parts(slot, leaf.pos) else {
+            return Ok(false);
+        };
+        for &(pslot, lo, hi) in &parts {
+            let ps = self.get(pslot).ok_or_else(|| anyhow::anyhow!("kimi31 prefix ancestor slot {pslot} missing"))?;
+            ps.restore_dsa_rows(k, state, lo, hi)?;
+            ps.restore_dspark_arch_rows(k, state, lo, hi)?;
+        }
+        leaf.restore_leaf_and_bounds(k, state, true)?;
+        Ok(true)
+    }
+
+    /// Restore leaf KDA + DSpark rings + ancestor-to-leaf FreeLong FP8 archive for `--kv-pool lazy` `/btw` forks.
+    pub fn restore_kda_and_dspark_chain(&self, slot: usize, k: &Kimi31Kernels, state: &mut SeqState) -> Result<bool> {
+        let Some(leaf) = self.get(slot) else {
+            return Ok(false);
+        };
+        if let Some(parts) = self.row_parts(slot, leaf.pos) {
+            for &(pslot, lo, hi) in &parts {
+                if let Some(ps) = self.get(pslot) {
+                    ps.restore_dspark_arch_rows(k, state, lo, hi)?;
+                }
+            }
+        }
+        leaf.restore_leaf_and_bounds(k, state, false)?;
+        Ok(true)
+    }
+
     /// Choose a slot for saving `(prompt, img_digest)` using PFXPOOL3 cost-weighted retention
     /// (unpinned session checkpoint; never displaces a pinned system/tool prefix).
     pub fn pick_slot(&mut self, prompt: &[u32], img_digest: u64) -> Option<usize> {
-        self.pick_slot_with_pin(prompt, img_digest, false)
+        self.pick_slot_keeping(prompt, img_digest, false, None).map(|(s, _)| s)
     }
 
-    /// Choose a slot for saving `(prompt, img_digest)`.
-    /// When `pin == true` (shared system/tool preamble), caps pinned slots at `max_pinned`
-    /// (rotating oldest-LRU pinned slot if full) so pinned prefixes never starve session slots.
-    pub fn pick_slot_with_pin(&mut self, prompt: &[u32], img_digest: u64, pin: bool) -> Option<usize> {
+    /// Choose a slot for saving `(prompt, img_digest)` while protecting `keep_parent` and its ancestors.
+    /// Returns `(chosen_slot, cascaded_evictions)` so TP peers drop any cleared descendants in lockstep.
+    pub fn pick_slot_keeping(
+        &mut self,
+        prompt: &[u32],
+        img_digest: u64,
+        pin: bool,
+        keep_parent: Option<usize>,
+    ) -> Option<(usize, Vec<usize>)> {
         for (i, s) in self.slots.iter().enumerate() {
             if let Some(sn) = s {
                 if sn.pos == prompt.len() && sn.img_digest == img_digest && sn.tokens == prompt {
@@ -545,66 +788,91 @@ impl PrefixCache {
                     if pin && !self.pinned[i] && self.pinned_count() < self.max_pinned {
                         self.pinned[i] = true;
                     }
-                    return Some(i);
+                    let cascaded = self.descendants_of(i);
+                    self.drop_slots(&cascaded);
+                    return Some((i, cascaded));
                 }
             }
         }
+        let protected: Vec<usize> = keep_parent.map_or_else(Vec::new, |p| self.chain_slots(p));
         if pin {
             if self.max_pinned == 0 {
                 return None;
             }
             if self.pinned_count() >= self.max_pinned {
-                // Rotate oldest-LRU pinned slot so pinned tier never consumes session capacity
                 let victim = self
                     .slots
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, s)| (s.is_some() && self.pinned[i]).then_some((i, self.lru[i])))
+                    .filter_map(|(i, s)| {
+                        (s.is_some() && self.pinned[i] && !protected.contains(&i)).then_some((i, self.lru[i]))
+                    })
                     .min_by_key(|&(_, u)| u)
                     .map(|(i, _)| i)?;
+                let cascaded = self.descendants_of(victim);
+                self.drop_slots(&cascaded);
                 self.tick += 1;
                 self.lru[victim] = self.tick;
-                return Some(victim);
+                return Some((victim, cascaded));
             }
             if let Some(i) = self.slots.iter().position(|s| s.is_none()) {
                 self.tick += 1;
                 self.lru[i] = self.tick;
-                return Some(i);
+                return Some((i, Vec::new()));
             }
-            // Pool full but below max_pinned: reclaim shortest/oldest unpinned slot for the shared prefix
             let victim = self
                 .slots
                 .iter()
                 .enumerate()
                 .filter_map(|(i, s)| {
-                    if !self.pinned[i] {
-                        Some((i, s.as_ref().map_or(0, |sn| sn.pos), self.lru[i]))
+                    if !self.pinned[i] && !protected.contains(&i) {
+                        let fam_max = self
+                            .descendants_of(i)
+                            .into_iter()
+                            .filter_map(|d| self.slots[d].as_ref().map(|sn| sn.pos))
+                            .fold(s.as_ref().map_or(0, |sn| sn.pos), usize::max);
+                        Some((i, fam_max, self.lru[i]))
                     } else {
                         None
                     }
                 })
                 .min_by_key(|&(_, pos, u)| (pos, u))
                 .map(|(i, _, _)| i)?;
+            let cascaded = self.descendants_of(victim);
+            self.drop_slots(&cascaded);
             self.tick += 1;
             self.lru[victim] = self.tick;
-            return Some(victim);
+            return Some((victim, cascaded));
         }
 
         if let Some(i) = self.slots.iter().position(|s| s.is_none()) {
             self.tick += 1;
             self.lru[i] = self.tick;
-            return Some(i);
+            return Some((i, Vec::new()));
         }
         let desc: Vec<(usize, u64, bool)> = self
             .slots
             .iter()
             .enumerate()
-            .map(|(i, s)| (s.as_ref().map_or(0, |sn| sn.pos), self.lru[i], self.pinned[i]))
+            .map(|(i, s)| {
+                let fam_max = self
+                    .descendants_of(i)
+                    .into_iter()
+                    .filter_map(|d| self.slots[d].as_ref().map(|sn| sn.pos))
+                    .fold(s.as_ref().map_or(0, |sn| sn.pos), usize::max);
+                (fam_max, self.lru[i], self.pinned[i] || protected.contains(&i))
+            })
             .collect();
         let victim = pick_cost_weighted_victim_unpinned(&desc, prompt.len())?;
+        let cascaded = self.descendants_of(victim);
+        self.drop_slots(&cascaded);
         self.tick += 1;
         self.lru[victim] = self.tick;
-        Some(victim)
+        Some((victim, cascaded))
+    }
+
+    pub fn pick_slot_with_pin(&mut self, prompt: &[u32], img_digest: u64, pin: bool) -> Option<usize> {
+        self.pick_slot_keeping(prompt, img_digest, pin, None).map(|(s, _)| s)
     }
 
     pub fn store_slot(&mut self, slot: usize, snap: Snap) {
@@ -639,9 +907,7 @@ impl PrefixCache {
         }
     }
 
-    /// Two-tier UMA pressure eviction: evicts oldest-LRU UNPINNED slots first, and only touches
-    /// pinned system/tool prefixes as an absolute OOM last resort.
-    /// Returns the evicted slot indices so TP ranks drop the identical slots in lockstep.
+    /// Two-tier UMA pressure eviction (ancestor-safe: evicting a slot cascades its descendants).
     pub fn evict_for_pressure(&mut self, deficit: u64) -> Vec<usize> {
         if deficit == 0 {
             return Vec::new();
@@ -664,11 +930,15 @@ impl PrefixCache {
                     .min_by_key(|&(_, u)| u)
                     .map(|(i, _)| i);
                 let Some(slot) = victim else { break };
-                if let Some(old) = self.slots[slot].take() {
-                    self.pinned[slot] = false;
-                    self.hits[slot] = 0;
-                    freed = freed.saturating_add(old.bytes());
-                    evicted.push(slot);
+                let mut fam = self.descendants_of(slot);
+                fam.push(slot);
+                for s in fam {
+                    if let Some(old) = self.slots[s].take() {
+                        self.pinned[s] = false;
+                        self.hits[s] = 0;
+                        freed = freed.saturating_add(old.bytes());
+                        evicted.push(s);
+                    }
                 }
             }
             if freed >= deficit {

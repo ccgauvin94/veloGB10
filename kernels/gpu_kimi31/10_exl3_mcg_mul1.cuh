@@ -1780,12 +1780,12 @@ extern "C" __global__ __launch_bounds__(128) void k31_bf16_gemm_m16(
 // =============================================================================
 // MXFP4 (E2M1 + UE8M0 group-32) dequant helper & fallback MoE matmul (for pruned75 / stock MXFP4)
 // =============================================================================
-__device__ __forceinline__ float k31_e2m1_lut(unsigned nib) {
-    static constexpr float LUT[16] = {
-        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
-        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
-    };
-    return LUT[nib & 15u];
+__device__ __forceinline__ float2 k31_e2m1x2_f2(uint8_t byte) {
+    uint32_t r0;
+    const uint16_t packed = (uint16_t)byte;
+    asm("{ .reg .b8 b0, b1; mov.b16 {b0, b1}, %1; cvt.rn.f16x2.e2m1x2 %0, b0; }"
+        : "=r"(r0) : "h"(packed));
+    return __half22float2(*reinterpret_cast<const __half2*>(&r0));
 }
 
 __device__ __forceinline__ float k31_ue8m0_to_f32(uint8_t e) {
@@ -1824,9 +1824,9 @@ extern "C" __global__ __launch_bounds__(128) void k31_mxfp4_moe_proj(
         float gsum = 0.0f;
         #pragma unroll
         for (int i = 0; i < 16; ++i) {
-            const uint8_t b = wb[i];
-            gsum = fmaf(__bfloat162float(xb[2 * i]), k31_e2m1_lut(b & 15u), gsum);
-            gsum = fmaf(__bfloat162float(xb[2 * i + 1]), k31_e2m1_lut(b >> 4), gsum);
+            const float2 w01 = k31_e2m1x2_f2(wb[i]);
+            gsum = fmaf(__bfloat162float(xb[2 * i]), w01.x, gsum);
+            gsum = fmaf(__bfloat162float(xb[2 * i + 1]), w01.y, gsum);
         }
         acc = fmaf(gsum, sc, acc);
     }

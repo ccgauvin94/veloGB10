@@ -296,6 +296,8 @@ fn reader_main(w: Arc<WorkerQ>, done: Arc<DoneFn>, cfg: ReaderConfig, hi_pending
     let cap = ring.entries() as usize;
     let mut stage = AlignedBuf::new(cap * STAGE_BYTES);
     let stage_ptr = stage.as_mut_ptr();
+    let stage_iov = [stage.as_iovec()];
+    let fixed_bufs = unsafe { ring.register_buffers(&stage_iov) }.is_ok();
     let mut free: Vec<usize> = (0..cap).rev().collect();
     let mut inflight: Vec<Option<InFlight>> = (0..cap).map(|_| None).collect();
     let mut backlog: VecDeque<(ReadJob, u32)> = VecDeque::new();
@@ -343,7 +345,12 @@ fn reader_main(w: Arc<WorkerQ>, done: Arc<DoneFn>, cfg: ReaderConfig, hi_pending
             let span = ReadSpan::for_record(job.rec_off, cfg.align);
             let idx = free.pop().unwrap();
             let buf = unsafe { stage_ptr.add(idx * STAGE_BYTES) };
-            if !ring.push_read(job.fd, buf, span.aligned_len as u32, span.aligned_offset, idx as u64) {
+            let pushed_ok = if fixed_bufs {
+                ring.push_read_fixed(job.fd, buf, span.aligned_len as u32, span.aligned_offset, 0, idx as u64, false, 0)
+            } else {
+                ring.push_read(job.fd, buf, span.aligned_len as u32, span.aligned_offset, idx as u64)
+            };
+            if !pushed_ok {
                 free.push(idx);
                 backlog.push_front((job, retries));
                 break;

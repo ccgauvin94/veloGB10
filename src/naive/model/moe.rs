@@ -62,6 +62,17 @@ impl GpuModel {
             let mke_norm = (m | (k << 8) | ((c.norm_topk_prob as usize) << 16)) as i32;
             self.l("nv_router_topk_route", LaunchConfig { grid_dim: (1, 1, 1), block_dim: (rblk, 1, 1), shared_mem_bytes: 0 },
                    (ids, wts, logits, &mo.bias, mke_norm, mo.scale, ro))?;
+            let (g_base, u_base, d_base) = if let (Some(mgr), Some(tp)) = (self.blob_tier.as_deref(), mo.tier_layer) {
+                self.l("nv_exl3_tier_doorbell", LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                       (mgr.doorbell_dev_ptr(), tp as u32, idxmap, esel,
+                        mo.tier_offs_g.as_ref().unwrap(), mo.tier_offs_u.as_ref().unwrap(), mo.tier_offs_d.as_ref().unwrap(),
+                        offs_g, offs_u, offs_d, mo.el as i32))?;
+                mgr.drain_if_eager(self.stream.stream)?;
+                let base = mgr.l1_base_ptr();
+                (base, base, base)
+            } else {
+                (dptr(&mo.g_tr), dptr(&mo.u_tr), dptr(&mo.d_tr))
+            };
             let ks_gu_auto = if 2 * k.min(e) * (mi / 128) >= 48 { 1usize } else { 4usize };
             let ks_gu_req = match crate::opts::get(crate::opt!("naive-moe-ks")).as_deref() {
                 Some("1") => 1usize,
@@ -78,7 +89,7 @@ impl GpuModel {
                 let yg = ws.alloc::<u16>(ecap * m * mi)?;
                 let yu = ws.alloc::<u16>(ecap * m * mi)?;
                 let pk = super::gpu::NvGuPack {
-                    g_tr: dptr(&mo.g_tr), u_tr: dptr(&mo.u_tr),
+                    g_tr: g_base, u_tr: u_base,
                     offs_g, offs_u,
                     suh_g: dptr(&mo.suh_g), suh_u: dptr(&mo.suh_u),
                     svh_g: dptr(&mo.svh_g), svh_u: dptr(&mo.svh_u),
@@ -92,7 +103,7 @@ impl GpuModel {
                 let fz_d = super::gpu::NvFuse { svh: dptr(&mo.svh_d), y: yd, out32: 0, cnt: 0 };
                 self.l("nv_gemm_grouped_dn_a1c_56",
                        LaunchConfig { grid_dim: ((ecap * (h / 128)) as u32, ks_d as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem_d },
-                       (&mo.d_tr, offs_d, yg, yu, 0u64, esel, idxmap, row_mask, &mo.suh_d, m as i32, (mi | (h << 16)) as i32, fz_d))?;
+                       (d_base, offs_d, yg, yu, 0u64, esel, idxmap, row_mask, &mo.suh_d, m as i32, (mi | (h << 16)) as i32, fz_d))?;
                 return self.moe_combine_ws_norm(x, yd, ids, wts, slotmap, m, ws, fuse_norm);
             }
         }
@@ -112,6 +123,17 @@ impl GpuModel {
         let offs_d = ws.alloc::<u64>(ecap)?;
         self.l("nv_moe_route", LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
                (ids, (m | (k << 8) | (e << 16)) as i32, slotmap, idxmap, esel, offs_g, offs_u, offs_d, mo.g_words, mo.u_words, mo.d_words, &self.local_of))?;
+        let (g_base, u_base, d_base) = if let (Some(mgr), Some(tp)) = (self.blob_tier.as_deref(), mo.tier_layer) {
+            self.l("nv_exl3_tier_doorbell", LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                   (mgr.doorbell_dev_ptr(), tp as u32, idxmap, esel,
+                    mo.tier_offs_g.as_ref().unwrap(), mo.tier_offs_u.as_ref().unwrap(), mo.tier_offs_d.as_ref().unwrap(),
+                    offs_g, offs_u, offs_d, mo.el as i32))?;
+            mgr.drain_if_eager(self.stream.stream)?;
+            let base = mgr.l1_base_ptr();
+            (base, base, base)
+        } else {
+            (dptr(&mo.g_tr), dptr(&mo.u_tr), dptr(&mo.d_tr))
+        };
         // Pick split-K factors FIRST (pure function of shape, batch-invariant) such that (kk / ks) % 128 == 0:
         // - fixes the m >= 6 cliff (where checking a1(m, 4096, 1) > 0 silently dropped spec-block 7 into the 11-launch path!)
         // - supports uneven TP=6 mi_l = 384 (k128 = 3, ks_d = 1) without ever producing a1_smem == 0
@@ -139,14 +161,14 @@ impl GpuModel {
             let fzf = |svh: &CudaSlice<u16>, y: u64, ks: usize| if fuse {
                 super::gpu::NvFuse { svh: dptr(svh), y, out32: 0, cnt: if ks == 1 { 0 } else { dptr(&self.fuse_cnt) } }
             } else { super::gpu::NvFuse::default() };
-            self.l("nv_gemm_grouped_a1ks", gemm(mi, ks_gu, smem_gu), (&mo.g_tr, offs_g, hbuf, w, (m | (mo.bpb << 8)) as i32, (h | (mi << 16)) as i32, esel, &mo.suh_g, idxmap, 0u64, 0i32, fzf(&mo.svh_g, yg, ks_gu)))?;
+            self.l("nv_gemm_grouped_a1ks", gemm(mi, ks_gu, smem_gu), (g_base, offs_g, hbuf, w, (m | (mo.bpb << 8)) as i32, (h | (mi << 16)) as i32, esel, &mo.suh_g, idxmap, 0u64, 0i32, fzf(&mo.svh_g, yg, ks_gu)))?;
             if !fuse { self.l("nv_ks_combine_grouped_had", cmb(mi), (w, &mo.svh_g, idxmap, yg, m as i32, mi as i32, ks_gu as i32, esel))?; }
             let yu = ws.alloc::<u16>(ecap * m * mi)?;
-            self.l("nv_gemm_grouped_a1ks", gemm(mi, ks_gu, smem_gu), (&mo.u_tr, offs_u, hbuf, w, (m | (mo.bpb << 8)) as i32, (h | (mi << 16)) as i32, esel, &mo.suh_u, idxmap, 0u64, 0i32, fzf(&mo.svh_u, yu, ks_gu)))?;
+            self.l("nv_gemm_grouped_a1ks", gemm(mi, ks_gu, smem_gu), (u_base, offs_u, hbuf, w, (m | (mo.bpb << 8)) as i32, (h | (mi << 16)) as i32, esel, &mo.suh_u, idxmap, 0u64, 0i32, fzf(&mo.svh_u, yu, ks_gu)))?;
             if !fuse { self.l("nv_ks_combine_grouped_had", cmb(mi), (w, &mo.svh_u, idxmap, yu, m as i32, mi as i32, ks_gu as i32, esel))?; }
             let wd = if ks_d == 1 && fuse { 0u64 } else { ws.alloc::<f32>(ecap * ks_d * m * h)? };
             let yd = ws.alloc::<u16>(ecap * m * h)?;
-            self.l("nv_gemm_grouped_a1ks", gemm(h, ks_d, smem_d), (&mo.d_tr, offs_d, yg, wd, (m | (mo.bpb << 8)) as i32, (mi | (h << 16)) as i32, esel, &mo.suh_d, idxmap, yu, 2i32, fzf(&mo.svh_d, yd, ks_d)))?;
+            self.l("nv_gemm_grouped_a1ks", gemm(h, ks_d, smem_d), (d_base, offs_d, yg, wd, (m | (mo.bpb << 8)) as i32, (mi | (h << 16)) as i32, esel, &mo.suh_d, idxmap, yu, 2i32, fzf(&mo.svh_d, yd, ks_d)))?;
             if !fuse { self.l("nv_ks_combine_grouped_had", cmb(h), (wd, &mo.svh_d, idxmap, yd, m as i32, h as i32, ks_d as i32, esel))?; }
             return self.moe_combine_ws_norm(x, yd, ids, wts, slotmap, m, ws, fuse_norm);
         }
@@ -165,7 +187,7 @@ impl GpuModel {
             while tiles * ks * 2 <= 512 && kb % (ks * 2) == 0 && kb / (ks * 2) >= 16 { ks *= 2; }
             if a1_smem(m, kk, ks) == 0 { 1 } else { ks }
         };
-        let mut grouped = |tr: &CudaSlice<u16>, offs: u64, xh: u64, y: u64, kk: usize, nn: usize, ws: &mut Ws| -> Result<()> {
+        let mut grouped = |tr: u64, offs: u64, xh: u64, y: u64, kk: usize, nn: usize, ws: &mut Ws| -> Result<()> {
             let ks = gks(kk, nn);
             if ks > 1 {
                 let w = ws.alloc::<f32>(ecap * ks * m * nn)?;
@@ -178,10 +200,10 @@ impl GpuModel {
             }
         };
         self.l("nv_had_suh_multi", b32(ecap * m * (h / 128)), (hbuf, &mo.suh_g, idxmap, xh_e, m as i32, h as i32, esel, 0i32))?;
-        grouped(&mo.g_tr, offs_g, xh_e, yg_raw, h, mi, ws)?;
+        grouped(g_base, offs_g, xh_e, yg_raw, h, mi, ws)?;
         self.l("nv_had_svh_multi", b32(ecap * m * (mi / 128)), (yg_raw, &mo.svh_g, idxmap, yg, m as i32, mi as i32, esel))?;
         self.l("nv_had_suh_multi", b32(ecap * m * (h / 128)), (hbuf, &mo.suh_u, idxmap, xh_e, m as i32, h as i32, esel, 0i32))?;
-        grouped(&mo.u_tr, offs_u, xh_e, yu_raw, h, mi, ws)?;
+        grouped(u_base, offs_u, xh_e, yu_raw, h, mi, ws)?;
         self.l("nv_had_svh_multi", b32(ecap * m * (mi / 128)), (yu_raw, &mo.svh_u, idxmap, yu, m as i32, mi as i32, esel))?;
         let n = ecap * m * mi;
         let din = ws.alloc::<u16>(n)?;
@@ -190,7 +212,7 @@ impl GpuModel {
         self.l("nv_had_suh_multi", b32(ecap * m * (mi / 128)), (din, &mo.suh_d, idxmap, xhd, m as i32, mi as i32, esel, 1i32))?;
         let yd_raw = ws.alloc::<u16>(ecap * m * h)?;
         let yd = ws.alloc::<u16>(ecap * m * h)?;
-        grouped(&mo.d_tr, offs_d, xhd, yd_raw, mi, h, ws)?;
+        grouped(d_base, offs_d, xhd, yd_raw, mi, h, ws)?;
         self.l("nv_had_svh_multi", b32(ecap * m * (h / 128)), (yd_raw, &mo.svh_d, idxmap, yd, m as i32, h as i32, esel))?;
         self.moe_combine_ws_norm(x, yd, ids, wts, slotmap, m, ws, fuse_norm)
     }
@@ -232,6 +254,13 @@ impl GpuModel {
         self.l("nv_moe_gather_had", LaunchConfig { grid_dim: ((m * k) as u32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 },
                (hbuf, &mo.suh_g, &mo.suh_u, ids, &self.local_of, cursor, xh_g, xh_u, rowmap, row_e, k as i32, h as i32))?;
         let rows_blocks = |nn: usize| LaunchConfig { grid_dim: (((rmax * nn / 128) as u32 + 7) / 8, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let (w_g_base, w_u_base, w_d_base, w_g_offs, w_u_offs, w_d_offs, pf_slot) =
+            if let (Some(mgr), Some(tp)) = (self.blob_tier.as_deref(), mo.tier_layer) {
+                let g = mgr.acquire_prefill_layer(tp, self.stream.stream)?;
+                (g.weights_base_ptr, g.weights_base_ptr, g.weights_base_ptr, g.gt_offs_ptr, g.up_offs_ptr, g.dn_offs_ptr, Some(g.vram_buf_slot))
+            } else {
+                (dptr(&mo.g_tr), dptr(&mo.u_tr), dptr(&mo.d_tr), dptr(&mo.offs_g), dptr(&mo.offs_g), dptr(&mo.offs_d), None)
+            };
         // Wave 5A: zero-sync device tile worklist + 2-deep pipelined BPB=56 fused-svh wide grouped GEMM!
         // Eliminates 47x host sync + dtoh(cnt) per prefill chunk AND eliminates yg_raw/yu_raw/yd_raw + 3x nv_had_svh_rows!
         let yd = if mo.bpb == 56 && mi % 128 == 0 && h % 128 == 0 {
@@ -244,18 +273,18 @@ impl GpuModel {
             self.l("nv_moe_tile_list", LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
                    (cnt, tile_e, tile_m0, ntiles, el as i32, mt_rows as i32))?;
             let smem = (mt_rows * (8 * 16 + 8) * 2) as u32;
-            let wide56 = |tr: &CudaSlice<u16>, offs_w: &CudaSlice<u64>, xin: u64, svh: &CudaSlice<u16>, y: u64, kk: usize, nn: usize| -> Result<()> {
+            let wide56 = |tr: u64, offs_w: u64, xin: u64, svh: &CudaSlice<u16>, y: u64, kk: usize, nn: usize| -> Result<()> {
                 self.l(kname, LaunchConfig { grid_dim: (max_tiles as u32, (nn / 128) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem },
                        (tr, offs_w, xin, svh, y, offs_row, cnt, tile_e, tile_m0, ntiles, kk as i32, nn as i32))
             };
             let yg = ws.alloc::<u16>(rmax * mi)?;
-            wide56(&mo.g_tr, &mo.offs_g, xh_g, &mo.svh_g, yg, h, mi)?;
+            wide56(w_g_base, w_g_offs, xh_g, &mo.svh_g, yg, h, mi)?;
             let yu = ws.alloc::<u16>(rmax * mi)?;
-            wide56(&mo.u_tr, &mo.offs_g, xh_u, &mo.svh_u, yu, h, mi)?;
+            wide56(w_u_base, w_u_offs, xh_u, &mo.svh_u, yu, h, mi)?;
             let xhd = ws.alloc::<u16>(rmax * mi)?;
             self.l("nv_had_suh_rows_silu", rows_blocks(mi), (yg, yu, &mo.suh_d, row_e, xhd, rmax as i32, mi as i32))?;
             let yd = ws.alloc::<u16>(rmax * h)?;
-            wide56(&mo.d_tr, &mo.offs_d, xhd, &mo.svh_d, yd, mi, h)?;
+            wide56(w_d_base, w_d_offs, xhd, &mo.svh_d, yd, mi, h)?;
             yd
         } else {
             // The path is eager: read the per-expert counts so the grid covers the busiest expert, not the m*k bound.
@@ -265,26 +294,29 @@ impl GpuModel {
             let mt = if cmax <= 32 { 2usize } else if cmax <= 64 { 4 } else { 8 };
             let msup = (cmax + mt * 16 - 1) / (mt * 16);
             let smem = (mt * 16 * (8 * 16 + 8) * 2) as u32;
-            let wide = |tr: &CudaSlice<u16>, offs_w: &CudaSlice<u64>, xin: u64, y: u64, kk: usize, nn: usize| -> Result<()> {
+            let wide = |tr: u64, offs_w: u64, xin: u64, y: u64, kk: usize, nn: usize| -> Result<()> {
                 self.l("nv_gemm_wide_grouped", LaunchConfig { grid_dim: (msup as u32, (nn / 128) as u32, el as u32), block_dim: (256, 1, 1), shared_mem_bytes: smem },
                        (tr, offs_w, xin, y, offs_row, cnt, esel, kk as i32, nn as i32, mo.bpb as i32, mt as i32))
             };
             let yg_raw = ws.alloc::<u16>(rmax * mi)?;
             let yg = ws.alloc::<u16>(rmax * mi)?;
-            wide(&mo.g_tr, &mo.offs_g, xh_g, yg_raw, h, mi)?;
+            wide(w_g_base, w_g_offs, xh_g, yg_raw, h, mi)?;
             self.l("nv_had_svh_rows", rows_blocks(mi), (yg_raw, &mo.svh_g, row_e, yg, rmax as i32, mi as i32))?;
             let yu_raw = ws.alloc::<u16>(rmax * mi)?;
             let yu = ws.alloc::<u16>(rmax * mi)?;
-            wide(&mo.u_tr, &mo.offs_g, xh_u, yu_raw, h, mi)?;
+            wide(w_u_base, w_u_offs, xh_u, yu_raw, h, mi)?;
             self.l("nv_had_svh_rows", rows_blocks(mi), (yu_raw, &mo.svh_u, row_e, yu, rmax as i32, mi as i32))?;
             let xhd = ws.alloc::<u16>(rmax * mi)?;
             self.l("nv_had_suh_rows_silu", rows_blocks(mi), (yg, yu, &mo.suh_d, row_e, xhd, rmax as i32, mi as i32))?;
             let yd_raw = ws.alloc::<u16>(rmax * h)?;
             let yd = ws.alloc::<u16>(rmax * h)?;
-            wide(&mo.d_tr, &mo.offs_d, xhd, yd_raw, mi, h)?;
+            wide(w_d_base, w_d_offs, xhd, yd_raw, mi, h)?;
             self.l("nv_had_svh_rows", rows_blocks(h), (yd_raw, &mo.svh_d, row_e, yd, rmax as i32, h as i32))?;
             yd
         };
+        if let (Some(mgr), Some(slot)) = (self.blob_tier.as_deref(), pf_slot) {
+            mgr.release_prefill_layer(slot, self.stream.stream)?;
+        }
         let g1m = LaunchConfig { grid_dim: (m as u32, 1, 1), block_dim: (1024, 1, 1), shared_mem_bytes: 0 };
         match &self.tp {
             None => self.l("nv_moe_gather_combine", g1m, (x, yd, rowmap, wts, k as i32, h as i32, 1i32)),

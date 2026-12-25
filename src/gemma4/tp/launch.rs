@@ -73,7 +73,7 @@ pub fn boot_head(args: &[String], model_dir: &Path, world: usize, spec: Option<&
         nodes.iter().map(|n| n.addr.to_string()).collect::<Vec<_>>().join(", ")
     ));
     let watch = crate::cluster::watch_nodes_during_bring_up(&streams)?;
-    let dev = cudarc::driver::CudaDevice::new(0).context("CUDA device 0")?;
+    let dev = cudarc::driver::CudaDevice::new(crate::tp::cuda_device_ordinal()).context("CUDA device 0")?;
 
     // Preload BOTH CUDA PTX modules BEFORE RDMA handshake so cold-JIT never stalls RDMA self-tests.
     let st_rdma = crate::boot_report::Stage::begin("velo-fabric");
@@ -140,7 +140,7 @@ pub fn run_node(
         Ok(s) => s,
         Err(e) => return Err(fail(&mut stream, e)),
     };
-    let dev = match cudarc::driver::CudaDevice::new(0).context("CUDA device 0") {
+    let dev = match cudarc::driver::CudaDevice::new(crate::tp::cuda_device_ordinal()).context("CUDA device 0") {
         Ok(d) => d,
         Err(e) => return Err(fail(&mut stream, e)),
     };
@@ -164,18 +164,36 @@ pub fn run_node(
         let mut g = G4Model::load_rank(dir, &dev, Some(rank))?;
         g.kv_mode = su.kv_mode;
         g.tp = Some(TpRank::new(&dev, x, None)?);
-        let ws = g.new_work()?;
-        let kv = g.new_kv_pool(su.lanes, su.settings.max_seq_len)?;
+        crate::kv_vmm::note_tp_role();
+        crate::kv_vmm::note_tp_shards(g.global_kv_heads_uniform());
+        let est_kv = g.boot_kv_bytes(su.lanes, su.settings.max_seq_len, true);
+        crate::memwatch::check_boot_kv_fit(
+            "gemma4",
+            su.lanes,
+            su.settings.max_seq_len,
+            est_kv,
+            crate::memwatch::default_boot_headroom_bytes(false),
+        )?;
+        let mut ws = g.new_work()?;
+        let kv = g.new_kv_pool_vmm(su.lanes, su.settings.max_seq_len, true)?;
         let dflash = if !tpc.df2_draft_dir.is_empty() && Path::new(&tpc.df2_draft_dir).is_dir() {
             let d = DFlashDrafter::load_with_target(Path::new(&tpc.df2_draft_dir), &dev, g.rank.rank, g.rank.world, Some(&g))?;
             let dw = d.new_work(ws.max_rows)?;
-            let dkv = d.new_kv_pool(su.lanes)?;
+            let mut dkv = d.new_kv_pool(su.lanes)?;
+            dkv.init_hidraft(&dev, su.settings.max_seq_len, d.cfg.sliding_window, d.rank.heads.nkv, d.cfg.head_dim)?;
+            if dkv.hidraft.is_some() {
+                g.ensure_hidraft(&mut ws, &kv)?;
+            }
             Some((d, dw, dkv))
         } else if let Some(sp) = &su.spec {
             if sp.draft_dir.is_dir() {
                 let d = DFlashDrafter::load_with_target(&sp.draft_dir, &dev, g.rank.rank, g.rank.world, Some(&g))?;
                 let dw = d.new_work(ws.max_rows)?;
-                let dkv = d.new_kv_pool(su.lanes)?;
+                let mut dkv = d.new_kv_pool(su.lanes)?;
+                dkv.init_hidraft(&dev, su.settings.max_seq_len, d.cfg.sliding_window, d.rank.heads.nkv, d.cfg.head_dim)?;
+                if dkv.hidraft.is_some() {
+                    g.ensure_hidraft(&mut ws, &kv)?;
+                }
                 Some((d, dw, dkv))
             } else { None }
         } else {
@@ -210,7 +228,7 @@ pub fn node_loop(
     // Pin peer compute loop off hot Cluster 1 zone0 cores (15..19) and RDMA proxy cores.
     crate::kv_vmm::note_tp_role();
     crate::thermal::start();
-    crate::cpu_affinity::ensure_worker_mask(&[5, 18, 19]);
+    crate::cpu_affinity::ensure_worker_mask(&[5]);
     crate::net::pin_thread(5);
     let mut prev: Vec<u32> = Vec::new();
     let mut snaps: HashMap<u64, KvSnapshot> = HashMap::new();
@@ -264,7 +282,7 @@ pub fn node_loop(
             Op::ApplySchemaMask { rows, words, nw, flags } => {
                 g.apply_schema_mask(ws, rows, &words, nw, &flags)?;
             }
-            Op::VerifyAndSample { segs, graph, taps: want_taps, params, ingest_copy, check } => {
+            Op::VerifyAndSample { segs, graph, taps: want_taps, params, ingest_copy, ingest_lanes, check } => {
                 ensure!(
                     check == prev,
                     "GEMMA4 TP LOCKSTEP BROKEN: head drew {check:?}, rank {} drew {prev:?}",
@@ -282,7 +300,36 @@ pub fn node_loop(
                 };
                 g.verify_lanes(ws, kv, &sv, graph, taps)?;
                 let draws = g.sample(ws, &params)?;
-                if let Some((lane, pos0)) = ingest_copy {
+                if !ingest_lanes.is_empty() {
+                    let mut spans: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(ingest_lanes.len());
+                    let mut row_offs: Vec<usize> = Vec::with_capacity(segs.len());
+                    let mut off = 0usize;
+                    for (_, toks, _) in &segs {
+                        row_offs.push(off);
+                        off += toks.len();
+                    }
+                    for idx in ingest_lanes {
+                        if let Some((lane, toks, pos0)) = segs.get(idx) {
+                            let r0 = row_offs[idx];
+                            let cnt = toks.len();
+                            let n_commit = if cnt >= 2 {
+                                let (n_acc, _) = accept_greedy(&toks[1..], &draws[r0..r0 + cnt]);
+                                n_acc + 1
+                            } else {
+                                1
+                            };
+                            kv.pos[*lane] = *pos0 + n_commit;
+                            if want_taps {
+                                spans.push((*lane, r0, n_commit, *pos0));
+                            }
+                        }
+                    }
+                    if want_taps && !spans.is_empty() {
+                        if let Some((d, dw, dkv)) = dflash.as_mut() {
+                            d.ingest_taps_batch(g, ws, dw, dkv, &spans)?;
+                        }
+                    }
+                } else if let Some((lane, pos0)) = ingest_copy {
                     let n_commit = if segs.len() == 1 && segs[0].1.len() >= 2 {
                         let (n_acc, _) = accept_greedy(&segs[0].1[1..], &draws);
                         n_acc + 1
@@ -343,9 +390,17 @@ pub fn node_loop(
                 prev = target_draws;
             }
             Op::Logits { n } => { let _ = g.logits_host(ws, n)?; }
+            Op::LogSoftmaxTop64 { rows, probe_ids, softcap } => {
+                let _ = g.gather_log_softmax_and_top64(ws, rows, &probe_ids, softcap)?;
+            }
             Op::DFlashIngest { lane, n_rows, pos0 } => {
                 if let Some((d, dw, dkv)) = dflash.as_mut() {
                     d.ingest_taps(g, ws, dw, dkv, lane, n_rows, pos0)?;
+                }
+            }
+            Op::DFlashIngestBatch { spans } => {
+                if let Some((d, dw, dkv)) = dflash.as_mut() {
+                    d.ingest_taps_batch(g, ws, dw, dkv, &spans)?;
                 }
             }
             Op::DFlashDraft { lane, anchor, pos, block_size, samp } => {
@@ -370,33 +425,34 @@ pub fn node_loop(
                 let (_n_acc, bonus, _judged) = g.copy_prefill_verify(ws, kv, lane, pos0, &ids, samp0, taps)?;
                 prev = vec![bonus];
             }
-            Op::SnapSave { lane, key } => {
+            Op::SnapSave { lane, key, row_start } => {
                 if !snaps.contains_key(&key) {
-                    let need_toks = kv.pos[lane];
-                    while snaps.len() >= crate::gemma4::serve::PREFIX_CACHE_MAX_ENTRIES
-                        || (!snap_order.is_empty() && snap_tokens + need_toks > crate::gemma4::serve::PREFIX_CACHE_MAX_TOKENS)
-                    {
-                        if let Some(k0) = snap_order.pop_front() {
-                            if let Some(old) = snaps.remove(&k0) {
-                                snap_tokens = snap_tokens.saturating_sub(old.pos);
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    let mut snap = kv.save_snapshot(&g.dev, lane)?;
+                    let mut snap = kv.save_snapshot_from(&g.dev, lane, row_start)?;
                     if let Some((d, _, dkv)) = dflash.as_ref() {
                         snap.dflash = Some(dkv.save_snapshot(&d.dev, lane)?);
                     }
-                    snap_tokens += snap.pos;
+                    snap_tokens += snap.pos.saturating_sub(snap.row_start);
                     snap_order.push_back(key);
                     snaps.insert(key, snap);
                 }
             }
-            Op::SnapRestore { lane, key } => {
-                if let Some(snap) = snaps.get(&key) {
-                    kv.restore_snapshot(&g.dev, lane, snap)?;
-                    if let (Some((d, _, dkv)), Some(ds)) = (dflash.as_mut(), snap.dflash.as_ref()) {
+            Op::SnapRestore { lane, key, parts } => {
+                if parts.is_empty() {
+                    if let Some(snap) = snaps.get(&key) {
+                        kv.restore_snapshot(&g.dev, lane, snap)?;
+                        if let (Some((d, _, dkv)), Some(ds)) = (dflash.as_mut(), snap.dflash.as_ref()) {
+                            dkv.restore_snapshot(&d.dev, lane, ds)?;
+                        }
+                    }
+                } else if let Some(leaf) = snaps.get(&key) {
+                    let mut chain: Vec<(&KvSnapshot, usize, usize)> = Vec::with_capacity(parts.len());
+                    for &(pk, lo, hi) in &parts {
+                        if let Some(ps) = snaps.get(&pk) {
+                            chain.push((ps, lo, hi));
+                        }
+                    }
+                    kv.restore_snapshot_chain(&g.dev, lane, &chain, leaf)?;
+                    if let (Some((d, _, dkv)), Some(ds)) = (dflash.as_mut(), leaf.dflash.as_ref()) {
                         dkv.restore_snapshot(&d.dev, lane, ds)?;
                     }
                 }
@@ -405,13 +461,51 @@ pub fn node_loop(
                 let mut removed = false;
                 for k in keys {
                     if let Some(old) = snaps.remove(&k) {
-                        snap_tokens = snap_tokens.saturating_sub(old.pos);
+                        snap_tokens = snap_tokens.saturating_sub(old.pos.saturating_sub(old.row_start));
                         removed = true;
                     }
                 }
                 if removed {
                     snap_order.retain(|k| snaps.contains_key(k));
                     crate::uma_mem::trim(&g.dev);
+                }
+            }
+            Op::VmmBootAgree { digest } => {
+                let mine = kv.vmm_boot_digest();
+                ensure!(
+                    mine == digest,
+                    "GEMMA4 TP KV-VMM BOOT MISMATCH: head digest={digest:#018x}, rank {} digest={mine:#018x}",
+                    g.rank.rank
+                );
+            }
+            Op::VmmPrepare { lane, keep_rows, want_rows, evict } => {
+                if let Some(pool) = kv.vmm_pool.as_ref() {
+                    let st = crate::gemma4::gpu::G4Kernels::global(&g.dev)?.stream.get();
+                    for v in evict {
+                        pool.truncate(v, 0, st)?;
+                    }
+                    pool.privatize_past(lane, keep_rows, st)?;
+                    if want_rows > 0 {
+                        pool.ensure(lane, want_rows)?;
+                    }
+                }
+            }
+            Op::VmmFork { src, dst, reuse, want_rows, evict, copy_dflash } => {
+                if let Some(pool) = kv.vmm_pool.as_ref() {
+                    let st = crate::gemma4::gpu::G4Kernels::global(&g.dev)?.stream.get();
+                    for v in evict {
+                        pool.truncate(v, 0, st)?;
+                    }
+                }
+                let _ = kv.vmm_fork_from(&g.dev, src, dst, reuse, want_rows)?;
+                if copy_dflash {
+                    if let Some((d, _, dkv)) = dflash.as_mut() {
+                        dkv.copy_lane(&d.dev, src, dst, reuse)?;
+                    }
+                    if let Some(ref trk) = ws.hidraft {
+                        let st = crate::gemma4::gpu::G4Kernels::global(&g.dev)?.stream.get();
+                        trk.copy_lane_means(st, src, dst)?;
+                    }
                 }
             }
             Op::Shutdown => return Ok(()),

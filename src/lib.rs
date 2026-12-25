@@ -12,6 +12,12 @@ pub mod vision_encoder;
 pub mod vision_gpu;
 pub mod gpu;
 pub mod ptx_embed; // EMB1: every PTX module embedded at compile time (one-file deploy)
+/// Multi-SQE io_uring whole-file shard reader (saturates NVMe queue depth regardless of read-ahead).
+pub mod load_pf;
+/// Opt-in bitwise-invariant numerics contract (`--numerics auto|bitwise`).
+pub mod numerics;
+/// Trans-KV (`arXiv:2612.16389`): offline query-energy `E[q_j^2]` loader & static mixed `K4/K2` SealKV allocator.
+pub mod trans_kv;
 /// S-B9-REL-PPL: alignment-safe reads of file-derived bytes (safetensors offsets are not
 /// guaranteed aligned; a bare `bytemuck::cast_slice` panics on them).
 pub mod podread;
@@ -47,20 +53,43 @@ pub fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         })
 }
 
+/// Shared `--tp [N]` parser for all model families: `--tp=N` -> `Some(N)`, `--tp N` -> `Some(N)`,
+/// bare `--tp` (followed by another flag or end of argv) -> `Some(2)`, absent -> `None`.
+pub fn parse_tp_world(args: &[String]) -> Option<usize> {
+    for (i, a) in args.iter().enumerate() {
+        if let Some(v) = a.strip_prefix("--tp=") {
+            return v.parse::<usize>().ok();
+        }
+        if a == "--tp" {
+            if let Some(next) = args.get(i + 1) {
+                if !next.starts_with('-') {
+                    return next.parse::<usize>().ok();
+                }
+            }
+            return Some(2);
+        }
+    }
+    None
+}
+
 pub mod quant;
 pub mod mxfp4;
 pub mod exl3;
 pub mod inkling2; // INKLING2: looped Inkling-2 family (PLAN/INKLING2_MINI_PORT.md) — own tree, one-line dispatches
 pub mod ling32; // LING32: inclusionAI/Ling-3.2-air (bailing_moe_v3_vl) — own tree src/ling32/, kernels/gpu_ling32*
 pub mod flint; // FLINT: RecursiveSI/flint-v1.1 & flint-v1.1-nvfp4 — own tree src/flint/, kernels/gpu_flint*
+pub mod muse_glimmer; // MUSE_GLIMMER: Meta Muse-Glimmer-1.5-30B (NVFP4 + W4A4 + BF12 + MXFP8 ViT + DFlash2) — src/muse_glimmer/, kernels/gpu_muse_glimmer*
 pub mod kimi31; // KIMI31: moonshotai/Kimi-K3.1-Pro (kimi_k31, EXL3 MCG/MUL1 + AttnRes + KDA + DSA + Latent MoE)
 pub mod naive; // NAIVE: Naive-N0.5-Flash family (PLAN/NAIVE_N05_PORT.md) — own tree, copies + one-line dispatches
 pub mod dsv41; // DSV41: DeepSeek-V4.1-Flash family (PLAN/DSV41_PLAN_2026-11-18.md) — own tree src/dsv41/, kernels/gpu_dsv41*
 pub mod gemma4; // GEMMA4: Google Gemma 4 family (EXL3 2-8b + Velo-Fabric TP1/2/3/4/6/8 + DFlash + 550M ViT)
+pub mod glm53; // GLM53: zai-org/GLM-5.3 (glm_moe_dsa) & GLM-5.3-Flash (glm5_next) — src/glm53/, kernels/gpu_glm53*
+pub mod hy4; // HY4: tencent/Hy4-flash (hy_v4_flash, TFP5 v5 + CHALICE-NVFP4 + Engram + 5L DFly2 + 27L ViT) — src/hy4/, kernels/gpu_hy4*
 pub mod dist;  // VELO-FABRIC v2: GSPMD-style ShardedTensor + lazy PartialSum + declarative ShardPlan + reusable FabricXport
 pub mod elastic_pool; // Wave 5 (C4): Elastic Sub-Cluster Pool (DP2xTP4 / DP2xTP3 / DP8xTP1) + prefix-aware streaming HTTP router
 pub mod kelly_sched;  // Wave 7 (C32a/C42): Unified Kelly-Stall admission/prefill scheduler + Sarathi-Serve chunked-prefill piggybacking
 pub mod bf12;
+pub mod vmm_arena; // ST-PTX-001: Cross-family 2 MiB-page CUDA VMM pinned weight arena (`VmmArena` + `WeightBuf`)
 pub mod suffix_draft;  // Wave 2 (C26/C27/C28/C40): B32-native lossless bf12 packing + Grace NEON byte-plane LZ4 codec
 pub mod l2_pin; // Frontier 7 #1: GB10 18 MiB persisting L2 cache window pinning
 pub mod stage_cache; // Cross-family O_DIRECT post-repack flat binary NVMe stage cache (--stage-cache)
@@ -88,7 +117,12 @@ pub mod batch;
 pub mod tel;
 pub mod dispatch_assert;
 pub mod sampler;
+pub mod reasoning_opts;
+pub mod request_opts;
+pub mod regime;
 pub mod think_budget;
+pub mod anti_spin;
+pub mod epistemic;
 pub mod tool_trace;
 pub mod tool_scrub;
 pub mod tools;
@@ -96,6 +130,8 @@ pub mod kv_cache;
 pub mod engine;
 pub mod tokenizer;
 pub mod server;
+pub mod serve_kit;
+pub mod gpu_kit;
 pub mod metrics;
 pub mod mtp_reprobe;
 pub mod lane_pack; // S-B9-CF-PACK4: --lane-pack (pure decision; the arm lives in exl3_serve)
@@ -104,10 +140,13 @@ pub mod kv_vmm; // KVPOOL (fork): shared physical pool behind the position plane
 pub mod kv_spill; // LANERES2: --kv-spill (pure spill policy + disk store; the arm lives in exl3_serve/exl3_forward)
 pub mod turn_resume; // TURNRESUME: --turn-resume / --next-turn-prefill (hints, pick rules, counters; the arm lives in exl3_serve)
 pub mod prefix_pool; // PFXPOOL: prompt states kept in memory across lanes (policy; the arm lives in exl3_serve/exl3_forward)
+pub mod prefix_audit; // --prefix-audit: deterministic JSON/tool canonicalization & near-miss prefix divergence auditor
+pub mod hidraft; // --hidraft: UMA-native hierarchical SWA-2048 drafter KV archive + contiguous slot RoPE re-positioning
 pub mod otel;
 pub mod net;
 // HOST / RO-7: big-core detection + pinning of the serving engine's critical host threads.
 pub mod cpu_affinity;
+pub mod host_pool; // Zero-idle-CPU persistent Grace X925 worker pool & big.LITTLE dynamic work-stealing
 pub mod host_wait; // CPUIDLE: --gpu-wait spin|hybrid|block (how the host waits for the GPU)
 pub mod thermal; // NIGHT1: the thermal governor (--thermal-guard / --thermal-soft-c / --thermal-hard-c)
 pub mod pp;
@@ -123,6 +162,7 @@ pub mod dsv4_cpu;
 pub mod dsv4_moe;
 pub mod ergo; // ERGO: Amazon-FMR/Ergo (1.1T / 55B MXFP4 MoE) + Amazon-FMR/Ergo-dspark (3.24B block-8 DSpark)
 pub mod minicpm5; // MINICPM5: openbmb/MiniCPM5-15B-A2.5B (Asym-TFQ5 + Raw BF16) + DotH-DWarp-v1 (block-16 DWarp)
+pub mod nemochonk; // NEMOCHONK: Mistral 5 Nano-95B & Flash-422B (GDP + DSA MQA + wide_residual + LatentMoE + MTP + Pixtral ViT)
 pub mod dsv4_gpu;
 pub mod dsv4_attn;
 pub mod dsv4_comp;
@@ -140,6 +180,10 @@ pub mod json_schema;
 // gpu.rs GptqTap/GptqHess/IGS surface that only exists after the gpu.rs merge.
 pub mod ple;
 pub mod ple_cache; // Cross-family automatic local-NVMe PLE streaming cache (--ple-local-cache, --ple-cache-dir)
+pub mod tier_io; // Phase 1: neutral Dual-QoS O_DIRECT io_uring storage engine, SlackTier & zero-repack TFP5 extents
+pub mod moe_tier; // Phase 2: neutral 3-tier MoE expert streaming (L1 VMM + L2 discrete DDR5 + L3 NVMe + Tideway)
+pub mod dma_bypass; // Zero-copy pinned DEVICEMAP step-input/output staging (DMA-bypass)
+pub mod host_kv_stage; // Host-RAM Tier-2 PrefixPool double-buffered GPU stage-then-scatter
 pub mod tfq5;
 pub mod memwatch;
 pub mod w4a4;
@@ -149,6 +193,7 @@ pub mod cuda_graph;
 pub mod uma_mem;
 /// Machine-checked Cross-Family Capability Matrix & Anti-Drift Governance Registry.
 pub mod family_caps;
+pub mod state_mem_weight;
 /// Neutral I/O re-export facade so families import `crate::io::ShardReader` rather than `crate::exl3::*`.
 pub mod io {
     pub use crate::exl3::{ShardReader, PREFETCH_WINDOW_UMA};
@@ -172,7 +217,7 @@ pub struct Usage {
     pub prompt_tokens_details: PromptTokensDetails,
 }
 
-/// The `usage.prompt_tokens_details` object (OpenAI / vLLM convention).
+/// The `usage.prompt_tokens_details` object (OpenAI API convention).
 /// `cached_tokens` counts prompt tokens served from the prefix cache (prefill
 /// skipped); 0 on a fresh prefill or an engine without a prefix cache.
 #[derive(Serialize, Clone, Debug, Default)]
@@ -180,7 +225,7 @@ pub struct PromptTokensDetails {
     pub cached_tokens: usize,
 }
 
-/// llama.cpp-compatible timing block, emitted as a top-level extension next to `usage`.
+/// Extended request timing block, emitted as a top-level extension next to `usage`.
 /// `prompt_*` spans request-submit -> first token (TTFT); `predicted_*` spans first-token -> end.
 #[derive(Serialize, Clone, Debug)]
 pub struct Timings {

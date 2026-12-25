@@ -33,6 +33,7 @@ impl ApiError {
 pub struct Defaults {
     pub max_seq_len: usize,
     pub image_token_id: u32,
+    pub reasoning_defaults: crate::reasoning_opts::ServerReasoningDefaults,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +54,7 @@ pub struct Rendered {
     /// Filled by `vision::serve::prepare` when images are present.
     pub vision: Option<std::sync::Arc<crate::ling32::vision::serve::VisionReq>>,
     pub enable_thinking: bool,
+    pub think_budget_choice: crate::request_opts::BudgetChoice,
     pub catalogue: ToolCatalogue,
     pub tools_offered: bool,
     pub tool_choice: ToolChoice,
@@ -81,7 +83,7 @@ pub fn render(body: &Value, d: &Defaults, tok: &QwenTokenizer) -> Result<Rendere
         .and_then(|m| m.as_array())
         .filter(|a| !a.is_empty())
         .ok_or_else(|| ApiError::bad("'messages' must be a non-empty list"))?;
-    let messages: Vec<ChatMessage> = msgs_json
+    let mut messages: Vec<ChatMessage> = msgs_json
         .iter()
         .enumerate()
         .map(|(i, m)| serde_json::from_value::<ChatMessage>(m.clone()).map_err(|e| ApiError::bad(format!("messages[{i}]: {e}"))))
@@ -102,11 +104,23 @@ pub fn render(body: &Value, d: &Defaults, tok: &QwenTokenizer) -> Result<Rendere
         Some(_) => return Err(ApiError::bad("'tools' must be a list")),
     };
     let (choice, named) = parse_tool_choice(body.get("tool_choice"))?;
+    let keep_none = crate::request_opts::keep_tools_when_none_enabled();
+    let prompt_has_tools = !tools_in.is_empty() && (choice != ToolChoice::None || keep_none);
     let offered = !tools_in.is_empty() && choice != ToolChoice::None;
-    let prompt_tools: Option<&[Value]> = if offered { Some(&tools_in) } else { None };
+    let prompt_tools: Option<&[Value]> = if prompt_has_tools { Some(&tools_in) } else { None };
     let mut catalogue = if offered { ToolCatalogue::from_openai_tools(&tools_in) } else { ToolCatalogue::default() };
     if let Some(n) = named.as_deref() {
         catalogue = catalogue.only(n);
+    }
+    let tc_act = match (&choice, named.as_deref()) {
+        (ToolChoice::Auto, _) => crate::request_opts::ToolChoiceAction::Auto,
+        (ToolChoice::None, _) => crate::request_opts::ToolChoiceAction::None,
+        (ToolChoice::Required, _) => crate::request_opts::ToolChoiceAction::Required,
+        (ToolChoice::Named, Some(n)) => crate::request_opts::ToolChoiceAction::Named(n.to_string()),
+        (ToolChoice::Named, None) => crate::request_opts::ToolChoiceAction::Auto,
+    };
+    if let Some(line) = tc_act.force_line(prompt_has_tools, keep_none) {
+        crate::request_opts::append_force_line_to_chat_messages(&mut messages, &line);
     }
 
     let kw = body.get("chat_template_kwargs").filter(|v| !v.is_null());
@@ -116,16 +130,17 @@ pub fn render(body: &Value, d: &Defaults, tok: &QwenTokenizer) -> Result<Rendere
         }
     }
     let mut kwargs = kw.cloned().unwrap_or_else(|| serde_json::json!({}));
-    let enable_thinking = kwargs
-        .get("enable_thinking")
-        .and_then(|v| v.as_bool())
-        .or_else(|| body.get("enable_thinking").and_then(|v| v.as_bool()))
-        .unwrap_or(true);
+    let resolved = crate::reasoning_opts::resolve_request(body, &d.reasoning_defaults, true)
+        .map_err(ApiError::bad)?;
+    let enable_thinking = resolved.enable_thinking;
     kwargs["enable_thinking"] = Value::Bool(enable_thinking);
     let prompt_text = tok
         .apply_chat_template(&messages, prompt_tools, None, Some(&kwargs), ThinkingMode::Auto)
         .map_err(|e| ApiError::bad(format!("{e:#}")))?;
-    let prompt_ids = tok.encode(&prompt_text, false).map_err(|e| ApiError::bad(format!("tokenizer: {e:#}")))?;
+    let trunc_limit = crate::request_opts::parse_truncate_prompt_tokens(body).map_err(ApiError::bad)?;
+    let mut prompt_ids = tok.encode(&prompt_text, false).map_err(|e| ApiError::bad(format!("tokenizer: {e:#}")))?;
+    crate::request_opts::apply_truncate_prompt_tokens(&mut prompt_ids, trunc_limit, n_images > 0)
+        .map_err(ApiError::bad)?;
     if prompt_ids.is_empty() {
         return Err(ApiError::bad("rendered prompt is empty"));
     }
@@ -159,6 +174,7 @@ pub fn render(body: &Value, d: &Defaults, tok: &QwenTokenizer) -> Result<Rendere
         image_urls,
         vision: None,
         enable_thinking,
+        think_budget_choice: resolved.budget_choice,
         catalogue,
         tools_offered: offered,
         tool_choice: choice,

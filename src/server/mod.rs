@@ -37,7 +37,7 @@ use crate::tokenizer::{QwenTokenizer, ChatMessage, ToolCall, ThinkingMode};
 use crate::{Usage, Timings, make_timings, PromptTokensDetails};
 
 mod sse;
-mod helpers;
+pub(crate) mod helpers;
 mod engine;
 mod reasoning;
 mod logprobs;
@@ -52,6 +52,7 @@ mod shell;
 
 pub use self::sse::*;
 use self::helpers::*;
+pub use self::helpers::generation_room;
 pub use self::engine::*;
 pub use self::reasoning::*;
 use self::logprobs::*;
@@ -86,15 +87,33 @@ impl SamplingDefaults {
     /// card (its instruct recommendation 0.7 / 0.8 / 20 is not in the file), else the same
     /// triple. Returns the defaults and a one-word provenance for the boot line.
     pub fn from_pack(model_dir: &str, fallback: Self) -> (Self, &'static str) {
-        let path = format!("{}/generation_config.json", model_dir.trim_end_matches('/'));
-        let Ok(txt) = std::fs::read_to_string(&path) else { return (fallback, "built-in (no generation_config.json)"); };
-        let Ok(j) = serde_json::from_str::<serde_json::Value>(&txt) else { return (fallback, "built-in (generation_config.json unreadable)"); };
-        let Some(t) = j.get("temperature").and_then(|v| v.as_f64()) else { return (fallback, "built-in (generation_config.json has no temperature)"); };
-        let top_p = j.get("top_p").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-        let top_k = j.get("top_k").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        let think = (t as f32, top_p, top_k);
+        let dir = std::path::Path::new(model_dir);
+        let path = dir.join("generation_config.json");
+        let Ok(txt) = std::fs::read_to_string(&path) else {
+            return (fallback, "built-in (no generation_config.json)");
+        };
+        let Ok(j) = serde_json::from_str::<serde_json::Value>(&txt) else {
+            return (fallback, "built-in (generation_config.json unreadable)");
+        };
+        let has_any = j.get("temperature").is_some()
+            || j.get("top_p").is_some()
+            || j.get("top_k").is_some()
+            || j.get("do_sample").is_some();
+        if !has_any {
+            return (fallback, "built-in (generation_config.json has no sampling fields)");
+        }
+        let think = crate::request_opts::load_gen_sampling_defaults(
+            dir,
+            fallback.think.0,
+            fallback.think.1,
+            fallback.think.2,
+        );
+        let is_q4_pack = std::fs::read_to_string(dir.join("config.json")).ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|j| j.get("model_type").and_then(|v| v.as_str()).map(str::to_owned))
+            .map_or(false, |mt| matches!(mt.as_str(), "qwen4_moe" | "qwen4_moe_text" | "qwen4_exp" | "qwen4"));
         let qwen38 = fallback.think == Self::QWEN38_CARD.think && fallback.no_think == Self::QWEN38_CARD.no_think;
-        let no_think = if qwen38 { Self::QWEN38_CARD.no_think } else { think };
+        let no_think = if qwen38 || is_q4_pack { Self::QWEN38_CARD.no_think } else { think };
         (Self { think, no_think }, "generation_config.json")
     }
 
@@ -221,6 +240,9 @@ pub struct AppState {
     /// Some = the lock-free-ring sink; the SSE chunk hooks below forward the SAME chunk bytes
     /// (single source of truth) and the timer-polled sender exports them (crate::otel).
     pub otel: Option<std::sync::Arc<crate::otel::OtelSink>>,
+    /// Native mid-thought epistemic web-lookup runtime (`--cognitive-lookup`). `None` = OFF (default):
+    /// zero overhead, zero extra logprobs, zero behavior change.
+    pub epistemic: Option<std::sync::Arc<crate::epistemic::EpistemicRuntime>>,
 }
 
 async fn list_models(State(state): State<AppState>) -> Response {
@@ -328,8 +350,10 @@ struct ChatCompletionRequest {
     #[serde(default)]
     model: Option<String>,
     messages: Vec<ChatMessage>,
+    #[serde(default, deserialize_with = "deserialize_max_tokens_choice")]
+    max_tokens: crate::request_opts::BudgetChoice,
     #[serde(default)]
-    max_tokens: Option<usize>,
+    n: Option<serde_json::Value>,
     /// None = not sent: the server's per-mode default applies (AppState::sampling_defaults).
     #[serde(default)]
     temperature: Option<f32>,
@@ -363,8 +387,8 @@ struct ChatCompletionRequest {
     /// Stop sequences: accept either a string or a list of strings (OpenAI spec).
     #[serde(default, deserialize_with = "deserialize_stop")]
     stop: Vec<String>,
-    /// vLLM-compat: suppress EOS until this many tokens (llama-benchy --exact-tg).
-    #[serde(default)]
+    /// Suppress EOS until this many tokens have been generated (`-1` or `0` = disabled).
+    #[serde(default, deserialize_with = "deserialize_min_tokens")]
     min_tokens: Option<usize>,
     /// vLLM-compat: never stop on EOS (--exact-tg).
     #[serde(default)]
@@ -379,9 +403,9 @@ struct ChatCompletionRequest {
     #[serde(default)]
     tool_choice: Option<serde_json::Value>,
     /// Per-request reasoning effort: 'none'|'minimal'|'low'|'medium'|'high'|'xhigh'|'max' (or family
-    /// aliases 'no_think'|'off'), forwarded to the model's chat template after family normalization.
-    /// Overrides the server's --reasoning-effort default.
-    #[serde(default)]
+    /// aliases 'no_think'|'off', or numeric 0 / 0.0..=1.0), forwarded to the model's chat template
+    /// after family normalization. Overrides the server's --reasoning-effort default.
+    #[serde(default, deserialize_with = "crate::reasoning_opts::deserialize_effort_opt")]
     reasoning_effort: Option<String>,
     /// OpenAI / OpenRouter / OpenCode nested reasoning object (e.g. `{"effort": "low"}`,
     /// `{"enabled": false}`, `{"effort": "low", "max_tokens": 2048}`), or string/bool shorthand.
@@ -417,6 +441,12 @@ struct ChatCompletionRequest {
     /// offending keyword. `{"type":"text"}`/absent = unconstrained, exactly as before.
     #[serde(default)]
     response_format: Option<serde_json::Value>,
+    #[serde(default)]
+    guided_json: Option<serde_json::Value>,
+    #[serde(default)]
+    parallel_tool_calls: Option<bool>,
+    #[serde(default)]
+    think_budget: Option<serde_json::Value>,
     /// vLLM/SGLang-compatible `chat_template_kwargs`: an ARBITRARY dict forwarded to the model's
     /// own chat template (W1, Phase 13: the customer's `{"enable_thinking": false}` used to be
     /// dropped by serde and the model kept thinking). `enable_thinking` (bool) selects the
@@ -435,8 +465,8 @@ struct ChatCompletionRequest {
     /// are sent it WINS, as in vLLM (`max_completion_tokens or max_tokens`). It used to be dropped
     /// by serde, so a client sending max_completion_tokens=65536 next to a default max_tokens was
     /// silently capped at the latter.
-    #[serde(default)]
-    max_completion_tokens: Option<usize>,
+    #[serde(default, deserialize_with = "deserialize_max_tokens_choice")]
+    max_completion_tokens: crate::request_opts::BudgetChoice,
     /// Every top-level field this server does not read, kept only so it can be LOGGED by name:
     /// an accepted-and-ignored parameter must be visible in the log, never silent.
     #[serde(flatten)]
@@ -493,18 +523,19 @@ fn deserialize_top_k<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<us
     }
 }
 
+fn deserialize_max_tokens_choice<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<crate::request_opts::BudgetChoice, D::Error> {
+    use serde::Deserialize;
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    crate::request_opts::parse_budget_choice(v.as_ref(), "max_tokens", true)
+        .map_err(serde::de::Error::custom)
+}
+
 fn deserialize_stop<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     use serde::Deserialize;
-    let v: serde_json::Value = serde_json::Value::deserialize(d)?;
-    Ok(match v {
-        serde_json::Value::Null => vec![],
-        serde_json::Value::String(s) => vec![s],
-        serde_json::Value::Array(a) => a.into_iter().filter_map(|x| x.as_str().map(String::from)).collect(),
-        _ => vec![],
-    }
-    // S-B9-REL-INTEG B2: an EMPTY stop string matches at offset 0 of every text, which emptied the reply
-    // (non-streaming did it before the stream fix too); it stops nothing, so it is not a stop string.
-    .into_iter().filter(|s| !s.is_empty()).collect())
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    crate::request_opts::parse_stops(v.as_ref()).map_err(serde::de::Error::custom)
 }
 
 #[derive(Serialize)]
@@ -567,6 +598,7 @@ pub(crate) struct ChatSse {
     pub starts_in_reasoning: bool,
     pub tool_hold: Option<&'static str>,
     pub parse_as_tool_calls: bool,
+    pub max_calls: Option<usize>,
     /// The content is a schema-constrained document: never re-enter reasoning on a think tag
     /// inside it (`split_constrained`).
     pub literal_content: bool,
@@ -584,6 +616,10 @@ pub(crate) struct ChatSse {
     pub scrub: crate::tool_scrub::Scrubber,
     /// TURNRESUME: renders the next request's history once the reply is done (None = --next-turn-prefill off).
     pub next_turn: Option<NextTurn>,
+    /// Per-token raw bytes lookup for streaming chat `logprobs` (`None` when unrequested or withheld).
+    pub logprobs_bytes: Option<Arc<dyn Fn(u32) -> Vec<u8> + Send + Sync>>,
+    /// `--prefix-audit warn|canon`: lightweight prompt snapshot evaluated once at `TokEvent::Admitted` (`None` when off).
+    pub audit_snap: Option<crate::prefix_audit::AuditSnap>,
 }
 
 /// TURNRESUME (--next-turn-prefill): what the server needs to render this conversation the way its NEXT request will
@@ -626,10 +662,11 @@ impl NextTurn {
                 .any(|m| m.role == "assistant" && m.reasoning_content.as_deref().map_or(false, |r| !r.trim().is_empty()));
             let mut msgs = self.messages;
             msgs.push(NextTurn::reply_message(echo, reasoning, content, tool_calls));
-            match self.tokenizer.apply_chat_template_no_gen(&msgs, self.tools.as_deref(), self.effort.as_deref(),
-                                                            self.kwargs.as_ref(), self.thinking)
-                .and_then(|s| self.tokenizer.encode(&s, true)) {
-                Ok(ids) => crate::turn_resume::post(ids),
+            match self.tokenizer.encode_chat_template_no_gen(
+                &msgs, self.tools.as_deref(), self.effort.as_deref(),
+                self.kwargs.as_ref(), self.thinking, true,
+            ) {
+                Ok((_, ids)) => crate::turn_resume::post(ids),
                 Err(e) => crate::dreprintln!("[req] next-turn render failed (no background prefill for this reply): {e:#}"),
             }
         };
@@ -658,8 +695,12 @@ struct CompletionRequest {
     /// vLLM accepts string | token-id array (token arrays are used verbatim, untokenized).
     #[serde(default)]
     prompt: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "deserialize_max_tokens_choice")]
+    max_tokens: crate::request_opts::BudgetChoice,
     #[serde(default)]
-    max_tokens: Option<usize>,
+    n: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "deserialize_stop")]
+    stop: Vec<String>,
     #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
@@ -668,10 +709,12 @@ struct CompletionRequest {
     top_k: Option<usize>,
     #[serde(default)]
     stream: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_min_tokens")]
     min_tokens: Option<usize>,
     #[serde(default)]
     ignore_eos: Option<bool>,
+    #[serde(default)]
+    truncate_prompt_tokens: Option<usize>,
     #[serde(default)]
     seed: Option<u64>,
     /// THINKBUDGET1: vLLM's `thinking_token_budget` — the most tokens this request may spend inside
@@ -701,9 +744,31 @@ struct CompletionRequest {
     /// OpenAI `/v1/completions` `echo`: prepend the prompt text to the returned completion text.
     #[serde(default)]
     echo: bool,
-    /// vLLM-compatible `prompt_logprobs` (0..=20): return teacher-forced prompt logprobs.
+    /// Return teacher-forced prompt logprobs (0..=20) on `/v1/completions`.
     #[serde(default)]
     prompt_logprobs: Option<u32>,
+    /// Render `logprobs.tokens` and `top_logprobs` keys as `token_id:<id>` instead of decoded
+    /// strings, while keeping `text_offset` aligned to the actual decoded completion text.
+    #[serde(default)]
+    return_tokens_as_token_ids: bool,
+}
+
+/// Deserialize `min_tokens`: null/absent/-1/0 -> `Some(0)` or `None`, positive int -> `Some(n)`,
+/// `< -1` / float / non-number -> serde error (HTTP 400).
+fn deserialize_min_tokens<'de, D>(de: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v: Option<serde_json::Value> = Option::deserialize(de)?;
+    match v {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(val) => {
+            let wrap = serde_json::json!({ "min_tokens": val });
+            crate::request_opts::parse_min_tokens(&wrap)
+                .map(Some)
+                .map_err(serde::de::Error::custom)
+        }
+    }
 }
 
 pub fn create_router(state: AppState) -> Router {

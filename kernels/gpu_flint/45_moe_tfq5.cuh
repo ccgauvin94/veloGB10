@@ -138,16 +138,131 @@ __device__ __forceinline__ void fl_tfq5_mma_block_fp16(
         } \
     } while (0)
 
+// ST-MOE-056: 128-bit LDG.E.CS.128 coalesced half-block register staging + direct SMEM unpack.
+__device__ __forceinline__ uint32_t fl_tfq5_ld_cs_u32(const uint32_t* p) {
+    uint32_t v; asm("ld.global.cs.b32 %0, [%1];" : "=r"(v) : "l"(p)); return v;
+}
+__device__ __forceinline__ uint4 fl_tfq5_ld_cs_u4(const uint4* p) {
+    uint4 v;
+    asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+__device__ __forceinline__ uint32_t fl_tfq5_pack_u16(uint32_t lo, uint32_t hi) {
+    uint32_t r; asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(r) : "r"(lo), "r"(hi)); return r;
+}
+template <uint32_t SH>
+__device__ __forceinline__ uint32_t fl_tfq5_ext16_c(uint32_t hi32, uint32_t lo32) {
+    if constexpr (SH == 48u) return hi32 >> 16;
+    else if constexpr (SH == 40u) { uint32_t r; asm("prmt.b32 %0, %1, 0, 0x4421;" : "=r"(r) : "r"(hi32)); return r; }
+    else if constexpr (SH == 32u) { uint32_t r; asm("prmt.b32 %0, %1, 0, 0x4410;" : "=r"(r) : "r"(hi32)); return r; }
+    else if constexpr (SH > 32u)  return (hi32 >> (SH - 32u)) & 0xFFFFu;
+    else if constexpr (SH == 16u) return lo32 >> 16;
+    else if constexpr (SH == 8u)  { uint32_t r; asm("prmt.b32 %0, %1, 0, 0x4421;" : "=r"(r) : "r"(lo32)); return r; }
+    else if constexpr (SH == 0u)  { uint32_t r; asm("prmt.b32 %0, %1, 0, 0x4410;" : "=r"(r) : "r"(lo32)); return r; }
+    else if constexpr (SH < 16u)  return (lo32 >> SH) & 0xFFFFu;
+    else                          return __funnelshift_r(lo32, hi32, SH) & 0xFFFFu;
+}
+template <int RATE_X2>
+struct FlTfq5LaneMeta {
+    static constexpr uint32_t KE = static_cast<uint32_t>(RATE_X2) >> 1;
+    static constexpr uint32_t KO = (static_cast<uint32_t>(RATE_X2) + 1u) >> 1;
+    static constexpr uint32_t NW = 4u * static_cast<uint32_t>(RATE_X2);
+    static constexpr bool NEEDS_LO = (48u - 3u * static_cast<uint32_t>(RATE_X2) - KO) < 32u;
+    uint32_t src0, src1, src2, off;
+    bool widx_eq0, widx_le_nw, widx1_le_nw, widx2_le_nw;
+    __device__ __forceinline__ void init(uint32_t lane) {
+        const uint32_t b0 = 16u + 4u * lane * static_cast<uint32_t>(RATE_X2) + KE;
+        const uint32_t widx = b0 >> 5; off = b0 & 31u;
+        src0 = (widx > 0u) ? (widx - 1u) : 0u;
+        src1 = (widx < NW) ? widx : 0u;
+        src2 = (widx + 1u < NW) ? (widx + 1u) : 0u;
+        widx_eq0 = (widx == 0u); widx_le_nw = (widx <= NW);
+        widx1_le_nw = ((widx + 1u) <= NW); widx2_le_nw = ((widx + 2u) <= NW);
+    }
+};
+template <int RATE_X2> struct FlTfq5HalfReg { uint4 r0; };
+template <> struct FlTfq5HalfReg<9>  { uint4 r0, r1; };
+template <> struct FlTfq5HalfReg<10> { uint4 r0, r1; };
+
+template <int RATE_X2>
+__device__ __forceinline__ void fl_tfq5_load_half_reg(
+        const uint32_t* __restrict__ g_src, uint32_t tid, FlTfq5HalfReg<RATE_X2>& reg) {
+    constexpr uint32_t HALF_U4 = 32u * static_cast<uint32_t>(RATE_X2);
+    if ((reinterpret_cast<uintptr_t>(g_src) & 15u) == 0u) {
+        const uint4* s4 = reinterpret_cast<const uint4*>(g_src);
+        if constexpr (HALF_U4 <= 256u) {
+            if (tid < HALF_U4) reg.r0 = fl_tfq5_ld_cs_u4(&s4[tid]);
+        } else {
+            reg.r0 = fl_tfq5_ld_cs_u4(&s4[tid]);
+            if (tid + 256u < HALF_U4) reg.r1 = fl_tfq5_ld_cs_u4(&s4[tid + 256u]);
+        }
+    } else {
+        auto ld4 = [&](uint32_t idx) -> uint4 {
+            const uint32_t* p = g_src + (idx << 2);
+            return make_uint4(fl_tfq5_ld_cs_u32(p + 0u), fl_tfq5_ld_cs_u32(p + 1u),
+                              fl_tfq5_ld_cs_u32(p + 2u), fl_tfq5_ld_cs_u32(p + 3u));
+        };
+        if constexpr (HALF_U4 <= 256u) {
+            if (tid < HALF_U4) reg.r0 = ld4(tid);
+        } else {
+            reg.r0 = ld4(tid);
+            if (tid + 256u < HALF_U4) reg.r1 = ld4(tid + 256u);
+        }
+    }
+}
+template <int RATE_X2>
+__device__ __forceinline__ void fl_tfq5_store_half_smem(
+        uint32_t* __restrict__ sm_dst, uint32_t tid, const FlTfq5HalfReg<RATE_X2>& reg) {
+    constexpr uint32_t HALF_U4 = 32u * static_cast<uint32_t>(RATE_X2);
+    uint4* d4 = reinterpret_cast<uint4*>(sm_dst);
+    if constexpr (HALF_U4 <= 256u) {
+        if (tid < HALF_U4) d4[tid] = reg.r0;
+    } else {
+        d4[tid] = reg.r0;
+        if (tid + 256u < HALF_U4) d4[tid + 256u] = reg.r1;
+    }
+}
+template <int RATE_X2>
+__device__ __forceinline__ void fl_tfq5_mma_half_fp16_smem(
+        float (&blk_acc)[8], const uint32_t* __restrict__ W_sm,
+        const uint16_t* __restrict__ sm_lut, const __half* __restrict__ sm_a,
+        uint32_t kc_base, uint32_t warp, uint32_t lane, const FlTfq5LaneMeta<RATE_X2>& lm) {
+    constexpr uint32_t TW = 4u * static_cast<uint32_t>(RATE_X2);
+    constexpr uint32_t R  = static_cast<uint32_t>(RATE_X2);
+    constexpr uint32_t KO = FlTfq5LaneMeta<RATE_X2>::KO;
+    #pragma unroll
+    for (uint32_t t = 0u; t < 4u; ++t) {
+        const uint32_t* wp = W_sm + (8u * t + warp) * TW;
+        const uint32_t t0 = lm.widx_eq0 ? 0x00005A5Au : (lm.widx_le_nw ? wp[lm.src0] : 0u);
+        const uint32_t t1 = lm.widx1_le_nw ? wp[lm.src1] : 0u;
+        const uint32_t hi32 = __funnelshift_l(t1, t0, lm.off);
+        uint32_t lo32 = 0u;
+        if constexpr (FlTfq5LaneMeta<RATE_X2>::NEEDS_LO) {
+            lo32 = __funnelshift_l(lm.widx2_le_nw ? wp[lm.src2] : 0u, t1, lm.off);
+        }
+        const uint32_t b0_lo = fl_tfq5_pack_u16(sm_lut[(fl_tfq5_ext16_c<48u - 0u * R>(hi32, lo32) * 0x61C88647u) >> 21],
+                                                sm_lut[(fl_tfq5_ext16_c<48u - 0u * R - KO>(hi32, lo32) * 0x61C88647u) >> 21]);
+        const uint32_t b1_lo = fl_tfq5_pack_u16(sm_lut[(fl_tfq5_ext16_c<48u - 1u * R>(hi32, lo32) * 0x61C88647u) >> 21],
+                                                sm_lut[(fl_tfq5_ext16_c<48u - 1u * R - KO>(hi32, lo32) * 0x61C88647u) >> 21]);
+        const uint32_t b0_hi = fl_tfq5_pack_u16(sm_lut[(fl_tfq5_ext16_c<48u - 2u * R>(hi32, lo32) * 0x61C88647u) >> 21],
+                                                sm_lut[(fl_tfq5_ext16_c<48u - 2u * R - KO>(hi32, lo32) * 0x61C88647u) >> 21]);
+        const uint32_t b1_hi = fl_tfq5_pack_u16(sm_lut[(fl_tfq5_ext16_c<48u - 3u * R>(hi32, lo32) * 0x61C88647u) >> 21],
+                                                sm_lut[(fl_tfq5_ext16_c<48u - 3u * R - KO>(hi32, lo32) * 0x61C88647u) >> 21]);
+        fl_tfq5_mma_f16_16x16x16(blk_acc, sm_a, kc_base + t * 16u, b0_lo, b1_lo, b0_hi, b1_hi, lane);
+    }
+}
+
 union FlTfq5SmBuf {
-    __half a[16 * 136];
+    __half a[2][16 * 136];
     float  out[16 * 128];
 };
 
 struct alignas(16) FlTfq5Sm {
     uint16_t    lut[2048];
-    uint16_t    su[128];
-    float       sc[16];
+    float       sc[2][16];
     FlTfq5SmBuf buf;
+    alignas(16) uint32_t w[2][32 * 40];
 };
 
 // 1. Joint Gate (`rx2=5`) + Up (`rx2=6`) Split-K Tensor-Core Pass (`flint_tfq5_gu_part`)
@@ -169,21 +284,33 @@ __device__ __forceinline__ void fl_tfq5_gu_part_body(
 
     for (int m = (int)warp; m < 16; m += 8) {
         if (m >= cnt) {
-            if (lane == 0u) sm.sc[m] = 0.0f;
-            reinterpret_cast<uint2*>(sm.buf.a + m * 136)[lane] = make_uint2(0u, 0u);
+            if (lane == 0u) { sm.sc[0][m] = 0.0f; sm.sc[1][m] = 0.0f; }
+            reinterpret_cast<uint2*>(sm.buf.a[0] + m * 136)[lane] = make_uint2(0u, 0u);
+            reinterpret_cast<uint2*>(sm.buf.a[1] + m * 136)[lane] = make_uint2(0u, 0u);
         }
     }
 
-    for (int bc = bc0; bc < bc1; ++bc) {
-        if (tid < 128u) {
-            sm.su[tid] = __ldg(&su_e[bc * 128 + (int)tid]);
-        }
-        __syncthreads();
+    const uint32_t* W_rb = W_e + (size_t)br * nbc * (64ull * TW);
+    FlTfq5LaneMeta<RATE_X2> lm;
+    lm.init(lane);
+    FlTfq5HalfReg<RATE_X2> hreg;
+    if (bc0 < bc1) {
+        fl_tfq5_load_half_reg<RATE_X2>(W_rb + (size_t)bc0 * (64ull * TW), tid, hreg);
+    }
 
-        const float su0 = __half2float(*reinterpret_cast<const __half*>(&sm.su[lane +  0u]));
-        const float su1 = __half2float(*reinterpret_cast<const __half*>(&sm.su[lane + 32u]));
-        const float su2 = __half2float(*reinterpret_cast<const __half*>(&sm.su[lane + 64u]));
-        const float su3 = __half2float(*reinterpret_cast<const __half*>(&sm.su[lane + 96u]));
+    for (int bc = bc0; bc < bc1; ++bc) {
+        const int stg = (bc - bc0) & 1;
+        __half* sm_a = sm.buf.a[stg];
+        float*  sm_sc = sm.sc[stg];
+
+        const uint16_t rsu0 = __ldg(&su_e[bc * 128 + (int)lane +  0]);
+        const uint16_t rsu1 = __ldg(&su_e[bc * 128 + (int)lane + 32]);
+        const uint16_t rsu2 = __ldg(&su_e[bc * 128 + (int)lane + 64]);
+        const uint16_t rsu3 = __ldg(&su_e[bc * 128 + (int)lane + 96]);
+        const float su0 = __half2float(*reinterpret_cast<const __half*>(&rsu0));
+        const float su1 = __half2float(*reinterpret_cast<const __half*>(&rsu1));
+        const float su2 = __half2float(*reinterpret_cast<const __half*>(&rsu2));
+        const float su3 = __half2float(*reinterpret_cast<const __half*>(&rsu3));
 
         for (int m = (int)warp; m < cnt; m += 8) {
             const int tok = sorted_tok[p0 + m];
@@ -198,20 +325,31 @@ __device__ __forceinline__ void fl_tfq5_gu_part_body(
             am = fl_warp_max(am);
             const float sc_a = (am > 1e-30f) ? __fmul_rn(am, 1.0f / 32768.0f) : 1.0f;
             const float inv_a = (am > 1e-30f) ? __fdiv_rn(32768.0f, am) : 0.0f;
-            if (lane == 0u) sm.sc[m] = sc_a;
-            __half* dst = sm.buf.a + m * 136;
+            if (lane == 0u) sm_sc[m] = sc_a;
+            __half* dst = sm_a + m * 136;
             dst[lane +  0u] = __float2half_rn(__fmul_rn(v.x, inv_a));
             dst[lane + 32u] = __float2half_rn(__fmul_rn(v.y, inv_a));
             dst[lane + 64u] = __float2half_rn(__fmul_rn(v.z, inv_a));
             dst[lane + 96u] = __float2half_rn(__fmul_rn(v.w, inv_a));
         }
+        fl_tfq5_store_half_smem<RATE_X2>(sm.w[0], tid, hreg);
         __syncthreads();
 
-        const float s_lo = sm.sc[r_lo];
-        const float s_hi = sm.sc[r_hi];
+        const uint32_t* W_blk = W_rb + (size_t)bc * (64ull * TW);
+        const uint32_t* W_nxt = (bc + 1 < bc1) ? (W_blk + (64ull * TW)) : nullptr;
+        fl_tfq5_load_half_reg<RATE_X2>(W_blk + (size_t)(32u * TW), tid, hreg);
+
+        const float s_lo = sm_sc[r_lo];
+        const float s_hi = sm_sc[r_hi];
         float blk_acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-        const uint32_t* W_blk = W_e + ((size_t)br * nbc + bc) * (64ull * TW);
-        fl_tfq5_mma_block_fp16<RATE_X2>(blk_acc, W_blk, sm.lut, sm.buf.a, warp, lane);
+        fl_tfq5_mma_half_fp16_smem<RATE_X2>(blk_acc, sm.w[0], sm.lut, sm_a, 0u, warp, lane, lm);
+
+        fl_tfq5_store_half_smem<RATE_X2>(sm.w[1], tid, hreg);
+        __syncthreads();
+        if (W_nxt != nullptr) {
+            fl_tfq5_load_half_reg<RATE_X2>(W_nxt, tid, hreg);
+        }
+        fl_tfq5_mma_half_fp16_smem<RATE_X2>(blk_acc, sm.w[1], sm.lut, sm_a, 64u, warp, lane, lm);
 
         const uint16_t sc_raw = __ldg(&sc_e[br * nbc + bc]);
         const float fsc = __half2float(*reinterpret_cast<const __half*>(&sc_raw));
@@ -225,11 +363,11 @@ __device__ __forceinline__ void fl_tfq5_gu_part_body(
         acc[5] = __fmaf_rn(blk_acc[5], fl, acc[5]);
         acc[6] = __fmaf_rn(blk_acc[6], fh, acc[6]);
         acc[7] = __fmaf_rn(blk_acc[7], fh, acc[7]);
-        __syncthreads();
     }
+    __syncthreads();
 }
 
-extern "C" __global__ __launch_bounds__(256, 2) void flint_tfq5_gu_part(
+extern "C" __global__ __launch_bounds__(256, 3) void flint_tfq5_gu_part(
         const uint32_t* __restrict__ gt_w,
         const uint16_t* __restrict__ gt_sc,
         const uint16_t* __restrict__ gt_su,
@@ -246,7 +384,9 @@ extern "C" __global__ __launch_bounds__(256, 2) void flint_tfq5_gu_part(
         float* __restrict__ gu_part,
         unsigned long long gt_w_stride,
         unsigned long long up_w_stride,
-        int hidden, int moe_ni, int gt_rx2, int up_rx2, int sk_n) {
+        int hidden, int moe_ni, int gt_rx2, int up_rx2, int sk_n,
+        const unsigned long long* __restrict__ gt_offs,
+        const unsigned long long* __restrict__ up_offs) {
     FLINT_PDL_ENTRY();
     const int tid_tile = (int)blockIdx.x;
     if (tid_tile >= total_tiles[0]) return;
@@ -269,8 +409,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void flint_tfq5_gu_part(
     const int bc1 = ((sk + 1) * nbc) / sk_n;
 
     const uint32_t* W_e = (gu == 0)
-        ? (gt_w + (size_t)e * gt_w_stride)
-        : (up_w + (size_t)e * up_w_stride);
+        ? (gt_w + (gt_offs ? (size_t)gt_offs[e] : (size_t)e * gt_w_stride))
+        : (up_w + (up_offs ? (size_t)up_offs[e] : (size_t)e * up_w_stride));
     const uint16_t* sc_e = (gu == 0)
         ? (gt_sc + (size_t)e * nbr * nbc)
         : (up_sc + (size_t)e * nbr * nbc);
@@ -417,25 +557,48 @@ __device__ __forceinline__ void fl_tfq5_down_body(
 
     for (int m = (int)warp; m < 16; m += 8) {
         if (m >= cnt) {
-            if (lane == 0u) sm.sc[m] = 0.0f;
-            reinterpret_cast<uint2*>(sm.buf.a + m * 136)[lane] = make_uint2(0u, 0u);
+            if (lane == 0u) { sm.sc[0][m] = 0.0f; sm.sc[1][m] = 0.0f; }
+            reinterpret_cast<uint2*>(sm.buf.a[0] + m * 136)[lane] = make_uint2(0u, 0u);
+            reinterpret_cast<uint2*>(sm.buf.a[1] + m * 136)[lane] = make_uint2(0u, 0u);
         }
     }
 
+    const uint32_t* W_rb = W_e + (size_t)br * nbc * (64ull * TW);
+    FlTfq5LaneMeta<RATE_X2> lm;
+    lm.init(lane);
+    FlTfq5HalfReg<RATE_X2> hreg;
+    if (nbc > 0) {
+        fl_tfq5_load_half_reg<RATE_X2>(W_rb, tid, hreg);
+    }
+
     for (int bc = 0; bc < nbc; ++bc) {
+        const int stg = bc & 1;
+        __half* sm_a = sm.buf.a[stg];
+        float*  sm_sc = sm.sc[stg];
         for (int m = (int)warp; m < cnt; m += 8) {
             const size_t pair_idx = (size_t)(p0 + m);
-            if (lane == 0u) sm.sc[m] = act_sc[pair_idx * (size_t)nbc + (size_t)bc];
+            if (lane == 0u) sm_sc[m] = act_sc[pair_idx * (size_t)nbc + (size_t)bc];
             const uint2* s2 = reinterpret_cast<const uint2*>(act_rot + pair_idx * (size_t)moe_ni + bc * 128);
-            reinterpret_cast<uint2*>(sm.buf.a + m * 136)[lane] = s2[lane];
+            reinterpret_cast<uint2*>(sm_a + m * 136)[lane] = s2[lane];
         }
+        fl_tfq5_store_half_smem<RATE_X2>(sm.w[0], tid, hreg);
         __syncthreads();
 
-        const float s_lo = sm.sc[r_lo];
-        const float s_hi = sm.sc[r_hi];
+        const uint32_t* W_blk = W_rb + (size_t)bc * (64ull * TW);
+        const uint32_t* W_nxt = (bc + 1 < nbc) ? (W_blk + (64ull * TW)) : nullptr;
+        fl_tfq5_load_half_reg<RATE_X2>(W_blk + (size_t)(32u * TW), tid, hreg);
+
+        const float s_lo = sm_sc[r_lo];
+        const float s_hi = sm_sc[r_hi];
         float blk_acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-        const uint32_t* W_blk = W_e + ((size_t)br * nbc + bc) * (64ull * TW);
-        fl_tfq5_mma_block_fp16<RATE_X2>(blk_acc, W_blk, sm.lut, sm.buf.a, warp, lane);
+        fl_tfq5_mma_half_fp16_smem<RATE_X2>(blk_acc, sm.w[0], sm.lut, sm_a, 0u, warp, lane, lm);
+
+        fl_tfq5_store_half_smem<RATE_X2>(sm.w[1], tid, hreg);
+        __syncthreads();
+        if (W_nxt != nullptr) {
+            fl_tfq5_load_half_reg<RATE_X2>(W_nxt, tid, hreg);
+        }
+        fl_tfq5_mma_half_fp16_smem<RATE_X2>(blk_acc, sm.w[1], sm.lut, sm_a, 64u, warp, lane, lm);
 
         const uint16_t sc_raw = __ldg(&sc_e[br * nbc + bc]);
         const float fsc = __half2float(*reinterpret_cast<const __half*>(&sc_raw));
@@ -449,11 +612,11 @@ __device__ __forceinline__ void fl_tfq5_down_body(
         acc[5] = __fmaf_rn(blk_acc[5], fl, acc[5]);
         acc[6] = __fmaf_rn(blk_acc[6], fh, acc[6]);
         acc[7] = __fmaf_rn(blk_acc[7], fh, acc[7]);
-        __syncthreads();
     }
+    __syncthreads();
 }
 
-extern "C" __global__ __launch_bounds__(256, 2) void flint_tfq5_down(
+extern "C" __global__ __launch_bounds__(256, 3) void flint_tfq5_down(
         const uint32_t* __restrict__ dn_w,
         const uint16_t* __restrict__ dn_sc,
         const uint16_t* __restrict__ dn_sv,
@@ -466,7 +629,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void flint_tfq5_down(
         const int* __restrict__ total_tiles,
         float* __restrict__ moe_yf,
         unsigned long long dn_w_stride,
-        int hidden, int moe_ni, int dn_rx2) {
+        int hidden, int moe_ni, int dn_rx2,
+        const unsigned long long* __restrict__ dn_offs) {
     FLINT_PDL_ENTRY();
     const int tid_tile = (int)blockIdx.x;
     if (tid_tile >= total_tiles[0]) return;
@@ -483,7 +647,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void flint_tfq5_down(
     const int cnt = tile_cnt[tid_tile];
     const int nbc = moe_ni >> 7;
 
-    const uint32_t* W_e = dn_w + (size_t)e * dn_w_stride;
+    const uint32_t* W_e = dn_w + (dn_offs ? (size_t)dn_offs[e] : (size_t)e * dn_w_stride);
     const uint16_t* sc_e = dn_sc + (size_t)e * nbr * nbc;
     const uint16_t* sv_e = dn_sv + (size_t)e * hidden + br * 128;
 
@@ -521,5 +685,201 @@ extern "C" __global__ __launch_bounds__(256, 2) void flint_tfq5_down(
         dst[lane + 32u] = __fmul_rn(y.y, sv1);
         dst[lane + 64u] = __fmul_rn(y.z, sv2);
         dst[lane + 96u] = __fmul_rn(y.w, sv3);
+    }
+}
+
+// =============================================================================
+// 4. Tiered MoE Expert Streaming Doorbell + MoEpic Split Barrier + Lookahead
+//    Exact byte-for-byte ABI match with `src/moe_tier/doorbell.rs::TierDoorbell`
+// =============================================================================
+static constexpr unsigned int FLINT_TIER_MAX_EXPERTS = 1024u;
+
+struct alignas(64) FlintTierDoorbell {
+    // Cacheline 0 (bytes 0..64): GPU -> Host request header
+    unsigned long long req_seq;
+    unsigned long long gpu_seq;
+    unsigned int       layer_id;
+    unsigned int       n_req;
+    unsigned int       pad0[10];
+
+    // Cacheline 1 (bytes 64..128): Host -> GPU reply header
+    unsigned long long ack_seq;
+    unsigned int       n_patches;
+    unsigned int       abort_flag;
+    unsigned long long down_ack_seq;
+    unsigned int       pad1[10];
+
+    // Cacheline 2 (bytes 128..192): GPU -> Host fire-and-forget lookahead prefetch header
+    unsigned long long prefetch_seq;
+    unsigned long long gpu_pf_seq;
+    unsigned int       prefetch_layer_id;
+    unsigned int       n_prefetch;
+    unsigned int       pad2[10];
+
+    // Payloads (64-byte aligned, starting at byte 192)
+    unsigned int       req_experts[FLINT_TIER_MAX_EXPERTS];
+    unsigned int       patch_eid[FLINT_TIER_MAX_EXPERTS];
+    unsigned long long patch_gt[FLINT_TIER_MAX_EXPERTS];
+    unsigned long long patch_up[FLINT_TIER_MAX_EXPERTS];
+    unsigned long long patch_dn[FLINT_TIER_MAX_EXPERTS];
+    unsigned int       prefetch_experts[FLINT_TIER_MAX_EXPERTS];
+};
+
+__device__ __forceinline__ unsigned int fl_ld_sys_u32(const unsigned int* p) {
+    unsigned int v;
+    asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+
+__device__ __forceinline__ unsigned long long fl_ld_sys_u64(const unsigned long long* p) {
+    unsigned long long v;
+    asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+    return v;
+}
+
+__device__ __forceinline__ void fl_st_sys_u32(unsigned int* p, unsigned int v) {
+    asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+}
+
+// 1-block (256-thread) CUDA-graph-safe paging doorbell launched after `flint_moe_build_tiles`
+// and before `flint_tfq5_gu_part` on tiered Flint Asym-TFQ5 layers.
+extern "C" __global__ __launch_bounds__(256, 1) void flint_tfq5_tier_doorbell(
+        FlintTierDoorbell* __restrict__ db,
+        const int* __restrict__ tile_e,
+        const int* __restrict__ total_tiles,
+        unsigned long long* __restrict__ gt_offs,
+        unsigned long long* __restrict__ up_offs,
+        unsigned long long* __restrict__ dn_offs,
+        unsigned int layer_id,
+        unsigned int e_local) {
+    FLINT_PDL_ENTRY();
+    __shared__ unsigned int s_np;
+    const unsigned int tid = threadIdx.x;
+
+    if (tid == 0u) {
+        s_np = 0u;
+        const int nt = total_tiles[0];
+        if (nt > 0) {
+            unsigned int u = 0u;
+            int prev = -1;
+            for (int i = 0; i < nt && u < FLINT_TIER_MAX_EXPERTS; ++i) {
+                const int e = tile_e[i];
+                if (e >= 0 && (unsigned int)e < e_local && e != prev) {
+                    fl_st_sys_u32(&db->req_experts[u], (unsigned int)e);
+                    u += 1u;
+                    prev = e;
+                }
+            }
+            if (u > 0u) {
+                fl_st_sys_u32(&db->layer_id, layer_id);
+                fl_st_sys_u32(&db->n_req, u);
+                const unsigned long long next_seq = db->gpu_seq + 1ull;
+                db->gpu_seq = next_seq;
+                asm volatile("st.release.sys.global.u64 [%0], %1;"
+                             :: "l"(&db->req_seq), "l"(next_seq) : "memory");
+
+                for (;;) {
+                    unsigned long long ack = 0ull;
+                    asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
+                                 : "=l"(ack) : "l"(&db->ack_seq) : "memory");
+                    if (ack >= next_seq) break;
+                    unsigned int ab = 0u;
+                    asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
+                                 : "=r"(ab) : "l"(&db->abort_flag) : "memory");
+                    if (ab != 0u) break;
+                    __nanosleep(64);
+                }
+
+                unsigned int np = fl_ld_sys_u32(&db->n_patches);
+                if (np > FLINT_TIER_MAX_EXPERTS) np = FLINT_TIER_MAX_EXPERTS;
+                s_np = np;
+            }
+        }
+    }
+    __syncthreads();
+
+    const unsigned int np = s_np;
+    if (np == 0u) return;
+
+    for (unsigned int i = tid; i < np; i += 256u) {
+        const unsigned int e = fl_ld_sys_u32(&db->patch_eid[i]);
+        if (e < e_local) {
+            gt_offs[e] = fl_ld_sys_u64(&db->patch_gt[i]);
+            up_offs[e] = fl_ld_sys_u64(&db->patch_up[i]);
+            dn_offs[e] = fl_ld_sys_u64(&db->patch_dn[i]);
+        }
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        __threadfence();
+    }
+}
+
+// MoEpic vertical-split barrier launched right before `flint_tfq5_down` when `split=on`.
+extern "C" __global__ __launch_bounds__(32, 1) void flint_tfq5_tier_down_wait(
+        FlintTierDoorbell* __restrict__ db) {
+    FLINT_PDL_ENTRY();
+    if (threadIdx.x == 0u) {
+        const unsigned long long target = db->gpu_seq;
+        for (;;) {
+            unsigned long long ack = 0ull;
+            asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
+                         : "=l"(ack) : "l"(&db->down_ack_seq) : "memory");
+            if (ack >= target) break;
+            unsigned int ab = 0u;
+            asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
+                         : "=r"(ab) : "l"(&db->abort_flag) : "memory");
+            if (ab != 0u) break;
+            __nanosleep(64);
+        }
+        __threadfence();
+    }
+}
+
+// 1-block (256-thread) fire-and-forget pre-attention lookahead prefetch doorbell for Flint.
+extern "C" __global__ __launch_bounds__(256, 1) void flint_tfq5_tier_prefetch(
+        FlintTierDoorbell* __restrict__ db,
+        const int* __restrict__ ids,
+        int total_pairs,
+        unsigned int layer_id,
+        int e_base,
+        unsigned int e_local) {
+    FLINT_PDL_ENTRY();
+    __shared__ unsigned int s_seen[FLINT_TIER_MAX_EXPERTS / 32u];
+    const unsigned int tid = threadIdx.x;
+    if (tid < (FLINT_TIER_MAX_EXPERTS / 32u)) {
+        s_seen[tid] = 0u;
+    }
+    __syncthreads();
+
+    const unsigned int cap = (e_local <= FLINT_TIER_MAX_EXPERTS) ? e_local : FLINT_TIER_MAX_EXPERTS;
+    for (int i = (int)tid; i < total_pairs; i += 256) {
+        const int loc = ids[i] - e_base;
+        if (loc >= 0 && (unsigned int)loc < cap) {
+            atomicOr(&s_seen[(unsigned int)loc >> 5], 1u << ((unsigned int)loc & 31u));
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        unsigned int u = 0u;
+        const unsigned int nwords = (cap + 31u) >> 5;
+        for (unsigned int w = 0u; w < nwords && u < FLINT_TIER_MAX_EXPERTS; ++w) {
+            unsigned int mask = s_seen[w];
+            while (mask != 0u && u < FLINT_TIER_MAX_EXPERTS) {
+                const unsigned int b = (unsigned int)(__ffs(mask) - 1);
+                mask &= (mask - 1u);
+                fl_st_sys_u32(&db->prefetch_experts[u], (w << 5) | b);
+                u += 1u;
+            }
+        }
+        if (u > 0u) {
+            fl_st_sys_u32(&db->prefetch_layer_id, layer_id);
+            fl_st_sys_u32(&db->n_prefetch, u);
+            const unsigned long long next_pf = db->gpu_pf_seq + 1ull;
+            db->gpu_pf_seq = next_pf;
+            asm volatile("st.release.sys.global.u64 [%0], %1;"
+                         :: "l"(&db->prefetch_seq), "l"(next_pf) : "memory");
+        }
     }
 }

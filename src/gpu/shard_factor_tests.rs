@@ -245,3 +245,31 @@
             }
         }
     }
+
+    #[test]
+    fn veloq1_dense_mlp_bf16_shard_ops_match_quantized() {
+        // Dense Qwen3.8-27B VeloQ1 QDA Gold-BF16/bf12 MLP fallbacks MUST shard identically to NVFP4 MLPs across TP2/3/4/6/8!
+        let mut c = cfg(17408, 24, 4, 16, 48, 248320, 0, 0);
+        c.head_dim = 256;
+        let names = [
+            "model.language_model.layers.0.mlp.gate_proj.weight",
+            "model.language_model.layers.0.mlp.up_proj.weight",
+            "model.language_model.layers.0.mlp.down_proj.weight",
+            "mtp.layers.0.mlp.gate_proj.weight",
+            "mtp.layers.0.mlp.down_proj.weight",
+        ];
+        for w in [2usize, 3, 4, 6, 8] {
+            for r in 0..w {
+                for &nm in &names {
+                    let q_op = qwen_load_shard_op_rank(&[nm.to_string()], &c, true, r, w);
+                    let b_op = qwen_bf16_shard_op_rank(nm, &c, r, w);
+                    assert_eq!(q_op, b_op, "Dense VeloQ1 MLP shard mismatch for {nm} at r={r}/w={w}");
+                    if nm.starts_with("mtp.") {
+                        assert_eq!(b_op, LoadShardOp::None);
+                    } else {
+                        assert_ne!(b_op, LoadShardOp::None);
+                    }
+                }
+            }
+        }
+    }

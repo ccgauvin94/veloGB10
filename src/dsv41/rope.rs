@@ -111,7 +111,7 @@ pub fn table(p: &Params) -> Result<[f32; 32]> {
     let mut cur: sys::CUcontext = std::ptr::null_mut();
     if unsafe { sys::cuCtxGetCurrent(&mut cur) } != sys::CUresult::CUDA_SUCCESS || cur.is_null() {
         static DEV: std::sync::OnceLock<std::sync::Arc<cudarc::driver::CudaDevice>> = std::sync::OnceLock::new();
-        if DEV.get().is_none() { let d = cudarc::driver::CudaDevice::new(0).context("rope table: CUDA device 0")?; let _ = DEV.set(d); }
+        if DEV.get().is_none() { let d = cudarc::driver::CudaDevice::new(crate::tp::cuda_device_ordinal()).context("rope table: CUDA device 0")?; let _ = DEV.set(d); }
         let d = DEV.get().context("rope table: device")?;
         unsafe { sys::cuCtxSetCurrent(*d.cu_primary_ctx()) };
     }

@@ -1,15 +1,16 @@
-# Qwen 3.8 27B (NVFP4, FP8 & EXL3 + DFlash 2) — step-by-step setup
+# Qwen 3.8 27B (`VeloQ1-4.50bpw`, NVFP4, FP8 & EXL3 + DFlash 2) — step-by-step setup
 
-This guide walks through bringing up **Qwen3.8-27B** (NVFP4, stock FP8, or EXL3) paired with **DFlash 2** speculative decoding on **VeloEngine** across **single node (TP=1)**, **TP=2**, and **TP=4**.
+This guide walks through bringing up **Qwen3.8-27B** (`VeloQ1-4.50bpw`, NVFP4, stock FP8, or EXL3) paired with **DFlash 2** (or bundled Native `MTP.0`) speculative decoding on **VeloEngine** (`velo_inference v0.9.0`) across **TP=1, TP=2, TP=4, and TP=8** (both GB10 and discrete RTX Blackwell `x86_64-sm120f`).
 
-- **Target model packs (choose one — all verified on Hugging Face):**
-  - **[doth4580/Qwen3.8-27B-NVFP4-FULL](https://huggingface.co/doth4580/Qwen3.8-27B-NVFP4-FULL)** *(recommended)* — `16.3 GB` (`15.2 GiB`, 2 shards). Built and tuned specifically for VeloEngine's Blackwell NVFP4 kernels.
+- **Target model packs (choose one — all verified public on Hugging Face):**
+  - **[doth4580/Qwen3.8-27B-VeloQ1-4.50bpw](https://huggingface.co/doth4580/Qwen3.8-27B-VeloQ1-4.50bpw)** *(latest recommended — highest FP4 quality)* — `18.60 GiB` (`19.97 GB`, `17` shards). Full-rank Hessian `CHALICE-NVFP4 + SoScale + CMPQ` (`28.72 dB` `H_SNR`, `0` QDA fallbacks) with unquantized Gold `BF16` `embed`/`lm_head`/27L Vision ViT (auto-packed to 0-ULP `bf12` in a `15.11 GiB` 2 MiB VMM arena; **`59.1 tok/s` `TP=1`**, **`70.3–87.9 tok/s` `TP=4`**, **`190.3 tok/s` `TP=8` @ `T=0.6`** on GB10, and **`249.3 tok/s`** on `4× RTX PRO 6000`).
+  - **[doth4580/Qwen3.8-27B-NVFP4-FULL](https://huggingface.co/doth4580/Qwen3.8-27B-NVFP4-FULL)** — `16.3 GB` (`15.2 GiB`, 2 shards). Compact full-NVFP4 pack.
   - **[Qwen/Qwen3.8-27B-FP8](https://huggingface.co/Qwen/Qwen3.8-27B-FP8)** — `30.9 GB` (`28.8 GiB`). Official upstream FP8 checkpoint.
-  - **[doth4580/Qwen3.8-27B-exl3-3.05bpw](https://huggingface.co/doth4580/Qwen3.8-27B-exl3-3.05bpw)** — `13.6 GB` (`12.7 GiB`, also available in `1.5bpw`, `2.0bpw`, `3.5bpw` under `doth4580`). Served via the EXL3 backend.
-- **Speculative drafter (strongly recommended for NVFP4 & FP8, passed with `--spec-source dflash2 --draft-dir`):**
+  - **EXL3 Trellis Ladder (`1.5` to `3.5 bpw`):** **[doth4580/Qwen3.8-27B-exl3-3.5bpw](https://huggingface.co/doth4580/Qwen3.8-27B-exl3-3.5bpw)**, **[doth4580/Qwen3.8-27B-exl3-3.05bpw](https://huggingface.co/doth4580/Qwen3.8-27B-exl3-3.05bpw)** (`13.6 GB`), **[doth4580/Qwen3.8-27B-exl3-2.0bpw](https://huggingface.co/doth4580/Qwen3.8-27B-exl3-2.0bpw)**, and **[doth4580/Qwen3.8-27B-exl3-1.5bpw](https://huggingface.co/doth4580/Qwen3.8-27B-exl3-1.5bpw)**.
+- **Speculative drafter (strongly recommended for `VeloQ1`, NVFP4 & FP8, passed with `--draft-dir`):**
   - **[doth4580/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED](https://huggingface.co/doth4580/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED)** *(recommended)* — `1.63 GB` (`1.52 GiB`). Baked NVFP4 DFlash 2 drafter; faster than BF16 and block-agnostic (`--df2-block 16` or `8`).
-  - **[doth4580/Qwen3.8-27B-DFlash2](https://huggingface.co/doth4580/Qwen3.8-27B-DFlash2)** — `3.85 GB` (`3.58 GiB`). Original BF16 DFlash 2 drafter (point `--draft-dir` at it if preferred).
-- **Supported topologies:** **TP=1** (single 128 GB DGX Spark), **TP=2**, and **TP=4**.
+  - **[doth4580/Qwen3.8-27B-DFlash2](https://huggingface.co/doth4580/Qwen3.8-27B-DFlash2)** — `3.85 GB` (`3.58 GiB`). Original BF16 DFlash 2 drafter (or omit `--draft-dir` to use bundled Native `MTP.0`).
+- **Supported topologies:** **TP=1** (single 128 GB DGX Spark or 32–96 GB RTX Blackwell), **TP=2**, **TP=4**, and **TP=8** (`1..=32` concurrent lanes via `--max-batch 32 --kv-pool lazy`).
 - **Full context:** trained up to **262,144 tokens (256K)** (`--max-seq-len 262144`).
 
 > **The head ships both target shards and drafter weights automatically — you do not copy models to the node machines.**
@@ -27,7 +28,17 @@ This guide walks through bringing up **Qwen3.8-27B** (NVFP4, stock FP8, or EXL3)
 
 Download the target model and DFlash 2 drafter onto the **head** machine using the Hugging Face CLI (`pip install -U huggingface_hub`):
 
-#### Option A — Qwen3.8-27B NVFP4 + NVFP4 DFlash 2 *(recommended)*
+#### Option A0 — `Qwen3.8-27B-VeloQ1-4.50bpw` + NVFP4 DFlash 2 *(latest recommended)*
+
+```bash
+hf download doth4580/Qwen3.8-27B-VeloQ1-4.50bpw \
+  --local-dir ./Qwen3.8-27B-VeloQ1-4.50bpw
+
+hf download doth4580/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED \
+  --local-dir ./Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED
+```
+
+#### Option A — Qwen3.8-27B NVFP4-FULL + NVFP4 DFlash 2
 
 ```bash
 hf download doth4580/Qwen3.8-27B-NVFP4-FULL \
@@ -78,6 +89,27 @@ Nodes require **no model path and no other flags**. Replace the example RFC 5737
 ---
 
 ## 3. Bring up the server on the head
+
+### Part A0 — `Qwen3.8-27B-VeloQ1-4.50bpw` + DFlash 2 (`TP=1`, `TP=4`, `TP=8`, `256K` Context / `64K` Output)
+
+```bash
+# Single machine (TP=1 — 15.11 GiB VMM, up to 59.1 tok/s @ T=0.6)
+./velo_inference --server --host 0.0.0.0 --port 9000 \
+  --model-dir ./Qwen3.8-27B-VeloQ1-4.50bpw \
+  --draft-dir ./Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED \
+  --kv-cache k8v4 --kv-pool lazy --kv-pool-gb 32 \
+  --max-seq-len 262144 --max-batch 32 --max-tokens 65536 \
+  --prefix-cache on --json-schema-enforce on
+
+# TP=8 (7 nodes + head — 190.3 tok/s decode @ T=0.6, 3.98 GiB/rank @ TP=4)
+./velo_inference --server --host 0.0.0.0 --port 9000 \
+  --model-dir ./Qwen3.8-27B-VeloQ1-4.50bpw \
+  --draft-dir ./Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED \
+  --tp 8 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500,192.0.2.17:29500,192.0.2.18:29500 \
+  --kv-cache k8v4 --kv-pool lazy --kv-pool-gb 32 \
+  --max-seq-len 262144 --max-batch 32 --max-tokens 65536 \
+  --prefix-cache on --json-schema-enforce on
+```
 
 ### Part A — Qwen3.8-27B NVFP4 + DFlash 2 (single user, peak speed)
 
@@ -212,5 +244,5 @@ Measured live on 4× NVIDIA GB10 (`TP=4`, `doth4580/Qwen3.8-27B-NVFP4-FULL` + MT
 ## 6. Credits & References
 
 - **Base Model & Official FP8:** Qwen Team (Alibaba) ([`Qwen/Qwen3.8-27B-FP8`](https://huggingface.co/Qwen/Qwen3.8-27B-FP8)).
-- **NVFP4, EXL3 & DFlash 2 Packs:** [`doth4580/Qwen3.8-27B-NVFP4-FULL`](https://huggingface.co/doth4580/Qwen3.8-27B-NVFP4-FULL), [`doth4580/Qwen3.8-27B-exl3-3.05bpw`](https://huggingface.co/doth4580/Qwen3.8-27B-exl3-3.05bpw), [`doth4580/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED`](https://huggingface.co/doth4580/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED), and [`doth4580/Qwen3.8-27B-DFlash2`](https://huggingface.co/doth4580/Qwen3.8-27B-DFlash2).
+- **`VeloQ1`, NVFP4, EXL3 & DFlash 2 Packs:** [`doth4580/Qwen3.8-27B-VeloQ1-4.50bpw`](https://huggingface.co/doth4580/Qwen3.8-27B-VeloQ1-4.50bpw), [`doth4580/Qwen3.8-27B-NVFP4-FULL`](https://huggingface.co/doth4580/Qwen3.8-27B-NVFP4-FULL), [`doth4580/Qwen3.8-27B-exl3-3.5bpw`](https://huggingface.co/doth4580/Qwen3.8-27B-exl3-3.5bpw), [`doth4580/Qwen3.8-27B-exl3-3.05bpw`](https://huggingface.co/doth4580/Qwen3.8-27B-exl3-3.05bpw), [`doth4580/Qwen3.8-27B-exl3-2.0bpw`](https://huggingface.co/doth4580/Qwen3.8-27B-exl3-2.0bpw), [`doth4580/Qwen3.8-27B-exl3-1.5bpw`](https://huggingface.co/doth4580/Qwen3.8-27B-exl3-1.5bpw), [`doth4580/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED`](https://huggingface.co/doth4580/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED), and [`doth4580/Qwen3.8-27B-DFlash2`](https://huggingface.co/doth4580/Qwen3.8-27B-DFlash2).
 - **Companion Guides:** [QWEN_35_36_FAMILY_SETUP.md](QWEN_35_36_FAMILY_SETUP.md), [BEST_WAYS_TO_RUN.md](BEST_WAYS_TO_RUN.md).

@@ -4,6 +4,488 @@
 use super::*;
 
 impl GpuModel {
+    /// Persistent `[resid_width() * MAX_VERIFY]` hidden cursor for batched CUDA-graphed MTP drafting.
+    pub fn mtp_draft_cur_buf(&self) -> &B {
+        self.mtp_draft_cur.get_or_init(|| {
+            let rw = self.mtp_hidden_width();
+            self.dev.alloc_zeros::<half::bf16>(rw * MAX_VERIFY).expect("mtp_draft_cur alloc")
+        })
+    }
+
+    /// Batched greedy argmax over the draft head (or full head) for `batch` hidden columns `[rw, batch]`.
+    pub fn argmax_hidden_batch(&self, pool: &mut Pool, hidden: &B, batch: usize) -> Vec<u32> {
+        assert!(batch >= 1 && batch <= MAX_VERIFY);
+        let mixed = self.mtp_mix_for_head(pool, hidden, batch);
+        let h_in = mixed.as_ref().unwrap_or(hidden);
+        let out = self.argmax_hidden_batch_inner(pool, h_in, batch);
+        if let Some(m) = mixed { pool.release_bf16(m, self.cfg.hidden_size * batch); }
+        if self.draft_head.is_some() {
+            for _ in 0..batch { crate::metrics::draft_vocab_step(); }
+        }
+        out
+    }
+
+    /// ST-SPEC-047 / 2B: Lazily pack the target `lm_head` (full vocab when unsharded, or this
+    /// rank's `v_local` vocab shard when vocab-parallel) on GPU (~1–3 ms) into 2-bit symmetric
+    /// Lloyd-Max screen weights (`~128 MB` unsharded, `~30.5 MB`/rank at TP=4, `~61 MB`/rank at TP=2).
+    pub fn lm_head_2bit(&self) -> Option<&LmHead2Bit> {
+        self.lm_head_2bit.get_or_init(|| {
+            if self.mxfp4.is_some() || self.cfg.lm_head_fp32 {
+                return None;
+            }
+            let head_w = if self.lm_head_sharded {
+                self.lm_head.as_ref()?
+            } else {
+                self.df2_full_head.as_ref().or(self.lm_head.as_ref())?
+            };
+            let k = self.cfg.hidden_size;
+            if k % 32 != 0 {
+                return None;
+            }
+            let vocab = match head_w {
+                W::Nvfp4 { m, .. } | W::Bf12 { m, .. } | W::Fp8 { m, .. } | W::Mx8 { m, .. } => *m,
+                W::Bf16(b) => b.len() / k,
+                _ => return None,
+            };
+            if vocab < 64 {
+                return None;
+            }
+            let ntiles = vocab.div_ceil(16);
+            let g_cnt = k / 32;
+            let w2 = self.dev.alloc_zeros::<u32>(ntiles * g_cnt * 32).ok()?;
+            let s2 = self.dev.alloc_zeros::<f32>(vocab).ok()?;
+            let sl_ids = self.dev.alloc_zeros::<i32>(MAX_VERIFY * 512).ok()?;
+            let sl_vals = self.dev.alloc_zeros::<f32>(MAX_VERIFY * 512).ok()?;
+            match head_w {
+                W::Nvfp4 { qweight, scales, gs, m, k: wk } if *m == vocab && *wk == k => {
+                    blaunch!(self, "pack_2bit_from_nvfp4_b", (ntiles as u32, 1, 1), (512, 1, 1), 0,
+                        (*w2.device_ptr() as u64, *s2.device_ptr() as u64,
+                         *qweight.device_ptr() as u64, *scales.device_ptr() as u64,
+                         *gs.device_ptr() as u64, vocab as i32, k as i32));
+                }
+                W::Bf12 { buf, esc_off, esc_kv, e_base, m, k: wk, .. } if *m == vocab && *wk == k => {
+                    blaunch!(self, "pack_2bit_from_bf12_b", (ntiles as u32, 1, 1), (512, 1, 1), 0,
+                        (*w2.device_ptr() as u64, *s2.device_ptr() as u64,
+                         *buf.device_ptr() as u64, *esc_off.device_ptr() as u64,
+                         *esc_kv.device_ptr() as u64, *e_base, vocab as i32, k as i32));
+                }
+                W::Fp8 { data, row_scale, m, k: wk, k32: false } if *m == vocab && *wk == k => {
+                    blaunch!(self, "pack_2bit_from_fp8_b", (ntiles as u32, 1, 1), (512, 1, 1), 0,
+                        (*w2.device_ptr() as u64, *s2.device_ptr() as u64,
+                         *data.device_ptr() as u64, *row_scale.device_ptr() as u64,
+                         vocab as i32, k as i32));
+                }
+                W::Mx8 { data, blk_scale, m, k: wk } if *m == vocab && *wk == k => {
+                    blaunch!(self, "pack_2bit_from_mx8_b", (ntiles as u32, 1, 1), (512, 1, 1), 0,
+                        (*w2.device_ptr() as u64, *s2.device_ptr() as u64,
+                         *data.device_ptr() as u64, *blk_scale.device_ptr() as u64,
+                         vocab as i32, k as i32));
+                }
+                W::Bf16(b) if b.len() == vocab * k => {
+                    blaunch!(self, "pack_2bit_from_bf16_b", (ntiles as u32, 1, 1), (512, 1, 1), 0,
+                        (*w2.device_ptr() as u64, *s2.device_ptr() as u64,
+                         *b.device_ptr() as u64, vocab as i32, k as i32));
+                }
+                _ => return None,
+            }
+            self.sync_stream();
+            Some(LmHead2Bit { w2, s2, ntiles, vocab, k, sl_ids, sl_vals })
+        }).as_ref()
+    }
+
+    /// Launch full-vocab 2-bit screen + top-512 exact target rescore + argmax into `self.sc_tok[0..batch]`
+    /// (zero host sync — 100% CUDA-graph capturable!). Returns `true` if handled.
+    fn draft_argmax_2bit_into_sc_tok(&self, pool: &mut Pool, h_in: &B, batch: usize) -> bool {
+        if !self.use_2bit_draft_head || self.draft_head.is_some() || self.lm_head_sharded || self.cfg.lm_head_fp32 {
+            return false;
+        }
+        let Some(h2) = self.lm_head_2bit() else { return false; };
+        let Some(head_w) = self.lm_head.as_ref() else { return false; };
+        let vocab = h2.vocab;
+        let k = h2.k;
+        let lg = pool.get_bf16(vocab * batch);
+        let gx = h2.ntiles.div_ceil(4) as u32;
+        if batch > 16 && batch <= 32 {
+            blaunch!(self, "draft_lm_head_2bit_screen_n32_b", (gx, 1, 1), (128, 1, 1), 0,
+                (*h2.w2.device_ptr() as u64, *h2.s2.device_ptr() as u64,
+                 d(h_in), d(&lg), batch as i32, k as i32, vocab as i32));
+        } else {
+            blaunch!(self, "draft_lm_head_2bit_screen_b", (gx, batch.div_ceil(16) as u32, 1), (128, 1, 1), 0,
+                (*h2.w2.device_ptr() as u64, *h2.s2.device_ptr() as u64,
+                 d(h_in), d(&lg), batch as i32, k as i32, vocab as i32));
+        }
+        blaunch!(self, "draft_shortlist_512_b", (batch as u32, 1, 1), (256, 1, 1), 0,
+            (d(&lg), *h2.sl_ids.device_ptr() as u64, batch as i32, vocab as i32));
+        pool.release_bf16(lg, vocab * batch);
+        match head_w {
+            W::Nvfp4 { qweight, scales, gs, .. } => {
+                blaunch!(self, "draft_rescore_nvfp4_b", (batch as u32, 64, 1), (256, 1, 1), 0,
+                    (*qweight.device_ptr() as u64, *scales.device_ptr() as u64,
+                     *gs.device_ptr() as u64, d(h_in),
+                     *h2.sl_ids.device_ptr() as u64, *h2.sl_vals.device_ptr() as u64,
+                     batch as i32, k as i32, vocab as i32));
+            }
+            W::Bf12 { buf, esc_off, esc_kv, e_base, .. } => {
+                blaunch!(self, "draft_rescore_bf12_b", (batch as u32, 64, 1), (256, 1, 1), 0,
+                    (*buf.device_ptr() as u64, *esc_off.device_ptr() as u64,
+                     *esc_kv.device_ptr() as u64, *e_base, d(h_in),
+                     *h2.sl_ids.device_ptr() as u64, *h2.sl_vals.device_ptr() as u64,
+                     batch as i32, k as i32, vocab as i32));
+            }
+            W::Fp8 { data, row_scale, k32: false, .. } => {
+                blaunch!(self, "draft_rescore_fp8_b", (batch as u32, 64, 1), (256, 1, 1), 0,
+                    (*data.device_ptr() as u64, *row_scale.device_ptr() as u64, d(h_in),
+                     *h2.sl_ids.device_ptr() as u64, *h2.sl_vals.device_ptr() as u64,
+                     batch as i32, k as i32, vocab as i32));
+            }
+            W::Mx8 { data, blk_scale, .. } => {
+                blaunch!(self, "draft_rescore_mx8_b", (batch as u32, 64, 1), (256, 1, 1), 0,
+                    (*data.device_ptr() as u64, *blk_scale.device_ptr() as u64, d(h_in),
+                     *h2.sl_ids.device_ptr() as u64, *h2.sl_vals.device_ptr() as u64,
+                     batch as i32, k as i32, vocab as i32));
+            }
+            W::Bf16(b) => {
+                blaunch!(self, "draft_rescore_bf16_b", (batch as u32, 64, 1), (256, 1, 1), 0,
+                    (*b.device_ptr() as u64, d(h_in),
+                     *h2.sl_ids.device_ptr() as u64, *h2.sl_vals.device_ptr() as u64,
+                     batch as i32, k as i32, vocab as i32));
+            }
+            _ => return false,
+        }
+        blaunch!(self, "draft_shortlist_argmax_b", (batch as u32, 1, 1), (256, 1, 1), 0,
+            (*self.sc_tok.device_ptr() as u64, *h2.sl_ids.device_ptr() as u64,
+             *h2.sl_vals.device_ptr() as u64, batch as i32));
+        true
+    }
+
+    fn argmax_hidden_batch_inner(&self, pool: &mut Pool, hidden: &B, batch: usize) -> Vec<u32> {
+        if self.draft_argmax_2bit_into_sc_tok(pool, hidden, batch) {
+            self.sync_stream();
+            let rows = self.dev.dtoh_sync_copy(&self.sc_tok).unwrap();
+            return (0..batch).map(|i| rows[i] as u32).collect();
+        }
+        let block = 1024u32;
+        if self.draft_head.is_none() && self.cfg.lm_head_fp32 {
+            let vocab = self.cfg.vocab_size;
+            let logits = self.logits_batch_f32(pool, hidden, batch);
+            blaunch!(self, "argmax_f32_b", (batch as u32,1,1), (block,1,1), (block*8),
+                (*self.sc_tok.device_ptr() as u64, d(&logits), vocab as i32, batch as i32));
+            pool.release(logits, vocab * batch);
+            self.sync_stream();
+            let rows = self.dev.dtoh_sync_copy(&self.sc_tok).unwrap();
+            return (0..batch).map(|i| rows[i] as u32).collect();
+        }
+        let (logits, vocab) = match &self.draft_head {
+            Some(dh) => {
+                let vocab = self.draft_ids.len();
+                let mut lg = pool.get_bf16(vocab * batch);
+                self.gemm_act(dh, hidden, &mut lg, self.cfg.hidden_size, vocab, batch);
+                (lg, vocab)
+            }
+            None => (self.logits_batch(pool, hidden, batch), self.cfg.vocab_size),
+        };
+        blaunch!(self, "argmax_b", (batch as u32,1,1), (block,1,1), (block*8),
+            (*self.sc_tok.device_ptr() as u64, d(&logits), vocab as i32, batch as i32));
+        pool.release_bf16(logits, vocab * batch);
+        self.sync_stream();
+        let rows = self.dev.dtoh_sync_copy(&self.sc_tok).unwrap();
+        match &self.draft_head {
+            Some(_) => (0..batch).map(|i| {
+                let r = rows[i] as usize;
+                self.draft_ids[r.min(self.draft_ids.len() - 1)]
+            }).collect(),
+            None => (0..batch).map(|i| rows[i] as u32).collect(),
+        }
+    }
+
+    /// Launch the batched MTP draft step + in-place update of `self.mtp_draft_cur` + draft-head argmax
+    /// into `self.sc_tok[0..batch]` on `self.stream` (zero host sync — CUDA-graph capturable!).
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_draft_step_argmax_body(
+        &self, pool: &mut Pool, batch: usize, max_pc: usize,
+        mtp_kc_slab: u64, mtp_vc_slab: u64, mtp_qsa_slab: u64, kv_stride: usize,
+    ) {
+        let rw = self.mtp_hidden_width();
+        let rdim = self.cfg.rotary_dim;
+        let cur = self.mtp_draft_cur_buf();
+        let cos = pool.get(rdim * batch);
+        let sin = pool.get(rdim * batch);
+        blaunch!(self, "gather_rope_b", grid(rdim * batch), (256,1,1), 0,
+            (d(&cos), d(&sin), d(&self.cos_table), d(&self.sin_table),
+             *self.mr_pos.device_ptr() as u64, rdim as i32, batch as i32));
+        let next_h = self.mtp_forward_slots(
+            pool, cur, *self.mr_tok.device_ptr() as u64, &self.mr_pos,
+            *self.sc_slot.device_ptr() as u64,
+            mtp_kc_slab, mtp_vc_slab, mtp_qsa_slab,
+            max_pc, &cos, &sin, kv_stride, batch, None,
+        );
+        unsafe {
+            cudarc::driver::result::memcpy_dtod_async(
+                *cur.device_ptr() as cudarc::driver::sys::CUdeviceptr,
+                *next_h.device_ptr() as cudarc::driver::sys::CUdeviceptr,
+                rw * batch * 2,
+                self.stream.stream,
+            ).expect("mtp_draft_step_argmax_body: dtod cur");
+        }
+        pool.release_bf16(next_h, rw * batch);
+        pool.release(cos, rdim * batch);
+        pool.release(sin, rdim * batch);
+
+        let mixed = self.mtp_mix_for_head(pool, cur, batch);
+        let h_in = mixed.as_ref().unwrap_or(cur);
+        let block = 1024u32;
+        if self.draft_argmax_2bit_into_sc_tok(pool, h_in, batch) {
+            // handled via 2-bit full-vocab screen + exact top-512 rescore directly into sc_tok!
+        } else if self.draft_head.is_none() && self.cfg.lm_head_fp32 {
+            let vocab = self.cfg.vocab_size;
+            let logits = self.logits_batch_f32(pool, h_in, batch);
+            blaunch!(self, "argmax_f32_b", (batch as u32,1,1), (block,1,1), (block*8),
+                (*self.sc_tok.device_ptr() as u64, d(&logits), vocab as i32, batch as i32));
+            pool.release(logits, vocab * batch);
+        } else {
+            let (logits, vocab) = match &self.draft_head {
+                Some(dh) => {
+                    let vocab = self.draft_ids.len();
+                    let mut lg = pool.get_bf16(vocab * batch);
+                    self.gemm_act(dh, h_in, &mut lg, self.cfg.hidden_size, vocab, batch);
+                    (lg, vocab)
+                }
+                None => (self.logits_batch(pool, h_in, batch), self.cfg.vocab_size),
+            };
+            blaunch!(self, "argmax_b", (batch as u32,1,1), (block,1,1), (block*8),
+                (*self.sc_tok.device_ptr() as u64, d(&logits), vocab as i32, batch as i32));
+            pool.release_bf16(logits, vocab * batch);
+        }
+        if let Some(m) = mixed { pool.release_bf16(m, self.cfg.hidden_size * batch); }
+    }
+
+    /// Batched MTP draft + argmax across `batch` concurrent lanes (`1..=MAX_VERIFY`) with automatic
+    /// CUDA graph capture per `(batch, ns_grid, kc_slab, vc_slab, kv_stride)`!
+    /// Caller seeds `self.mtp_draft_cur_buf()` columns `0..batch` from each lane's `mtp_h_prev` before
+    /// the first draft step; each call updates `mtp_draft_cur_buf` in-place for the next draft step.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mtp_draft_step_argmax_batch(
+        &self, pool: &mut Pool,
+        tokens: &[i32], positions: &[i32], slots: &[i32],
+        mtp_kc_slab: u64, mtp_vc_slab: u64, mtp_qsa_slab: u64, kv_stride: usize,
+        want_cov: bool,
+    ) -> (Vec<u32>, Option<Vec<Vec<(u32, f32)>>>) {
+        let batch = tokens.len();
+        assert!(batch >= 1 && batch <= MAX_VERIFY);
+        debug_assert_eq!(positions.len(), batch);
+        debug_assert_eq!(slots.len(), batch);
+        for &p in positions {
+            assert!((p as usize) < kv_stride, "mtp_draft_step_argmax_batch pos {p} >= kv_stride {kv_stride}");
+        }
+        let max_pc = positions.iter().copied().max().unwrap_or(0) as usize + 1;
+        let ns_grid = (max_pc / 256).clamp(1, 32);
+
+        // Ensure persistent buffers exist BEFORE graph capture.
+        let _ = self.mtp_draft_cur_buf();
+        if self.use_2bit_draft_head { let _ = self.lm_head_2bit(); }
+        unsafe {
+            use cudarc::driver::sys::CUdeviceptr;
+            let st = self.stream.stream;
+            cudarc::driver::result::memcpy_htod_async(*self.mr_tok.device_ptr() as CUdeviceptr, tokens, st).expect("htod mtp batch tok");
+            cudarc::driver::result::memcpy_htod_async(*self.mr_pos.device_ptr() as CUdeviceptr, positions, st).expect("htod mtp batch pos");
+            cudarc::driver::result::memcpy_htod_async(*self.sc_slot.device_ptr() as CUdeviceptr, slots, st).expect("htod mtp batch slot");
+        }
+
+        let use_graph = !want_cov
+            && mtp_qsa_slab == 0
+            && !self.cfg.lm_head_fp32
+            && self.tp_world == 1
+            && !self.lm_head_sharded
+            && self.decode_graphs_supported()
+            && crate::opts::var(crate::opt!("no-verify-graph")).is_err();
+        let gkey = (batch, ns_grid, mtp_kc_slab, mtp_vc_slab, kv_stride);
+        let gmap = self.mtp_draft_graphs.get_or_init(|| {
+            std::sync::Mutex::new(crate::cuda_graph::BoundedGraphMap::default())
+        });
+
+        let replayed = if use_graph {
+            let guard = gmap.lock().unwrap();
+            if let Some(g) = guard.get(&gkey) {
+                g.launch();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if !replayed {
+            self.sync_stream();
+            self.mtp_draft_step_argmax_body(pool, batch, max_pc, mtp_kc_slab, mtp_vc_slab, mtp_qsa_slab, kv_stride);
+        }
+
+        self.sync_stream();
+        let rows = self.dev.dtoh_sync_copy(&self.sc_tok).unwrap();
+        let out_toks: Vec<u32> = match &self.draft_head {
+            Some(_) => (0..batch).map(|i| {
+                let r = rows[i] as usize;
+                self.draft_ids[r.min(self.draft_ids.len() - 1)]
+            }).collect(),
+            None => (0..batch).map(|i| rows[i] as u32).collect(),
+        };
+        if self.draft_head.is_some() {
+            for _ in 0..batch { crate::metrics::draft_vocab_step(); }
+        }
+
+        let cov_out = if want_cov {
+            let rw = self.mtp_hidden_width();
+            let cur = self.mtp_draft_cur_buf();
+            let col_buf = pool.get_bf16(rw);
+            let mut v = Vec::with_capacity(batch);
+            for i in 0..batch {
+                self.copy_hidden_col(*col_buf.device_ptr() as u64, cur, i);
+                v.push(self.topk_hidden_kv(pool, &col_buf, 8));
+            }
+            pool.release_bf16(col_buf, rw);
+            Some(v)
+        } else {
+            None
+        };
+
+        if use_graph && !replayed {
+            // Capture the exact steady-state batched MTP draft+argmax sequence on a warmed pool.
+            // Backup `mtp_draft_cur` isn't needed because capture doesn't execute kernels on GPU!
+            use cudarc::driver::sys;
+            let stream = self.stream.stream;
+            let warm = pool.get_bf16(1);
+            pool.release_bf16(warm, 1);
+            let r = unsafe { sys::cuStreamBeginCapture_v2(stream, sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) };
+            if r == sys::CUresult::CUDA_SUCCESS {
+                pool.capturing.set(true);
+                self.mtp_draft_step_argmax_body(pool, batch, max_pc, mtp_kc_slab, mtp_vc_slab, mtp_qsa_slab, kv_stride);
+                let mut graph: sys::CUgraph = std::ptr::null_mut();
+                let re = unsafe { sys::cuStreamEndCapture(stream, &mut graph) };
+                pool.capturing.set(false);
+                if re == sys::CUresult::CUDA_SUCCESS {
+                    let mut exec: sys::CUgraphExec = std::ptr::null_mut();
+                    let ri = unsafe { sys::cuGraphInstantiate_v2(&mut exec, graph, std::ptr::null_mut(), std::ptr::null_mut(), 0) };
+                    unsafe { sys::cuGraphDestroy(graph); }
+                    if ri == sys::CUresult::CUDA_SUCCESS {
+                        gmap.lock().unwrap().insert(gkey, CudaGraph::from_exec(exec, stream));
+                    }
+                }
+            }
+        }
+        (out_toks, cov_out)
+    }
+
+    /// Batched multi-lane MTP KV re-prime: rewrites EVERY packed lane's accepted prefix in ONE
+    /// single CUDA-graphed MTP-layer forward across `slots[0..n]` / `positions[0..n]` (`n <= MAX_VERIFY`).
+    /// Pass `hidden_cols = None` when caller already staged columns `0..n` into `self.mtp_draft_cur_buf()`.
+    /// IMPORTANT: Caller must release any pool buffers (e.g. `vout`) BEFORE calling so graph-baked
+    /// pool pointers never alias live caller buffers!
+    #[allow(clippy::too_many_arguments)]
+    pub fn mtp_reprime_batch(
+        &self, pool: &mut Pool, hidden_cols: Option<&B>,
+        tokens: &[u32], positions: &[i32], slots: &[i32],
+        mtp_kc_slab: u64, mtp_vc_slab: u64, mtp_qsa_slab: u64, kv_stride: usize,
+    ) {
+        let n = tokens.len();
+        if n == 0 { return; }
+        assert!(n <= MAX_VERIFY, "mtp_reprime_batch width {n} > MAX_VERIFY {MAX_VERIFY}");
+        debug_assert_eq!(positions.len(), n);
+        debug_assert_eq!(slots.len(), n);
+        let max_pc = positions.iter().copied().max().unwrap_or(0) as usize + 1;
+        assert!(max_pc <= kv_stride, "mtp_reprime_batch max_pc {max_pc} > kv_stride {kv_stride}");
+        let ns_grid = (max_pc / 256).clamp(1, 32);
+        let h = self.mtp_hidden_width();
+        let rdim = self.cfg.rotary_dim;
+        let tk: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+        let cur = self.mtp_draft_cur_buf();
+        unsafe {
+            use cudarc::driver::sys::CUdeviceptr;
+            let st = self.stream.stream;
+            if let Some(hc) = hidden_cols {
+                cudarc::driver::result::memcpy_dtod_async(
+                    *cur.device_ptr() as CUdeviceptr,
+                    *hc.device_ptr() as CUdeviceptr,
+                    h * n * 2,
+                    st,
+                ).expect("dtod mtp reprime cur");
+            }
+            cudarc::driver::result::memcpy_htod_async(*self.mr_tok.device_ptr() as CUdeviceptr, &tk[..], st).expect("htod mr_tok");
+            cudarc::driver::result::memcpy_htod_async(*self.mr_pos.device_ptr() as CUdeviceptr, positions, st).expect("htod mr_pos");
+            cudarc::driver::result::memcpy_htod_async(*self.sc_slot.device_ptr() as CUdeviceptr, slots, st).expect("htod mr_slot");
+        }
+
+        let use_graph = mtp_qsa_slab == 0
+            && self.tp_world == 1
+            && self.decode_graphs_supported()
+            && crate::opts::var(crate::opt!("no-verify-graph")).is_err();
+        let gkey = (n, ns_grid, mtp_kc_slab, mtp_vc_slab, kv_stride);
+        let gmap = self.mtp_reprime_graphs.get_or_init(|| {
+            std::sync::Mutex::new(crate::cuda_graph::BoundedGraphMap::default())
+        });
+
+        let replayed = if use_graph {
+            let guard = gmap.lock().unwrap();
+            if let Some(g) = guard.get(&gkey) {
+                g.launch();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if replayed {
+            // Keep pageable host `tk`/`positions`/`slots` alive until async H2D + graph complete!
+            self.sync_stream();
+            return;
+        }
+
+        let run_body = |pool: &mut Pool| {
+            let cos = pool.get(rdim * n);
+            let sin = pool.get(rdim * n);
+            blaunch!(self, "gather_rope_b", grid(rdim * n), (256,1,1), 0,
+                (d(&cos), d(&sin), d(&self.cos_table), d(&self.sin_table),
+                 *self.mr_pos.device_ptr() as u64, rdim as i32, n as i32));
+            let out = self.mtp_forward_slots(
+                pool, cur, *self.mr_tok.device_ptr() as u64, &self.mr_pos,
+                *self.sc_slot.device_ptr() as u64,
+                mtp_kc_slab, mtp_vc_slab, mtp_qsa_slab,
+                max_pc, &cos, &sin, kv_stride, n, None,
+            );
+            pool.release(cos, rdim * n);
+            pool.release(sin, rdim * n);
+            pool.release_bf16(out, h * n);
+        };
+
+        self.sync_stream();
+        run_body(pool);
+
+        if use_graph {
+            use cudarc::driver::sys;
+            let stream = self.stream.stream;
+            self.sync_stream();
+            let warm = pool.get_bf16(1);
+            pool.release_bf16(warm, 1);
+            let r = unsafe { sys::cuStreamBeginCapture_v2(stream, sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) };
+            if r == sys::CUresult::CUDA_SUCCESS {
+                pool.capturing.set(true);
+                run_body(pool);
+                let mut graph: sys::CUgraph = std::ptr::null_mut();
+                let re = unsafe { sys::cuStreamEndCapture(stream, &mut graph) };
+                pool.capturing.set(false);
+                if re == sys::CUresult::CUDA_SUCCESS {
+                    let mut exec: sys::CUgraphExec = std::ptr::null_mut();
+                    let ri = unsafe { sys::cuGraphInstantiate_v2(&mut exec, graph, std::ptr::null_mut(), std::ptr::null_mut(), 0) };
+                    unsafe { sys::cuGraphDestroy(graph); }
+                    if ri == sys::CUresult::CUDA_SUCCESS {
+                        gmap.lock().unwrap().insert(gkey, CudaGraph::from_exec(exec, stream));
+                    }
+                }
+            }
+        }
+    }
+
     /// Greedy argmax of lm_head(hidden) for a single (batch=1) hidden vector. Returns the token id.
     /// Argmax over the DRAFT head (or the full head if no draft vocab is configured). This is only
     /// ever called to pick a draft token -- never to emit one -- so restricting its vocabulary cannot
@@ -18,6 +500,10 @@ impl GpuModel {
         r
     }
     fn argmax_hidden_inner(&self, pool: &mut Pool, hidden: &B) -> u32 {
+        if self.draft_argmax_2bit_into_sc_tok(pool, hidden, 1) {
+            self.sync_stream();
+            return self.dev.dtoh_sync_copy(&self.sc_tok).unwrap()[0] as u32;
+        }
         // The no-draft-head arm goes through `logits_batch` so a TP vocab-sharded head is GATHERED
         // before the argmax — a direct gemm on the shard would read out of bounds and argmax only
         // half the vocab. Unsharded, logits_batch is the same gemm as before, byte for byte.
@@ -159,6 +645,11 @@ impl GpuModel {
     /// output is discarded — only the KV writes matter here.
     pub fn mtp_reprime(&self, pool: &mut Pool, hidden_cols: &B, tokens: &[u32], pos_start: usize,
                        mtp_kc_ptr: u64, mtp_vc_ptr: u64, kv_stride: usize) {
+        self.mtp_reprime_qsa(pool, hidden_cols, tokens, pos_start, mtp_kc_ptr, mtp_vc_ptr, 0, kv_stride);
+    }
+
+    pub fn mtp_reprime_qsa(&self, pool: &mut Pool, hidden_cols: &B, tokens: &[u32], pos_start: usize,
+                           mtp_kc_ptr: u64, mtp_vc_ptr: u64, mtp_qsa_ptr: u64, kv_stride: usize) {
         let n = tokens.len();
         if n == 0 { return; }
         assert!(n <= MAX_VERIFY, "re-prime width {} exceeds MAX_VERIFY {}", n, MAX_VERIFY);
@@ -182,9 +673,12 @@ impl GpuModel {
         blaunch!(self, "gather_rope_b", grid(rdim * n), (256,1,1), 0,
             (d(&cos), d(&sin), d(&self.cos_table), d(&self.sin_table),
              *self.mr_pos.device_ptr() as u64, rdim as i32, n as i32));
-        let out = self.mtp_forward(pool, hidden_cols, *self.mr_tok.device_ptr() as u64, &self.mr_pos,
-                                   mtp_kc_ptr, mtp_vc_ptr, pos_start + n, &cos, &sin,
-                                   kv_stride, n, None);
+        let out = self.mtp_forward_slots(
+            pool, hidden_cols, *self.mr_tok.device_ptr() as u64, &self.mr_pos,
+            *self.mtp_sids.device_ptr() as u64,
+            mtp_kc_ptr, mtp_vc_ptr, mtp_qsa_ptr, pos_start + n, &cos, &sin,
+            kv_stride, n, None,
+        );
         // No trailing sync_stream: nothing host-side consumes the output, and pool.release never
         // frees (I5) — the sync was a full pipeline drain serialized into every MTP step. (The
         // sync BEFORE the forward stays: mr_tok/mr_pos are async-copied from stack Vecs whose
@@ -224,6 +718,11 @@ impl GpuModel {
 
     pub fn mtp_prime_prompt_at(&self, pool: &mut Pool, hidden_cols: &B, col_off: usize, tokens: &[u32],
                                mtp_kc_ptr: u64, mtp_vc_ptr: u64, kv_stride: usize, pos_start: usize) {
+        self.mtp_prime_prompt_at_qsa(pool, hidden_cols, col_off, tokens, mtp_kc_ptr, mtp_vc_ptr, 0, kv_stride, pos_start);
+    }
+
+    pub fn mtp_prime_prompt_at_qsa(&self, pool: &mut Pool, hidden_cols: &B, col_off: usize, tokens: &[u32],
+                                   mtp_kc_ptr: u64, mtp_vc_ptr: u64, mtp_qsa_ptr: u64, kv_stride: usize, pos_start: usize) {
         let n = tokens.len();
         if n == 0 { return; }
         assert!(pos_start + n <= kv_stride,
@@ -255,9 +754,12 @@ impl GpuModel {
             blaunch!(self, "gather_rope_b", grid(rdim * cn), (256,1,1), 0,
                 (d(&cos), d(&sin), d(&self.cos_table), d(&self.sin_table),
                  *pos_dev.device_ptr() as u64, rdim as i32, cn as i32));
-            let out = self.mtp_forward(pool, &hchunk, *tok_dev.device_ptr() as u64, &pos_dev,
-                                       mtp_kc_ptr, mtp_vc_ptr, pos_start + c0 + cn, &cos, &sin,
-                                       kv_stride, cn, Some(pos_start + c0));
+            let out = self.mtp_forward_slots(
+                pool, &hchunk, *tok_dev.device_ptr() as u64, &pos_dev,
+                *self.mtp_sids.device_ptr() as u64,
+                mtp_kc_ptr, mtp_vc_ptr, mtp_qsa_ptr, pos_start + c0 + cn, &cos, &sin,
+                kv_stride, cn, Some(pos_start + c0),
+            );
             self.sync_stream();
             pool.release(cos, rdim * cn);
             pool.release(sin, rdim * cn);
@@ -294,20 +796,24 @@ impl GpuModel {
     pub fn mtp_fork_draft(&self, pool: &mut Pool, h_prev: &B, committed: i32, mtp_pos: usize, depth: usize,
                           mtp_kc_ptr: u64, mtp_vc_ptr: u64, kv_stride: usize,
                           work: &[u32], ngram: usize) -> (Vec<i32>, Vec<u32>) {
+        self.mtp_fork_draft_qsa(pool, h_prev, committed, mtp_pos, depth, mtp_kc_ptr, mtp_vc_ptr, 0, kv_stride, work, ngram, 16)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mtp_fork_draft_qsa(&self, pool: &mut Pool, h_prev: &B, committed: i32, mtp_pos: usize, depth: usize,
+                              mtp_kc_ptr: u64, mtp_vc_ptr: u64, mtp_qsa_ptr: u64, kv_stride: usize,
+                              work: &[u32], ngram: usize, cap_cols: usize) -> (Vec<i32>, Vec<u32>) {
+        let cap_cols = cap_cols.clamp(2, MAX_VERIFY);
         let hs = self.mtp_hidden_width();
-        // Chain depth-1 tokens from the shared hidden m0: `first` is the branch's position-1 token;
-        // each further token is the argmax of one more MTP step. Nothing is stepped at depth == 2
-        // (nothing to chain — byte- and cost-identical to the old chain), and the LAST token is not
-        // stepped — its hidden would be unused and its KV is covered by the post-accept re-prime.
         let chain_branch = |pool: &mut Pool, m0: &B, first: u32| -> Vec<u32> {
             let mut toks = vec![first];
             if depth > 2 {
-                let mut src = self.mtp_draft_step(pool, m0, first as i32, mtp_pos + 1, mtp_kc_ptr, mtp_vc_ptr, kv_stride);
+                let mut src = self.mtp_draft_step_qsa(pool, m0, first as i32, mtp_pos + 1, mtp_kc_ptr, mtp_vc_ptr, mtp_qsa_ptr, kv_stride);
                 for step in 0..depth - 2 {
                     let tok = self.argmax_hidden(pool, &src) as i32;
                     toks.push(tok as u32);
                     if step + 1 < depth - 2 {
-                        let nx = self.mtp_draft_step(pool, &src, tok, mtp_pos + 2 + step, mtp_kc_ptr, mtp_vc_ptr, kv_stride);
+                        let nx = self.mtp_draft_step_qsa(pool, &src, tok, mtp_pos + 2 + step, mtp_kc_ptr, mtp_vc_ptr, mtp_qsa_ptr, kv_stride);
                         pool.release_bf16(src, hs);
                         src = nx;
                     }
@@ -318,7 +824,7 @@ impl GpuModel {
         };
 
         // Shared first step: m0 is branch A's first hidden AND the head-fork source (top-2 + chain).
-        let m0 = self.mtp_draft_step(pool, h_prev, committed, mtp_pos, mtp_kc_ptr, mtp_vc_ptr, kv_stride);
+        let m0 = self.mtp_draft_step_qsa(pool, h_prev, committed, mtp_pos, mtp_kc_ptr, mtp_vc_ptr, mtp_qsa_ptr, kv_stride);
         let tok_a = self.argmax_hidden(pool, &m0);
 
         // The n-gram continuation, host-side in every case (E20: it is add-only, so it is always
@@ -327,7 +833,7 @@ impl GpuModel {
         let mut ng: Vec<u32> = Vec::new();
         if ngram > 0 && work.len() >= ngram {
             let mut ctx: Vec<u32> = work.to_vec();
-            for _ in 0..MAX_VERIFY - 1 {
+            for _ in 0..cap_cols - 1 {
                 let ts = ctx.len() - ngram;
                 let mut found = None;
                 for j in (0..ts).rev() {
@@ -345,7 +851,7 @@ impl GpuModel {
         // MODE 1 — the n-gram diverges at position 1: exact-copy rescue, highest value. Tree is
         // a + n-gram branch (rooted at 0), NO head fork (today's behavior, kept).
         if j == 0 && !ng.is_empty() {
-            let nb = ng.len().min(MAX_VERIFY - 1 - a.len());   // a whole, n-gram tail trimmed at the cap
+            let nb = ng.len().min(cap_cols.saturating_sub(1 + a.len()));   // a whole, n-gram tail trimmed at the cap
             let na = a.len();
             let n = 1 + na + nb;
             let mut parent = vec![-1i32; n];
@@ -390,7 +896,7 @@ impl GpuModel {
         // continuation gets the remaining columns (at depth <= 8 the first two always fit, so only
         // the continuation's tail is ever trimmed).
         let (na, nb) = (a.len(), b.len());
-        let nc = cont.len().min(MAX_VERIFY - 1 - na - nb);
+        let nc = cont.len().min(cap_cols.saturating_sub(1 + na + nb));
         let n = 1 + na + nb + nc;
         let mut parent = vec![-1i32; n];
         for i in 1..=na { parent[i] = (i - 1) as i32; }
@@ -411,6 +917,11 @@ impl GpuModel {
 
     pub fn mtp_draft_step(&self, pool: &mut Pool, hidden: &B, token: i32, pos: usize,
                       mtp_kc_ptr: u64, mtp_vc_ptr: u64, kv_stride: usize) -> B {
+        self.mtp_draft_step_qsa(pool, hidden, token, pos, mtp_kc_ptr, mtp_vc_ptr, 0, kv_stride)
+    }
+
+    pub fn mtp_draft_step_qsa(&self, pool: &mut Pool, hidden: &B, token: i32, pos: usize,
+                              mtp_kc_ptr: u64, mtp_vc_ptr: u64, mtp_qsa_ptr: u64, kv_stride: usize) -> B {
         assert!(pos < kv_stride, "mtp_draft_step pos {pos} >= KV stride {kv_stride} (OOB KV write)");
         let rdim = self.cfg.rotary_dim;
         // Htod token/pos into persistent scratch on the COMPUTE stream (ordered with the kernels).
@@ -426,8 +937,10 @@ impl GpuModel {
         blaunch!(self, "gather_rope_b", grid(rdim), (256,1,1), 0,
             (d(&cos), d(&sin), d(&self.cos_table), d(&self.sin_table),
              *self.sc_i1b.device_ptr() as u64, rdim as i32, 1));
-        let out = self.mtp_forward(pool, hidden, token_ptr, &self.sc_i1b,
-                                   mtp_kc_ptr, mtp_vc_ptr, pos + 1, &cos, &sin, kv_stride, 1, None);
+        let out = self.mtp_forward_slots(
+            pool, hidden, token_ptr, &self.sc_i1b, *self.mtp_sids.device_ptr() as u64,
+            mtp_kc_ptr, mtp_vc_ptr, mtp_qsa_ptr, pos + 1, &cos, &sin, kv_stride, 1, None,
+        );
         self.sync_stream();
         pool.release(cos, rdim);
         pool.release(sin, rdim);
@@ -442,6 +955,14 @@ impl GpuModel {
                                  mtp_kc_ptr: u64, mtp_vc_ptr: u64, kv_stride: usize,
                                  temp: f32, top_k: usize, top_p: f32, seed: u32,
                                  draft_penalty: Option<&DraftPenalty>) -> (B, u32, f32) {
+        self.mtp_draft_step_sample_qsa(pool, hidden, token, pos, mtp_kc_ptr, mtp_vc_ptr, 0, kv_stride, temp, top_k, top_p, seed, draft_penalty)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mtp_draft_step_sample_qsa(&self, pool: &mut Pool, hidden: &B, token: i32, pos: usize,
+                                     mtp_kc_ptr: u64, mtp_vc_ptr: u64, mtp_qsa_ptr: u64, kv_stride: usize,
+                                     temp: f32, top_k: usize, top_p: f32, seed: u32,
+                                     draft_penalty: Option<&DraftPenalty>) -> (B, u32, f32) {
         let rdim = self.cfg.rotary_dim;
         let _h = self.cfg.hidden_size;
         let vocab = self.cfg.vocab_size;
@@ -457,8 +978,10 @@ impl GpuModel {
         blaunch!(self, "gather_rope_b", grid(rdim), (256,1,1), 0,
             (d(&cos), d(&sin), d(&self.cos_table), d(&self.sin_table),
              *self.sc_i1b.device_ptr() as u64, rdim as i32, 1));
-        let mhidden = self.mtp_forward(pool, hidden, token_ptr, &self.sc_i1b,
-                                       mtp_kc_ptr, mtp_vc_ptr, pos + 1, &cos, &sin, kv_stride, 1, None);
+        let mhidden = self.mtp_forward_slots(
+            pool, hidden, token_ptr, &self.sc_i1b, *self.mtp_sids.device_ptr() as u64,
+            mtp_kc_ptr, mtp_vc_ptr, mtp_qsa_ptr, pos + 1, &cos, &sin, kv_stride, 1, None,
+        );
         pool.release(cos, rdim);
         pool.release(sin, rdim);
 
@@ -535,14 +1058,26 @@ impl GpuModel {
                        mtp_kc_ptr: u64, mtp_vc_ptr: u64, max_pc: usize,
                        cos: &S, sin: &S, kv_stride: usize, batch: usize,
                        prefill_pos_start: Option<usize>) -> B {
-        let slot_ids_ptr = *self.mtp_sids.device_ptr() as u64;   // always slot 0 — see `mtp_sids`
+        self.mtp_forward_slots(
+            pool, hidden, token_ptr, pos_dev, *self.mtp_sids.device_ptr() as u64,
+            mtp_kc_ptr, mtp_vc_ptr, 0, max_pc, cos, sin, kv_stride, batch, prefill_pos_start,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mtp_forward_slots(&self, pool: &mut Pool, hidden: &B, token_ptr: u64,
+                             pos_dev: &cudarc::driver::CudaSlice<i32>, slot_ids_ptr: u64,
+                             mtp_kc_ptr: u64, mtp_vc_ptr: u64, mtp_qsa_ptr: u64, max_pc: usize,
+                             cos: &S, sin: &S, kv_stride: usize, batch: usize,
+                             prefill_pos_start: Option<usize>) -> B {
         let cfg = &self.cfg;
         let h = cfg.hidden_size;
         let _nh = cfg.num_heads; let _nkv = cfg.num_kv_heads; let _hd = cfg.head_dim; let _rdim = cfg.rotary_dim;
         let mtp = self.mtp.as_ref().expect("MTP layer not loaded");
         if mtp.q4.is_some() {
-            return self.mtp_forward_q4(pool, hidden, token_ptr, pos_dev, mtp_kc_ptr, mtp_vc_ptr, max_pc,
-                                       cos, sin, kv_stride, batch, prefill_pos_start);
+            return self.mtp_forward_q4_slots(pool, hidden, token_ptr, pos_dev, slot_ids_ptr,
+                                             mtp_kc_ptr, mtp_vc_ptr, mtp_qsa_ptr, max_pc,
+                                             cos, sin, kv_stride, batch, prefill_pos_start);
         }
 
         // 1. RMSNorm hidden and embedding, then concat and FC.

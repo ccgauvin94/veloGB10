@@ -52,6 +52,12 @@ pub fn chunked_prefill_mode() -> ChunkedPrefillMode {
     }
 }
 
+/// Set chunked-prefill mode from a raw `u8` discriminant (used by TP mirror lockstep).
+#[inline]
+pub fn set_chunked_prefill_mode_raw(v: u8) {
+    CHUNKED_MODE.store(v, Ordering::Relaxed);
+}
+
 pub fn set_from_args(args: &[String]) -> anyhow::Result<(SchedPolicy, ChunkedPrefillMode)> {
     let raw_s = crate::opt_or_arg(args, "--scheduler").map(|s| s.trim().to_ascii_lowercase());
     let pol = match raw_s.as_deref() {

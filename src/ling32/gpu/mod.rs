@@ -44,6 +44,7 @@ pub const FNS: &[&str] = &[
     "ling32_nv4_w4a4_moe_gu_pf",
     "ling32_nv4_w4a4_moe_dn_pf",
     "ling32_nv4_lm_head_m1",
+    "ling32_nv4_tier_doorbell",
     // 15_weights_fp8_b128
     "ling32_fp8_b128_gemm",
     "ling32_fp8_b128_gu_swiglu",
@@ -127,6 +128,7 @@ pub const FNS: &[&str] = &[
     "ling32_vp_merge_topk64",
     "ling32_apply_penalties_sparse",
     "ling32_apply_schema_mask",
+    "ling32_log_softmax_stats_f32",
     "ling32_mtp_step_setup",
     "ling32_mtp_vp_local_pick",
     "ling32_mtp_vp_merge_pick",

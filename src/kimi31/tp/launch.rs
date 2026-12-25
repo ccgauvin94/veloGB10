@@ -87,7 +87,7 @@ pub fn boot_head(args: &[String], model_dir: &Path, world: usize, max_seq_len: u
         nodes.iter().map(|n| n.addr.to_string()).collect::<Vec<_>>().join(", ")
     ));
     let watch = crate::cluster::watch_nodes_during_bring_up(&streams)?;
-    let dev = cudarc::driver::CudaDevice::new(0).context("CUDA device 0")?;
+    let dev = cudarc::driver::CudaDevice::new(crate::tp::cuda_device_ordinal()).context("CUDA device 0")?;
     let _ = Kimi31Kernels::global(&dev)?;
     let _ = crate::dsv41::gpu::raw_fn("d41x_xc2_stage");
 
@@ -153,10 +153,11 @@ pub fn run_node(
     let kv_mode = crate::kimi31::model::DsaKvMode::parse(
         crate::opt_or_arg(&argv, "--kv-cache").as_deref(),
     );
-    crate::cpu_affinity::ensure_worker_mask(&[5, 18, 19]);
+    crate::cpu_affinity::ensure_worker_mask(&[5]);
     crate::kv_vmm::note_tp_role();
+    crate::kv_vmm::note_tp_shards(true);
 
-    let dev = match cudarc::driver::CudaDevice::new(0).context("CUDA device 0") {
+    let dev = match cudarc::driver::CudaDevice::new(crate::tp::cuda_device_ordinal()).context("CUDA device 0") {
         Ok(d) => d,
         Err(e) => return Err(fail(&mut stream, e)),
     };
@@ -202,7 +203,7 @@ pub fn run_node(
         Ok(t) => t,
         Err(e) => return Err(fail(&mut stream, e)),
     });
-    let mut states = match model.alloc_lane_states_with_kv_mode(lanes, max_seq_len, kv_mode) {
+    let (mut states, vmm_pool, _lane_stride) = match model.alloc_lane_states_on_vmm(lanes, max_seq_len, kv_mode, true) {
         Ok(s) => s,
         Err(e) => return Err(fail(&mut stream, e)),
     };
@@ -242,22 +243,26 @@ pub fn run_node(
                 model.commit_verify(&mut states[0], kept, total)?;
                 let _ = model.dspark_propose(&mut states[0], anchor, sample.as_ref(), None)?;
             }
-            Op::SavePrefix { slot } => {
+            Op::SavePrefix { slot, row_start, parent_slot } => {
                 if states[0].seq_len > 0 {
-                    let snap = crate::kimi31::model::prefix::Snap::capture(
+                    let depth = parent_slot
+                        .and_then(|p| prefix_cache.get(p).map(|sn| sn.depth + 1))
+                        .unwrap_or(0);
+                    let snap = crate::kimi31::model::prefix::Snap::capture_from(
                         &model.dev,
                         model.k,
                         &states[0],
                         Vec::new(),
                         0,
+                        row_start,
+                        parent_slot,
+                        depth,
                     )?;
                     prefix_cache.store_slot(slot, snap);
                 }
             }
             Op::RestorePrefix { slot } => {
-                if let Some(snap) = prefix_cache.get(slot) {
-                    snap.restore(model.k, &mut states[0])?;
-                }
+                let _ = prefix_cache.restore_slot(slot, model.k, &mut states[0])?;
             }
             Op::EvictPrefix { slots } => {
                 prefix_cache.drop_slots(&slots);
@@ -313,24 +318,28 @@ pub fn run_node(
                 let empty = std::collections::HashMap::new();
                 let _ = model.commit_and_propose_packed(&mut states, &ops, &empty)?;
             }
-            Op::SavePrefixLane { lane, slot } => {
+            Op::SavePrefixLane { lane, slot, row_start, parent_slot } => {
                 ensure!(lane < states.len(), "kimi31 node SavePrefixLane {lane} >= {}", states.len());
                 if states[lane].seq_len > 0 {
-                    let snap = crate::kimi31::model::prefix::Snap::capture(
+                    let depth = parent_slot
+                        .and_then(|p| prefix_cache.get(p).map(|sn| sn.depth + 1))
+                        .unwrap_or(0);
+                    let snap = crate::kimi31::model::prefix::Snap::capture_from(
                         &model.dev,
                         model.k,
                         &states[lane],
                         Vec::new(),
                         0,
+                        row_start,
+                        parent_slot,
+                        depth,
                     )?;
                     prefix_cache.store_slot(slot, snap);
                 }
             }
             Op::RestorePrefixLane { lane, slot } => {
                 ensure!(lane < states.len(), "kimi31 node RestorePrefixLane {lane} >= {}", states.len());
-                if let Some(snap) = prefix_cache.get(slot) {
-                    snap.restore(model.k, &mut states[lane])?;
-                }
+                let _ = prefix_cache.restore_slot(slot, model.k, &mut states[lane])?;
             }
             Op::DsparkProposeLane { lane, anchor, sample } => {
                 ensure!(lane < states.len(), "kimi31 node DsparkProposeLane {lane} >= {}", states.len());
@@ -356,11 +365,58 @@ pub fn run_node(
                     let _ = model.dspark_propose(&mut states[lane], anchor, sample.as_ref(), None)?;
                 }
             }
+            Op::LogSoftmaxStats { rows, probe_ids } => {
+                let _ = model.gather_log_softmax_stats(rows, &probe_ids)?;
+            }
+            Op::VmmBootAgree { digest } => {
+                let local = vmm_pool.as_ref().map_or(0u64, |p| p.boot_digest());
+                ensure!(
+                    local == digest,
+                    "kimi31-node rank {}: kv-vmm boot digest mismatch (local {local:#x} != head {digest:#x})",
+                    model.weights.rank.rank
+                );
+            }
+            Op::VmmPrepare { lane, keep, want, victims } => {
+                if let Some(pool) = vmm_pool.as_ref().filter(|p| p.is_lazy()) {
+                    let st = model.k.stream;
+                    for &v in &victims {
+                        pool.truncate(v, 0, st)?;
+                        crate::kv_vmm::EVICTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    pool.privatize_past(lane, keep, st)?;
+                    pool.ensure(lane, want)?;
+                }
+            }
+            Op::VmmFork { src, dst, snap_slot, reuse, want, victims } => {
+                ensure!(src < states.len() && dst < states.len(), "kimi31 node VmmFork src={src} dst={dst}");
+                if let Some(pool) = vmm_pool.as_ref().filter(|p| p.is_lazy()) {
+                    let st = model.k.stream;
+                    for &v in &victims {
+                        pool.truncate(v, 0, st)?;
+                        crate::kv_vmm::EVICTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    let plan = pool.alias_fork(src, dst, reuse, st)?;
+                    if let Err(e) = pool.ensure(dst, want) {
+                        pool.alias_rollback(dst, &plan, st);
+                        return Err(e);
+                    }
+                    pool.copy_fork_tail(&plan, st)?;
+                    pool.note_fork();
+                }
+                let src_base = states[src].kv_base;
+                let dst_base = states[dst].kv_base;
+                for d in states[dst].dsa.iter() {
+                    d.copy_sidecars(model.k, src_base, dst_base, reuse)?;
+                }
+                let _ = prefix_cache.restore_kda_and_dspark_chain(snap_slot, model.k, &mut states[dst])?;
+            }
             Op::Shutdown => break,
         }
         if let Some(ref tp) = model.tp {
             tp.xport.check_healthy()?;
         }
     }
+    drop(states);
+    drop(vmm_pool);
     Ok(())
 }

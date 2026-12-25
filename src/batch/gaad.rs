@@ -145,7 +145,7 @@ impl BatchScheduler {
         } else {
             usize::MAX
         };
-        let max_k = (crate::gpu::MAX_VERIFY - 1)
+        let max_k = (self.max_verify_live - 1)
             .min(budget.saturating_sub(1))
             .min(kv_room)
             .min(df2_room);
@@ -323,11 +323,19 @@ impl BatchScheduler {
         let penalty = self.make_penalty_drafts(i, &drafts, rep_pen, presence_pen, freq_pen, has_penalty);
 
         self.gpu.set_verify_mask(&masks);
+        let use_gdn_ro = self.gpu.gdn_forest_replay_enabled();
         let (nacc, emitted, vout) = if greedy {
-            let (preds, vout) = self.gpu.verify_forward(
-                &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
-                Some(snapshot), penalty,
-            );
+            let (preds, vout) = if use_gdn_ro {
+                self.gpu.verify_forward_ro(
+                    &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
+                    Some(snapshot), penalty,
+                )
+            } else {
+                self.gpu.verify_forward(
+                    &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
+                    Some(snapshot), penalty,
+                )
+            };
             let mut nacc = 0usize;
             while nacc < drafts.len() && preds[nacc] == drafts[nacc] {
                 nacc += 1;
@@ -339,10 +347,17 @@ impl BatchScheduler {
         } else {
             let seeds: Vec<u32> = (0..n).map(|j| rng_u32(step_key, RNG_DOM_VERIFY, j)).collect();
             let qprobs = vec![1.0f32; n - 1];
-            let (vs, vout) = self.gpu.verify_forward_sample(
-                &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
-                Some(snapshot), penalty, &drafts, &qprobs, temperature, top_k, top_p, min_p, &seeds, None,
-            );
+            let (vs, vout) = if use_gdn_ro {
+                self.gpu.verify_forward_sample_ro(
+                    &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
+                    Some(snapshot), penalty, &drafts, &qprobs, temperature, top_k, top_p, min_p, &seeds, None,
+                )
+            } else {
+                self.gpu.verify_forward_sample(
+                    &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
+                    Some(snapshot), penalty, &drafts, &qprobs, temperature, top_k, top_p, min_p, &seeds, None,
+                )
+            };
             let mut nacc = 0usize;
             let mut em = Vec::with_capacity(n);
             if let Some((na, bn)) = vs.block_result {
@@ -369,11 +384,8 @@ impl BatchScheduler {
         };
         self.gpu.clear_verify_mask();
 
-        // Rollback GDN + PLE to the last accepted column.
-        if nacc + 1 != n {
-            self.gpu.copy_gdn_slot(&self.state, snapshot + nacc, phys);
-        }
-        self.record_decode_ring_ckpts(phys, main_pos, nacc, snapshot);
+        // Zero-checkpoint read-only GDN commit/defer (or legacy rollback).
+        self.commit_gdn_chain_step(phys, main_pos, nacc, n, snapshot, use_gdn_ro, false);
 
         // Keep DWarp ring synchronized so DWarp stays hot across forced and free-text segments!
         if df2_ring_ready {
@@ -400,7 +412,7 @@ impl BatchScheduler {
 
         // Keep MTP head synchronized if primed.
         if mtp_primed && self.mtp.head_present() {
-            let (mtp_kc_ptr, mtp_vc_ptr) = (*self.mtp_kc[phys].device_ptr(), *self.mtp_vc[phys].device_ptr());
+            let (mtp_kc_ptr, mtp_vc_ptr, mtp_qsa_ptr) = self.mtp_slot_ptrs(phys);
             self.gpu.copy_hidden_col(*self.mtp_h_prev[phys].device_ptr(), &vout, nacc);
             let n_rp = nacc + 1;
             let rp_hidden = self.pool.get_bf16(h * n_rp);
@@ -414,7 +426,7 @@ impl BatchScheduler {
             let mut rp_toks = Vec::with_capacity(n_rp);
             rp_toks.push(committed_tok);
             rp_toks.extend_from_slice(&drafts[..nacc]);
-            self.gpu.mtp_reprime(&mut self.pool, &rp_hidden, &rp_toks, main_pos - 1, mtp_kc_ptr, mtp_vc_ptr, kv_stride);
+            self.gpu.mtp_reprime_qsa(&mut self.pool, &rp_hidden, &rp_toks, main_pos - 1, mtp_kc_ptr, mtp_vc_ptr, mtp_qsa_ptr, kv_stride);
             self.pool.release_bf16(rp_hidden, h * n_rp);
         }
         self.pool.release_bf16(vout, h * n);
@@ -440,7 +452,7 @@ impl BatchScheduler {
                 schema_done = true;
                 break;
             }
-            if eos.contains(&t) && !ignore_eos && generated + to_emit.len() >= min_new {
+            if eos.contains(&t) && crate::request_opts::eos_stop_allowed(generated + to_emit.len() - 1, min_new, ignore_eos) {
                 hit_eos = true;
                 break;
             }
@@ -491,7 +503,7 @@ impl BatchScheduler {
             return None;
         }
         let l = self.lanes[i].as_ref()?;
-        if l.schema.is_some() {
+        if l.is_schema_armed() {
             return None;
         }
         let budget = l.max_new.saturating_sub(l.generated);
@@ -500,7 +512,7 @@ impl BatchScheduler {
         } else {
             usize::MAX
         };
-        let max_w = (crate::gpu::MAX_VERIFY - 1)
+        let max_w = (self.max_verify_live - 1)
             .min(budget.saturating_sub(1))
             .min(self.kv_stride.saturating_sub(l.pos + 1))
             .min(df2_room.saturating_sub(1));

@@ -192,6 +192,9 @@ pub enum ErgoMoeWeightsDev {
         up_rate_x2: u32,
         down_rate_x2: u32,
         moe_ns: usize,
+        tier_layer: Option<usize>,
+        up_word_offs: Option<CudaSlice<u64>>,
+        down_word_offs: Option<CudaSlice<u64>>,
     },
 }
 
@@ -242,6 +245,7 @@ pub struct ErgoModelDev {
     pub inv_freq: CudaSlice<f32>,       // [head_dim / 2] F32
     pub q_to_kvh: CudaSlice<i32>,       // [q_nh] i32
     pub layers: Vec<ErgoLayerDev>,
+    pub moe_tier: Option<Arc<crate::moe_tier::MoeTierManager>>,
     pub total_weight_bytes: u64,
 }
 
@@ -361,8 +365,156 @@ fn upload_tfq5_layer_host(
         up_rate_x2: host.up_rate_x2,
         down_rate_x2: host.down_rate_x2,
         moe_ns: host.moe_ns,
+        tier_layer: None,
+        up_word_offs: None,
+        down_word_offs: None,
     };
     Ok((dev_w, bytes))
+}
+
+fn dummy_ergo_tfq5_placeholder(dev: &Arc<CudaDevice>, moe_ns: usize) -> Result<ErgoMoeWeightsDev> {
+    Ok(ErgoMoeWeightsDev::Tfq5 {
+        up_w: dev.htod_sync_copy(&[0u32])?,
+        down_w: dev.htod_sync_copy(&[0u32])?,
+        up_scales: dev.htod_sync_copy(&[0u16])?,
+        down_scales: dev.htod_sync_copy(&[0u16])?,
+        up_su: dev.htod_sync_copy(&[0u16])?,
+        up_sv: dev.htod_sync_copy(&[0u16])?,
+        down_su: dev.htod_sync_copy(&[0u16])?,
+        down_sv: dev.htod_sync_copy(&[0u16])?,
+        up_w_stride: 0,
+        dn_w_stride: 0,
+        up_rate_x2: 6,
+        down_rate_x2: 6,
+        moe_ns,
+        tier_layer: None,
+        up_word_offs: None,
+        down_word_offs: None,
+    })
+}
+
+fn can_defer_ergo_tfq5(
+    dir: &Path,
+    cfg: &ErgoConfig,
+    rank: &ErgoRank,
+    pack_kind: ErgoPackKind,
+    ep_plan: Option<&EpMirrorPlan>,
+    tier_opts: &crate::moe_tier::MoeTierOpts,
+) -> bool {
+    if pack_kind != ErgoPackKind::Tfq5
+        || tier_opts.mode == crate::moe_tier::ExpertTierMode::Vram
+        || (rank.world > 1 && (!tier_opts.ep_enabled() || rank.layout != ErgoMoeLayout::Ep))
+        || ep_plan.is_some()
+    {
+        return false;
+    }
+    let extra_nvme_dirs = crate::tier_io::TierIoOpts::from_opts().nvme_dirs;
+    (0..cfg.num_hidden_layers)
+        .find(|&l| !cfg.is_dense_layer(l))
+        .map_or(false, |l| {
+            let fname = format!("moe_L{l:02}.tffp5");
+            crate::tier_io::tfp5_stream::resolve_striped_layer_path(dir, &extra_nvme_dirs, &fname)
+                .is_file()
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_ergo_tfq5_layers(
+    dev: &Arc<CudaDevice>,
+    dir: &Path,
+    idx_ref: Option<&ErgoIndex>,
+    lazy_idx: &mut Option<ErgoIndex>,
+    cfg: &ErgoConfig,
+    rank: &ErgoRank,
+    ep_plan: Option<&EpMirrorPlan>,
+    tier_opts: &crate::moe_tier::MoeTierOpts,
+    layers: &mut [ErgoLayerDev],
+    total_weight_bytes: &mut u64,
+    verify_hash: bool,
+) -> Result<Option<Arc<crate::moe_tier::MoeTierManager>>> {
+    crate::uma_mem::trim(dev);
+    let extra_nvme_dirs = crate::tier_io::TierIoOpts::from_opts().nvme_dirs;
+    let mut tfp5_layer_paths: Vec<(usize, std::path::PathBuf)> = Vec::new();
+    for l in 0..cfg.num_hidden_layers {
+        if !cfg.is_dense_layer(l) {
+            let fname = format!("moe_L{l:02}.tffp5");
+            let p = crate::tier_io::tfp5_stream::resolve_striped_layer_path(
+                dir,
+                &extra_nvme_dirs,
+                &fname,
+            );
+            tfp5_layer_paths.push((l, p));
+        }
+    }
+    let ep_range = if rank.world > 1 {
+        Some((rank.e_first, rank.e_first + rank.n_local_experts))
+    } else {
+        None
+    };
+    if let Some((mgr, metas)) = crate::moe_tier::MoeTierManager::try_init_tfp5_ep_range(
+        dev,
+        None,
+        &tfp5_layer_paths,
+        cfg.hidden_size,
+        cfg.moe_intermediate_size,
+        cfg.num_experts_per_tok,
+        None,
+        ep_range,
+        tier_opts,
+    )? {
+        for meta in metas {
+            ensure!(
+                !meta.up_rx2.is_empty()
+                    && meta.up_rx2.iter().all(|&r| r == meta.up_rx2[0])
+                    && meta.dn_rx2.iter().all(|&r| r == meta.dn_rx2[0]),
+                "ergo moe_tier L{}: non-uniform per-expert rate_x2 not supported by scalar-rx2 kernel",
+                meta.layer_idx
+            );
+            let meta_bytes = (meta.up_sc.len()
+                + meta.dn_sc.len()
+                + meta.up_su.len()
+                + meta.up_sv.len()
+                + meta.dn_su.len()
+                + meta.dn_sv.len()) as u64
+                * 2
+                + (meta.up_word_offs.len() + meta.dn_word_offs.len()) as u64 * 8;
+            *total_weight_bytes += meta_bytes;
+            if let ErgoFfnDev::Moe { ref mut experts, .. } = layers[meta.layer_idx].ffn {
+                *experts = ErgoMoeWeightsDev::Tfq5 {
+                    up_w: dev.htod_sync_copy(&[0u32])?,
+                    down_w: dev.htod_sync_copy(&[0u32])?,
+                    up_scales: dev.htod_sync_copy(&meta.up_sc)?,
+                    down_scales: dev.htod_sync_copy(&meta.dn_sc)?,
+                    up_su: dev.htod_sync_copy(&meta.up_su)?,
+                    up_sv: dev.htod_sync_copy(&meta.up_sv)?,
+                    down_su: dev.htod_sync_copy(&meta.dn_su)?,
+                    down_sv: dev.htod_sync_copy(&meta.dn_sv)?,
+                    up_w_stride: 0,
+                    dn_w_stride: 0,
+                    up_rate_x2: meta.up_rx2[0] as u32,
+                    down_rate_x2: meta.dn_rx2[0] as u32,
+                    moe_ns: cfg.moe_intermediate_size,
+                    tier_layer: Some(meta.tier_pos),
+                    up_word_offs: Some(dev.htod_sync_copy(&meta.up_word_offs)?),
+                    down_word_offs: Some(dev.htod_sync_copy(&meta.dn_word_offs)?),
+                };
+            }
+        }
+        let st = mgr.stats();
+        *total_weight_bytes += st.l1_bytes + st.prefill_vram_bytes;
+        Ok(Some(mgr))
+    } else {
+        // 100% resident VRAM fit -> upload full TFQ5 slabs with 0.00% overhead!
+        for l in 0..cfg.num_hidden_layers {
+            if let ErgoFfnDev::Moe { ref mut experts, .. } = layers[l].ffn {
+                let host = load_tfq5_layer_host(dir, idx_ref, lazy_idx, cfg, rank, ep_plan, l, verify_hash)?;
+                let (w, tb) = upload_tfq5_layer_host(dev, &host)?;
+                *total_weight_bytes += tb;
+                *experts = w;
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// Load one `TFQ5` MoE layer from EITHER a direct `moe_L{l:02}.tffp5` file OR a shipped peer
@@ -699,10 +851,15 @@ impl ErgoModelDev {
                         ErgoMoeWeightsDev::Mxfp4 { up_mx1, down_mx1, geom }
                     }
                     ErgoPackKind::Tfq5 => {
-                        let host = load_tfq5_layer_host(dir, None, &mut lazy_idx, cfg, rank, ep_plan, l, false)?;
-                        let (w, tb) = upload_tfq5_layer_host(dev, &host)?;
-                        total_weight_bytes += tb;
-                        w
+                        let tier_opts_st = crate::moe_tier::MoeTierOpts::from_cli()?;
+                        if can_defer_ergo_tfq5(dir, cfg, rank, pack_kind, ep_plan, &tier_opts_st) {
+                            dummy_ergo_tfq5_placeholder(dev, cfg.moe_intermediate_size)?
+                        } else {
+                            let host = load_tfq5_layer_host(dir, None, &mut lazy_idx, cfg, rank, ep_plan, l, false)?;
+                            let (w, tb) = upload_tfq5_layer_host(dev, &host)?;
+                            total_weight_bytes += tb;
+                            w
+                        }
                     }
                 };
                 let expert_norm = dev.htod_sync_copy(&sr.next_f32_vec(&format!("{p}.enorm"))?)?;
@@ -749,6 +906,24 @@ impl ErgoModelDev {
             idx.evict_all();
         }
         sr.finish()?;
+        let tier_opts_st = crate::moe_tier::MoeTierOpts::from_cli()?;
+        let moe_tier = if can_defer_ergo_tfq5(dir, cfg, rank, pack_kind, ep_plan, &tier_opts_st) {
+            finalize_ergo_tfq5_layers(
+                dev,
+                dir,
+                None,
+                &mut lazy_idx,
+                cfg,
+                rank,
+                ep_plan,
+                &tier_opts_st,
+                &mut layers,
+                &mut total_weight_bytes,
+                false,
+            )?
+        } else {
+            None
+        };
         Ok(Self {
             cfg: cfg.clone(),
             rank: rank.clone(),
@@ -762,6 +937,7 @@ impl ErgoModelDev {
             inv_freq,
             q_to_kvh,
             layers,
+            moe_tier,
             total_weight_bytes,
         })
     }
@@ -974,20 +1150,25 @@ impl ErgoModelDev {
 
                 let experts = match pack_kind {
                     ErgoPackKind::Tfq5 => {
-                        let mut dummy_lazy: Option<ErgoIndex> = None;
-                        let host = load_tfq5_layer_host(
-                            dir,
-                            Some(&idx),
-                            &mut dummy_lazy,
-                            cfg,
-                            rank,
-                            ep_plan.as_ref(),
-                            l,
-                            true,
-                        )?;
-                        let (w, tb) = upload_tfq5_layer_host(dev, &host)?;
-                        total_weight_bytes += tb;
-                        w
+                        let tier_opts_ld = crate::moe_tier::MoeTierOpts::from_cli()?;
+                        if can_defer_ergo_tfq5(dir, cfg, rank, pack_kind, ep_plan.as_ref(), &tier_opts_ld) {
+                            dummy_ergo_tfq5_placeholder(dev, cfg.moe_intermediate_size)?
+                        } else {
+                            let mut dummy_lazy: Option<ErgoIndex> = None;
+                            let host = load_tfq5_layer_host(
+                                dir,
+                                Some(&idx),
+                                &mut dummy_lazy,
+                                cfg,
+                                rank,
+                                ep_plan.as_ref(),
+                                l,
+                                true,
+                            )?;
+                            let (w, tb) = upload_tfq5_layer_host(dev, &host)?;
+                            total_weight_bytes += tb;
+                            w
+                        }
                     }
                     ErgoPackKind::Mxfp4Native => {
                         let geom = rank.expert_geom(cfg);
@@ -1288,6 +1469,26 @@ impl ErgoModelDev {
             }
         }
 
+        let tier_opts_ld = crate::moe_tier::MoeTierOpts::from_cli()?;
+        let mut dummy_lazy_fin: Option<ErgoIndex> = None;
+        let moe_tier = if can_defer_ergo_tfq5(dir, cfg, rank, pack_kind, ep_plan.as_ref(), &tier_opts_ld) {
+            finalize_ergo_tfq5_layers(
+                dev,
+                dir,
+                Some(&idx),
+                &mut dummy_lazy_fin,
+                cfg,
+                rank,
+                ep_plan.as_ref(),
+                &tier_opts_ld,
+                &mut layers,
+                &mut total_weight_bytes,
+                true,
+            )?
+        } else {
+            None
+        };
+
         Ok(Self {
             cfg: cfg.clone(),
             rank: rank.clone(),
@@ -1301,6 +1502,7 @@ impl ErgoModelDev {
             inv_freq,
             q_to_kvh,
             layers,
+            moe_tier,
             total_weight_bytes,
         })
     }

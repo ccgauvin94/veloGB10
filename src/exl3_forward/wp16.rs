@@ -559,9 +559,12 @@ impl<B> CkptStore<B> {
         s.c == c && s.toks.len() >= upto && prompt.len() >= upto && s.toks[..upto] == prompt[..upto]
     }
 
-    /// A buffer for a new checkpoint: the free list, else a new allocation under the cap, else the
-    /// least-recently-used live checkpoint of ANY slot. None = cap 0. An allocation failure (device
-    /// memory) freezes the cap at what is allocated and falls back to eviction.
+    /// A buffer for a new checkpoint: the free list, else a new allocation under the cap, else
+    /// Premix gap-priced eviction (first any geometrically redundant interior checkpoint whose
+    /// removal leaves gap `r - q <= (T - r) / 2`, then lowest recompute-gap interior checkpoint
+    /// on any slot holding `>= 3` checkpoints, else global LRU across slots). None = cap 0.
+    /// An allocation failure (device memory) freezes the cap at what is allocated and falls back
+    /// to eviction. 100% deterministic across TP ranks.
     pub fn acquire(&mut self, alloc: impl FnOnce() -> Result<B>) -> Option<B> {
         if let Some(b) = self.free.pop() { return Some(b); }
         if self.n_alloc < self.cap && !self.alloc_failed {
@@ -569,18 +572,104 @@ impl<B> CkptStore<B> {
                 Ok(b) => { self.n_alloc += 1; return Some(b); }
                 Err(e) => {
                     crate::drprintln!("[exl3-serve] WP16: checkpoint allocation failed after {} buffer(s) ({e:#}) — \
-                              the cap is frozen there (LRU eviction from now on)", self.n_alloc);
+                              the cap is frozen there (eviction from now on)", self.n_alloc);
                     self.alloc_failed = true;
                 }
             }
         }
+        // Priority 1: evict a geometrically redundant interior checkpoint (`r - q <= (T - r) / 2`),
+        // smallest resulting recompute gap first, then LRU.
+        if let Some((si, ei)) = self.pick_geometric_victim() {
+            return Some(self.slots[si].list.remove(ei).b);
+        }
+        // Priority 2: among slots with >= 3 checkpoints, evict the interior checkpoint whose loss
+        // adds the smallest recompute gap (`next_pos - prev_pos`), preserving every slot's first
+        // checkpoint and frontier tail checkpoints.
+        let mut best_gap: Option<(usize, u64, usize, usize)> = None;
+        for (si, s) in self.slots.iter().enumerate() {
+            if s.list.len() < 3 {
+                continue;
+            }
+            for ei in 1..s.list.len() - 1 {
+                let gap = s.list[ei + 1].pos.saturating_sub(s.list[ei - 1].pos);
+                let cand = (gap, s.list[ei].used, si, ei);
+                if best_gap.map_or(true, |b| cand < b) {
+                    best_gap = Some(cand);
+                }
+            }
+        }
+        if let Some((_, _, si, ei)) = best_gap {
+            return Some(self.slots[si].list.remove(ei).b);
+        }
+        // Priority 3: global LRU across slots (when every slot holds <= 2 checkpoints).
         let (si, ei) = self.slots.iter().enumerate()
             .flat_map(|(si, s)| s.list.iter().enumerate().map(move |(ei, e)| (e.used, si, ei)))
             .min().map(|(_, si, ei)| (si, ei))?;
         Some(self.slots[si].list.remove(ei).b)
     }
 
-    /// Record checkpoint `b` of `slot` at `pos` (replaces one already there).
+    /// Pick the lowest-recompute-gap interior checkpoint satisfying Premix's sparse geometric
+    /// pruning condition `r - q <= (T - r) / 2` (keeping index `0` and the last 2 checkpoints).
+    fn pick_geometric_victim(&self) -> Option<(usize, usize)> {
+        let mut best: Option<(usize, u64, usize, usize)> = None;
+        for (si, s) in self.slots.iter().enumerate() {
+            if s.list.len() < 4 {
+                continue;
+            }
+            let t_end = s.toks.len().max(s.list.last().map_or(0, |e| e.pos));
+            for ei in 1..s.list.len().saturating_sub(2) {
+                let q = s.list[ei - 1].pos;
+                let r = s.list[ei + 1].pos;
+                let gap = r.saturating_sub(q);
+                let tail_dist = t_end.saturating_sub(r);
+                if gap <= tail_dist / 2 {
+                    let cand = (gap, s.list[ei].used, si, ei);
+                    if best.map_or(true, |b| cand < b) {
+                        best = Some(cand);
+                    }
+                }
+            }
+        }
+        best.map(|(_, _, si, ei)| (si, ei))
+    }
+
+    /// Thin geometrically redundant interior checkpoints on `slot` back into `self.free`,
+    /// maintaining `O(log T)` checkpoints with bounded `<= 1.5x` recompute overhead while
+    /// preserving index `0` (system prefix) and the last 2 frontier checkpoints.
+    pub fn prune_geometric(&mut self, slot: usize) -> usize {
+        let mut pruned = 0usize;
+        loop {
+            let victim = {
+                let Some(s) = self.slots.get(slot) else { break };
+                if s.list.len() < 4 {
+                    break;
+                }
+                let t_end = s.toks.len().max(s.list.last().map_or(0, |e| e.pos));
+                let mut best: Option<(usize, u64, usize)> = None;
+                for ei in 1..s.list.len().saturating_sub(2) {
+                    let q = s.list[ei - 1].pos;
+                    let r = s.list[ei + 1].pos;
+                    let gap = r.saturating_sub(q);
+                    let tail_dist = t_end.saturating_sub(r);
+                    if gap <= tail_dist / 2 {
+                        let cand = (gap, s.list[ei].used, ei);
+                        if best.map_or(true, |b| cand < b) {
+                            best = Some(cand);
+                        }
+                    }
+                }
+                best.map(|(_, _, ei)| ei)
+            };
+            let Some(ei) = victim else { break };
+            let e = self.slots[slot].list.remove(ei);
+            self.free.push(e.b);
+            pruned += 1;
+        }
+        pruned
+    }
+
+    /// Record checkpoint `b` of `slot` at `pos` (replaces one already there), then thin any
+    /// geometrically redundant older interior checkpoints back into `self.free` (`O(log T)`).
     pub fn insert(&mut self, slot: usize, pos: usize, b: B) {
         self.tick += 1;
         let used = self.tick;
@@ -595,6 +684,7 @@ impl<B> CkptStore<B> {
                 s.list.insert(i, CkEnt { pos, used, b });
             }
         }
+        self.prune_geometric(slot);
     }
 
     /// A buffer that was acquired but not inserted (a failed save) goes back to the free list.
@@ -1294,5 +1384,48 @@ mod tests {
         assert_eq!(l.carry_off(), 337);
         assert_eq!(l.words(), 342);
         assert_eq!(l.bytes(), 1368);
+    }
+
+    #[test]
+    fn premix_geometric_retention_bounds_256k_to_log_t_and_gap_evicts_interior() {
+        // A 256K aligned prefill taking dense 8K checkpoints (32 total) must thin to O(log T)
+        // live checkpoints while keeping the first checkpoint (8K) and the last 2 frontier points.
+        let mut st: CkptStore<u32> = CkptStore::new(2, 64);
+        let mut id = 0;
+        let n = 262_144usize;
+        st.begin_aligned(0, 0, 2048);
+        for step in (WP16_STRIDE..=n).step_by(WP16_STRIDE) {
+            st.extend(0, &vec![1u32; WP16_STRIDE]);
+            assert!(take(&mut st, 0, step, &mut id));
+        }
+        let pos = st.positions(0);
+        assert!(pos.len() <= 14, "256K must thin from 32 dense 8K ckpts to O(log T), got {} ({pos:?})", pos.len());
+        assert_eq!(pos.first().copied(), Some(8192), "must preserve earliest system-prefix checkpoint");
+        assert_eq!(pos[pos.len() - 2], 253_952, "must preserve penultimate frontier checkpoint");
+        assert_eq!(pos[pos.len() - 1], 262_144, "must preserve deepest frontier checkpoint");
+        // Bounded recompute ratio: for every consecutive pair (q, r), worst-case recompute gap
+        // r - q is bounded by max(8192, (n - q) / 2) + 8192 (geometric coverage across [0..256K]).
+        for w in pos.windows(2) {
+            let gap = w[1] - w[0];
+            let max_ok = (n - w[1]).max(WP16_STRIDE) + WP16_STRIDE;
+            assert!(gap <= max_ok, "unexpected hole [{}, {}] gap={gap} > {max_ok}", w[0], w[1]);
+        }
+
+        // Gap-priced eviction under a tight cap protects slot 1's lone checkpoint over slot 0's
+        // tightly spaced interior checkpoint even when slot 1's checkpoint is older!
+        let mut tight: CkptStore<u32> = CkptStore::new(2, 4);
+        let mut tid = 0;
+        tight.begin_aligned(1, 0, 2048);
+        tight.extend(1, &vec![9u32; 32_768]);
+        assert!(take(&mut tight, 1, 16_384, &mut tid)); // older lone checkpoint on slot 1
+        tight.begin_aligned(0, 0, 2048);
+        tight.extend(0, &vec![7u32; 32_768]);
+        assert!(take(&mut tight, 0, 8_192, &mut tid));
+        assert!(take(&mut tight, 0, 16_384, &mut tid));
+        assert!(take(&mut tight, 0, 24_576, &mut tid)); // slot 0 now has 3 ckpts; cap=4 full!
+        // Next insert on slot 0 must evict slot 0's interior 16_384 (gap 16K), NOT slot 1's lone 16_384!
+        assert!(take(&mut tight, 0, 32_768, &mut tid));
+        assert_eq!(tight.positions(1), vec![16_384], "gap-priced eviction must protect other slot's lone checkpoint");
+        assert_eq!(tight.positions(0), vec![8_192, 24_576, 32_768]);
     }
 }

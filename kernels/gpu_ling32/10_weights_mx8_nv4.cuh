@@ -617,7 +617,8 @@ __device__ __forceinline__ void l32_nv4_moe_dec_body(
         const __half* __restrict__ X, long long x_slot_stride,
         __half* __restrict__ Din, float* __restrict__ Yf,
         const int* __restrict__ idxmap, const int* __restrict__ esel,
-        int M, int K, int N, float swiglu_limit) {
+        int M, int K, int N, float swiglu_limit,
+        const unsigned long long* __restrict__ exp_byte_offs) {
     constexpr int U = 4;
     const int slot = blockIdx.y;
     if (slot >= *esel) return;
@@ -631,8 +632,8 @@ __device__ __forceinline__ void l32_nv4_moe_dec_body(
     const int has_32 = (K & 32) ? 1 : 0;
     const size_t tw_stride = (size_t)KB * 1024 + (size_t)has_64 * 512 + (size_t)has_32 * 256;
     const size_t ts_stride = (size_t)KB * 128 + (size_t)has_64 * 64 + (size_t)has_32 * 32;
-    const uint8_t* we = W + (size_t)e * N * (K >> 1) + (size_t)tile * tw_stride;
-    const uint8_t* se = S + (size_t)e * N * (K >> 4) + (size_t)tile * ts_stride;
+    const uint8_t* we = (exp_byte_offs ? (W + exp_byte_offs[e]) : (W + (size_t)e * N * (K >> 1))) + (size_t)tile * tw_stride;
+    const uint8_t* se = (exp_byte_offs ? (S + exp_byte_offs[e]) : (S + (size_t)e * N * (K >> 4))) + (size_t)tile * ts_stride;
     const uint8_t* wt = we + lane * 16;
     const uint8_t* st = se + lane * 4;
     const __half* Xs = X + (size_t)slot * x_slot_stride;
@@ -736,36 +737,40 @@ extern "C" __global__ __launch_bounds__(128) void ling32_nv4_moe_gu_dec(
         const uint8_t* __restrict__ W, const uint8_t* __restrict__ S, const float* __restrict__ GS,
         const __half* __restrict__ X, __half* __restrict__ Din,
         const int* __restrict__ idxmap, const int* __restrict__ esel,
-        int M, int K, int N, float swiglu_limit) {
+        int M, int K, int N, float swiglu_limit,
+        const unsigned long long* __restrict__ exp_byte_offs) {
     LING32_PDL_ENTRY();
-    l32_nv4_moe_dec_body<true, 4>(W, S, GS, X, 0, Din, nullptr, idxmap, esel, M, K, N, swiglu_limit);
+    l32_nv4_moe_dec_body<true, 4>(W, S, GS, X, 0, Din, nullptr, idxmap, esel, M, K, N, swiglu_limit, exp_byte_offs);
 }
 
 extern "C" __global__ __launch_bounds__(32) void ling32_nv4_moe_gu_dec_w1(
         const uint8_t* __restrict__ W, const uint8_t* __restrict__ S, const float* __restrict__ GS,
         const __half* __restrict__ X, __half* __restrict__ Din,
         const int* __restrict__ idxmap, const int* __restrict__ esel,
-        int M, int K, int N, float swiglu_limit) {
+        int M, int K, int N, float swiglu_limit,
+        const unsigned long long* __restrict__ exp_byte_offs) {
     LING32_PDL_ENTRY();
-    l32_nv4_moe_dec_body<true, 1>(W, S, GS, X, 0, Din, nullptr, idxmap, esel, M, K, N, swiglu_limit);
+    l32_nv4_moe_dec_body<true, 1>(W, S, GS, X, 0, Din, nullptr, idxmap, esel, M, K, N, swiglu_limit, exp_byte_offs);
 }
 
 extern "C" __global__ __launch_bounds__(128) void ling32_nv4_moe_dn_dec(
         const uint8_t* __restrict__ W, const uint8_t* __restrict__ S, const float* __restrict__ GS,
         const __half* __restrict__ Din, float* __restrict__ Y,
         const int* __restrict__ idxmap, const int* __restrict__ esel,
-        int M, int K, int N) {
+        int M, int K, int N,
+        const unsigned long long* __restrict__ exp_byte_offs) {
     LING32_PDL_ENTRY();
-    l32_nv4_moe_dec_body<false, 4>(W, S, GS, Din, (long long)M * K, nullptr, Y, idxmap, esel, M, K, N, 0.0f);
+    l32_nv4_moe_dec_body<false, 4>(W, S, GS, Din, (long long)M * K, nullptr, Y, idxmap, esel, M, K, N, 0.0f, exp_byte_offs);
 }
 
 extern "C" __global__ __launch_bounds__(32) void ling32_nv4_moe_dn_dec_w1(
         const uint8_t* __restrict__ W, const uint8_t* __restrict__ S, const float* __restrict__ GS,
         const __half* __restrict__ Din, float* __restrict__ Y,
         const int* __restrict__ idxmap, const int* __restrict__ esel,
-        int M, int K, int N) {
+        int M, int K, int N,
+        const unsigned long long* __restrict__ exp_byte_offs) {
     LING32_PDL_ENTRY();
-    l32_nv4_moe_dec_body<false, 1>(W, S, GS, Din, (long long)M * K, nullptr, Y, idxmap, esel, M, K, N, 0.0f);
+    l32_nv4_moe_dec_body<false, 1>(W, S, GS, Din, (long long)M * K, nullptr, Y, idxmap, esel, M, K, N, 0.0f, exp_byte_offs);
 }
 
 // =============================================================================
@@ -779,7 +784,8 @@ __device__ __forceinline__ void l32_nv4_moe_pf_body(
         const __half* __restrict__ X, __half* __restrict__ Din, float* __restrict__ Yf,
         const int* __restrict__ sorted_tok, const int* __restrict__ tile_e,
         const int* __restrict__ tile_off, const int* __restrict__ tile_cnt,
-        const int* __restrict__ total_tiles, int K, int N, float swiglu_limit) {
+        const int* __restrict__ total_tiles, int K, int N, float swiglu_limit,
+        const unsigned long long* __restrict__ exp_byte_offs) {
     constexpr int U = 4;
     const int tid = blockIdx.y;
     if (tid >= total_tiles[0]) return;
@@ -795,8 +801,8 @@ __device__ __forceinline__ void l32_nv4_moe_pf_body(
     const int has_32 = (K & 32) ? 1 : 0;
     const size_t tw_stride = (size_t)KB * 1024 + (size_t)has_64 * 512 + (size_t)has_32 * 256;
     const size_t ts_stride = (size_t)KB * 128 + (size_t)has_64 * 64 + (size_t)has_32 * 32;
-    const uint8_t* we = W + (size_t)e * N * (K >> 1) + (size_t)tile * tw_stride;
-    const uint8_t* se = S + (size_t)e * N * (K >> 4) + (size_t)tile * ts_stride;
+    const uint8_t* we = (exp_byte_offs ? (W + exp_byte_offs[e]) : (W + (size_t)e * N * (K >> 1))) + (size_t)tile * tw_stride;
+    const uint8_t* se = (exp_byte_offs ? (S + exp_byte_offs[e]) : (S + (size_t)e * N * (K >> 4))) + (size_t)tile * ts_stride;
     const uint8_t* wt = we + lane * 16;
     const uint8_t* st = se + lane * 4;
 
@@ -893,9 +899,10 @@ extern "C" __global__ __launch_bounds__(128) void ling32_nv4_moe_gu_pf(
         const __half* __restrict__ X, __half* __restrict__ Din,
         const int* __restrict__ sorted_tok, const int* __restrict__ tile_e,
         const int* __restrict__ tile_off, const int* __restrict__ tile_cnt,
-        const int* __restrict__ total_tiles, int K, int N, float swiglu_limit) {
+        const int* __restrict__ total_tiles, int K, int N, float swiglu_limit,
+        const unsigned long long* __restrict__ exp_byte_offs) {
     LING32_PDL_ENTRY();
-    l32_nv4_moe_pf_body<true>(W, S, GS, X, Din, nullptr, sorted_tok, tile_e, tile_off, tile_cnt, total_tiles, K, N, swiglu_limit);
+    l32_nv4_moe_pf_body<true>(W, S, GS, X, Din, nullptr, sorted_tok, tile_e, tile_off, tile_cnt, total_tiles, K, N, swiglu_limit, exp_byte_offs);
 }
 
 extern "C" __global__ __launch_bounds__(128) void ling32_nv4_moe_dn_pf(
@@ -903,9 +910,10 @@ extern "C" __global__ __launch_bounds__(128) void ling32_nv4_moe_dn_pf(
         const __half* __restrict__ Din, float* __restrict__ Y,
         const int* __restrict__ sorted_tok, const int* __restrict__ tile_e,
         const int* __restrict__ tile_off, const int* __restrict__ tile_cnt,
-        const int* __restrict__ total_tiles, int K, int N) {
+        const int* __restrict__ total_tiles, int K, int N,
+        const unsigned long long* __restrict__ exp_byte_offs) {
     LING32_PDL_ENTRY();
-    l32_nv4_moe_pf_body<false>(W, S, GS, Din, nullptr, Y, sorted_tok, tile_e, tile_off, tile_cnt, total_tiles, K, N, 0.0f);
+    l32_nv4_moe_pf_body<false>(W, S, GS, Din, nullptr, Y, sorted_tok, tile_e, tile_off, tile_cnt, total_tiles, K, N, 0.0f, exp_byte_offs);
 }
 
 // =============================================================================
@@ -1252,7 +1260,8 @@ __device__ __forceinline__ void l32_nv4_w4a4_moe_pf_body(
         __half* __restrict__ Din, float* __restrict__ Yf,
         const int* __restrict__ sorted_tok, const int* __restrict__ tile_e,
         const int* __restrict__ tile_off, const int* __restrict__ tile_cnt,
-        const int* __restrict__ total_tiles, int K, int N, float swiglu_limit) {
+        const int* __restrict__ total_tiles, int K, int N, float swiglu_limit,
+        const unsigned long long* __restrict__ exp_byte_offs) {
     const int tid = blockIdx.y;
     if (tid >= total_tiles[0]) return;
     const int e = tile_e[tid];
@@ -1268,8 +1277,8 @@ __device__ __forceinline__ void l32_nv4_w4a4_moe_pf_body(
     const int K16 = K >> 4;
     const size_t tw_stride = (size_t)KB * 1024 + (size_t)has_64 * 512;
     const size_t ts_stride = (size_t)KB * 128 + (size_t)has_64 * 64;
-    const uint8_t* we = W + (size_t)e * N * K2 + (size_t)tile * tw_stride;
-    const uint8_t* se = S + (size_t)e * N * K16 + (size_t)tile * ts_stride;
+    const uint8_t* we = (exp_byte_offs ? (W + exp_byte_offs[e]) : (W + (size_t)e * N * K2)) + (size_t)tile * tw_stride;
+    const uint8_t* se = (exp_byte_offs ? (S + exp_byte_offs[e]) : (S + (size_t)e * N * K16)) + (size_t)tile * ts_stride;
     const uint8_t* wt = we + lane * 16;
     const uint8_t* st = se + lane * 4;
 
@@ -1380,9 +1389,10 @@ extern "C" __global__ __launch_bounds__(128) void ling32_nv4_w4a4_moe_gu_pf(
         const uint8_t* __restrict__ Xc, const uint8_t* __restrict__ Xs, const float* __restrict__ Xgs,
         __half* __restrict__ Din, const int* __restrict__ sorted_tok, const int* __restrict__ tile_e,
         const int* __restrict__ tile_off, const int* __restrict__ tile_cnt,
-        const int* __restrict__ total_tiles, int K, int N, float swiglu_limit) {
+        const int* __restrict__ total_tiles, int K, int N, float swiglu_limit,
+        const unsigned long long* __restrict__ exp_byte_offs) {
     LING32_PDL_ENTRY();
-    l32_nv4_w4a4_moe_pf_body<true>(W, S, GS, Xc, Xs, Xgs, Din, nullptr, sorted_tok, tile_e, tile_off, tile_cnt, total_tiles, K, N, swiglu_limit);
+    l32_nv4_w4a4_moe_pf_body<true>(W, S, GS, Xc, Xs, Xgs, Din, nullptr, sorted_tok, tile_e, tile_off, tile_cnt, total_tiles, K, N, swiglu_limit, exp_byte_offs);
 }
 
 extern "C" __global__ __launch_bounds__(128) void ling32_nv4_w4a4_moe_dn_pf(
@@ -1390,9 +1400,10 @@ extern "C" __global__ __launch_bounds__(128) void ling32_nv4_w4a4_moe_dn_pf(
         const uint8_t* __restrict__ Xc, const uint8_t* __restrict__ Xs, const float* __restrict__ Xgs,
         float* __restrict__ Y, const int* __restrict__ sorted_tok, const int* __restrict__ tile_e,
         const int* __restrict__ tile_off, const int* __restrict__ tile_cnt,
-        const int* __restrict__ total_tiles, int K, int N) {
+        const int* __restrict__ total_tiles, int K, int N,
+        const unsigned long long* __restrict__ exp_byte_offs) {
     LING32_PDL_ENTRY();
-    l32_nv4_w4a4_moe_pf_body<false>(W, S, GS, Xc, Xs, Xgs, nullptr, Y, sorted_tok, tile_e, tile_off, tile_cnt, total_tiles, K, N, 0.0f);
+    l32_nv4_w4a4_moe_pf_body<false>(W, S, GS, Xc, Xs, Xgs, nullptr, Y, sorted_tok, tile_e, tile_off, tile_cnt, total_tiles, K, N, 0.0f, exp_byte_offs);
 }
 
 // =============================================================================
@@ -1458,6 +1469,87 @@ extern "C" __global__ __launch_bounds__(128) void ling32_nv4_lm_head_m1(
             if (n + 1 < N) {
                 *reinterpret_cast<float2*>(&Y_f32[n]) = make_float2(acc[h][0] * gs, acc[h][1] * gs);
             }
+        }
+    }
+}
+
+// =============================================================================
+// Generic Blob-Tiering Doorbell (`src/moe_tier/blob_tier.rs`, Ling-3.2 NVFP4 F128)
+// Exact ABI match with `TierDoorbell` (`MAX_DOORBELL_EXPERTS = 1024`).
+// =============================================================================
+#define L32_TIER_MAX_EXPERTS 1024u
+
+struct __align__(64) L32TierDoorbell {
+    unsigned long long req_seq;
+    unsigned long long gpu_seq;
+    unsigned int layer_id;
+    unsigned int n_req;
+    unsigned int _pad0[10];
+
+    unsigned long long ack_seq;
+    unsigned int n_patches;
+    unsigned int abort_flag;
+    unsigned long long down_ack_seq;
+    unsigned int _pad1[10];
+
+    unsigned long long prefetch_seq;
+    unsigned long long gpu_pf_seq;
+    unsigned int prefetch_layer_id;
+    unsigned int n_prefetch;
+    unsigned int _pad2[10];
+
+    unsigned int req_experts[L32_TIER_MAX_EXPERTS];
+    unsigned int patch_eid[L32_TIER_MAX_EXPERTS];
+    unsigned long long patch_gt[L32_TIER_MAX_EXPERTS];
+    unsigned long long patch_up[L32_TIER_MAX_EXPERTS];
+    unsigned long long patch_dn[L32_TIER_MAX_EXPERTS];
+    unsigned int prefetch_experts[L32_TIER_MAX_EXPERTS];
+};
+
+// Grid (1, 1, 1), block (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256) void ling32_nv4_tier_doorbell(
+        L32TierDoorbell* __restrict__ db,
+        unsigned int layer_id,
+        const int* __restrict__ idxmap,
+        const int* __restrict__ esel,
+        unsigned long long* __restrict__ exp_byte_offs,
+        int num_experts) {
+    LING32_PDL_ENTRY();
+    const int tid = (int)threadIdx.x;
+    const int n_sel = min(*esel, (int)L32_TIER_MAX_EXPERTS);
+    if (n_sel <= 0) return;
+
+    for (int i = tid; i < n_sel; i += (int)blockDim.x) {
+        const int e = idxmap[i];
+        db->req_experts[i] = (unsigned int)((e >= 0 && e < num_experts) ? e : 0);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        const unsigned long long seq = db->gpu_seq + 1ull;
+        db->gpu_seq = seq;
+        db->layer_id = layer_id;
+        db->n_req = (unsigned int)n_sel;
+        asm volatile("st.release.sys.global.u64 [%0], %1;"
+                     :: "l"(&db->req_seq), "l"(seq) : "memory");
+        for (;;) {
+            unsigned long long ack = 0ull;
+            asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
+                         : "=l"(ack) : "l"(&db->ack_seq) : "memory");
+            if (ack >= seq) break;
+            unsigned int ab = 0u;
+            asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
+                         : "=r"(ab) : "l"(&db->abort_flag) : "memory");
+            if (ab != 0u) break;
+        }
+    }
+    __syncthreads();
+
+    const int n_patches = min((int)db->n_patches, (int)L32_TIER_MAX_EXPERTS);
+    for (int i = tid; i < n_patches; i += (int)blockDim.x) {
+        const unsigned int eid = db->patch_eid[i];
+        if ((int)eid < num_experts) {
+            exp_byte_offs[eid] = db->patch_gt[i];
         }
     }
 }

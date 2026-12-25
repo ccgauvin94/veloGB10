@@ -66,7 +66,7 @@ pub fn pp_node(model_dir: &str) -> anyhow::Result<()> {
     let split = gpu.nlayers() / 2;
     let max_seq_len = 262144usize.next_power_of_two(); // state sized for the ladder's top
     let mut pool = Pool::new(gpu.dev().clone());
-    let mut state = gpu.new_batch_state(1, 1, max_seq_len);
+    let mut state = gpu.new_batch_state(1, 1, max_seq_len)?;
     let kv_stride = max_seq_len;
     let h = gpu.cfg().hidden_size;
     eprintln!("[pp-node] model loaded (split={split}, h={h}, kv_stride={kv_stride})");
@@ -139,7 +139,7 @@ pub fn pp_bench_head(model_dir: &str, seq_len: usize, reps: usize, split: usize,
     // kv_slots MUST be 2 alongside state_slots: zero_slot_state indexes kv_mirror[li][slot],
     // which is sized by kv_slots — (1,2) panicked at gpu.rs:9682 the moment --verify touched
     // slot 1 (index out of bounds: len 1, index 1).
-    let mut state = gpu.new_batch_state(2, 2, max_seq_len);
+    let mut state = gpu.new_batch_state(2, 2, max_seq_len)?;
     let kv_stride = max_seq_len;
     let chunks: Vec<usize> = if chunks.is_empty() { vec![crate::batch::PREFILL_CHUNK] } else { chunks.to_vec() };
 

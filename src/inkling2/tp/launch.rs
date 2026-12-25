@@ -98,7 +98,7 @@ pub fn boot_head(args: &[String], model_dir: &Path, world: usize) -> Result<Head
     if load_dir != dir_abs {
         crate::cluster::evict_dir_page_cache(&load_dir);
     }
-    let dev = cudarc::driver::CudaDevice::new(0).context("CUDA device 0")?;
+    let dev = cudarc::driver::CudaDevice::new(crate::tp::cuda_device_ordinal()).context("CUDA device 0")?;
     // Preload both CUDA PTX modules BEFORE RDMA TCP handshake so cold-JIT peers finish compiling before QPs go live.
     let _ = crate::inkling2::gpu::Ink2Kernels::global(&dev)?;
     let _ = crate::dsv41::gpu::raw_fn("d41x_xc2_stage");
@@ -186,7 +186,7 @@ pub fn run_node(tpc: &crate::tp::TpConfig, dir: &Path, head_ip: std::net::IpAddr
     if let Err(e) = crate::inkling2::model::set_ulysses_wire_from_args(&argv) {
         return Err(fail(&mut stream, e));
     }
-    crate::inkling2::model::set_kv_fp8(su.kv_fp8);
+    crate::inkling2::model::set_kv_fmt(su.kv_fmt);
     crate::inkling2::model::set_attn_dtype(su.attn_dtype);
     if let Err(e) = crate::inkling2::gpu::head::set_lm_head_dtype_from_args(&argv) {
         return Err(fail(&mut stream, e));
@@ -214,7 +214,7 @@ pub fn run_node(tpc: &crate::tp::TpConfig, dir: &Path, head_ip: std::net::IpAddr
     }
     // Reclaim any clean safetensors page cache written during shard sync before CUDA context init.
     crate::cluster::evict_dir_page_cache(dir);
-    let dev = match cudarc::driver::CudaDevice::new(0).context("CUDA device 0") {
+    let dev = match cudarc::driver::CudaDevice::new(crate::tp::cuda_device_ordinal()).context("CUDA device 0") {
         Ok(d) => d,
         Err(e) => return Err(fail(&mut stream, e)),
     };
@@ -237,6 +237,20 @@ pub fn run_node(tpc: &crate::tp::TpConfig, dir: &Path, head_ip: std::net::IpAddr
         g.decode_tc = argv.iter().any(|a| a == "--inkling2-decode-attn-tc") && !spec_on;
         g.attn_single_pass = argv.iter().any(|a| a == "--inkling2-attn-single-pass");
         g.tp = Some(TpRank::new(&dev, x, None)?);
+        let est_bytes = g.estimate_boot_lanes_bytes(
+            su.lanes,
+            su.settings.max_seq_len,
+            spec_on,
+            false,
+            None,
+        );
+        crate::memwatch::check_boot_kv_fit(
+            "inkling2-node",
+            su.lanes,
+            su.settings.max_seq_len,
+            est_bytes,
+            crate::memwatch::default_boot_headroom_bytes(false),
+        )?;
         let mut ws = g.new_work()?;
         let mut lanes: Vec<Lane> = Vec::new();
         for _ in 0..su.lanes { lanes.push(g.new_lane(su.settings.max_seq_len)?); }
@@ -251,6 +265,9 @@ pub fn run_node(tpc: &crate::tp::TpConfig, dir: &Path, head_ip: std::net::IpAddr
                 let dw_batch = ddev.new_batch_work(&g.dev, su.lanes, g.rank.world)?;
                 let dw_w = (0..su.lanes).map(|_| ddev.new_work(&g.dev)).collect::<Result<Vec<_>>>()?;
                 let dw_lanes = (0..su.lanes).map(|_| ddev.new_lane(&g.dev, su.settings.max_seq_len)).collect::<Result<Vec<_>>>()?;
+                if dw_lanes.iter().any(|l| l.hidraft.lock().unwrap().is_some()) {
+                    g.ensure_hidraft(&mut ws, su.lanes, su.settings.max_seq_len)?;
+                }
                 let mut t = g.dev.alloc_zeros::<u16>(crate::inkling2::model::CHUNK * ddev.ntaps * ddev.hidden)?;
                 g.dev.memset_zeros(&mut t)?;
                 ws.taps = Some(t);
@@ -285,7 +302,7 @@ pub fn node_loop(g: &GpuModel, ws: &mut crate::inkling2::model::Work, lanes: &mu
                  mut drafter: Option<&mut NodeDrafter>, stream: &mut std::net::TcpStream) -> Result<()> {
     crate::thermal::start();
     crate::kv_vmm::note_tp_role();
-    crate::cpu_affinity::ensure_worker_mask(&[5, 18, 19]);
+    crate::cpu_affinity::ensure_worker_mask(&[5]);
     crate::net::pin_thread(5);
     use crate::inkling2::gpu::dp;
     let d = g.cfg.hidden;
@@ -375,6 +392,7 @@ pub fn node_loop(g: &GpuModel, ws: &mut crate::inkling2::model::Work, lanes: &mu
                 let taps = dp(ws.taps.as_ref().context("node DwarpAccept without taps")?);
                 let tap_rb = dev.tap_row_bytes();
                 dev.commit_ctx(g.k, &mut w[lane], &dw_lanes[lane], taps + (r0 * tap_rb) as u64, acc + 1, p0)?;
+                dev.commit_hidraft_rows(&g, &ws, &dw_lanes[lane], r0, acc + 1)?;
                 lanes[lane].pos = p0 + acc + 1;
             }
             Op::MtpCommit { lane, tap_off, rows, p0 } => {
@@ -387,6 +405,7 @@ pub fn node_loop(g: &GpuModel, ws: &mut crate::inkling2::model::Work, lanes: &mu
                     NodeDrafter::Dwarp { dev, w, lanes: dw_lanes, .. } => {
                         let tap_rb = dev.tap_row_bytes();
                         dev.commit_ctx(g.k, &mut w[lane], &dw_lanes[lane], taps + (tap_off * tap_rb) as u64, rows, p0)?;
+                        dev.commit_hidraft_rows(&g, &ws, &dw_lanes[lane], tap_off, rows)?;
                     }
                 }
             }
@@ -458,17 +477,25 @@ pub fn node_loop(g: &GpuModel, ws: &mut crate::inkling2::model::Work, lanes: &mu
                     (None, _) => {}
                 }
             }
-            Op::PoolSave { lane, id, pos } => {
+            Op::PoolSave { lane, id, pos, row_start } => {
                 if let Some(sn) = snaps[lane].take() {
-                    let full = g.save_full_kv(&lanes[lane], pos)?;
+                    let full = g.save_full_kv_from(&lanes[lane], row_start, pos)?;
                     let ms = mtp_snaps[lane].take();
                     pool_snaps.insert(id, (sn, full, ms));
                 }
             }
-            Op::PoolRestore { lane, id, p } => {
-                let (sn, full, ms) = pool_snaps.get(&id).context("pool restore of unknown entry on node")?;
+            Op::PoolRestore { lane, id, p, parts } => {
+                if parts.is_empty() {
+                    let (_, full, _) = pool_snaps.get(&id).context("pool restore of unknown entry on node")?;
+                    g.restore_full_kv(&lanes[lane], full)?;
+                } else {
+                    for &(pid, lo, hi) in &parts {
+                        let (_, full, _) = pool_snaps.get(&pid).context("pool restore of unknown ancestor entry on node")?;
+                        g.restore_full_kv_rows(&lanes[lane], full, lo, hi)?;
+                    }
+                }
+                let (sn, _, ms) = pool_snaps.get(&id).context("pool restore of unknown leaf entry on node")?;
                 g.snap_copy_local(&lanes[lane], sn, false, p)?;
-                g.restore_full_kv(&lanes[lane], full)?;
                 match (drafter.as_deref(), ms.as_ref()) {
                     (Some(NodeDrafter::Stock(sp)), Some(NodeDrafterSnap::Stock(m))) => {
                         sp.dev.snap_copy(&sp.lanes[lane], m, false)?;

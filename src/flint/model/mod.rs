@@ -26,17 +26,18 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 pub const MAX_CHUNK: usize = 1024;
-pub const MAX_VERIFY: usize = 16;
+pub const MAX_VERIFY: usize = 32;
 pub const MAX_COPYPF: usize = 256;
 pub const SWA_RING_CAP: usize = 2048;
 pub const MAX_SPLITS: usize = 16;
-pub const GRAPH_CAP: usize = 128;
+pub const GRAPH_CAP: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KvMode {
     Bf16,
     Bf12,
     Fp8,
+    Nvfp4,
 }
 
 impl KvMode {
@@ -45,7 +46,8 @@ impl KvMode {
             None | Some("") | Some("auto") | Some("bf16") | Some("bfloat16") | Some("f16") | Some("fp16") => Ok(Self::Bf16),
             Some("bf12") | Some("lossless") => Ok(Self::Bf12),
             Some("fp8") | Some("fp8_e4m3") | Some("e4m3") => Ok(Self::Fp8),
-            Some(other) => bail!("flint --kv-type: expected bf16|bf12|fp8, got {other:?}"),
+            Some("nvfp4") | Some("fp4") => Ok(Self::Nvfp4),
+            Some(other) => bail!("flint --kv-type: expected bf16|bf12|fp8|nvfp4, got {other:?}"),
         }
     }
     #[inline]
@@ -54,6 +56,7 @@ impl KvMode {
             Self::Bf16 => 0,
             Self::Bf12 => 1,
             Self::Fp8 => 2,
+            Self::Nvfp4 => 3,
         }
     }
     pub fn label(self) -> &'static str {
@@ -61,19 +64,22 @@ impl KvMode {
             Self::Bf16 => "bf16",
             Self::Bf12 => "bf12",
             Self::Fp8 => "fp8",
+            Self::Nvfp4 => "nvfp4",
         }
     }
 }
 
+use crate::kv_vmm::planes::{KvBuf, PlanePool};
+
 pub struct LayerKvSlab {
-    pub k_bf16: Option<CudaSlice<u16>>,
-    pub v_bf16: Option<CudaSlice<u16>>,
-    pub k_u8: Option<CudaSlice<u8>>,
-    pub v_u8: Option<CudaSlice<u8>>,
-    pub k_meta: Option<CudaSlice<u8>>,
-    pub v_meta: Option<CudaSlice<u8>>,
-    pub k_f32: Option<CudaSlice<f32>>,
-    pub v_f32: Option<CudaSlice<f32>>,
+    pub k_bf16: Option<KvBuf<u16>>,
+    pub v_bf16: Option<KvBuf<u16>>,
+    pub k_u8: Option<KvBuf<u8>>,
+    pub v_u8: Option<KvBuf<u8>>,
+    pub k_meta: Option<KvBuf<u8>>,
+    pub v_meta: Option<KvBuf<u8>>,
+    pub k_f32: Option<KvBuf<f32>>,
+    pub v_f32: Option<KvBuf<f32>>,
     pub kv_cap: usize,
     pub is_sliding: bool,
 }
@@ -82,14 +88,14 @@ impl LayerKvSlab {
     #[inline]
     pub fn ptrs(&self) -> (u64, u64, u64, u64, u64, u64, u64, u64) {
         (
-            self.k_bf16.as_ref().map_or(0, dp),
-            self.v_bf16.as_ref().map_or(0, dp),
-            self.k_u8.as_ref().map_or(0, dp),
-            self.v_u8.as_ref().map_or(0, dp),
-            self.k_meta.as_ref().map_or(0, dp),
-            self.v_meta.as_ref().map_or(0, dp),
-            self.k_f32.as_ref().map_or(0, dp),
-            self.v_f32.as_ref().map_or(0, dp),
+            self.k_bf16.as_deref().map_or(0, dp),
+            self.v_bf16.as_deref().map_or(0, dp),
+            self.k_u8.as_deref().map_or(0, dp),
+            self.v_u8.as_deref().map_or(0, dp),
+            self.k_meta.as_deref().map_or(0, dp),
+            self.v_meta.as_deref().map_or(0, dp),
+            self.k_f32.as_deref().map_or(0, dp),
+            self.v_f32.as_deref().map_or(0, dp),
         )
     }
 }
@@ -99,6 +105,9 @@ pub struct KvSlab {
     pub n_lanes: usize,
     pub nkv: usize,
     pub kv_mode: KvMode,
+    /// Optional shared CUDA VMM pool backing the 14 full-attention layers (`--kv-pool lazy|full`).
+    /// Declared LAST so all `KvBuf` views drop before `PlanePool` releases VAs.
+    pub vmm_pool: Option<PlanePool>,
 }
 
 impl KvSlab {
@@ -111,42 +120,357 @@ impl KvSlab {
         kv_mode: KvMode,
         n_layers: usize,
     ) -> Result<Arc<Self>> {
+        Self::alloc_vmm(dev, cfg, nkv, n_lanes, max_seq_len, kv_mode, n_layers, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn estimate_boot_layer_bytes(
+        n_full: usize,
+        n_swa: usize,
+        nkv: usize,
+        n_lanes: usize,
+        max_seq_len: usize,
+        kv_mode: KvMode,
+        allow_vmm: bool,
+    ) -> u64 {
+        let nl = n_lanes.max(1) as u64;
+        let full_cap = max_seq_len.max(64) as u64;
+        let swa_cap = SWA_RING_CAP as u64;
+        let row_bytes_per_head: u64 = match kv_mode {
+            KvMode::Bf16 => 128 * 4,
+            KvMode::Bf12 => 192 * 2 + 2,
+            KvMode::Fp8 => 128 * 2 + 8,
+            KvMode::Nvfp4 => 72 * 2,
+        };
+        let n_swa = n_swa as u64;
+        let n_full = n_full as u64;
+        let swa_bytes = n_swa
+            .saturating_mul(nl)
+            .saturating_mul(swa_cap)
+            .saturating_mul(nkv as u64)
+            .saturating_mul(row_bytes_per_head);
+        let full_bytes = if allow_vmm && crate::kv_vmm::mode_from_opts() == Some(crate::kv_vmm::Mode::Lazy) {
+            if let Some(pb) = crate::kv_vmm::pool_bytes_from_opts() {
+                pb as u64
+            } else {
+                n_full
+                    .saturating_mul(nl)
+                    .saturating_mul(4096u64.min(full_cap))
+                    .saturating_mul(nkv as u64)
+                    .saturating_mul(row_bytes_per_head)
+            }
+        } else {
+            n_full
+                .saturating_mul(nl)
+                .saturating_mul(full_cap)
+                .saturating_mul(nkv as u64)
+                .saturating_mul(row_bytes_per_head)
+        };
+        swa_bytes.saturating_add(full_bytes)
+    }
+
+    pub fn estimate_boot_bytes(
+        cfg: &FlintConfig,
+        nkv: usize,
+        n_lanes: usize,
+        max_seq_len: usize,
+        kv_mode: KvMode,
+        n_layers: usize,
+        allow_vmm: bool,
+    ) -> u64 {
+        let n_swa = (0..n_layers).filter(|&l| cfg.is_sliding_layer(l)).count();
+        let n_full = n_layers.saturating_sub(n_swa);
+        Self::estimate_boot_layer_bytes(n_full, n_swa, nkv, n_lanes, max_seq_len, kv_mode, allow_vmm)
+    }
+
+    pub fn alloc_vmm(
+        dev: &Arc<CudaDevice>,
+        cfg: &FlintConfig,
+        nkv: usize,
+        n_lanes: usize,
+        max_seq_len: usize,
+        kv_mode: KvMode,
+        n_layers: usize,
+        allow_vmm: bool,
+    ) -> Result<Arc<Self>> {
         let nl = n_lanes.max(1);
         let full_cap = max_seq_len.max(64);
+        let vmm_built: Option<(PlanePool, Vec<Option<(u64, u64, u64, u64)>>)> = if allow_vmm {
+            match PlanePool::from_opts(dev.clone(), nl, full_cap, 4096) {
+                Ok(Some(mut pool)) => {
+                    let res = (|| -> Result<Vec<Option<(u64, u64, u64, u64)>>> {
+                        let mut addrs = Vec::with_capacity(n_layers);
+                        for l in 0..n_layers {
+                            if cfg.is_sliding_layer(l) {
+                                addrs.push(None);
+                                continue;
+                            }
+                            let tup = match kv_mode {
+                                KvMode::Bf16 => {
+                                    let rb = nkv * 128 * 2;
+                                    let k = pool.reserve_slab_linear(1, full_cap, rb, 1, false)?;
+                                    let v = pool.reserve_slab_linear(1, full_cap, rb, 1, false)?;
+                                    (k, v, 0, 0)
+                                }
+                                KvMode::Bf12 => {
+                                    let rb = nkv * 192;
+                                    let k = pool.reserve_slab_linear(1, full_cap, rb, 1, false)?;
+                                    let v = pool.reserve_slab_linear(1, full_cap, rb, 1, false)?;
+                                    let km = pool.reserve_slab_linear(1, full_cap, nkv, 1, false)?;
+                                    let vm = pool.reserve_slab_linear(1, full_cap, nkv, 1, false)?;
+                                    (k, v, km, vm)
+                                }
+                                KvMode::Fp8 => {
+                                    let rb = nkv * 128;
+                                    let k = pool.reserve_slab_linear(1, full_cap, rb, 1, false)?;
+                                    let v = pool.reserve_slab_linear(1, full_cap, rb, 1, false)?;
+                                    let ks = pool.reserve_slab_linear(1, full_cap, nkv * 4, 1, false)?;
+                                    let vs = pool.reserve_slab_linear(1, full_cap, nkv * 4, 1, false)?;
+                                    (k, v, ks, vs)
+                                }
+                                KvMode::Nvfp4 => {
+                                    let rb = nkv * 72;
+                                    let k = pool.reserve_slab_linear(1, full_cap, rb, 1, false)?;
+                                    let v = pool.reserve_slab_linear(1, full_cap, rb, 1, false)?;
+                                    (k, v, 0, 0)
+                                }
+                            };
+                            addrs.push(Some(tup));
+                        }
+                        pool.seal_and_map_floor()?;
+                        Ok(addrs)
+                    })();
+                    match res {
+                        Ok(addrs) => {
+                            let (pb, mb, rb) = pool.stats();
+                            let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
+                            crate::rprintln!(
+                                "[kv-vmm] Flint full-attention KV planes on CUDA virtual memory ({}: pool {:.2} GiB, reserved {:.2} GiB VA, mapped {:.2} GiB, {} lanes x {} rows, floor {} rows/lane)",
+                                if pool.is_lazy() { "lazy" } else { "full" },
+                                gib(pb), gib(rb), gib(mb), nl, full_cap, pool.floor_extent()
+                            );
+                            Some((pool, addrs))
+                        }
+                        Err(e) => {
+                            if crate::kv_vmm::is_oom_or_budget_err(&e) {
+                                return Err(e);
+                            }
+                            crate::kv_vmm::note_fallback_once(
+                                2,
+                                &format!("flint --kv-pool fell back to standard KV allocation: {e:#}"),
+                            );
+                            None
+                        }
+                    }
+                }
+                Ok(None) => None,
+                Err(e) => {
+                    if crate::kv_vmm::is_oom_or_budget_err(&e) {
+                        return Err(e);
+                    }
+                    crate::kv_vmm::note_fallback_once(
+                        2,
+                        &format!("flint --kv-pool fell back to standard KV allocation: {e:#}"),
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let (vmm_pool, vmm_addrs) = match vmm_built {
+            Some((p, a)) => (Some(p), Some(a)),
+            None => (None, None),
+        };
         let mut layers = Vec::with_capacity(n_layers);
         for l in 0..n_layers {
             let is_sliding = cfg.is_sliding_layer(l);
             let kv_cap = if is_sliding { SWA_RING_CAP } else { full_cap };
             let heads = nl * kv_cap * nkv;
+            let vmm_l = vmm_addrs.as_ref().and_then(|v| v[l]);
             let lk = match kv_mode {
-                KvMode::Bf16 => LayerKvSlab {
-                    k_bf16: Some(dev.alloc_zeros::<u16>(heads * 128)?),
-                    v_bf16: Some(dev.alloc_zeros::<u16>(heads * 128)?),
-                    k_u8: None, v_u8: None, k_meta: None, v_meta: None, k_f32: None, v_f32: None,
-                    kv_cap, is_sliding,
-                },
-                KvMode::Bf12 => LayerKvSlab {
-                    k_bf16: None, v_bf16: None,
-                    k_u8: Some(dev.alloc_zeros::<u8>(heads * 192)?),
-                    v_u8: Some(dev.alloc_zeros::<u8>(heads * 192)?),
-                    k_meta: Some(dev.alloc_zeros::<u8>(heads)?),
-                    v_meta: Some(dev.alloc_zeros::<u8>(heads)?),
-                    k_f32: None, v_f32: None,
-                    kv_cap, is_sliding,
-                },
-                KvMode::Fp8 => LayerKvSlab {
-                    k_bf16: None, v_bf16: None,
-                    k_u8: Some(dev.alloc_zeros::<u8>(heads * 128)?),
-                    v_u8: Some(dev.alloc_zeros::<u8>(heads * 128)?),
-                    k_meta: None, v_meta: None,
-                    k_f32: Some(dev.alloc_zeros::<f32>(heads)?),
-                    v_f32: Some(dev.alloc_zeros::<f32>(heads)?),
-                    kv_cap, is_sliding,
-                },
+                KvMode::Bf16 => {
+                    let (k, v) = if let Some((ka, va, _, _)) = vmm_l {
+                        unsafe { (KvBuf::from_vmm(dev, ka, heads * 128), KvBuf::from_vmm(dev, va, heads * 128)) }
+                    } else {
+                        (KvBuf::owned(dev.alloc_zeros::<u16>(heads * 128)?), KvBuf::owned(dev.alloc_zeros::<u16>(heads * 128)?))
+                    };
+                    LayerKvSlab {
+                        k_bf16: Some(k), v_bf16: Some(v),
+                        k_u8: None, v_u8: None, k_meta: None, v_meta: None, k_f32: None, v_f32: None,
+                        kv_cap, is_sliding,
+                    }
+                }
+                KvMode::Bf12 => {
+                    let (k, v, km, vm) = if let Some((ka, va, kma, vma)) = vmm_l {
+                        unsafe {
+                            (
+                                KvBuf::from_vmm(dev, ka, heads * 192),
+                                KvBuf::from_vmm(dev, va, heads * 192),
+                                KvBuf::from_vmm(dev, kma, heads),
+                                KvBuf::from_vmm(dev, vma, heads),
+                            )
+                        }
+                    } else {
+                        (
+                            KvBuf::owned(dev.alloc_zeros::<u8>(heads * 192)?),
+                            KvBuf::owned(dev.alloc_zeros::<u8>(heads * 192)?),
+                            KvBuf::owned(dev.alloc_zeros::<u8>(heads)?),
+                            KvBuf::owned(dev.alloc_zeros::<u8>(heads)?),
+                        )
+                    };
+                    LayerKvSlab {
+                        k_bf16: None, v_bf16: None,
+                        k_u8: Some(k), v_u8: Some(v), k_meta: Some(km), v_meta: Some(vm), k_f32: None, v_f32: None,
+                        kv_cap, is_sliding,
+                    }
+                }
+                KvMode::Fp8 => {
+                    let (k, v, ks, vs) = if let Some((ka, va, ksa, vsa)) = vmm_l {
+                        unsafe {
+                            (
+                                KvBuf::from_vmm(dev, ka, heads * 128),
+                                KvBuf::from_vmm(dev, va, heads * 128),
+                                KvBuf::from_vmm(dev, ksa, heads),
+                                KvBuf::from_vmm(dev, vsa, heads),
+                            )
+                        }
+                    } else {
+                        (
+                            KvBuf::owned(dev.alloc_zeros::<u8>(heads * 128)?),
+                            KvBuf::owned(dev.alloc_zeros::<u8>(heads * 128)?),
+                            KvBuf::owned(dev.alloc_zeros::<f32>(heads)?),
+                            KvBuf::owned(dev.alloc_zeros::<f32>(heads)?),
+                        )
+                    };
+                    LayerKvSlab {
+                        k_bf16: None, v_bf16: None,
+                        k_u8: Some(k), v_u8: Some(v), k_meta: None, v_meta: None, k_f32: Some(ks), v_f32: Some(vs),
+                        kv_cap, is_sliding,
+                    }
+                }
+                KvMode::Nvfp4 => {
+                    let (k, v) = if let Some((ka, va, _, _)) = vmm_l {
+                        unsafe { (KvBuf::from_vmm(dev, ka, heads * 72), KvBuf::from_vmm(dev, va, heads * 72)) }
+                    } else {
+                        (KvBuf::owned(dev.alloc_zeros::<u8>(heads * 72)?), KvBuf::owned(dev.alloc_zeros::<u8>(heads * 72)?))
+                    };
+                    LayerKvSlab {
+                        k_bf16: None, v_bf16: None,
+                        k_u8: Some(k), v_u8: Some(v), k_meta: None, v_meta: None, k_f32: None, v_f32: None,
+                        kv_cap, is_sliding,
+                    }
+                }
             };
             layers.push(lk);
         }
-        Ok(Arc::new(Self { layers, n_lanes: nl, nkv, kv_mode }))
+        Ok(Arc::new(Self { layers, n_lanes: nl, nkv, kv_mode, vmm_pool }))
+    }
+
+    pub fn vmm_lazy(&self) -> bool {
+        self.vmm_pool.as_ref().is_some_and(|p| p.is_lazy())
+    }
+
+    pub fn vmm_boot_digest(&self) -> u64 {
+        self.vmm_pool.as_ref().map_or(0, |p| p.boot_digest())
+    }
+
+    /// Copy all 35 sliding-window rings from `src` to `dst` on the Flint compute stream.
+    pub fn copy_sliding_lane(&self, k: &FlintKernels, src: usize, dst: usize) -> Result<()> {
+        ensure!(src < self.n_lanes && dst < self.n_lanes && src != dst);
+        for lk in &self.layers {
+            if !lk.is_sliding {
+                continue;
+            }
+            let heads = lk.kv_cap * self.nkv;
+            let sh = src * heads;
+            let dh = dst * heads;
+            match self.kv_mode {
+                KvMode::Bf16 => {
+                    let b = heads * 128 * 2;
+                    let (so, doff) = ((sh * 128 * 2) as u64, (dh * 128 * 2) as u64);
+                    k.dtod_async(dp(lk.k_bf16.as_deref().unwrap()) + doff, dp(lk.k_bf16.as_deref().unwrap()) + so, b)?;
+                    k.dtod_async(dp(lk.v_bf16.as_deref().unwrap()) + doff, dp(lk.v_bf16.as_deref().unwrap()) + so, b)?;
+                }
+                KvMode::Bf12 => {
+                    let bu = heads * 192;
+                    let (sou, dou) = ((sh * 192) as u64, (dh * 192) as u64);
+                    k.dtod_async(dp(lk.k_u8.as_deref().unwrap()) + dou, dp(lk.k_u8.as_deref().unwrap()) + sou, bu)?;
+                    k.dtod_async(dp(lk.v_u8.as_deref().unwrap()) + dou, dp(lk.v_u8.as_deref().unwrap()) + sou, bu)?;
+                    k.dtod_async(dp(lk.k_meta.as_deref().unwrap()) + dh as u64, dp(lk.k_meta.as_deref().unwrap()) + sh as u64, heads)?;
+                    k.dtod_async(dp(lk.v_meta.as_deref().unwrap()) + dh as u64, dp(lk.v_meta.as_deref().unwrap()) + sh as u64, heads)?;
+                }
+                KvMode::Fp8 => {
+                    let bu = heads * 128;
+                    let bf = heads * 4;
+                    let (sou, dou) = ((sh * 128) as u64, (dh * 128) as u64);
+                    let (sof, dof) = ((sh * 4) as u64, (dh * 4) as u64);
+                    k.dtod_async(dp(lk.k_u8.as_deref().unwrap()) + dou, dp(lk.k_u8.as_deref().unwrap()) + sou, bu)?;
+                    k.dtod_async(dp(lk.v_u8.as_deref().unwrap()) + dou, dp(lk.v_u8.as_deref().unwrap()) + sou, bu)?;
+                    k.dtod_async(dp(lk.k_f32.as_deref().unwrap()) + dof, dp(lk.k_f32.as_deref().unwrap()) + sof, bf)?;
+                    k.dtod_async(dp(lk.v_f32.as_deref().unwrap()) + dof, dp(lk.v_f32.as_deref().unwrap()) + sof, bf)?;
+                }
+                KvMode::Nvfp4 => {
+                    let bu = heads * 72;
+                    let (sou, dou) = ((sh * 72) as u64, (dh * 72) as u64);
+                    k.dtod_async(dp(lk.k_u8.as_deref().unwrap()) + dou, dp(lk.k_u8.as_deref().unwrap()) + sou, bu)?;
+                    k.dtod_async(dp(lk.v_u8.as_deref().unwrap()) + dou, dp(lk.v_u8.as_deref().unwrap()) + sou, bu)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Zero-copy active-lane `/btw` page-aliased fork `src -> dst` across the 14 full-attention layers
+    /// + D2D copy of the 35 sliding rings.
+    pub fn vmm_fork_from(
+        &self,
+        dev: &Arc<CudaDevice>,
+        src: usize,
+        dst: usize,
+        reuse: usize,
+        want_rows: usize,
+    ) -> Result<(usize, usize)> {
+        let k = FlintKernels::global(dev)?;
+        let st = k.stream.get();
+        let pool = self.vmm_pool.as_ref().ok_or_else(|| anyhow::anyhow!("flint: vmm_fork_from without lazy pool"))?;
+        let plan = pool.alias_fork(src, dst, reuse, st)?;
+        if let Err(e) = pool.ensure(dst, want_rows) {
+            pool.alias_rollback(dst, &plan, st);
+            let _ = pool.truncate(dst, 0, st);
+            return Err(e);
+        }
+        if let Err(e) = pool.copy_fork_tail(&plan, st) {
+            pool.alias_rollback(dst, &plan, st);
+            let _ = pool.truncate(dst, 0, st);
+            return Err(e);
+        }
+        self.copy_sliding_lane(k, src, dst)?;
+        Ok((plan.shared_pages(), plan.copy_bytes()))
+    }
+
+    /// Physical GPU device bytes allocated for this KV slab across all layers and lanes
+    /// (sliding rings + physical VMM pool bytes when pooled).
+    pub fn kv_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        for lk in &self.layers {
+            if self.vmm_pool.is_some() && !lk.is_sliding {
+                continue;
+            }
+            for s in [&lk.k_bf16, &lk.v_bf16].into_iter().flatten() {
+                total = total.saturating_add((s.len() * 2) as u64);
+            }
+            for s in [&lk.k_u8, &lk.v_u8, &lk.k_meta, &lk.v_meta].into_iter().flatten() {
+                total = total.saturating_add(s.len() as u64);
+            }
+            for s in [&lk.k_f32, &lk.v_f32].into_iter().flatten() {
+                total = total.saturating_add((s.len() * 4) as u64);
+            }
+        }
+        if let Some(pool) = self.vmm_pool.as_ref() {
+            total = total.saturating_add(pool.stats().0 as u64);
+        }
+        total
     }
 }
 
@@ -206,6 +530,10 @@ pub struct Work {
     pub d_schema_flags: CudaSlice<i32>,
     pub schema_cap_words: usize,
     pub df2_taps: CudaSlice<u16>,
+    /// Optional UMA-HiDraft middle full-attention layer K page-mean scorer (allocated before graph capture).
+    pub hidraft: Option<crate::hidraft::HidraftTrunkScorer>,
+    /// Number of decode/verify rows scored into `hidraft.stage_scores` during the last forward pass.
+    pub hidraft_scored_rows: std::sync::atomic::AtomicUsize,
 }
 
 struct GraphExec {
@@ -613,14 +941,74 @@ impl GpuModel {
             } else {
                 m * self.tap_layers.len() * d
             })?,
+            hidraft: None,
+            hidraft_scored_rows: std::sync::atomic::AtomicUsize::new(0),
         };
         self.dev.synchronize()?;
         Ok(ws)
     }
 
+    /// Initialize UMA-HiDraft middle full-attention layer scorer once at startup before graph capture.
+    pub fn ensure_hidraft(&self, ws: &mut Work, n_lanes: usize, max_seq_len: usize) -> Result<()> {
+        if ws.hidraft.is_some() {
+            return Ok(());
+        }
+        let full_layers: Vec<usize> = (0..self.cfg.num_hidden_layers)
+            .filter(|&l| !self.cfg.is_sliding_layer(l))
+            .collect();
+        if full_layers.is_empty() {
+            return Ok(());
+        }
+        let mid_layer = full_layers[full_layers.len() / 2];
+        ws.hidraft = Some(crate::hidraft::HidraftTrunkScorer::new_dense(
+            &self.dev,
+            mid_layer,
+            n_lanes.max(1),
+            self.rank.nh,
+            self.rank.nkv,
+            HEAD_DIM,
+            max_seq_len,
+            MAX_VERIFY,
+        )?);
+        Ok(())
+    }
+
+    pub fn kv_heads_uniform(&self) -> bool {
+        let w = self.rank.world;
+        if w <= 1 {
+            return true;
+        }
+        let first = self.rank.nkv;
+        (0..w).all(|r| crate::flint::tp::shard::Rank::new(r, w, &self.cfg).map_or(false, |rk| rk.nkv == first))
+    }
+
+    pub fn boot_lanes_bytes(
+        &self,
+        n_lanes: usize,
+        max_seq_len: usize,
+        allow_vmm: bool,
+        df2: Option<&crate::flint::dflash2::FlintDFlash2>,
+    ) -> u64 {
+        let kv_bytes = KvSlab::estimate_boot_bytes(
+            &self.cfg,
+            self.rank.nkv,
+            n_lanes,
+            max_seq_len,
+            self.kv_mode,
+            self.w.layers.len(),
+            allow_vmm,
+        );
+        let df2_bytes = df2.map_or(0, |d| d.estimate_lanes_bytes(n_lanes, max_seq_len));
+        kv_bytes.saturating_add(df2_bytes)
+    }
+
     pub fn new_lanes(&self, n_lanes: usize, max_seq_len: usize) -> Result<Vec<Lane>> {
+        self.new_lanes_vmm(n_lanes, max_seq_len, false)
+    }
+
+    pub fn new_lanes_vmm(&self, n_lanes: usize, max_seq_len: usize, allow_vmm: bool) -> Result<Vec<Lane>> {
         let nl = n_lanes.max(1);
-        let slab = KvSlab::alloc(
+        let slab = KvSlab::alloc_vmm(
             &self.dev,
             &self.cfg,
             self.rank.nkv,
@@ -628,6 +1016,7 @@ impl GpuModel {
             max_seq_len,
             self.kv_mode,
             self.w.layers.len(),
+            allow_vmm,
         )?;
         let mut out = Vec::with_capacity(nl);
         for lid in 0..nl {
@@ -660,9 +1049,38 @@ impl GpuModel {
         snap.save(k, lane)
     }
 
+    pub fn snap_save_from(
+        &self,
+        lane: &Lane,
+        snap: &mut prefix::Snap,
+        row_start: usize,
+        parent_slot: Option<usize>,
+        depth: usize,
+    ) -> Result<()> {
+        let k = FlintKernels::global(&self.dev)?;
+        snap.save_from(k, lane, row_start, parent_slot, depth)
+    }
+
     pub fn snap_restore(&self, lane: &mut Lane, snap: &prefix::Snap, pos: usize) -> Result<()> {
         let k = FlintKernels::global(&self.dev)?;
         snap.restore(k, lane, pos)
+    }
+
+    pub fn snap_restore_chain(
+        &self,
+        lane: &mut Lane,
+        parts: &[(&prefix::Snap, usize, usize)],
+        leaf: &prefix::Snap,
+        pos: usize,
+    ) -> Result<()> {
+        let k = FlintKernels::global(&self.dev)?;
+        if let Some(pool) = lane.slab.vmm_pool.as_ref() {
+            pool.ensure(lane.lane_id, pos.max(1))?;
+        }
+        for &(ps, lo, hi) in parts {
+            ps.restore_full_rows(k, lane, lo, hi)?;
+        }
+        leaf.restore_leaf(k, lane, pos)
     }
 
     #[inline]
@@ -674,6 +1092,7 @@ impl GpuModel {
     /// `ws.d_row_pos[0..m]`, `ws.d_row_lane[0..m]`.
     /// `logits_rows`: `0` = skip `lm_head`, `1` = compute `lm_head` on row `m - 1` into `ws.logits[0..vn]`,
     /// `m` = compute `lm_head` on all `m` rows into `ws.logits[0..m*vn]`.
+    #[allow(clippy::too_many_arguments)]
     fn launch_forward_ops(
         &self,
         k: &FlintKernels,
@@ -681,6 +1100,7 @@ impl GpuModel {
         slab: &KvSlab,
         m: usize,
         single_lane_id: Option<usize>,
+        pf_pos0: usize,
         n_splits_full: i32,
         n_splits_swa: i32,
         logits_rows: usize,
@@ -724,6 +1144,72 @@ impl GpuModel {
                 )?;
             }
 
+            // 2a-bis. Pre-attention lookahead prefetch for tiered TFQ5 MoE layers (`m <= MAX_VERIFY`).
+            if m <= MAX_VERIFY {
+                if let (
+                    Some(mgr),
+                    MlpWeights::Moe {
+                        router_w,
+                        expert_bias,
+                        routed:
+                            crate::flint::gpu::weights::RoutedExpertsWeight::Tfq5 {
+                                tier_layer: Some(tl),
+                                e0,
+                                e1,
+                                ..
+                            },
+                        ..
+                    },
+                ) = (self.w.moe_tier.as_deref(), &lw.mlp)
+                {
+                    if mgr.lookahead_enabled() {
+                        let e_tot = self.cfg.num_experts;
+                        let k_top = self.cfg.num_experts_per_tok;
+                        k.launch(
+                            "flint_router_logits",
+                            (e_tot.div_ceil(2) as u32, m.div_ceil(8) as u32, 1),
+                            (64, 1, 1),
+                            0,
+                            KArgs::new()
+                                .v(dp(&ws.x_bf16))
+                                .v(dp(router_w))
+                                .v(dp(&ws.router_logits))
+                                .v(m as i32)
+                                .v(d as i32)
+                                .v(e_tot as i32),
+                        )?;
+                        let bias_ptr = expert_bias.as_ref().map_or(0u64, dp);
+                        k.launch(
+                            "flint_router_topk256",
+                            (m as u32, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            KArgs::new()
+                                .v(dp(&ws.router_logits))
+                                .v(bias_ptr)
+                                .v(dp(&ws.topk_idx))
+                                .v(dp(&ws.topk_w))
+                                .v(m as i32)
+                                .v(e_tot as i32)
+                                .v(k_top as i32),
+                        )?;
+                        k.launch(
+                            "flint_tfq5_tier_prefetch",
+                            (1, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            KArgs::new()
+                                .v(mgr.doorbell_dev_ptr())
+                                .v(dp(&ws.topk_idx))
+                                .v((m * k_top) as i32)
+                                .v(*tl as u32)
+                                .v(*e0 as i32)
+                                .v((*e1 - *e0) as u32),
+                        )?;
+                    }
+                }
+            }
+
             // 2b. Fused QKV GEMM -> `ws.qkv_bf16`
             k.linear_gemm(&lw.attn.qkv, dp(&ws.x_bf16), dp(&ws.x_f16), dp(&ws.qkv_bf16), 0, m, 0)?;
 
@@ -747,6 +1233,41 @@ impl GpuModel {
                     .v(m as i32).v(nq as i32).v(nkv as i32).v(lk.kv_cap as i32).v(sw)
                     .v(skip_rope).v(kv_code).v(eps),
             )?;
+
+            if let Some(ref hd_tr) = ws.hidraft {
+                if l == hd_tr.mid_layer && !lk.is_sliding {
+                    let st = k.stream.get();
+                    let k_ptr = dp(&ws.qkv_bf16) + (nq * HEAD_DIM * 2) as u64;
+                    let k_pitch = (nq + 2 * nkv) * HEAD_DIM;
+                    let rot_dim = if skip_rope != 0 { 0 } else { HEAD_DIM };
+                    let inv_p = if rot_dim > 0 { dp(&self.w.inv_freq) } else { 0u64 };
+                    if m <= MAX_VERIFY {
+                        hd_tr.update_k_mean(
+                            &self.dev, st, m, k_ptr, k_pitch,
+                            crate::hidraft::HidraftDtype::Bf16,
+                            dp(&lw.attn.k_norm), crate::hidraft::HidraftNormDtype::Bf16,
+                            inv_p, rot_dim, false, eps, 0.0,
+                            dp(&ws.d_row_pos), dp(&ws.d_row_lane),
+                        )?;
+                        hd_tr.score_from_mean(
+                            &self.dev, st, m, dp(&ws.q_bf16), nq * HEAD_DIM,
+                            crate::hidraft::HidraftDtype::Bf16,
+                            dp(&ws.d_row_pos), dp(&ws.d_row_lane),
+                            dp(&self.w.q_to_kvh), scale,
+                        )?;
+                        if let Some(tp) = &self.tp {
+                            tp.x.all_reduce_f32(&self.dev, hd_tr.stage_ptr(), hd_tr.stage_elems(m))?;
+                        }
+                    } else if let Some(lid) = single_lane_id {
+                        hd_tr.prefill_k_mean(
+                            &self.dev, st, lid, pf_pos0, m, k_ptr, k_pitch,
+                            crate::hidraft::HidraftDtype::Bf16,
+                            dp(&lw.attn.k_norm), crate::hidraft::HidraftNormDtype::Bf16,
+                            inv_p, rot_dim, false, eps, 0.0,
+                        )?;
+                    }
+                }
+            }
 
             // 2d. Attention (exact batch-invariant split-KV across decode, verify & COPYPF `m <= MAX_COPYPF`,
             //     and tiled Tensor-Core FlashAttention on wide prompt prefill chunks `m > MAX_COPYPF`!)
@@ -936,6 +1457,7 @@ impl GpuModel {
                         };
                         k.routed_moe(
                             routed,
+                            self.w.moe_tier.as_deref(),
                             dp(&ws.x_bf16),
                             dp(&ws.x_f16),
                             dp(&ws.moe_din_bf16),
@@ -1079,6 +1601,7 @@ impl GpuModel {
         k.htod_async(row_lane, dp(&ws.d_row_lane))?;
 
         let max_pos = row_pos.iter().copied().max().unwrap_or(0).max(0) as usize;
+        let pf_pos0 = row_pos.first().copied().unwrap_or(0).max(0) as usize;
         let ns_full = attn_splits(max_pos + 1);
         let ns_swa = attn_splits((max_pos + 1).min(self.cfg.sliding_window.max(1)));
 
@@ -1092,6 +1615,7 @@ impl GpuModel {
                 k.bind_ctx()?;
                 let r = unsafe { sys::cuGraphLaunch(exec, k.stream.get()) };
                 ensure!(r == sys::CUresult::CUDA_SUCCESS, "flint cuGraphLaunch(m={m}): {r:?}");
+                ws.hidraft_scored_rows.store(if ws.hidraft.is_some() { m } else { 0 }, std::sync::atomic::Ordering::Relaxed);
                 return Ok(false);
             }
 
@@ -1103,7 +1627,7 @@ impl GpuModel {
                 sys::cuStreamBeginCapture_v2(st, sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)
             };
             if r_beg == sys::CUresult::CUDA_SUCCESS {
-                let res = self.launch_forward_ops(k, ws, slab, m, single_lane_id, ns_full, ns_swa, logits_rows);
+                let res = self.launch_forward_ops(k, ws, slab, m, single_lane_id, pf_pos0, ns_full, ns_swa, logits_rows);
                 let mut graph: sys::CUgraph = std::ptr::null_mut();
                 let r_end = unsafe { sys::cuStreamEndCapture(st, &mut graph) };
                 if res.is_ok() && r_end == sys::CUresult::CUDA_SUCCESS && !graph.is_null() {
@@ -1113,6 +1637,7 @@ impl GpuModel {
                         let r_launch = unsafe { sys::cuGraphLaunch(exec, st) };
                         ensure!(r_launch == sys::CUresult::CUDA_SUCCESS, "flint cuGraphLaunch first(m={m}): {r_launch:?}");
                         self.graphs.lock().unwrap().insert(gkey, GraphExec { graph, exec, last_used: 0 });
+                        ws.hidraft_scored_rows.store(if ws.hidraft.is_some() { m } else { 0 }, std::sync::atomic::Ordering::Relaxed);
                         return Ok(true);
                     }
                     unsafe { let _ = sys::cuGraphDestroy(graph); }
@@ -1122,7 +1647,8 @@ impl GpuModel {
             }
         }
 
-        self.launch_forward_ops(k, ws, slab, m, single_lane_id, ns_full, ns_swa, logits_rows)?;
+        self.launch_forward_ops(k, ws, slab, m, single_lane_id, pf_pos0, ns_full, ns_swa, logits_rows)?;
+        ws.hidraft_scored_rows.store(if m <= MAX_VERIFY && ws.hidraft.is_some() { m } else { 0 }, std::sync::atomic::Ordering::Relaxed);
         Ok(false)
     }
 
@@ -1344,33 +1870,7 @@ impl GpuModel {
         }
 
         // Exact full-vocabulary path (`top_k == 0 || top_k > 64` at `temperature > 0`):
-        k.sync()?;
-        let vn = self.rank.vn;
-        let mut local_logits = vec![0.0f32; m * vn];
-        if vn > 0 {
-            k.dtoh_into(dp(&ws.logits), &mut local_logits)?;
-        }
-        let full_logits: Vec<f32> = if let Some(tp) = &self.tp {
-            let max_vn = self.cfg.vocab_size.div_ceil(self.rank.world).div_ceil(128) * 128;
-            let mut padded = vec![-3.4028235e38f32; m * max_vn];
-            for r in 0..m {
-                padded[r * max_vn..r * max_vn + vn].copy_from_slice(&local_logits[r * vn..(r + 1) * vn]);
-            }
-            let gathered = tp.x.all_gather_f32_host(&self.dev, &padded)?;
-            let v_tot = self.cfg.vocab_size;
-            let mut full = vec![-3.4028235e38f32; m * v_tot];
-            for rk in 0..self.rank.world {
-                let (rv0, rvn) = crate::flint::tp::shard::vocab_range(v_tot, self.rank.world, rk);
-                let g_base = rk * m * max_vn;
-                for r in 0..m {
-                    full[r * v_tot + rv0..r * v_tot + rv0 + rvn]
-                        .copy_from_slice(&gathered[g_base + r * max_vn..g_base + r * max_vn + rvn]);
-                }
-            }
-            full
-        } else {
-            local_logits
-        };
+        let full_logits = self.gather_full_logits_rows(ws, m)?;
 
         let v_tot = self.cfg.vocab_size;
         let mut out = Vec::with_capacity(m);
@@ -1397,6 +1897,39 @@ impl GpuModel {
             out.push(cands);
         }
         Ok(out)
+    }
+
+    /// Gather full-vocabulary FP32 logits `[m, vocab_size]` onto host across TP1..8.
+    /// Called only for exact full-vocab fallback sampling or explicit `logprobs` requests.
+    pub fn gather_full_logits_rows(&self, ws: &Work, m: usize) -> Result<Vec<f32>> {
+        let k = FlintKernels::global(&self.dev)?;
+        k.sync()?;
+        let vn = self.rank.vn;
+        let mut local_logits = vec![0.0f32; m * vn];
+        if vn > 0 {
+            k.dtoh_into(dp(&ws.logits), &mut local_logits)?;
+        }
+        if let Some(tp) = &self.tp {
+            let max_vn = self.cfg.vocab_size.div_ceil(self.rank.world).div_ceil(128) * 128;
+            let mut padded = vec![-3.4028235e38f32; m * max_vn];
+            for r in 0..m {
+                padded[r * max_vn..r * max_vn + vn].copy_from_slice(&local_logits[r * vn..(r + 1) * vn]);
+            }
+            let gathered = tp.x.all_gather_f32_host(&self.dev, &padded)?;
+            let v_tot = self.cfg.vocab_size;
+            let mut full = vec![-3.4028235e38f32; m * v_tot];
+            for rk in 0..self.rank.world {
+                let (rv0, rvn) = crate::flint::tp::shard::vocab_range(v_tot, self.rank.world, rk);
+                let g_base = rk * m * max_vn;
+                for r in 0..m {
+                    full[r * v_tot + rv0..r * v_tot + rv0 + rvn]
+                        .copy_from_slice(&gathered[g_base + r * max_vn..g_base + r * max_vn + rvn]);
+                }
+            }
+            Ok(full)
+        } else {
+            Ok(local_logits)
+        }
     }
 
     pub fn extract_top16_for_df2(&self, ws: &Work, m: usize) -> Result<Vec<Vec<(f32, u32)>>> {
@@ -1854,5 +2387,144 @@ mod tests {
             let f = counts.get(&id).copied().unwrap_or(0) as f64 / (n as f64);
             assert!((f - p_exp as f64).abs() < 0.006, "token {id}: got {f} vs expected {p_exp}");
         }
+    }
+
+    #[test]
+    fn flint_32_lane_caps_and_boot_bytes_scale() {
+        assert_eq!(MAX_VERIFY, 32);
+        assert_eq!(GRAPH_CAP, 256);
+        let b4 = KvSlab::estimate_boot_layer_bytes(13, 35, 8, 4, 32768, KvMode::Nvfp4, false);
+        let b32 = KvSlab::estimate_boot_layer_bytes(13, 35, 8, 32, 32768, KvMode::Nvfp4, false);
+        assert_eq!(b32, b4 * 8);
+    }
+
+    #[test]
+    fn flint_nvfp4_kv_write_prefill_tc_and_decode_parity() -> Result<()> {
+        let dev = CudaDevice::new(0)?;
+        let k = FlintKernels::global(&dev)?;
+        let (rows, nq, nkv, kv_cap) = (64usize, 32usize, 4usize, 128usize);
+        let mut st = 0x7711_3399_aacc_5522u64;
+        let mut nxt = || -> f32 {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((st >> 40) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+        };
+        let to_bf16 = |v: f32| half::bf16::from_f32(v).to_bits();
+        let qkv_h: Vec<u16> = (0..rows * (nq + 2 * nkv) * 128).map(|_| to_bf16(nxt())).collect();
+        let qn_h: Vec<u16> = (0..128).map(|_| to_bf16(0.9 + 0.1 * nxt())).collect();
+        let kn_h: Vec<u16> = (0..128).map(|_| to_bf16(0.9 + 0.1 * nxt())).collect();
+        let sink_h: Vec<f32> = (0..nq).map(|_| -1.0 + 0.2 * nxt()).collect();
+        let inv_f: Vec<f32> = (0..64).map(|j| 10000.0f32.powf(-(2.0 * j as f32) / 128.0)).collect();
+        let rpos: Vec<i32> = (0..rows as i32).collect();
+        let rlane: Vec<i32> = vec![0; rows];
+        let q2kv: Vec<i32> = (0..nq).map(|h| (h / (nq / nkv)) as i32).collect();
+
+        let d_qkv = dev.htod_sync_copy(&qkv_h)?;
+        let d_qn = dev.htod_sync_copy(&qn_h)?;
+        let d_kn = dev.htod_sync_copy(&kn_h)?;
+        let d_sink = dev.htod_sync_copy(&sink_h)?;
+        let d_inv = dev.htod_sync_copy(&inv_f)?;
+        let d_pos = dev.htod_sync_copy(&rpos)?;
+        let d_lane = dev.htod_sync_copy(&rlane)?;
+        let d_q2kv = dev.htod_sync_copy(&q2kv)?;
+        let d_q = dev.alloc_zeros::<u16>(rows * nq * 128)?;
+
+        let d_k_bf16 = dev.alloc_zeros::<u16>(kv_cap * nkv * 128)?;
+        let d_v_bf16 = dev.alloc_zeros::<u16>(kv_cap * nkv * 128)?;
+        let d_k_nv4 = dev.alloc_zeros::<u8>(kv_cap * nkv * 72)?;
+        let d_v_nv4 = dev.alloc_zeros::<u8>(kv_cap * nkv * 72)?;
+        let scale = 1.0f32 / (128.0f32).sqrt();
+
+        // Write BF16 and NVFP4 KV
+        for &(mode, kb, vb, ku, vu) in &[
+            (0i32, dp(&d_k_bf16), dp(&d_v_bf16), 0u64, 0u64),
+            (3i32, 0u64, 0u64, dp(&d_k_nv4), dp(&d_v_nv4)),
+        ] {
+            k.launch(
+                "flint_qknorm_rope_kv_write",
+                ((nq + 2 * nkv) as u32, rows as u32, 1), (32, 1, 1), 0,
+                KArgs::new()
+                    .v(dp(&d_qkv)).v(dp(&d_qn)).v(dp(&d_kn)).v(dp(&d_inv))
+                    .v(dp(&d_pos)).v(dp(&d_lane)).v(dp(&d_q))
+                    .v(kb).v(vb).v(ku).v(vu).v(0u64).v(0u64).v(0u64).v(0u64)
+                    .v(rows as i32).v(nq as i32).v(nkv as i32).v(kv_cap as i32)
+                    .v(0i32).v(0i32).v(mode).v(1e-6f32),
+            )?;
+        }
+
+        // Exact prefill BF16 vs NVFP4 + TC prefill NVFP4 + Split-KV decode NVFP4
+        let d_out_bf16 = dev.alloc_zeros::<u16>(rows * nq * 128)?;
+        let d_out_nv4_ex = dev.alloc_zeros::<u16>(rows * nq * 128)?;
+        let d_out_nv4_tc = dev.alloc_zeros::<u16>(rows * nq * 128)?;
+        for &(mode, kb, vb, ku, vu, out) in &[
+            (0i32, dp(&d_k_bf16), dp(&d_v_bf16), 0u64, 0u64, dp(&d_out_bf16)),
+            (3i32, 0u64, 0u64, dp(&d_k_nv4), dp(&d_v_nv4), dp(&d_out_nv4_ex)),
+        ] {
+            k.launch(
+                "flint_attn_prefill_exact",
+                (nq as u32, rows as u32, 1), (32, 1, 1), 0,
+                KArgs::new()
+                    .v(dp(&d_q)).v(kb).v(vb).v(ku).v(vu).v(0u64).v(0u64).v(0u64).v(0u64)
+                    .v(dp(&d_sink)).v(dp(&d_pos)).v(dp(&d_lane)).v(dp(&d_q2kv)).v(out).v(0u64)
+                    .v(rows as i32).v(nq as i32).v(nkv as i32).v(kv_cap as i32).v(0i32).v(mode).v(scale),
+            )?;
+        }
+        k.launch(
+            "flint_attn_prefill_tc",
+            (nq as u32, rows.div_ceil(64) as u32, 1), (128, 1, 1), 0,
+            KArgs::new()
+                .v(dp(&d_q)).v(0u64).v(0u64).v(dp(&d_k_nv4)).v(dp(&d_v_nv4))
+                .v(0u64).v(0u64).v(0u64).v(0u64)
+                .v(dp(&d_sink)).v(dp(&d_pos)).v(0i32).v(dp(&d_q2kv)).v(dp(&d_out_nv4_tc)).v(0u64)
+                .v(rows as i32).v(nq as i32).v(nkv as i32).v(kv_cap as i32).v(0i32).v(3i32).v(scale),
+        )?;
+        let n_splits = 4i32;
+        let dec_rows = 4usize;
+        let d_po = dev.alloc_zeros::<f32>(n_splits as usize * dec_rows * nq * 128)?;
+        let d_pl = dev.alloc_zeros::<f32>(n_splits as usize * dec_rows * nq * 2)?;
+        let d_dec = dev.alloc_zeros::<u16>(dec_rows * nq * 128)?;
+        let q_off = ((rows - dec_rows) * nq * 128 * 2) as u64;
+        let p_off = ((rows - dec_rows) * 4) as u64;
+        k.launch(
+            "flint_attn_dec_splitkv",
+            (nq.div_ceil(8) as u32, dec_rows as u32, n_splits as u32), (256, 1, 1), 0,
+            KArgs::new()
+                .v(dp(&d_q) + q_off).v(0u64).v(0u64).v(dp(&d_k_nv4)).v(dp(&d_v_nv4))
+                .v(0u64).v(0u64).v(0u64).v(0u64)
+                .v(dp(&d_sink)).v(dp(&d_pos) + p_off).v(dp(&d_lane) + p_off).v(dp(&d_q2kv))
+                .v(dp(&d_po)).v(dp(&d_pl)).v(dp(&d_dec)).v(0u64)
+                .v(dec_rows as i32).v(nq as i32).v(nkv as i32).v(kv_cap as i32).v(0i32)
+                .v(n_splits).v(3i32).v(scale),
+        )?;
+        k.launch(
+            "flint_attn_dec_combine",
+            (nq as u32, dec_rows as u32, 1), (32, 1, 1), 0,
+            KArgs::new().v(dp(&d_po)).v(dp(&d_pl)).v(dp(&d_dec)).v(0u64).v(dec_rows as i32).v(nq as i32).v(n_splits),
+        )?;
+        k.sync()?;
+
+        let mut h_bf16 = vec![0u16; rows * nq * 128];
+        let mut h_ex = vec![0u16; rows * nq * 128];
+        let mut h_tc = vec![0u16; rows * nq * 128];
+        let mut h_dec = vec![0u16; dec_rows * nq * 128];
+        k.dtoh_into(dp(&d_out_bf16), &mut h_bf16)?;
+        k.dtoh_into(dp(&d_out_nv4_ex), &mut h_ex)?;
+        k.dtoh_into(dp(&d_out_nv4_tc), &mut h_tc)?;
+        k.dtoh_into(dp(&d_dec), &mut h_dec)?;
+        let cos = |a: &[u16], b: &[u16]| -> f64 {
+            let (mut d, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+            for (&x, &y) in a.iter().zip(b) {
+                let (xf, yf) = (half::bf16::from_bits(x).to_f32() as f64, half::bf16::from_bits(y).to_f32() as f64);
+                d += xf * yf; na += xf * xf; nb += yf * yf;
+            }
+            d / (na.sqrt() * nb.sqrt()).max(1e-30)
+        };
+        let c_ex = cos(&h_bf16, &h_ex);
+        let c_tc = cos(&h_ex, &h_tc);
+        let c_dec = cos(&h_ex[(rows - dec_rows) * nq * 128..], &h_dec);
+        assert!(c_ex >= 0.96, "flint NVFP4 exact vs BF16 cos={c_ex:.6} < 0.96");
+        assert!(c_tc >= 0.9999, "flint NVFP4 TC vs exact cos={c_tc:.6} < 0.9999");
+        assert!(c_dec >= 0.9999, "flint NVFP4 split-KV dec vs exact cos={c_dec:.6} < 0.9999");
+        println!("FLINT_NVFP4_KV_OK ratio=3.556x ex_vs_bf16={c_ex:.6} tc_vs_ex={c_tc:.6} dec_vs_ex={c_dec:.6}");
+        Ok(())
     }
 }

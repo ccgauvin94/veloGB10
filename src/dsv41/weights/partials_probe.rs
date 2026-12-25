@@ -203,7 +203,7 @@ pub fn run(args: &[String]) -> Result<Vec<String>> {
         let mut sums: Vec<Vec<[Vec<f32>; 2]>> = work.iter().map(|(_, r)| WORLDS.iter().map(|_| [vec![0f32; r.n * d], vec![0f32; r.n * d]]).collect()).collect();
         let shared_whole = if exl3 {
             Some(MoeWeight { layer: l as u16, n_experts: 1, local: 0..1, top_k: 1, dim: d, inter: cfg.moe_inter, swiglu_limit: cfg.swiglu_limit as f32,
-                             experts: vec![[w.lin(C::SharedW1)?.0.clone(), w.lin(C::SharedW2)?.0.clone(), w.lin(C::SharedW3)?.0.clone()]] })
+                             experts: vec![[w.lin(C::SharedW1)?.0.clone(), w.lin(C::SharedW2)?.0.clone(), w.lin(C::SharedW3)?.0.clone()]], tfq5: None })
         } else { None };
         for (wi, &world) in WORLDS.iter().enumerate() {
             for rank in 0..world {

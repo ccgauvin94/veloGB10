@@ -28,7 +28,7 @@ pub const FNS: &[&str] = &[
     "nv_embed", "nv_rmsnorm", "nv_add_rmsnorm", "nv_add_f16", "nv_rope_rows", "nv_kv_write", "nv_attn_swa",
     "nv_idx_q", "nv_idx_k", "nv_idx_score", "nv_idx_score_wide", "nv_topk", "nv_attn_dsa_split", "nv_attn_combine",
     "nv_router_logits", "nv_router_logits_wide", "nv_router_topk", "nv_moe_route", "nv_router_topk_route", "nv_had_suh_multi", "nv_had_svh_multi",
-    "nv_silu_mul", "nv_moe_combine",
+    "nv_silu_mul", "nv_moe_combine", "nv_exl3_tier_doorbell", "nv_exl3_tier_prefetch",
     // S5 TP glue
     "nv_cvt_f16_f32", "nv_add_f32", "nv_cols_copy",
     // S6 GEMM variants + Wave 3/6 specialized chunked-K / fused GEMMs
@@ -44,7 +44,7 @@ pub const FNS: &[&str] = &[
     // S6 F8 fast sampler + Wave 4A 3-RTT batched collapse
     "nv_smp_prep", "nv_smp_stats", "nv_smp_z", "nv_smp_z2", "nv_smp_gumbel", "nv_smp_pick", "nv_smp_mass", "nv_smp_mass2", "nv_smp_accept",
     "nv_smp_gumbel3", "nv_smp_pick3", "nv_smp_mass3", "nv_smp_mass3_reduce", "nv_smp_accept3",
-    "nv_smp_cands_out", "nv_smp_sample_cands", "nv_smp_note", "nv_smp_count", "nv_spec_accept_rows", "nv_rows_pack", "nv_rng_rows", "nv_vmask_f16",
+    "nv_smp_cands_out", "nv_smp_sample_cands", "nv_smp_note", "nv_smp_count", "nv_spec_accept_rows", "nv_rows_pack", "nv_rng_rows", "nv_vmask_f16", "nv_log_softmax_top21",
 ];
 
 /// Load the embedded module (idempotent) and refuse a binary/PTX build-id mismatch.
@@ -977,5 +977,144 @@ mod pdl_entry_tests {
         }
         assert!(n > 50, "found only {n} kernels: the scan is broken");
         assert!(missing.is_empty(), "naive kernels without NV_PDL_ENTRY (a PDL race under --naive-pdl=1): {missing:?}");
+    }
+
+    #[test]
+    fn naive_nvfp4_kv_rope_swa_and_dsa_parity() -> anyhow::Result<()> {
+        use cudarc::driver::{CudaDevice, LaunchAsync, LaunchConfig};
+        use half::f16;
+        let dev = CudaDevice::new(0)?;
+        super::load_module(&dev)?;
+
+        let mut st = 0x9A17_E044_CAFE_BABEu64;
+        let mut rf = |scale: f32| -> f32 {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((st >> 40) as f32) / ((1u32 << 24) as f32);
+            (u * 2.0 - 1.0) * scale
+        };
+        let cos_sim = |a: &[f32], b: &[f32]| -> f64 {
+            let (mut d, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                d += (x as f64) * (y as f64);
+                na += (x as f64) * (x as f64);
+                nb += (y as f64) * (y as f64);
+            }
+            d / (na.sqrt() * nb.sqrt()).max(1e-12)
+        };
+
+        let (nh, kv, hd, vd, rd) = (16usize, 2usize, 192usize, 128usize, 64usize);
+        let (k_u16, v_u16) = ((hd * 9) / 32, (vd * 9) / 32); // 54, 36
+        let (m, s_ring, win, n_toks) = (4usize, 128usize, 64usize, 64usize);
+
+        let h_q_all: Vec<u16> = (0..n_toks * nh * hd).map(|_| f16::from_f32(rf(0.5)).to_bits()).collect();
+        let h_k_all: Vec<u16> = (0..n_toks * kv * hd).map(|_| f16::from_f32(rf(0.5)).to_bits()).collect();
+        let h_v_all: Vec<u16> = (0..n_toks * kv * hd).map(|_| f16::from_f32(rf(0.5)).to_bits()).collect();
+        let h_sink: Vec<u16> = (0..nh).map(|_| f16::from_f32(rf(0.3)).to_bits()).collect();
+        let pos_all: Vec<i32> = (0..n_toks as i32).collect();
+        let sids_all = vec![0i32; n_toks];
+
+        let mut d_q_f16 = dev.htod_sync_copy(&h_q_all)?;
+        let mut d_k_f16 = dev.htod_sync_copy(&h_k_all)?;
+        let mut d_q_nv4 = dev.htod_sync_copy(&h_q_all)?;
+        let mut d_k_nv4 = dev.htod_sync_copy(&h_k_all)?;
+        let d_v = dev.htod_sync_copy(&h_v_all)?;
+        let d_sink = dev.htod_sync_copy(&h_sink)?;
+        let d_pos_all = dev.htod_sync_copy(&pos_all)?;
+        let d_sids_all = dev.htod_sync_copy(&sids_all)?;
+
+        let mut kc_f16 = dev.alloc_zeros::<u16>(kv * s_ring * hd)?;
+        let mut vc_f16 = dev.alloc_zeros::<u16>(kv * s_ring * vd)?;
+        let mut kc_nv4 = dev.alloc_zeros::<u16>(kv * s_ring * k_u16)?;
+        let mut vc_nv4 = dev.alloc_zeros::<u16>(kv * s_ring * v_u16)?;
+
+        let f_rope = dev.get_func(super::MODULE, "nv_rope_kv_strided").unwrap();
+        let nhkv = (nh | (kv << 16)) as i32;
+        let kv_strides = ((kv * hd) | ((kv * hd) << 16)) as i32;
+        let cfg_r = LaunchConfig { grid_dim: ((n_toks * (nh + kv)) as u32, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 };
+        // Populate both F16 and NVFP4 KV caches (ring=1)
+        unsafe {
+            f_rope.clone().launch(cfg_r, (
+                &mut d_q_f16, &mut d_k_f16, &d_v, &mut kc_f16, &mut vc_f16, &d_pos_all, &d_sids_all,
+                nhkv, (hd | (vd << 8) | (rd << 16) | (1 << 24)) as i32, kv_strides, 10000.0f32, s_ring as i32,
+            ))?;
+            f_rope.launch(cfg_r, (
+                &mut d_q_nv4, &mut d_k_nv4, &d_v, &mut kc_nv4, &mut vc_nv4, &d_pos_all, &d_sids_all,
+                nhkv, (hd | (vd << 8) | (rd << 16) | (1 << 24) | (1 << 25)) as i32, kv_strides, 10000.0f32, s_ring as i32,
+            ))?;
+        }
+
+        // 1. SWA single-head & group-shared parity
+        let q_sub: Vec<u16> = dev.dtoh_sync_copy(&d_q_f16)?[(n_toks - m) * nh * hd..].to_vec();
+        let d_q_sub = dev.htod_sync_copy(&q_sub)?;
+        let d_pos_q = dev.htod_sync_copy(&((n_toks - m) as i32..n_toks as i32).collect::<Vec<i32>>())?;
+        let d_sids_q = dev.htod_sync_copy(&vec![0i32; m])?;
+        let mut o_swa_f16 = dev.alloc_zeros::<u16>(m * nh * vd)?;
+        let mut o_swa_nv4 = dev.alloc_zeros::<u16>(m * nh * vd)?;
+        let mut o_swa_grp = dev.alloc_zeros::<u16>(m * nh * vd)?;
+        let f_swa = dev.get_func(super::MODULE, "nv_attn_swa").unwrap();
+        let f_swa_g = dev.get_func(super::MODULE, "nv_attn_swa_grp").unwrap();
+        let hdvd = (hd | (vd << 16)) as i32;
+        unsafe {
+            f_swa.clone().launch(
+                LaunchConfig { grid_dim: (nh as u32, m as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                (&mut o_swa_f16, &d_q_sub, &kc_f16, &vc_f16, &d_sink, &d_pos_q, &d_sids_q, nhkv, hdvd, s_ring as i32, (win as i32) | (1 << 16)),
+            )?;
+            f_swa.launch(
+                LaunchConfig { grid_dim: (nh as u32, m as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                (&mut o_swa_nv4, &d_q_sub, &kc_nv4, &vc_nv4, &d_sink, &d_pos_q, &d_sids_q, nhkv, hdvd, s_ring as i32, (win as i32) | (1 << 16) | (1 << 17)),
+            )?;
+            f_swa_g.launch(
+                LaunchConfig { grid_dim: (kv as u32, m as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                (&mut o_swa_grp, &d_q_sub, &kc_nv4, &vc_nv4, &d_sink, &d_pos_q, &d_sids_q, nhkv, hdvd, s_ring as i32, (win as i32) | (1 << 16) | (1 << 17)),
+            )?;
+        }
+
+        // 2. DSA split-KV & group-shared parity
+        let (kk, nsplits) = (n_toks, 4usize);
+        let split_len = (kk + nsplits - 1) / nsplits;
+        let geom = crate::naive::model::pack_geom(kk, nsplits, split_len, s_ring);
+        let mut sel_h = vec![0i32; m * kk];
+        for r in 0..m {
+            for j in 0..n_toks { sel_h[r * kk + j] = j as i32; }
+        }
+        let d_sel = dev.htod_sync_copy(&sel_h)?;
+        let d_nsel = dev.htod_sync_copy(&vec![n_toks as i32; m])?;
+        let mut pm = dev.alloc_zeros::<f32>(m * nh * nsplits)?;
+        let mut pl = dev.alloc_zeros::<f32>(m * nh * nsplits)?;
+        let mut pa = dev.alloc_zeros::<f32>(m * nh * nsplits * vd)?;
+        let mut o_dsa_f16 = dev.alloc_zeros::<u16>(m * nh * vd)?;
+        let mut o_dsa_nv4 = dev.alloc_zeros::<u16>(m * nh * vd)?;
+        let mut o_dsa_grp = dev.alloc_zeros::<u16>(m * nh * vd)?;
+        let f_dsa = dev.get_func(super::MODULE, "nv_attn_dsa_split").unwrap();
+        let f_dsa_g = dev.get_func(super::MODULE, "nv_attn_dsa_split_grp").unwrap();
+        let f_comb = dev.get_func(super::MODULE, "nv_attn_combine").unwrap();
+        let cfg_d = LaunchConfig { grid_dim: ((m * kv * nsplits) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let cfg_c = LaunchConfig { grid_dim: ((m * nh) as u32, 1, 1), block_dim: (vd as u32, 1, 1), shared_mem_bytes: 0 };
+        unsafe {
+            f_dsa.clone().launch(cfg_d, (&mut pm, &mut pl, &mut pa, &d_q_sub, &kc_f16, &vc_f16, &d_sel, &d_nsel, &d_sids_q, nhkv, hdvd, geom))?;
+            f_comb.clone().launch(cfg_c, (&mut o_dsa_f16, &pm, &pl, &pa, nsplits as i32, vd as i32))?;
+            f_dsa.launch(cfg_d, (&mut pm, &mut pl, &mut pa, &d_q_sub, &kc_nv4, &vc_nv4, &d_sel, &d_nsel, &d_sids_q, nhkv, (hd | (vd << 16) | (1 << 31)) as i32, geom))?;
+            f_comb.clone().launch(cfg_c, (&mut o_dsa_nv4, &pm, &pl, &pa, nsplits as i32, vd as i32))?;
+            f_dsa_g.launch(cfg_d, (&mut pm, &mut pl, &mut pa, &d_q_sub, &kc_nv4, &vc_nv4, &d_sel, &d_nsel, &d_sids_q, nhkv, (hd | (vd << 16) | (1 << 31)) as i32, geom))?;
+            f_comb.launch(cfg_c, (&mut o_dsa_grp, &pm, &pl, &pa, nsplits as i32, vd as i32))?;
+        }
+        dev.synchronize()?;
+
+        let to_f = |buf: &cudarc::driver::CudaSlice<u16>| -> anyhow::Result<Vec<f32>> {
+            Ok(dev.dtoh_sync_copy(buf)?.into_iter().map(|b| f16::from_bits(b).to_f32()).collect())
+        };
+        let (sf, sn, sg) = (to_f(&o_swa_f16)?, to_f(&o_swa_nv4)?, to_f(&o_swa_grp)?);
+        let (df, dn, dg) = (to_f(&o_dsa_f16)?, to_f(&o_dsa_nv4)?, to_f(&o_dsa_grp)?);
+        let c_swa = cos_sim(&sf, &sn);
+        let c_swa_eq = cos_sim(&sn, &sg);
+        let c_dsa = cos_sim(&df, &dn);
+        let c_dsa_eq = cos_sim(&dn, &dg);
+        let ratio = ((hd + vd) as f64) / ((k_u16 + v_u16) as f64);
+        anyhow::ensure!(
+            c_swa > 0.96 && c_swa_eq > 0.99999 && c_dsa > 0.96 && c_dsa_eq > 0.99999,
+            "naive NVFP4 KV parity failed: swa={c_swa:.6} swa_grp={c_swa_eq:.6} dsa={c_dsa:.6} dsa_grp={c_dsa_eq:.6}"
+        );
+        println!("NAIVE_NVFP4_KV_OK ratio={ratio:.3}x swa_vs_f16={c_swa:.6} swa_grp={c_swa_eq:.6} dsa_vs_f16={c_dsa:.6} dsa_grp={c_dsa_eq:.6}");
+        Ok(())
     }
 }

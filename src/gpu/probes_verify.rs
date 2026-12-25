@@ -135,7 +135,7 @@ impl GpuModel {
     pub fn bench_verify(&self, pool: &mut Pool, state: &mut BatchGpuState, prompt: &[u32],
                         kv_stride: usize, depth: usize) -> (Vec<u32>, Vec<u32>, Vec<bool>) {
         let max_batch = 2usize;
-        let mut bufs = self.new_decode_buffers(max_batch);
+        let mut bufs = self.new_decode_buffers(max_batch).expect("alloc decode buffers");
 
         // Prefill the same prompt into slots 0 and 1 (identical starting state).
         let h = self.cfg.hidden_size;
@@ -189,7 +189,7 @@ impl GpuModel {
                               -> anyhow::Result<Vec<(usize, f64, f64)>> {
         let h = self.cfg.hidden_size;
         let maxw = *widths.iter().max().expect("time_verify_widths: no widths");
-        let mut bufs = self.new_decode_buffers(2);
+        let mut bufs = self.new_decode_buffers(2)?;
         let plen = prompt.len();
         let mut dec_ms: Vec<f64> = Vec::new();
         let mut ver_ms: Vec<Vec<f64>> = vec![Vec::new(); widths.len()];
@@ -267,7 +267,7 @@ impl GpuModel {
             // (and zeroed slot-2 tail), reporting a PHANTOM MISMATCH for every N>=3. The probe
             // uses exactly slots {0=verify, 1=decode}; 2 slots matches run_probe_state (world=1).
             // The trunk state contract itself was clean at every N.
-            let mut state = self.new_batch_state(2, 2, kv_stride);
+            let mut state = self.new_batch_state(2, 2, kv_stride).expect("alloc batch state");
             let d = self.verify_state_diff(pool, &mut state, prompt, kv_stride, n);
             let ok = d == 0.0;
             all_ok &= ok;
@@ -281,7 +281,7 @@ impl GpuModel {
     pub fn verify_state_diff(&self, pool: &mut Pool, state: &mut BatchGpuState, prompt: &[u32],
                              kv_stride: usize, n: usize) -> f32 {
         let h = self.cfg.hidden_size;
-        let mut bufs = self.new_decode_buffers(2);
+        let mut bufs = self.new_decode_buffers(2).expect("alloc decode buffers");
         self.zero_slot_state(state, 0, kv_stride);
         let (s0a, h0) = self.prefill_batch(pool, prompt, state, 0, kv_stride, 0);
         pool.release_bf16(h0, h * prompt.len());
@@ -606,7 +606,7 @@ impl GpuModel {
         // 2) Ground-truth decode continuation of n_tokens tokens on slot 1 (greedy, from a0).
         let mut gt: Vec<u32> = Vec::with_capacity(max_n);
         let mut gt_tok = a0;
-        let mut bufs = self.new_decode_buffers(2);
+        let mut bufs = self.new_decode_buffers(2).expect("alloc decode buffers");
         self.dev.htod_sync_copy_into(&[1i32, 0], &mut bufs.slot_ids_dev).unwrap();
         self.dev.synchronize().unwrap();
         let mut dpos = plen;
@@ -683,7 +683,7 @@ impl GpuModel {
         let h = self.cfg.hidden_size;
         let plen = prompt.len();
         let w = 8usize;
-        let mut bufs = self.new_decode_buffers(2);
+        let mut bufs = self.new_decode_buffers(2).expect("alloc decode buffers");
         self.zero_slot_state(state, 0, kv_stride);
         let (a0, h0) = self.prefill_batch(pool, prompt, state, 0, kv_stride, 0);
         pool.release_bf16(h0, h * plen);
@@ -748,7 +748,7 @@ impl GpuModel {
     pub fn probe_reject_path(&self, pool: &mut Pool, state: &mut BatchGpuState, prompt: &[u32],
                              kv_stride: usize) {
         let h = self.cfg.hidden_size;
-        let mut bufs = self.new_decode_buffers(2);
+        let mut bufs = self.new_decode_buffers(2).expect("alloc decode buffers");
         self.zero_slot_state(state, 0, kv_stride);
         let (a0, h0) = self.prefill_batch(pool, prompt, state, 0, kv_stride, 0);
         pool.release_bf16(h0, h * prompt.len());
@@ -927,7 +927,7 @@ impl GpuModel {
                                   kv_stride: usize, offset: usize, depth: usize)
                                  -> (Vec<u32>, Vec<u32>, Vec<bool>) {
         let h = self.cfg.hidden_size;
-        let mut bufs = self.new_decode_buffers(2);
+        let mut bufs = self.new_decode_buffers(2).expect("alloc decode buffers");
         self.zero_slot_state(state, 0, kv_stride);
         let (s0a, h0) = self.prefill_batch(pool, prompt, state, 0, kv_stride, 0);
         pool.release_bf16(h0, h * prompt.len());

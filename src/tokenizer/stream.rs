@@ -200,6 +200,41 @@ enum StreamImpl {
     Legacy(LegacyStreamDecoder),
 }
 
+/// Drain all complete UTF-8 prefixes from `pending`, emitting U+FFFD for definitely invalid bytes
+/// while holding back only genuinely incomplete trailing multi-byte UTF-8 sequences (<= 3 bytes).
+fn drain_utf8_streaming(pending: &mut Vec<u8>) -> String {
+    let mut out = String::new();
+    while !pending.is_empty() {
+        match std::str::from_utf8(pending) {
+            Ok(s) => {
+                out.push_str(s);
+                pending.clear();
+                break;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                if valid > 0 {
+                    // Safety: `from_utf8` proved `pending[..valid]` is valid UTF-8.
+                    out.push_str(std::str::from_utf8(&pending[..valid]).unwrap_or_default());
+                }
+                match e.error_len() {
+                    Some(bad_len) => {
+                        out.push('\u{FFFD}');
+                        pending.drain(..valid + bad_len);
+                    }
+                    None => {
+                        if valid > 0 {
+                            pending.drain(..valid);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 impl StreamByteDecoder {
     /// The legacy constructor: rebuilds the id->piece map and re-parses tokenizer.json.
     pub fn new(tokenizer: &Tokenizer, tokenizer_path: &str) -> Self {
@@ -221,18 +256,7 @@ impl StreamByteDecoder {
             StreamImpl::Cached { tables, pending } => {
                 let Some(piece) = tables.piece(id) else { return self.shadow_check(id, String::new()) };
                 pending.extend_from_slice(piece);
-                // Emit the longest complete UTF-8 prefix; keep the trailing ≤3 bytes that could
-                // be a truncated char. (Verbatim the legacy loop.)
-                let mut out = String::new();
-                for cut in 0..=3.min(pending.len()) {
-                    let end = pending.len() - cut;
-                    if let Ok(s) = std::str::from_utf8(&pending[..end]) {
-                        out = s.to_string();
-                        pending.drain(..end);
-                        break;
-                    }
-                }
-                out
+                drain_utf8_streaming(pending)
             }
         };
         self.shadow_check(id, out)
@@ -302,17 +326,7 @@ impl LegacyStreamDecoder {
         if self.specials.contains(&id) { return String::new(); }
         let piece = match self.vocab.get(&id) { Some(p) => p.clone(), None => return String::new() };
         self.pending.extend(piece_bytes(&piece, &self.inv));
-        // Emit the longest complete UTF-8 prefix; keep the trailing ≤3 bytes that could be
-        // a truncated char.
-        for cut in 0..=3.min(self.pending.len()) {
-            let end = self.pending.len() - cut;
-            if let Ok(s) = std::str::from_utf8(&self.pending[..end]) {
-                let out = s.to_string();
-                self.pending.drain(..end);
-                return out;
-            }
-        }
-        String::new()
+        drain_utf8_streaming(&mut self.pending)
     }
 
     /// Flush the held-back tail at stream end; invalid bytes become U+FFFD (the crate's

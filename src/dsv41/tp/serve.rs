@@ -51,16 +51,16 @@ pub enum Op {
     Prefill { lane: usize, taps: bool, total: u32, first: bool, full_at: u32, ahead: u32 },
     /// seed the drafter of `lane` (just prefilled) and draw its first token (`suppress_eos`: mask model stop_ids on row 0)
     Start { lane: usize, temp: f32, seed: u64, pen: [f32; 3], suppress_eos: bool },
-    /// one round over lanes `0..nl`; bit l of `mask` = lane l is active; byte l of `sup_mask` = rows `0..n` masking stop_ids;
-    /// `obs` = Rank 0's `(wall_ms, gap_ms)` `f32` bits from the previous priced round (leg P7.4 lockstep `cs`)
-    Round { nl: usize, mask: u32, copy: bool, sup_mask: u64, obs: Option<(u32, u32)> },
+    /// one round over lanes `0..nl`; bit l of `mask` = lane l is active; when `has_sup` is true rank 0 broadcasts
+    /// per-lane `suppress_eos` counts (`0..=255`) via `pack_sup_counts`; `obs` = Rank 0's `(wall_ms, gap_ms)` `f32` bits
+    Round { nl: usize, mask: u32, copy: bool, has_sup: bool, obs: Option<(u32, u32)> },
     /// leg SE2 (`thinking_token_budget`): the last round's chain lost its last `drop` tokens (>= 1, the pending one included);
     /// the lane's pending token becomes `tok` (the lane rolls back `drop - 1` rows)
     Force { lane: usize, drop: usize, tok: u32 },
     /// leg SE2: the lane's top-k / top-p / min-p for the next `Start` (sent only when the request has one)
     Cut { lane: usize, top_k: u32, top_p: f32, min_p: f32 },
     Release { lane: usize },
-    Snap { lane: usize, id: u32 },
+    Snap { lane: usize, id: u32, parent_id: u32 },
     Restore { lane: usize, id: u32 },
     Free { id: u32 },
     Truncate { lane: usize, pos: u32 },
@@ -76,6 +76,13 @@ pub enum Op {
     StartBatch { count: usize, mask: u32, sup_mask: u32 },
     /// JSON-schema constrained decoding bitset for `lane` (`active` = payload carries allowed u32 words; `nospec` = disable speculation on this lane)
     SchemaMask { lane: usize, active: bool, nospec: bool },
+    /// Exact full-vocab `T = 1.0` logprobs for `lane` (`top_n < 0` disables; `0..=20` enables and disables speculation on this lane)
+    Logprobs { lane: usize, top_n: i32 },
+    /// Shared CUDA VMM pool (`--kv-pool lazy`): evict `victim_mask` lanes, privatize past `keep`, ensure mapped through `want`.
+    VmmPrepare { lane: usize, keep: u32, want: u32, victim_mask: u32 },
+    /// Shared CUDA VMM pool (`--kv-pool lazy`): zero-copy active-lane/warm-idle `/btw` fork `src -> dst` at `reuse` tokens,
+    /// restoring non-KV rings/frontiers/tail from snapshot `snap_id` and ensuring mapped through `want`.
+    VmmFork { src: usize, dst: usize, snap_id: u32, reuse: u32, want: u32, victim_mask: u32 },
 }
 
 fn halves(v: u32) -> [f32; 2] { [(v & 0xFFFF) as f32, (v >> 16) as f32] }
@@ -101,6 +108,25 @@ pub fn unpack_vl_types(words: &[u32], len: usize) -> Result<Vec<i8>> {
     Ok(out)
 }
 
+/// Pack per-lane `suppress_eos` row counts (`0..=255`, up to 32 lanes) into `u32` words (4 bytes per word).
+pub fn pack_sup_counts(sup: &[u8]) -> Vec<u32> {
+    let mut out = vec![0u32; sup.len().div_ceil(4)];
+    for (i, &s) in sup.iter().enumerate() {
+        out[i / 4] |= (s as u32) << ((i % 4) * 8);
+    }
+    out
+}
+
+/// Unpack per-lane `suppress_eos` row counts from 4-byte `u32` words.
+pub fn unpack_sup_counts(words: &[u32], nl: usize) -> Result<Vec<u8>> {
+    ensure!(words.len() == nl.div_ceil(4), "round sup: expected {} words for {nl} lanes, got {}", nl.div_ceil(4), words.len());
+    let mut out = Vec::with_capacity(nl);
+    for i in 0..nl {
+        out.push(((words[i / 4] >> ((i % 4) * 8)) & 0xFF) as u8);
+    }
+    Ok(out)
+}
+
 impl Op {
     pub fn encode(&self) -> [f32; 16] {
         let mut h = [0f32; 16];
@@ -119,17 +145,16 @@ impl Op {
                 v.push(suppress_eos as u8 as f32);
                 (3.0, v)
             }
-            Op::Round { nl, mask, copy, sup_mask, obs } => {
-                let sm_lo = halves(sup_mask as u32);
-                let sm_hi = halves((sup_mask >> 32) as u32);
+            Op::Round { nl, mask, copy, has_sup, obs } => {
+                let m = halves(mask);
                 let (ho, w, g) = match obs {
                     Some((wb, gb)) => (1.0, halves(wb), halves(gb)),
                     None => (0.0, [0.0; 2], [0.0; 2]),
                 };
-                (4.0, vec![nl as f32, mask as f32, copy as u8 as f32, sm_lo[0], sm_lo[1], ho, w[0], w[1], g[0], g[1], sm_hi[0], sm_hi[1]])
+                (4.0, vec![nl as f32, m[0], m[1], copy as u8 as f32, has_sup as u8 as f32, ho, w[0], w[1], g[0], g[1]])
             }
             Op::Release { lane } => (5.0, vec![lane as f32]),
-            Op::Snap { lane, id } => { let i = halves(id); (6.0, vec![lane as f32, i[0], i[1]]) }
+            Op::Snap { lane, id, parent_id } => { let i = halves(id); let p = halves(parent_id); (6.0, vec![lane as f32, i[0], i[1], p[0], p[1]]) }
             Op::Restore { lane, id } => { let i = halves(id); (7.0, vec![lane as f32, i[0], i[1]]) }
             Op::Free { id } => { let i = halves(id); (8.0, vec![i[0], i[1]]) }
             Op::Truncate { lane, pos } => { let p = halves(pos); (9.0, vec![lane as f32, p[0], p[1]]) }
@@ -143,9 +168,24 @@ impl Op {
             }
             Op::Park => (13.0, vec![]),
             Op::SetVl { lane, len } => { let l = halves(len); (14.0, vec![lane as f32, l[0], l[1]]) }
-            Op::PrefillBatch { count, mask, taps_mask } => (15.0, vec![count as f32, mask as f32, taps_mask as f32]),
-            Op::StartBatch { count, mask, sup_mask } => (16.0, vec![count as f32, mask as f32, sup_mask as f32]),
+            Op::PrefillBatch { count, mask, taps_mask } => {
+                let (m, tm) = (halves(mask), halves(taps_mask));
+                (15.0, vec![count as f32, m[0], m[1], tm[0], tm[1]])
+            }
+            Op::StartBatch { count, mask, sup_mask } => {
+                let (m, sm) = (halves(mask), halves(sup_mask));
+                (16.0, vec![count as f32, m[0], m[1], sm[0], sm[1]])
+            }
             Op::SchemaMask { lane, active, nospec } => (17.0, vec![lane as f32, active as u8 as f32, nospec as u8 as f32]),
+            Op::Logprobs { lane, top_n } => (18.0, vec![lane as f32, if top_n < 0 { 0.0 } else { (top_n + 1) as f32 }]),
+            Op::VmmPrepare { lane, keep, want, victim_mask } => {
+                let (k, w, v) = (halves(keep), halves(want), halves(victim_mask));
+                (19.0, vec![lane as f32, k[0], k[1], w[0], w[1], v[0], v[1]])
+            }
+            Op::VmmFork { src, dst, snap_id, reuse, want, victim_mask } => {
+                let (si, r, w, v) = (halves(snap_id), halves(reuse), halves(want), halves(victim_mask));
+                (20.0, vec![src as f32, dst as f32, si[0], si[1], r[0], r[1], w[0], w[1], v[0], v[1]])
+            }
         };
         h[0] = code;
         for (i, v) in a.iter().enumerate() { h[1 + i] = *v; }
@@ -164,12 +204,11 @@ impl Op {
                              seed: (h[4] as u64) | ((h[5] as u64) << 16) | ((h[6] as u64) << 32) | ((h[7] as u64) << 48),
                              pen: [f32::from_bits(join(h[8], h[9])), f32::from_bits(join(h[10], h[11])), f32::from_bits(join(h[12], h[13]))],
                              suppress_eos: h.len() >= 15 && h[14] != 0.0 },
-            4 => Op::Round { nl: u(1), mask: h[2] as u32, copy: h[3] != 0.0,
-                             sup_mask: (if h.len() >= 6 { join(h[4], h[5]) as u64 } else { 0 })
-                                     | (if h.len() >= 13 { (join(h[11], h[12]) as u64) << 32 } else { 0 }),
+            4 => Op::Round { nl: u(1), mask: join(h[2], h[3]), copy: h[4] != 0.0,
+                             has_sup: h[5] != 0.0,
                              obs: if h.len() >= 11 && h[6] != 0.0 { Some((join(h[7], h[8]), join(h[9], h[10]))) } else { None } },
             5 => Op::Release { lane: u(1) },
-            6 => Op::Snap { lane: u(1), id: join(h[2], h[3]) },
+            6 => Op::Snap { lane: u(1), id: join(h[2], h[3]), parent_id: if h.len() >= 6 { join(h[4], h[5]) } else { 0 } },
             7 => Op::Restore { lane: u(1), id: join(h[2], h[3]) },
             8 => Op::Free { id: join(h[1], h[2]) },
             9 => Op::Truncate { lane: u(1), pos: join(h[2], h[3]) },
@@ -178,9 +217,12 @@ impl Op {
             12 => Op::Cut { lane: u(1), top_k: join(h[2], h[3]), top_p: f32::from_bits(join(h[4], h[5])), min_p: f32::from_bits(join(h[6], h[7])) },
             13 => Op::Park,
             14 => Op::SetVl { lane: u(1), len: join(h[2], h[3]) },
-            15 => Op::PrefillBatch { count: u(1), mask: h[2] as u32, taps_mask: h[3] as u32 },
-            16 => Op::StartBatch { count: u(1), mask: h[2] as u32, sup_mask: h[3] as u32 },
+            15 => Op::PrefillBatch { count: u(1), mask: join(h[2], h[3]), taps_mask: join(h[4], h[5]) },
+            16 => Op::StartBatch { count: u(1), mask: join(h[2], h[3]), sup_mask: join(h[4], h[5]) },
             17 => Op::SchemaMask { lane: u(1), active: h[2] != 0.0, nospec: h[3] != 0.0 },
+            18 => Op::Logprobs { lane: u(1), top_n: (h[2] as i32) - 1 },
+            19 => Op::VmmPrepare { lane: u(1), keep: join(h[2], h[3]), want: join(h[4], h[5]), victim_mask: join(h[6], h[7]) },
+            20 => Op::VmmFork { src: u(1), dst: u(2), snap_id: join(h[3], h[4]), reuse: join(h[5], h[6]), want: join(h[7], h[8]), victim_mask: join(h[9], h[10]) },
             c => bail!("unknown op code {c} in the serve header (head and node run different builds?)"),
         })
     }
@@ -190,7 +232,8 @@ impl Op {
                      Op::Release { .. } => "release", Op::Snap { .. } => "snap", Op::Restore { .. } => "restore", Op::Free { .. } => "free",
                      Op::Truncate { .. } => "truncate", Op::Score { .. } => "score", Op::Force { .. } => "force", Op::Cut { .. } => "cut",
                      Op::Park => "park", Op::SetVl { .. } => "set_vl", Op::PrefillBatch { .. } => "prefill_batch", Op::StartBatch { .. } => "start_batch",
-                     Op::SchemaMask { .. } => "schema_mask" }
+                     Op::SchemaMask { .. } => "schema_mask", Op::Logprobs { .. } => "logprobs",
+                     Op::VmmPrepare { .. } => "vmm_prepare", Op::VmmFork { .. } => "vmm_fork" }
     }
 }
 
@@ -293,7 +336,7 @@ pub fn op_begin(op: &Op) { if op_paces(op) { crate::thermal::pace(); } }
 pub fn op_end(op: &Op) { if op_paces(op) { crate::thermal::work_done(); } }
 
 impl<'a> TpServe<'a> {
-    pub fn new(m: TpModel<'a>, mut sp: TpSpec<'a>, opts: &ServeOpts, mode: CedMode) -> TpServe<'a> {
+    pub fn new(m: TpModel<'a>, mut sp: TpSpec<'a>, opts: &ServeOpts, mode: CedMode) -> Result<TpServe<'a>> {
         let world = m.world;
         let rank = m.rank;
         if world > 1 {
@@ -302,11 +345,11 @@ impl<'a> TpServe<'a> {
         let n = m.lanes.len();
         let graphs = m.graphs.is_some();
         sp.lockstep_cs = true;
-        let start_h = m.f.g.buf((n * m.cfg.hc * m.cfg.hidden * 2).max(256)).expect("TpServe start_h buffer");
-        let start_pre = m.f.g.buf((n * 24 * 4).max(256)).expect("TpServe start_pre buffer");
-        TpServe { m, sp, guard: Guard::new(world), snaps: HashMap::new(), last_row: vec![0; n], pf_origin: vec![None; n], mode, chunk: opts.chunk, rank, rounds: 0, graphs,
-                  trim_at: None, ledger_at: None, idle: super::idle::Idle::off(), tap_owner: vec![None; n], lane_tail: (0..n).map(|_| None).collect(),
-                  start_h, start_pre, has_start_row: vec![false; n] }
+        let start_h = m.f.g.buf((n * m.cfg.hc * m.cfg.hidden * 2).max(256)).context("TpServe start_h buffer")?;
+        let start_pre = m.f.g.buf((n * 24 * 4).max(256)).context("TpServe start_pre buffer")?;
+        Ok(TpServe { m, sp, guard: Guard::new(world), snaps: HashMap::new(), last_row: vec![0; n], pf_origin: vec![None; n], mode, chunk: opts.chunk, rank, rounds: 0, graphs,
+                     trim_at: None, ledger_at: None, idle: super::idle::Idle::off(), tap_owner: vec![None; n], lane_tail: (0..n).map(|_| None).collect(),
+                     start_h, start_pre, has_start_row: vec![false; n] })
     }
 
     fn start_row_ptrs(&self, lane: usize) -> (u64, u64) {
@@ -519,13 +562,23 @@ impl<'a> TpServe<'a> {
                 self.guard.agree("serve start_batch", h)?;
                 d.chains = out_toks.into_iter().map(|t| vec![t]).collect();
             }
-            Op::Round { nl, mask, copy, sup_mask, obs } => {
+            Op::Round { nl, mask, copy, has_sup, obs } => {
                 self.sp.apply_pending_obs(obs);
                 self.sp.copy_ok = copy;   // leg CD1: the head's permission for this round's copy proposals (always true unless the A/B switch alternates it)
                 ensure!(nl >= 1 && nl <= self.sp.cap && mask != 0, "round: nl {nl} mask {mask:#b}");
+                let sup_counts = if has_sup {
+                    let words = self.m.bcast_tokens(if self.rank == 0 {
+                        Some(toks.context("round: has_sup set without sup payload")?.to_vec())
+                    } else {
+                        None
+                    })?;
+                    unpack_sup_counts(&words, nl)?
+                } else {
+                    vec![0u8; nl]
+                };
                 for l in 0..nl {
                     self.sp.host[l].active = ((mask >> l) & 1) as i32;
-                    self.sp.host[l].suppress_eos = ((sup_mask >> (8 * l)) & 0xFF) as i32;
+                    self.sp.host[l].suppress_eos = sup_counts[l] as i32;
                 }
                 self.tap_owner.fill(None); // the verify writes the taps buffer
                 let k = self.sp.choose_k(&mut self.m, nl)?;
@@ -555,6 +608,8 @@ impl<'a> TpServe<'a> {
                 self.has_start_row[lane] = false;
                 self.sp.cutcfg[lane] = super::cut::CutCfg::default();
                 self.sp.vmask.clear(lane);
+                self.sp.lp_top_n[lane] = None;
+                self.sp.last_lp[lane] = None;
                 if let Some(p) = self.sp.pen.as_mut() { p.set(lane, None); }
             }
             Op::SchemaMask { lane, active, nospec } => {
@@ -565,8 +620,66 @@ impl<'a> TpServe<'a> {
                     self.sp.vmask.set(self.m.f.g, lane, None, nospec)?;
                 }
             }
-            Op::Snap { lane, id } => {
-                let mut s = self.m.snapshot(lane)?;
+            Op::Logprobs { lane, top_n } => {
+                self.sp.lp_top_n[lane] = (top_n >= 0).then_some((top_n as u8).min(crate::request_opts::MAX_TOP_LOGPROBS as u8));
+                self.sp.last_lp[lane] = None;
+            }
+            Op::VmmPrepare { lane, keep, want, victim_mask } => {
+                if let Some(pool) = self.m.vmm_pool.as_ref().filter(|p| p.is_lazy()) {
+                    let st = self.m.f.g.stream as cudarc::driver::sys::CUstream;
+                    for v in 0..self.m.lanes.len() {
+                        if ((victim_mask >> v) & 1) != 0 {
+                            pool.truncate(v, 0, st)?;
+                            crate::kv_vmm::EVICTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    pool.privatize_past(lane, keep as usize, st)?;
+                    pool.ensure(lane, want as usize)?;
+                }
+            }
+            Op::VmmFork { src, dst, snap_id, reuse, want, victim_mask } => {
+                if let Some(pool) = self.m.vmm_pool.as_ref().filter(|p| p.is_lazy()) {
+                    let st = self.m.f.g.stream as cudarc::driver::sys::CUstream;
+                    for v in 0..self.m.lanes.len() {
+                        if ((victim_mask >> v) & 1) != 0 {
+                            pool.truncate(v, 0, st)?;
+                            crate::kv_vmm::EVICTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    let plan = pool.alias_fork(src, dst, reuse as usize, st)?;
+                    if let Err(e) = pool.ensure(dst, want as usize) {
+                        pool.alias_rollback(dst, &plan, st);
+                        return Err(e);
+                    }
+                    pool.copy_fork_tail(&plan, st)?;
+                    pool.note_fork();
+                    if self.rank == 0 {
+                        crate::drprintln!(
+                            "[kv-vmm] active-lane fork (dsv41): slot {src} -> {dst}, reuse {reuse} tokens, \
+                             {} pages aliased, {:.1} MiB tail copied",
+                            plan.shared_pages(),
+                            plan.copy_bytes() as f64 / (1024.0 * 1024.0)
+                        );
+                    }
+                }
+                let s = self.snaps.get(&snap_id).with_context(|| format!("vmm_fork: no state {snap_id} on rank {}", self.rank))?;
+                self.m.restore_non_kv(dst, s)?;
+                self.lane_tail[dst] = match &s.tail {
+                    Some(t) => { let b = self.m.f.g.buf(t.bytes)?; self.m.f.g.d2d(b.ptr(), t.ptr(), t.bytes)?; Some((s.pos, b)) }
+                    None => None,
+                };
+                self.tap_owner[dst] = None;
+                self.has_start_row[dst] = false;
+                self.sp.host[dst] = DsLane::default();
+                if let Some(c) = self.sp.copy.as_mut() { c.invalidate_lane(dst); }
+                self.sp.cpv.reset_lane(dst);
+                self.pf_origin[dst] = None;
+            }
+            Op::Snap { lane, id, parent_id } => {
+                let parent = (parent_id != 0)
+                    .then(|| self.snaps.get(&parent_id).map(|ps| (parent_id, ps)))
+                    .flatten();
+                let mut s = self.m.snapshot_from(lane, parent)?;
                 if self.tap_owner[lane] == Some(s.pos) && s.kind == StateKind::Full {
                     // leg CE3: taken right after the prompt's last call: keep its tail taps with it
                     let (tb, ld) = self.sp.taps_lane(&self.m, lane);
@@ -584,8 +697,23 @@ impl<'a> TpServe<'a> {
                 self.upkeep(None);
             }
             Op::Restore { lane, id } => {
+                let mut chain_ids = Vec::new();
+                let mut cur = Some(id);
+                while let Some(cid) = cur {
+                    if chain_ids.len() > crate::prefix_pool::PFXPOOL2_MAX_DEPTH + 2 || chain_ids.contains(&cid) {
+                        break;
+                    }
+                    chain_ids.push(cid);
+                    cur = self.snaps.get(&cid).and_then(|sn| sn.parent_id);
+                }
+                chain_ids.reverse(); // root -> ... -> leaf
+                let mut chain: Vec<&super::ced::TpSnap> = Vec::with_capacity(chain_ids.len());
+                for cid in chain_ids {
+                    let ps = self.snaps.get(&cid).with_context(|| format!("restore: no state {cid} on rank {}", self.rank))?;
+                    chain.push(ps);
+                }
                 let s = self.snaps.get(&id).with_context(|| format!("restore: no state {id} on rank {}", self.rank))?;
-                self.m.restore(lane, s)?;
+                self.m.restore_chain(lane, &chain, s)?;
                 self.lane_tail[lane] = match &s.tail {
                     // a copy of its own: the pool may drop the state before the lane's prefill runs
                     Some(t) => { let b = self.m.f.g.buf(t.bytes)?; self.m.f.g.d2d(b.ptr(), t.ptr(), t.bytes)?; Some((s.pos, b)) }
@@ -710,8 +838,8 @@ pub fn boot_rank<'a>(g: &'a Gpu, cs: &'a cudarc::driver::CudaStream, cfg: &'a Ds
     crate::thermal::start();
     // Parity: ensure WORKER_MASK is populated on every rank BEFORE TpModel::new spawns engram/io workers
     // so `engram::io::pin_worker()` pins to big Cortex-X925 cores instead of inheriting core 5.
-    crate::cpu_affinity::ensure_worker_mask(&[5, 18, 19]);
-    let mut m = TpModel::new(g, cs, cfg, comm, src, engram_dir, model_dir, so.chunk.max(super::fwd::HEAD_MAX) + so.tail_merge, so.max_seq, so.cache_mib, so.lanes, say)?;
+    crate::cpu_affinity::ensure_worker_mask(&[5]);
+    let mut m = TpModel::new_with_vmm(g, cs, cfg, comm, src, engram_dir, model_dir, so.chunk.max(super::fwd::HEAD_MAX) + so.tail_merge, so.max_seq, so.cache_mib, so.lanes, true, say)?;
     m.tail_merge = so.tail_merge;
     if opt("dsv41-tp-graphs").as_deref() != Some("off") {
         m.graphs = Some(super::graph::Graphs::default());
@@ -781,8 +909,10 @@ kept iff equal to the target's own draw (greedy: argmax; sampled: keyed draw, di
         }
     }
     let mode = schedule::mode_from_flags()?;
-    let mut s = TpServe::new(m, sp, so, mode);
-    s.guard.agree("serve model loaded", 0x5345_0001)?;
+    let mut s = TpServe::new(m, sp, so, mode)?;
+    let vmm_d = s.m.vmm_pool.as_ref().map_or(0u64, |p| p.boot_digest());
+    let boot_hash = 0x5345_0001u32 ^ (vmm_d as u32) ^ ((vmm_d >> 32) as u32);
+    s.guard.agree("serve model loaded", boot_hash)?;
     super::mem::phase("model + stages + lanes");
     warm(&mut s, model_dir, say)?;
     // leg MEM1: the loader's and the warm-up's freed memory back to the box, then the ledger of what this rank holds
@@ -1525,6 +1655,12 @@ impl Forward for TpForward<'_, '_> {
         let tail = if is_tail { (pos.min(super::spec::TAP_ROWS) * self.s.m.cfg.dspark_targets.len() * self.s.m.cfg.hidden * 2) as u64 } else { 0 };
         Some(super::mem::snap_bytes(self.s.m.cfg, pos) + tail)
     }
+    fn state_bytes_delta(&self, pos: usize, parent_pos: usize, is_tail: bool) -> Option<u64> {
+        let full = self.state_bytes_for(pos, is_tail)?;
+        let shared = super::mem::snap_bytes(self.s.m.cfg, parent_pos)
+            .saturating_sub(super::mem::snap_bytes(self.s.m.cfg, 0));
+        Some(full.saturating_sub(shared))
+    }
     fn flush_frees(&mut self) -> Result<()> { self.flush_frees_inner(true).map(|_| ()) }
 
     fn prefill(&mut self, lane: usize, from: usize, tokens: &[u32]) -> Result<RowOut> {
@@ -1587,7 +1723,11 @@ impl Forward for TpForward<'_, '_> {
         let mut mask = 0u32;
         for it in items {
             let lane = it.lane;
-            if self.pf_vl[lane].is_some() || self.pf_full_at[lane].is_some() || it.tokens.is_empty() {
+            if self.pf_vl[lane].is_some()
+                || !self.s.m.lanes[lane].vl_types.is_empty()
+                || self.pf_full_at[lane].is_some()
+                || it.tokens.is_empty()
+            {
                 return items.iter().map(|x| self.prefill(x.lane, x.from, x.tokens)).collect();
             }
             if self.s.m.lanes[lane].pos != it.from || (mask & (1 << lane)) != 0 {
@@ -1696,20 +1836,34 @@ impl Forward for TpForward<'_, '_> {
     fn round_ex(&mut self, lanes_sup: &[(usize, usize)]) -> Result<Vec<Vec<u32>>> {
         self.flush_frees()?;
         let nl = lanes_sup.iter().map(|&(l, _)| l).max().map_or(0, |m| m + 1);
-        let mask = lanes_sup.iter().fold(0u32, |a, &(l, _)| a | (1 << l));
-        let sup_mask = lanes_sup.iter().fold(0u64, |a, &(l, sup)| a | ((sup.min(255) as u64) << (8 * l)));
+        let mask = lanes_sup.iter().fold(0u32, |a, &(l, _)| a | (1u32 << l));
+        let mut sup_counts = vec![0u8; nl];
+        let mut has_sup = false;
+        for &(l, sup) in lanes_sup {
+            let c = sup.min(255) as u8;
+            if c > 0 { has_sup = true; }
+            sup_counts[l] = c;
+        }
         let copy = self.s.sp.copy_permission();
         let obs = self.s.sp.peek_rank0_obs_bits();
-        let d = self.op(Op::Round { nl, mask, copy, sup_mask, obs }, None)?;
+        let words = has_sup.then(|| pack_sup_counts(&sup_counts));
+        let d = self.op(Op::Round { nl, mask, copy, has_sup, obs }, words.as_deref())?;
         Ok(lanes_sup.iter().map(|&(l, _)| d.chains.get(l).cloned().unwrap_or_default()).collect())
     }
 
     fn snapshot(&mut self, lane: usize, pos: usize) -> Result<Snapshot> {
+        self.snapshot_with_parent(lane, pos, None)
+    }
+
+    fn snapshot_with_parent(&mut self, lane: usize, pos: usize, parent: Option<&Snapshot>) -> Result<Snapshot> {
         self.flush_frees()?;
         ensure!(self.s.m.lanes[lane].pos == pos, "snapshot at {pos}: lane {lane} holds {} positions", self.s.m.lanes[lane].pos);
         let id = self.next_id;
         self.next_id += 1;
-        let d = self.op(Op::Snap { lane, id }, None)?;
+        let parent_id = parent
+            .and_then(|p| p.data.downcast_ref::<SnapHandle>().map(|h| h.id))
+            .unwrap_or(0);
+        let d = self.op(Op::Snap { lane, id, parent_id }, None)?;
         // leg CE2: the label the state really needs (an encoder-only state must leave its whole decoder cone, 2,541 rows in CED;
         // the old `MIN_KEEP` let the pool hand a mid-prompt state to a prompt the lane driver then refused)
         let kind = if d.snap_full { StateKind::Full } else { StateKind::Encoder };
@@ -1747,6 +1901,17 @@ impl Forward for TpForward<'_, '_> {
         Ok(())
     }
 
+    fn set_logprobs(&mut self, lane: usize, top_n: Option<u8>) -> Result<()> {
+        if self.dead { return Ok(()); }
+        let tn = top_n.map_or(-1i32, |n| (n as i32).min(crate::request_opts::MAX_TOP_LOGPROBS as i32));
+        self.op(Op::Logprobs { lane, top_n: tn }, None)?;
+        Ok(())
+    }
+
+    fn take_last_logprob(&mut self, lane: usize) -> Option<crate::request_opts::TokenLogprob> {
+        self.s.sp.last_lp.get_mut(lane).and_then(Option::take)
+    }
+
     fn score(&mut self, lane: usize, tokens: &[u32]) -> Result<Vec<f32>> {
         self.flush_frees()?;
         Ok(self.op(Op::Score { lane }, Some(tokens))?.scores)
@@ -1772,11 +1937,115 @@ impl Forward for TpForward<'_, '_> {
         }
     }
 
+    fn vmm_is_lazy(&self) -> bool {
+        self.s.m.vmm_pool.as_ref().is_some_and(|p| p.is_lazy())
+    }
+
+    fn vmm_prepare(&mut self, lane: usize, keep: usize, want: usize, active_mask: u32, last_used: &[u64]) -> Result<Option<u32>> {
+        let Some(pool) = self.s.m.vmm_pool.as_ref().filter(|p| p.is_lazy()) else {
+            return Ok(Some(0));
+        };
+        let want_c = want.min(self.max_seq);
+        let need_grow = pool.mapped_rows(lane) < pool.extent_rows(want_c);
+        let need_cow = pool.needs_privatize(lane, keep).unwrap_or(false);
+        if !need_grow && !need_cow {
+            return Ok(Some(0));
+        }
+        let need_pages = pool
+            .net_pages_needed(lane, want_c, keep)
+            .unwrap_or(0)
+            .max(pool.cow_pages_needed(lane, keep).unwrap_or(0));
+        let Some(victim_mask) = dsv41_pick_vmm_victims(pool, self.s.m.lanes.len(), active_mask, last_used, lane, None, need_pages)? else {
+            return Ok(None);
+        };
+        self.op(
+            Op::VmmPrepare {
+                lane,
+                keep: keep as u32,
+                want: want_c as u32,
+                victim_mask,
+            },
+            None,
+        )?;
+        Ok(Some(victim_mask))
+    }
+
+    fn vmm_try_fork(
+        &mut self,
+        dst: usize,
+        src: usize,
+        snap: &Snapshot,
+        reuse: usize,
+        want: usize,
+        active_mask: u32,
+        last_used: &[u64],
+    ) -> Result<Option<u32>> {
+        let Some(pool) = self.s.m.vmm_pool.as_ref().filter(|p| p.is_lazy()) else {
+            return Ok(None);
+        };
+        let Some(h) = snap.data.downcast_ref::<SnapHandle>() else {
+            return Ok(None);
+        };
+        let want_c = want.min(self.max_seq);
+        let need = pool.fork_pages_needed(src, dst, reuse, want_c)?;
+        let Some(victim_mask) = dsv41_pick_vmm_victims(pool, self.s.m.lanes.len(), active_mask, last_used, dst, Some(src), need)? else {
+            return Ok(None);
+        };
+        self.op(
+            Op::VmmFork {
+                src,
+                dst,
+                snap_id: h.id,
+                reuse: reuse as u32,
+                want: want_c as u32,
+                victim_mask,
+            },
+            None,
+        )?;
+        Ok(Some(victim_mask))
+    }
+
     fn shutdown(&mut self) {
         if self.dead { return; }
         if self.s.idle.wake_nodes().is_err() { return; }
         let _ = self.s.m.bcast_small(&Op::Shutdown.encode());
     }
+}
+
+fn dsv41_pick_vmm_victims(
+    pool: &crate::kv_vmm::planes::PlanePool,
+    n_lanes: usize,
+    active_mask: u32,
+    last_used: &[u64],
+    exclude_a: usize,
+    exclude_b: Option<usize>,
+    need_pages: usize,
+) -> Result<Option<u32>> {
+    let free_now = pool.free_pages();
+    if free_now >= need_pages {
+        return Ok(Some(0));
+    }
+    let floor = pool.floor_extent();
+    let mut cands: Vec<(u64, usize)> = (0..n_lanes)
+        .filter(|&l| {
+            ((active_mask >> l) & 1) == 0
+                && l != exclude_a
+                && exclude_b != Some(l)
+                && (pool.high_water_rows(l) > floor || pool.mapped_rows(l) > floor)
+        })
+        .map(|l| (last_used.get(l).copied().unwrap_or(0), l))
+        .collect();
+    cands.sort_unstable();
+    let mut victims = Vec::new();
+    let mut mask = 0u32;
+    for (_, l) in cands {
+        victims.push(l);
+        mask |= 1u32 << l;
+        if free_now + pool.victims_pages_freed(&victims)? >= need_pages {
+            return Ok(Some(mask));
+        }
+    }
+    Ok(None)
 }
 
 /// The program of one rank: build the model, then the head runs `head_main` (HTTP + lane loop) and a node follows.
@@ -1813,14 +2082,15 @@ mod tests {
                    Op::Force { lane: 2, drop: 5, tok: 128_821 }, Op::Cut { lane: 1, top_k: 40, top_p: 0.9, min_p: 0.05 }, Op::Cut { lane: 3, top_k: 0, top_p: 1.0, min_p: 0.0 },
                    Op::Start { lane: 2, temp: 0.7, seed: 0xDEAD_BEEF_0123_4567, pen: [0.5, -0.25, 1.1], suppress_eos: true },
                    Op::Start { lane: 0, temp: 0.0, seed: u64::MAX, pen: [0.0, 0.0, 1.0], suppress_eos: false },
-                   Op::Round { nl: 4, mask: 0b1011, copy: true, sup_mask: 0x6043, obs: Some((42.5f32.to_bits(), 0.25f32.to_bits())) },
-                   Op::Round { nl: 8, mask: 0xFF, copy: false, sup_mask: 0x1006_0504_0302_0106, obs: None },
+                   Op::Round { nl: 4, mask: 0b1011, copy: true, has_sup: true, obs: Some((42.5f32.to_bits(), 0.25f32.to_bits())) },
+                   Op::Round { nl: 8, mask: 0xFF, copy: false, has_sup: false, obs: None },
                    Op::PrefillBatch { count: 4, mask: 0b1111, taps_mask: 0b1111 },
                    Op::StartBatch { count: 4, mask: 0b1111, sup_mask: 0b0101 },
-                   Op::Release { lane: 1 }, Op::Snap { lane: 1, id: 0xFFFF_FFFE }, Op::Restore { lane: 3, id: 70_000 },
+                   Op::Release { lane: 1 }, Op::Snap { lane: 1, id: 0xFFFF_FFFE, parent_id: 70_000 }, Op::Restore { lane: 3, id: 70_000 },
                    Op::Free { id: 123_456_789 }, Op::Truncate { lane: 2, pos: 262_143 }, Op::Score { lane: 1 }, Op::Park,
                    Op::SetVl { lane: 2, len: 262_143 }, Op::SchemaMask { lane: 1, active: true, nospec: true },
-                   Op::SchemaMask { lane: 0, active: false, nospec: false }];
+                   Op::SchemaMask { lane: 0, active: false, nospec: false },
+                   Op::Logprobs { lane: 2, top_n: 5 }, Op::Logprobs { lane: 0, top_n: -1 }];
         for op in ops {
             let h = op.encode();
             assert!(h.iter().all(|v| *v >= 0.0 && *v < 16_777_216.0 && v.fract() == 0.0), "{op:?}: every word is an exact float");
@@ -1858,10 +2128,10 @@ mod tests {
                    Op::PrefillBatch { count: 2, mask: 0b11, taps_mask: 0b11 },
                    Op::Start { lane: 1, temp: 1.0, seed: 3, pen: [0.0, 0.0, 1.0], suppress_eos: false },
                    Op::StartBatch { count: 2, mask: 0b11, sup_mask: 0 },
-                   Op::Round { nl: 4, mask: 0b1111, copy: false, sup_mask: 0, obs: None }, Op::Score { lane: 2 }] {
+                   Op::Round { nl: 4, mask: 0b1111, copy: false, has_sup: false, obs: None }, Op::Score { lane: 2 }] {
             assert!(op_paces(&op), "{op:?} is GPU work");
         }
-        for op in [Op::Nop, Op::Park, Op::Shutdown, Op::Release { lane: 0 }, Op::Snap { lane: 0, id: 1 }, Op::Restore { lane: 0, id: 1 }, Op::Free { id: 1 },
+        for op in [Op::Nop, Op::Park, Op::Shutdown, Op::Release { lane: 0 }, Op::Snap { lane: 0, id: 1, parent_id: 0 }, Op::Restore { lane: 0, id: 1 }, Op::Free { id: 1 },
                    Op::Truncate { lane: 0, pos: 3 }, Op::Cut { lane: 0, top_k: 40, top_p: 0.9, min_p: 0.05 }, Op::Force { lane: 0, drop: 1, tok: 5 },
                    Op::SetVl { lane: 0, len: 512 }] {
             assert!(!op_paces(&op), "{op:?} is bookkeeping: an idle server's Nop heartbeat must never sleep");
@@ -1878,5 +2148,33 @@ mod tests {
         assert!(gb10_unlocked_clock_warn("NVIDIA H100, 2500\n").is_none());
         let w = gb10_unlocked_clock_warn("NVIDIA GB10, 2418\n").expect("warns on factory-unlocked GB10 boost");
         assert!(w.contains("2418 MHz") && w.contains("nvidia-smi -lgc 0,2200"), "{w}");
+    }
+
+    #[test]
+    fn wire_32_lane_masks_and_sup_counts_round_trip_lanes_24_to_31() {
+        let hi_mask = 0xFF00_0000u32;
+        let full_mask = 0xFFFF_FFFFu32;
+        let mixed_mask = 0xA500_005Au32;
+        let ops32 = [
+            Op::Round { nl: 32, mask: full_mask, copy: true, has_sup: true, obs: Some((12.5f32.to_bits(), 0.75f32.to_bits())) },
+            Op::Round { nl: 32, mask: hi_mask, copy: false, has_sup: true, obs: None },
+            Op::PrefillBatch { count: 32, mask: full_mask, taps_mask: hi_mask },
+            Op::PrefillBatch { count: 8, mask: hi_mask, taps_mask: mixed_mask },
+            Op::StartBatch { count: 32, mask: full_mask, sup_mask: hi_mask },
+            Op::StartBatch { count: 8, mask: hi_mask, sup_mask: full_mask },
+        ];
+        for op in ops32 {
+            let h = op.encode();
+            assert!(h.iter().all(|v| *v >= 0.0 && *v < 16_777_216.0 && v.fract() == 0.0), "{op:?}: header words must remain exact f32 integers");
+            assert_eq!(Op::decode(&h).unwrap(), op, "{op:?}: 32-lane bits 24..31 must round-trip without f32 truncation");
+        }
+        let sup: Vec<u8> = (0..32u8).map(|l| match l {
+            0..=7 => l % 7,
+            8..=23 => 3,
+            _ => 200 + (l - 24),
+        }).collect();
+        let packed = pack_sup_counts(&sup);
+        assert_eq!(packed.len(), 8);
+        assert_eq!(unpack_sup_counts(&packed, 32).unwrap(), sup);
     }
 }

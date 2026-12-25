@@ -256,7 +256,7 @@ pub fn run(dev: &Arc<CudaDevice>, comm: &TpComm, src: &RankSrc, model_dir: &Path
         use crate::dsv41::chat::{jx, render};
         let msgs = vec![jx::obj(vec![("role", jx::s("user")), ("content", jx::s(&o.prompt))])];
         let enc = render::encode_messages(&msgs, &render::EncodeOptions::new(render::ThinkingMode::Thinking)).map_err(|e| anyhow::anyhow!("{e}"))?;
-        let ids = tok.encode(&enc.prompt, false)?;
+        let ids = tok.encode_with_special_spans(&enc.prompt, &enc.special_spans)?;
         m.reset_lane()?;
         let t = std::time::Instant::now();
         let mut last = None;

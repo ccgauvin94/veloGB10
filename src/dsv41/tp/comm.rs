@@ -195,6 +195,35 @@ impl TpComm {
         match &self.x { Xport::Solo => Ok(false), Xport::Rdma(x) => x.stage_act_only(stream, base, n) }
     }
 
+    /// Decoupled PDL (`arXiv:2612.16928` §3.3): GPU ready-flag pointer when activation frame `n` can overlap MoE epilogue.
+    pub fn dpdl_rdy_for_act(&self, n: usize, n_slices: usize) -> Option<u64> {
+        match &self.x { Xport::Solo => None, Xport::Rdma(x) => x.dpdl_rdy_for_act(n, n_slices) }
+    }
+
+    /// Decoupled PDL (`arXiv:2612.16928` §3.3): stage-only K1 for fused `collect_hc_post`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_act_only_dpdl(
+        &self, stream: &CudaStream, base: u64, n: usize, n_slices: usize, rows: usize, row_floats: usize,
+    ) -> Result<bool> {
+        super::metrics::collective(n * 4);
+        match &self.x {
+            Xport::Solo => Ok(false),
+            Xport::Rdma(x) => x.stage_act_only_dpdl(stream, base, n, n_slices, rows, row_floats),
+        }
+    }
+
+    /// Decoupled PDL (`arXiv:2612.16928` §3.3): full activation all-reduce with DPDL stage.
+    #[allow(clippy::too_many_arguments)]
+    pub fn all_reduce_act_dpdl(
+        &self, stream: &CudaStream, base: u64, n: usize, n_slices: usize, rows: usize, row_floats: usize,
+    ) -> Result<bool> {
+        super::metrics::collective(n * 4);
+        match &self.x {
+            Xport::Solo => Ok(false),
+            Xport::Rdma(x) => x.all_reduce_act_dpdl(stream, base, n, n_slices, rows, row_floats),
+        }
+    }
+
     /// Phase 1d (Tier 2 #9): consumer-fused Collect + `d41_hc_post_f32`.
     #[allow(clippy::too_many_arguments)]
     pub fn collect_hc_post(&self, stream: &CudaStream, local: u64, resid: u64, post: u64, comb: u64, out: u64, dim: usize, rows: usize) -> Result<()> {

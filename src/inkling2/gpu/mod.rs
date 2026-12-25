@@ -61,6 +61,8 @@ pub const FNS: &[&str] = &[
     "ink2_tfq5_moe_plan_w64_sb", "ink2_tfq5_moe_prep_w13_fp8_sb", "ink2_tfq5_moe_prep_w13_fp8_sb_f16",
     "ink2_tfq5_moe_w13_narrow_fp8_sb", "ink2_tfq5_moe_w13_wide_fp8_sb", "ink2_tfq5_moe_situ_prep_w2_fp8_sb",
     "ink2_tfq5_moe_w2_narrow_fp8_q1516_sb", "ink2_tfq5_moe_w2_wide_fp8_q1516_sb", "ink2_tfq5_moe_q1516_to_f32_zero",
+    "ink2_tfq5_tier_doorbell", "ink2_tfq5_tier_down_wait", "ink2_tfq5_tier_prefetch",
+    "ink2_tfq5_tier_doorbell_cpu", "ink2_tfq5_tier_cpu_add",
     // S3 glue
     "ink3_gumbel_part", "ink3_gumbel_pick",
     // S4 lane-batched decode (device-side positions)
@@ -124,6 +126,9 @@ pub struct Ink2Kernels {
     /// kernel's CTAs may be scheduled while its predecessor drains; outputs are unchanged (same arithmetic, same
     /// order). Default on; the probe switches it off for its before / after timing.
     pub pdl: std::cell::Cell<bool>,
+    /// True when the device can co-schedule an 8-CTA thread-block cluster (`ink_attnres_cl*`).
+    /// Probed once at load time via `CU_DEVICE_ATTRIBUTE_CLUSTER_LAUNCH` + `cuOccupancyMaxActiveClusters`.
+    pub cluster8_ok: bool,
 }
 unsafe impl Send for Ink2Kernels {}
 unsafe impl Sync for Ink2Kernels {}
@@ -166,7 +171,13 @@ impl Ink2Kernels {
                 .map_err(|e| anyhow!("gpu_inkling2::{n} missing: {e}"))?;
             funcs.insert(Box::leak(n.into_boxed_str()), f);
         }
-        let me = Ink2Kernels { dev: dev.clone(), funcs, ctx, stream: std::cell::Cell::new(*dev.cu_stream()), pdl: std::cell::Cell::new(true) };
+        let cluster8_ok = Self::probe_cluster8(dev, funcs["ink_attnres_cl"]);
+        if !cluster8_ok {
+            crate::boot_report::notice(
+                "gpu_inkling2: 8-CTA thread-block clusters unavailable on this GPU; falling back to single-CTA ink_attnres (+ rmsnorm)."
+            );
+        }
+        let me = Ink2Kernels { dev: dev.clone(), funcs, ctx, stream: std::cell::Cell::new(*dev.cu_stream()), pdl: std::cell::Cell::new(true), cluster8_ok };
         // big-smem entries opt in once (GB10 cap 101,376 B per block)
         me.smem_optin("ink_attn", k1::ATTN_SMEM_MAX as i32)?;
         me.smem_optin("ink_attn_lanes", k1::attn_smem(1) as i32)?;
@@ -187,6 +198,45 @@ impl Ink2Kernels {
         let want = u64::from_str_radix(env!("KERNEL_BUILD_ID"), 16).unwrap_or(0);
         ensure!(got == want, "gpu_inkling2 kernel build id {got:016x} != binary {want:016x} (stale PTX)");
         Ok(me)
+    }
+
+    fn probe_cluster8(dev: &Arc<CudaDevice>, f: sys::CUfunction) -> bool {
+        extern "C" {
+            fn cuOccupancyMaxActiveClusters(
+                num_clusters: *mut std::ffi::c_int,
+                func: sys::CUfunction,
+                launch_config: *const sys::CUlaunchConfig,
+            ) -> sys::CUresult;
+        }
+        const CU_DEVICE_ATTRIBUTE_CLUSTER_LAUNCH: u32 = 127;
+        const CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION: u32 = 4;
+        unsafe {
+            let mut cl_attr: std::ffi::c_int = 0;
+            let attr_id: sys::CUdevice_attribute = std::mem::transmute(CU_DEVICE_ATTRIBUTE_CLUSTER_LAUNCH);
+            if sys::cuDeviceGetAttribute(&mut cl_attr, attr_id, *dev.cu_device()) != sys::CUresult::CUDA_SUCCESS
+                || cl_attr == 0
+            {
+                return false;
+            }
+            let mut attr: sys::CUlaunchAttribute = std::mem::zeroed();
+            attr.id = std::mem::transmute(CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION);
+            let dims: [u32; 3] = [8, 1, 1];
+            std::ptr::copy_nonoverlapping(dims.as_ptr() as *const u8, (&mut attr.value) as *mut _ as *mut u8, 12);
+            let cfg = sys::CUlaunchConfig {
+                gridDimX: 8,
+                gridDimY: 1,
+                gridDimZ: 1,
+                blockDimX: 288,
+                blockDimY: 1,
+                blockDimZ: 1,
+                sharedMemBytes: 0,
+                hStream: std::ptr::null_mut(),
+                attrs: &mut attr,
+                numAttrs: 1,
+            };
+            let mut max_cl: std::ffi::c_int = 0;
+            cuOccupancyMaxActiveClusters(&mut max_cl, f, &cfg) == sys::CUresult::CUDA_SUCCESS && max_cl >= 1
+        }
     }
 
     fn smem_optin(&self, name: &str, bytes: i32) -> Result<()> {

@@ -10,6 +10,8 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
+pub mod parallel;
+
 pub const PWV5_MAGIC: u32 = 0x3556_5750; // "PWV5"
 pub const PWV5_VERSION: u32 = 5;
 pub const PWV5_LUT_SIZE: usize = 2048;
@@ -135,10 +137,145 @@ pub fn total_tfq5_bytes(dir: &Path) -> usize {
         .sum()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tfq5PrefillMode {
+    Fp8,
+    Fp4,
+    Fp16,
+}
+
+/// Resolve the active Asym-TFQ5/VeloQ1 wide MoE prefill Tensor-Core mode from CLI options
+/// (`--tfq5-prefill fp8|fp4|fp16`, honoring legacy `--tfq5-pf-fp16` flag).
+pub fn tfq5_prefill_mode() -> Tfq5PrefillMode {
+    if crate::opts::var(crate::opt!("tfq5-pf-fp16")).is_ok() {
+        return Tfq5PrefillMode::Fp16;
+    }
+    match crate::opts::var(crate::opt!("tfq5-prefill")).ok().as_deref() {
+        Some("fp4") | Some("e2m1") | Some("nvfp4") => Tfq5PrefillMode::Fp4,
+        Some("fp16") | Some("f16") => Tfq5PrefillMode::Fp16,
+        _ => Tfq5PrefillMode::Fp8,
+    }
+}
+
+/// Standard OCP / Blackwell SM121a FP4 E2M1 magnitude lookup table (codes 0..=7).
+const E2M1_MAGS: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+
+/// Quantize a single `f32` to a 4-bit FP4 E2M1 code (`0..=15`) using round-to-nearest-even
+/// with saturation at ±6.0, matching hardware `cvt.rn.satfinite.e2m1x2.f32`.
+#[inline]
+pub fn f32_to_e2m1_code(x: f32) -> u8 {
+    let sign = if x.is_sign_negative() { 0x8u8 } else { 0x0u8 };
+    let a = x.abs();
+    let mag = if a <= 0.25 {
+        0u8
+    } else if a < 0.75 {
+        1u8
+    } else if a <= 1.25 {
+        2u8
+    } else if a < 1.75 {
+        3u8
+    } else if a <= 2.50 {
+        4u8
+    } else if a < 3.50 {
+        5u8
+    } else if a <= 5.00 {
+        6u8
+    } else {
+        7u8
+    };
+    sign | mag
+}
+
+/// Dequantize a 4-bit FP4 E2M1 code (`0..=15`) back to exact `f32`.
+#[inline]
+pub fn e2m1_code_to_f32(c: u8) -> f32 {
+    let mag = E2M1_MAGS[(c & 0x7) as usize];
+    if (c & 0x8) != 0 { -mag } else { mag }
+}
+
+/// Build an optimal gain-matched FP4 E2M1 codebook (`lut_e2m1`, length `lut_f32.len()`, each byte
+/// in `0..=15`) from a `PWV5` Gaussian codebook LUT (`2048` entries) for native Blackwell
+/// `mma.sync.aligned.m16n8k64.kind::mxf4nvf4` wide prefill (arXiv `2612.11878` App. A.6).
+///
+/// Finds scalar gain `g*` and closed-form Lloyd-Max `inv_gain = (sum lut*q) / (sum q^2)` minimizing
+/// `sum_i (lut[i] - inv_gain * e2m1(g* * lut[i]))^2`. Works on all existing `VeloQ1`/`Asym-TFQ5`
+/// packs at load time (`< 0.2 ms`) with zero re-quantization.
+///
+/// Returns `(lut_e2m1, inv_gain, sqnr_db)`.
+pub fn build_lut_e2m1(lut_f32: &[f32]) -> (Vec<u8>, f32, f32) {
+    let sig_p: f64 = lut_f32.iter().map(|&v| (v as f64) * (v as f64)).sum();
+    if sig_p <= 1e-24 {
+        return (vec![0u8; lut_f32.len()], 1.0, 0.0);
+    }
+
+    let eval_gain = |g: f32| -> (f64, f64) {
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for &v in lut_f32 {
+            let q = e2m1_code_to_f32(f32_to_e2m1_code(v * g)) as f64;
+            num += (v as f64) * q;
+            den += q * q;
+        }
+        if den <= 1e-24 {
+            return (f64::INFINITY, 1.0);
+        }
+        let alpha = num / den;
+        let mut err = 0.0f64;
+        for &v in lut_f32 {
+            let q = e2m1_code_to_f32(f32_to_e2m1_code(v * g)) as f64;
+            let d = (v as f64) - alpha * q;
+            err += d * d;
+        }
+        (err, alpha)
+    };
+
+    let mut best_g = 1.8f32;
+    let mut best_err = f64::INFINITY;
+    let mut best_alpha = 1.0f64 / 1.8;
+
+    // Stage 1: coarse sweep across [0.5, 4.0] step 0.005 (701 points).
+    for step in 0..=700 {
+        let g = 0.5 + (step as f32) * 0.005;
+        let (err, alpha) = eval_gain(g);
+        if err < best_err {
+            best_err = err;
+            best_g = g;
+            best_alpha = alpha;
+        }
+    }
+    // Stage 2: fine sweep around best_g (±0.02, step 0.0005).
+    let g_lo = (best_g - 0.02).max(0.25);
+    for step in 0..=80 {
+        let g = g_lo + (step as f32) * 0.0005;
+        let (err, alpha) = eval_gain(g);
+        if err < best_err {
+            best_err = err;
+            best_g = g;
+            best_alpha = alpha;
+        }
+    }
+
+    let lut_e2m1: Vec<u8> = lut_f32.iter().map(|&v| f32_to_e2m1_code(v * best_g)).collect();
+    let sqnr_db = if best_err > 1e-24 {
+        (10.0 * (sig_p / best_err).log10()) as f32
+    } else {
+        99.0
+    };
+    (lut_e2m1, best_alpha as f32, sqnr_db)
+}
+
+/// Reconstruct `(lut_e2m1, inv_gain, sqnr_db)` directly from staged FP16 `PWV5` LUT bits.
+pub fn build_lut_e2m1_from_fp16(lut_fp16: &[u16]) -> (Vec<u8>, f32, f32) {
+    let lut_f32: Vec<f32> = lut_fp16.iter().map(|&h| f16_to_f32(h)).collect();
+    build_lut_e2m1(&lut_f32)
+}
+
 #[derive(Clone, Debug)]
 pub struct PwV5Tables {
     pub lut_fp16: Vec<u16>,
     pub lut_f32: Vec<f32>,
+    pub lut_e2m1: Vec<u8>,
+    pub lut_e2m1_inv_gain: f32,
 }
 
 impl PwV5Tables {
@@ -183,7 +320,8 @@ impl PwV5Tables {
             lut_fp16.push(h);
             lut_f32.push(f16_to_f32(h));
         }
-        Ok(Self { lut_fp16, lut_f32 })
+        let (lut_e2m1, lut_e2m1_inv_gain, _sqnr_db) = build_lut_e2m1(&lut_f32);
+        Ok(Self { lut_fp16, lut_f32, lut_e2m1, lut_e2m1_inv_gain })
     }
 }
 
@@ -435,8 +573,36 @@ impl Tfq5SwigluLayerHost {
         let m_last = &metas[3 * (file_e1 - 1) + 2];
         let end_word = m_last.word_off + (m_last.word_count as u64);
         let slice_words = (end_word - first_word) as usize;
-        let mut raw_w = vec![0u8; slice_words * 4];
-        pread_exact_chunked(file, off_weights + first_word * 4, &mut raw_w, "tfp5_weights")?;
+        // Fast path (`direct`): when the slice spans the whole Inner-TP axis on little-endian
+        // hosts, every source tensor is ONE contiguous word run in file order — so `pread`
+        // straight into the final `Vec<u32>` and verify XXH64 in place (drops the staging buffer
+        // and the byte->u32 re-copy while hashing the exact same bytes).
+        let direct = br0 == 0 && nbr_local == nbr_full && cfg!(target_endian = "little");
+        let mut raw_w: Vec<u8> = Vec::new();
+        if !direct {
+            raw_w = vec![0u8; slice_words * 4];
+            pread_exact_chunked(file, off_weights + first_word * 4, &mut raw_w, "tfp5_weights")?;
+        }
+        let read_verified = |dst: &mut Vec<u32>, m: &Tfp5Meta, n: usize| -> Result<()> {
+            ensure!(
+                n == m.word_count as usize,
+                "{}: {} word_count={} != slice {n}", path.display(), m.name, m.word_count
+            );
+            let byte_off = m.word_off.checked_mul(4)
+                .and_then(|b| off_weights.checked_add(b))
+                .ok_or_else(|| anyhow::anyhow!("{}: weight byte offset overflow on {}", path.display(), m.name))?;
+            let base = dst.len();
+            dst.resize(base + n, 0);
+            pread_exact_chunked(file, byte_off,
+                                bytemuck::cast_slice_mut(&mut dst[base..]), "tfp5_weights")?;
+            let got_h = xxh64(bytemuck::cast_slice(&dst[base..]), 0);
+            ensure!(
+                got_h == m.weight_xxh64,
+                "{}: XXH64 mismatch on {} ({got_h:#018x} != {:#018x})",
+                path.display(), m.name, m.weight_xxh64
+            );
+            Ok(())
+        };
 
         let mut gt_rx2 = Vec::with_capacity(e_local);
         let mut up_rx2 = Vec::with_capacity(e_local);
@@ -463,15 +629,18 @@ impl Tfq5SwigluLayerHost {
             let md = &metas[3 * e + 2];
 
             // Verify XXH64 on every source tensor before extracting any Inner-TP sub-blocks.
-            for m in [mg, mu, md] {
-                let rel_b0 = ((m.word_off - first_word) as usize) * 4;
-                let rel_b1 = rel_b0 + m.word_count * 4;
-                let got_h = xxh64(&raw_w[rel_b0..rel_b1], 0);
-                ensure!(
-                    got_h == m.weight_xxh64,
-                    "{}: XXH64 mismatch on {} ({got_h:#018x} != {:#018x})",
-                    path.display(), m.name, m.weight_xxh64
-                );
+            // (`direct` verifies each tensor right after its own `pread` instead — same bytes.)
+            if !direct {
+                for m in [mg, mu, md] {
+                    let rel_b0 = ((m.word_off - first_word) as usize) * 4;
+                    let rel_b1 = rel_b0 + m.word_count * 4;
+                    let got_h = xxh64(&raw_w[rel_b0..rel_b1], 0);
+                    ensure!(
+                        got_h == m.weight_xxh64,
+                        "{}: XXH64 mismatch on {} ({got_h:#018x} != {:#018x})",
+                        path.display(), m.name, m.weight_xxh64
+                    );
+                }
             }
 
             let gt_blk_words = 64 * 4 * (mg.rate_x2 as usize);
@@ -490,23 +659,36 @@ impl Tfq5SwigluLayerHost {
                 (mg, gt_blk_words, &mut gt_w, &mut gt_sc),
                 (mu, up_blk_words, &mut up_w, &mut up_sc),
             ] {
-                let base_b = ((m.word_off - first_word) as usize) * 4;
                 let w0 = br0 * nbc_h * blk_w;
                 let w_cnt = nbr_local * nbc_h * blk_w;
-                let slice_b = &raw_w[base_b + w0 * 4..base_b + (w0 + w_cnt) * 4];
-                dst_w.extend(slice_b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+                if direct {
+                    read_verified(dst_w, m, w_cnt)?;
+                } else {
+                    let base_b = ((m.word_off - first_word) as usize) * 4;
+                    let slice_b = &raw_w[base_b + w0 * 4..base_b + (w0 + w_cnt) * 4];
+                    dst_w.extend(slice_b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+                }
                 dst_sc.extend_from_slice(&all_scales[m.sc_off + br0 * nbc_h..m.sc_off + (br0 + nbr_local) * nbc_h]);
             }
 
             // Down: [nbc_h][nbr_full] blocks -> for each hidden row block `br_h`, take `bc in br0..br0+nbr_local`.
-            let dn_base_b = ((md.word_off - first_word) as usize) * 4;
-            for br_h in 0..nbc_h {
-                let blk0 = br_h * nbr_full + br0;
-                let w0 = blk0 * dn_blk_words;
-                let w_cnt = nbr_local * dn_blk_words;
-                let slice_b = &raw_w[dn_base_b + w0 * 4..dn_base_b + (w0 + w_cnt) * 4];
-                dn_w.extend(slice_b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
-                dn_sc.extend_from_slice(&all_scales[md.sc_off + blk0..md.sc_off + blk0 + nbr_local]);
+            if direct {
+                // Whole Inner-TP width: the per-`br_h` bands are consecutive, so this is the whole
+                // tensor in file order — one `pread`, one checksum, no re-copy.
+                let n = md.word_count as usize;
+                ensure!(n == nbc_h * nbr_full * dn_blk_words, "{}: bad down word_count", path.display());
+                read_verified(&mut dn_w, md, n)?;
+                dn_sc.extend_from_slice(&all_scales[md.sc_off..md.sc_off + n_sc_local]);
+            } else {
+                let dn_base_b = ((md.word_off - first_word) as usize) * 4;
+                for br_h in 0..nbc_h {
+                    let blk0 = br_h * nbr_full + br0;
+                    let w0 = blk0 * dn_blk_words;
+                    let w_cnt = nbr_local * dn_blk_words;
+                    let slice_b = &raw_w[dn_base_b + w0 * 4..dn_base_b + (w0 + w_cnt) * 4];
+                    dn_w.extend(slice_b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+                    dn_sc.extend_from_slice(&all_scales[md.sc_off + blk0..md.sc_off + blk0 + nbr_local]);
+                }
             }
 
             gt_su.extend_from_slice(&all_susv[mg.su_off..mg.su_off + hidden]);
@@ -989,6 +1171,48 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(&tmp_slice);
         let _ = std::fs::remove_file(&tmp_slice0);
+    }
+
+    #[test]
+    fn tfq6_e2m1_codebook_gain_search_and_rne() {
+        // Verify exact RNE boundary behavior matching hardware `cvt.rn.satfinite.e2m1x2.f32`.
+        assert_eq!(e2m1_code_to_f32(f32_to_e2m1_code(0.0)), 0.0);
+        assert_eq!(e2m1_code_to_f32(f32_to_e2m1_code(0.25)), 0.0);
+        assert_eq!(e2m1_code_to_f32(f32_to_e2m1_code(0.75)), 1.0);
+        assert_eq!(e2m1_code_to_f32(f32_to_e2m1_code(1.25)), 1.0);
+        assert_eq!(e2m1_code_to_f32(f32_to_e2m1_code(1.75)), 2.0);
+        assert_eq!(e2m1_code_to_f32(f32_to_e2m1_code(2.50)), 2.0);
+        assert_eq!(e2m1_code_to_f32(f32_to_e2m1_code(3.50)), 4.0);
+        assert_eq!(e2m1_code_to_f32(f32_to_e2m1_code(5.00)), 4.0);
+        assert_eq!(e2m1_code_to_f32(f32_to_e2m1_code(99.0)), 6.0);
+        assert_eq!(e2m1_code_to_f32(f32_to_e2m1_code(-99.0)), -6.0);
+
+        // Build a synthetic 2048-entry Gaussian-quantile codebook (Box-Muller via inverse-erf approx).
+        let mut s = 0x1234_5678_9abc_def0u64;
+        let mut rand_u = || -> f64 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((s >> 11) as f64) + 0.5) / ((1u64 << 53) as f64)
+        };
+        let mut lut = Vec::with_capacity(2048);
+        for _ in 0..1024 {
+            let u1 = rand_u().max(1e-12);
+            let u2 = rand_u();
+            let r = (-2.0 * u1.ln()).sqrt();
+            let th = 2.0 * std::f64::consts::PI * u2;
+            lut.push((r * th.cos()) as f32);
+            lut.push((r * th.sin()) as f32);
+        }
+        let (codes, inv_gain, sqnr_db) = build_lut_e2m1(&lut);
+        assert_eq!(codes.len(), 2048);
+        assert!(codes.iter().all(|&c| c < 16));
+        assert!(inv_gain > 0.25 && inv_gain < 1.0, "unexpected inv_gain={inv_gain}");
+        assert!(sqnr_db > 15.0, "Gaussian E2M1 LUT SQNR too low: {sqnr_db:.2} dB");
+        // Verify from_fp16 matches within tiny fp16 rounding tolerance.
+        let lut_f16: Vec<u16> = lut.iter().map(|&f| half::f16::from_f32(f).to_bits()).collect();
+        let (codes16, inv_gain16, sqnr16) = build_lut_e2m1_from_fp16(&lut_f16);
+        assert_eq!(codes16.len(), 2048);
+        assert!((inv_gain - inv_gain16).abs() < 5e-3);
+        assert!((sqnr_db - sqnr16).abs() < 0.2);
     }
 
     #[test]

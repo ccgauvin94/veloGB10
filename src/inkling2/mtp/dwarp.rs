@@ -452,6 +452,8 @@ pub struct DwarpLane {
     /// Head-side adaptive Markov step cap (`4..=15`) learned strictly from past completed rounds (exact stopping rule).
     pub dyn_k: usize,
     pub ema_c: f64,
+    /// Optional UMA-HiDraft pre-RoPE FP8 archive for local SWA-2048 DWarp layers (`ly.local == true`).
+    pub hidraft: std::sync::Mutex<Option<crate::hidraft::HidraftRingArchive>>,
 }
 
 impl DwarpLane {
@@ -459,6 +461,9 @@ impl DwarpLane {
         self.carry_toks.clear();
         self.dyn_k = 8;
         self.ema_c = 4.0;
+        if let Some(ref mut hd) = *self.hidraft.lock().unwrap() {
+            hd.reset_lane(0);
+        }
     }
 
     /// Choose adaptive Markov step count for this round (`6..=cap` sampled, `8..=cap` greedy) from past-round history.
@@ -563,6 +568,7 @@ pub struct DwarpWork {
     depths: CudaSlice<i32>,
     parent_idx: CudaSlice<i32>,
     pos_blk: CudaSlice<i32>,
+    pos_blk_local: CudaSlice<i32>,
     mode: CudaSlice<i32>,
     aux_toks: CudaSlice<i32>,
     blk_mask: CudaSlice<u16>,
@@ -652,6 +658,7 @@ pub struct DwarpBatchWork {
     s16: CudaSlice<f32>,
     sd: CudaSlice<f32>,
     pos_blk: CudaSlice<i32>,
+    pos_blk_local: CudaSlice<i32>,
     mode: CudaSlice<i32>,
     aux_toks: CudaSlice<i32>,
     kv_ptrs: Vec<CudaSlice<u64>>,
@@ -853,28 +860,66 @@ impl DwarpDev {
                 let nv_ref = &st_nv4;
                 l_handles.push(sco.spawn(move || -> Result<CpuLayer> {
                     let p = format!("layers.{l}.");
-                    let (qkv, kvctx, o, gu, down) = if nv_ref.is_some() && eff_dtype == DwarpDtype::Nvfp4 {
+                    let (qkv, kvctx, o, gu, down) = if let Some(nv) = nv_ref.as_ref().filter(|_| eff_dtype == DwarpDtype::Nvfp4) {
                         let r_q = if tp_sharded { Some((q0, q1)) } else { None };
                         let r_kv = if tp_sharded { Some((kv0, kv1)) } else { None };
                         let c_o = if tp_sharded { Some((q0, q1)) } else { None };
                         let r_ic = if tp_sharded { Some((ic0, ic1)) } else { None };
                         let c_ic = if tp_sharded { Some((ic0, ic1)) } else { None };
-                        let (qc, qs, qg, qr) = load_nv4_mat(&format!("{p}q_proj.weight"), nh * 128, d, r_q, None)?;
-                        let (kc, ks, kg, kr) = load_nv4_mat(&format!("{p}k_proj.weight"), cfg.kv_heads * 128, d, r_kv, None)?;
-                        let (vc, vs, vg, vr) = load_nv4_mat(&format!("{p}v_proj.weight"), cfg.kv_heads * 128, d, r_kv, None)?;
-                        let (kcc, kcs, kcg, kcr) = load_nv4_mat(&format!("{p}k_proj_ctx.weight"), cfg.kv_heads * 128, d, r_kv, None)?;
-                        let (vcc, vcs, vcg, vcr) = load_nv4_mat(&format!("{p}v_proj_ctx.weight"), cfg.kv_heads * 128, d, r_kv, None)?;
-                        let (oc, os, og, or_) = load_nv4_mat(&format!("{p}o_proj.weight"), d, nh * 128, None, c_o)?;
-                        let (gc, gs, gg, gr) = load_nv4_mat(&format!("{p}gate_proj.weight"), inter, d, r_ic, None)?;
-                        let (uc, us, ug, ur) = load_nv4_mat(&format!("{p}up_proj.weight"), inter, d, r_ic, None)?;
-                        let (dc, ds, dg, dr) = load_nv4_mat(&format!("{p}down_proj.weight"), d, inter, None, c_ic)?;
-                        (
-                            PackedDwarpProj::Nvfp4(ProjWNv4::pack_prequant(&[(&qc, &qs, qg, qr), (&kc, &ks, kg, kr), (&vc, &vs, vg, vr)], d)?),
-                            PackedDwarpProj::Nvfp4(ProjWNv4::pack_prequant(&[(&kcc, &kcs, kcg, kcr), (&vcc, &vcs, vcg, vcr)], d)?),
-                            PackedDwarpProj::Nvfp4(ProjWNv4::pack_prequant(&[(&oc, &os, og, or_)], nq_loc * 128)?),
-                            PackedDwarpProj::Nvfp4(ProjWNv4::pack_prequant(&[(&gc, &gs, gg, gr), (&uc, &us, ug, ur)], d)?),
-                            PackedDwarpProj::Nvfp4(ProjWNv4::pack_prequant(&[(&dc, &ds, dg, dr)], inter_loc)?),
-                        )
+                        // OPQSpec mixed BF16/NVFP4 gate: each fused group loads NVFP4 when baked
+                        // with `*_nvfp4` tensors, or exact BF16 when protected by `--bf12-top-k`.
+                        let has_nv4 = |key: &str| nv.t.contains_key(&format!("{key}_nvfp4"));
+                        let qkv_p = if has_nv4(&format!("{p}q_proj.weight"))
+                            && has_nv4(&format!("{p}k_proj.weight"))
+                            && has_nv4(&format!("{p}v_proj.weight"))
+                        {
+                            let (qc, qs, qg, qr) = load_nv4_mat(&format!("{p}q_proj.weight"), nh * 128, d, r_q, None)?;
+                            let (kc, ks, kg, kr) = load_nv4_mat(&format!("{p}k_proj.weight"), cfg.kv_heads * 128, d, r_kv, None)?;
+                            let (vc, vs, vg, vr) = load_nv4_mat(&format!("{p}v_proj.weight"), cfg.kv_heads * 128, d, r_kv, None)?;
+                            PackedDwarpProj::Nvfp4(ProjWNv4::pack_prequant(&[(&qc, &qs, qg, qr), (&kc, &ks, kg, kr), (&vc, &vs, vg, vr)], d)?)
+                        } else {
+                            let qp = sl_rows(st_ref.plain_f32(&format!("{p}q_proj.weight"))?, d, q0, q1);
+                            let kp = sl_rows(st_ref.plain_f32(&format!("{p}k_proj.weight"))?, d, kv0, kv1);
+                            let vp = sl_rows(st_ref.plain_f32(&format!("{p}v_proj.weight"))?, d, kv0, kv1);
+                            DwarpProj::pack_f32(&[&qp, &kp, &vp], d, DwarpDtype::Bf16, 3)?
+                        };
+                        let kvctx_p = if has_nv4(&format!("{p}k_proj_ctx.weight"))
+                            && has_nv4(&format!("{p}v_proj_ctx.weight"))
+                        {
+                            let (kcc, kcs, kcg, kcr) = load_nv4_mat(&format!("{p}k_proj_ctx.weight"), cfg.kv_heads * 128, d, r_kv, None)?;
+                            let (vcc, vcs, vcg, vcr) = load_nv4_mat(&format!("{p}v_proj_ctx.weight"), cfg.kv_heads * 128, d, r_kv, None)?;
+                            PackedDwarpProj::Nvfp4(ProjWNv4::pack_prequant(&[(&kcc, &kcs, kcg, kcr), (&vcc, &vcs, vcg, vcr)], d)?)
+                        } else {
+                            let kpc = sl_rows(st_ref.plain_f32(&format!("{p}k_proj_ctx.weight"))?, d, kv0, kv1);
+                            let vpc = sl_rows(st_ref.plain_f32(&format!("{p}v_proj_ctx.weight"))?, d, kv0, kv1);
+                            DwarpProj::pack_f32(&[&kpc, &vpc], d, DwarpDtype::Bf16, 3)?
+                        };
+                        let o_p = if has_nv4(&format!("{p}o_proj.weight")) {
+                            let (oc, os, og, or_) = load_nv4_mat(&format!("{p}o_proj.weight"), d, nh * 128, None, c_o)?;
+                            PackedDwarpProj::Nvfp4(ProjWNv4::pack_prequant(&[(&oc, &os, og, or_)], nq_loc * 128)?)
+                        } else {
+                            let op = sl_cols(st_ref.plain_f32(&format!("{p}o_proj.weight"))?, nh * 128, q0, q1);
+                            DwarpProj::pack_f32(&[&op], nq_loc * 128, DwarpDtype::Bf16, 3)?
+                        };
+                        let gu_p = if has_nv4(&format!("{p}gate_proj.weight"))
+                            && has_nv4(&format!("{p}up_proj.weight"))
+                        {
+                            let (gc, gs, gg, gr) = load_nv4_mat(&format!("{p}gate_proj.weight"), inter, d, r_ic, None)?;
+                            let (uc, us, ug, ur) = load_nv4_mat(&format!("{p}up_proj.weight"), inter, d, r_ic, None)?;
+                            PackedDwarpProj::Nvfp4(ProjWNv4::pack_prequant(&[(&gc, &gs, gg, gr), (&uc, &us, ug, ur)], d)?)
+                        } else {
+                            let gp = sl_rows(st_ref.plain_f32(&format!("{p}gate_proj.weight"))?, d, ic0, ic1);
+                            let upw = sl_rows(st_ref.plain_f32(&format!("{p}up_proj.weight"))?, d, ic0, ic1);
+                            DwarpProj::pack_f32(&[&gp, &upw], d, DwarpDtype::Bf16, 3)?
+                        };
+                        let down_p = if has_nv4(&format!("{p}down_proj.weight")) {
+                            let (dc, ds, dg, dr) = load_nv4_mat(&format!("{p}down_proj.weight"), d, inter, None, c_ic)?;
+                            PackedDwarpProj::Nvfp4(ProjWNv4::pack_prequant(&[(&dc, &ds, dg, dr)], inter_loc)?)
+                        } else {
+                            let dp_w = sl_cols(st_ref.plain_f32(&format!("{p}down_proj.weight"))?, inter, ic0, ic1);
+                            DwarpProj::pack_f32(&[&dp_w], inter_loc, DwarpDtype::Bf16, 3)?
+                        };
+                        (qkv_p, kvctx_p, o_p, gu_p, down_p)
                     } else {
                         let qp = sl_rows(st_ref.plain_f32(&format!("{p}q_proj.weight"))?, d, q0, q1);
                         let kp = sl_rows(st_ref.plain_f32(&format!("{p}k_proj.weight"))?, d, kv0, kv1);
@@ -1145,7 +1190,73 @@ impl DwarpDev {
         let mut delta13b = dev.alloc_zeros::<u16>(self.hidden)?;
         dev.memset_zeros(&mut frnn)?;
         dev.memset_zeros(&mut delta13b)?;
-        Ok(DwarpLane { kv_fp8: fp8, kc, vc, ks, vs, cap, frnn, delta13b, carry_toks: Vec::new(), dyn_k: 8, ema_c: 4.0 })
+        let n_local = self.layers.iter().filter(|l| l.local).count();
+        let sw = self.cfg.sliding_window.min(LOCAL_CAP);
+        let hidraft = if n_local > 0 {
+            crate::hidraft::HidraftRingArchive::new(
+                dev, 1, n_local, self.nkv, 128, max_ctx, sw, crate::hidraft::window_plan(sw),
+            )?
+        } else {
+            None
+        };
+        Ok(DwarpLane { kv_fp8: fp8, kc, vc, ks, vs, cap, frnn, delta13b, carry_toks: Vec::new(), dyn_k: 8, ema_c: 4.0, hidraft: std::sync::Mutex::new(hidraft) })
+    }
+
+    pub fn commit_hidraft_rows(
+        &self,
+        g: &GpuModel,
+        ws: &super::super::model::Work,
+        lane: &DwarpLane,
+        r0: usize,
+        rows: usize,
+    ) -> Result<()> {
+        let scored = ws.hidraft_scored_rows.load(std::sync::atomic::Ordering::Relaxed);
+        if scored == 0 || rows == 0 {
+            return Ok(());
+        }
+        if let Some(ref trk) = ws.hidraft {
+            let mut guard = lane.hidraft.lock().unwrap();
+            if let Some(ref mut hd) = *guard {
+                let mut pairs = Vec::with_capacity(rows);
+                for j in 0..rows {
+                    if r0 + j < scored {
+                        pairs.push(((r0 + j) as i32, 0usize));
+                    }
+                }
+                if !pairs.is_empty() {
+                    hd.commit_scores(&g.dev, g.k.stream.get(), trk.stage_ptr(), trk.page_stride, &pairs)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn repack_hidraft_local(&self, dev: &Arc<CudaDevice>, st: sys::CUstream, lane: &DwarpLane, p: usize) -> Result<Option<usize>> {
+        let mut guard = lane.hidraft.lock().unwrap();
+        let Some(ref mut hd) = *guard else {
+            return Ok(None);
+        };
+        let mut rk = Vec::new();
+        let mut rv = Vec::new();
+        let mut rks = Vec::new();
+        let mut rvs = Vec::new();
+        for (l, ly) in self.layers.iter().enumerate() {
+            if ly.local {
+                rk.push(dp(&lane.kc[l]));
+                rv.push(dp(&lane.vc[l]));
+                if let (Some(ks), Some(vs)) = (&lane.ks, &lane.vs) {
+                    rks.push(dp(&ks[l]));
+                    rvs.push(dp(&vs[l]));
+                }
+            }
+        }
+        let out_dt = if lane.kv_fp8 { crate::hidraft::HidraftRingOut::Fp8F32 } else { crate::hidraft::HidraftRingOut::Bf16 };
+        hd.repack_or_restore_lane(
+            dev, st, 0, p, &rk, &rv,
+            if lane.kv_fp8 { Some(rks.as_slice()) } else { None },
+            if lane.kv_fp8 { Some(rvs.as_slice()) } else { None },
+            LOCAL_CAP, 0, self.cfg.rope_theta as f32, out_dt, false,
+        )
     }
 
     pub fn new_snap(&self, dev: &Arc<CudaDevice>, lane: &DwarpLane) -> Result<DwarpSnap> {
@@ -1167,6 +1278,11 @@ impl DwarpDev {
     }
 
     pub fn snap_copy(&self, lane: &DwarpLane, s: &DwarpSnap, to_snap: bool) -> Result<()> {
+        if !to_snap {
+            if let Some(ref mut hd) = *lane.hidraft.lock().unwrap() {
+                hd.mark_incomplete(0);
+            }
+        }
         let one = |a: u64, b: u64, bytes: usize| if to_snap { d2d(b, a, bytes) } else { d2d(a, b, bytes) };
         for (l, x) in s.kv.iter().enumerate() {
             if let Some((k, v)) = x {
@@ -1222,6 +1338,7 @@ impl DwarpDev {
             depths: i(b)?,
             parent_idx: i(b)?,
             pos_blk: i(b)?,
+            pos_blk_local: i(b)?,
             mode: i(b)?,
             aux_toks: i(b)?,
             blk_mask: h(b)?,
@@ -1280,11 +1397,25 @@ impl DwarpDev {
         k.launch("ink6_mix_norm_g", (rows as u32, nl as u32, 1), (256, 1, 1), 0,
                  KArgs::new().v(taps).v(dp(&self.alpha)).v(ma).v(dp(&w.mixb)).v(0u64).v(ldo).v(d as i32).v(ntaps as i32).v(eps))?;
         let mut ca = CtxArgs8::default();
+        let mut loc_idx = 0usize;
         for l in 0..nl {
             let ly = &self.layers[l];
             let y = dp(&w.ycx) + (l * CHUNK * ldy_ctx * 4) as u64;
             let x = dp(&w.mixb) + (l * CHUNK * d * 2) as u64;
             ly.kvctx.launch(k, x, y, ldy_ctx, rows)?;
+            if ly.local {
+                let guard = lane.hidraft.lock().unwrap();
+                if let Some(ref hd) = *guard {
+                    let k_ptr = y;
+                    let v_ptr = y + (nkv * 128 * 4) as u64;
+                    hd.archive_layer_kv(
+                        &k.dev, k.stream.get(), loc_idx, rows, k_ptr, v_ptr, ldy_ctx, ldy_ctx,
+                        crate::hidraft::HidraftDtype::F32, dp(&ly.k_norm_ctx),
+                        crate::hidraft::HidraftNormDtype::F32, 0, 0, p0, 0, eps,
+                    )?;
+                }
+                loc_idx += 1;
+            }
             ca.y[l] = y; ca.kn[l] = dp(&ly.k_norm_ctx); ca.kc[l] = dp(&lane.kc[l]); ca.vc[l] = dp(&lane.vc[l]);
             ca.cap_mask[l] = (lane.cap[l] - 1) as u32;
             if let (Some(ks), Some(vs)) = (&lane.ks, &lane.vs) {
@@ -1339,25 +1470,33 @@ impl DwarpDev {
                          .v(dp(&w.parent_idx)).v(dp(&w.xd)).v(m as i32).v(d as i32).v(self.ng as i32).v(self.cfg.dynconv_group_size as i32))?;
             // QKV projection
             ly.qkv.launch(k, dp(&w.xd), dp(&w.y), ly.qkv.n_pad(), m)?;
+            let eff_local = if ly.local {
+                let g_hd = lane.hidraft.lock().unwrap();
+                g_hd.as_ref().filter(|hd| hd.packed_active[0]).map(|hd| hd.plan.eff_ctx)
+            } else {
+                None
+            };
+            let p_l = eff_local.unwrap_or(p);
             let lo = if ly.local {
-                p.saturating_sub(self.cfg.sliding_window)
+                if eff_local.is_some() { 0 } else { p.saturating_sub(self.cfg.sliding_window) }
             } else {
                 p.saturating_sub(lane.cap[l].saturating_sub(m))
             };
-            let ntot = p - lo + m;
+            let ntot = p_l - lo + m;
             let per = (ntot.div_ceil(SMAX).max(256)).div_ceil(32) * 32;
             let s = ntot.div_ceil(per);
             let (ks_p, vs_p) = match (&lane.ks, &lane.vs) { (Some(a), Some(b)) => (dp(&a[l]), dp(&b[l])), _ => (0, 0) };
+            let pos_ptr = if ly.local { dp(&w.pos_blk_local) } else { dp(&w.pos_blk) };
             k.launch("ink7_qk_rope_16", (m as u32, 1, 1), ((nkv * 32) as u32, 1, 1), 0,
                      KArgs::new().v(dp(&w.y)).v(ly.qkv.n_pad() as i32).v(nh as i32).v(nkv as i32).v(gqa as i32)
                          .v(dp(&ly.q_norm)).v(dp(&ly.k_norm)).v(dp(&w.qf)).v(dp(&w.bk)).v(dp(&w.bv))
-                         .v(dp(&w.pos_blk)).v(eps).v(theta))?;
+                         .v(pos_ptr).v(eps).v(theta))?;
             let gx = (nkv * (gqa / 3)) as u32;
             let gz = m.div_ceil(8) as u32;
             k.launch("ink7_dattn_16", (gx, s as u32, gz), (256, 1, 1), 0,
                      KArgs::new().v(dp(&w.qf)).v(dp(&lane.kc[l])).v(dp(&lane.vc[l])).v((lane.cap[l] - 1) as u32)
                          .v(dp(&w.bk)).v(dp(&w.bv)).v(m as i32).v(nh as i32).v(nkv as i32).v(gqa as i32)
-                         .v(lo as i32).v(p as i32).v(per as i32).v(blk_mask_ptr)
+                         .v(lo as i32).v(p_l as i32).v(per as i32).v(blk_mask_ptr)
                          .v(dp(&w.pm)).v(dp(&w.pl)).v(dp(&w.pacc)).v(ks_p).v(vs_p))?;
             k.launch("ink7_dattn_comb_16", (nh as u32, m as u32, 1), (128, 1, 1), 0,
                      KArgs::new().v(dp(&w.pm)).v(dp(&w.pl)).v(dp(&w.pacc)).v(m as i32).v(nh as i32).v(s as i32).v(dp(&w.att)))?;
@@ -1438,7 +1577,7 @@ impl DwarpDev {
             k.launch("ink7_qk_rope_16", (m as u32, 1, 1), ((nkv * 32) as u32, 1, 1), 0,
                      KArgs::new().v(dp(&w.y)).v(ly.qkv.n_pad() as i32).v(nh as i32).v(nkv as i32).v(gqa as i32)
                          .v(dp(&ly.q_norm)).v(dp(&ly.k_norm)).v(dp(&w.qf)).v(dp(&w.bk)).v(dp(&w.bv))
-                         .v(dp(&w.pos_blk)).v(eps).v(theta))?;
+                         .v(if ly.local { dp(&w.pos_blk_local) } else { dp(&w.pos_blk) }).v(eps).v(theta))?;
             k.launch("ink7_dattn_16_g", (gx, fixed_s as u32, gz), (256, 1, 1), 0,
                      KArgs::new().v(dp(&w.qf)).v(dp(&lane.kc[l])).v(dp(&lane.vc[l])).v((lane.cap[l] - 1) as u32)
                          .v(dp(&w.bk)).v(dp(&w.bv)).v(m as i32).v(nh as i32).v(nkv as i32).v(gqa as i32)
@@ -1520,12 +1659,16 @@ impl DwarpDev {
             k.htod_async(dp(&w.parent_idx), &parent_idx)?;
             w.linear_init_done = true;
         }
+        let eff_local = self.repack_hidraft_local(dev, k.stream.get(), lane, p)?;
         let mut pos_blk = [0i32; DWARP_BMAX];
+        let mut pos_blk_local = [0i32; DWARP_BMAX];
         let mut mode = [0i32; DWARP_BMAX];
         let mut aux_toks = [0i32; DWARP_BMAX];
         let use_carry = self.opts.edit && !carry.is_empty();
+        let p_loc = eff_local.unwrap_or(p);
         for r in 0..m {
             pos_blk[r] = (p + r) as i32;
+            pos_blk_local[r] = (p_loc + r) as i32;
         }
         let mut any_aux = false;
         if use_carry {
@@ -1537,6 +1680,7 @@ impl DwarpDev {
             }
         }
         k.htod_async(dp(&w.pos_blk), &pos_blk[..m])?;
+        k.htod_async(dp(&w.pos_blk_local), &pos_blk_local[..m])?;
         k.htod_async(dp(&w.mode), &mode[..m])?;
         let mut seeds = [0u64; 16];
         for j in 0..16 { seeds[j] = mix64(seed ^ mix64((p + j) as u64 ^ 0xd5a7_0000)); }
@@ -1554,19 +1698,21 @@ impl DwarpDev {
             let mut long_ctx = false;
             let mut meta = [0i32; 20];
             meta[16] = p as i32;
+            meta[17] = eff_local.unwrap_or(0) as i32;
             for (l, ly) in self.layers.iter().enumerate() {
-                let lo = if ly.local {
-                    p.saturating_sub(self.cfg.sliding_window)
+                let (lo, pl) = if ly.local {
+                    if let Some(el) = eff_local { (0usize, el) } else { (p.saturating_sub(self.cfg.sliding_window), p) }
                 } else {
-                    p.saturating_sub(lane.cap[l].saturating_sub(m))
+                    (p.saturating_sub(lane.cap[l].saturating_sub(m)), p)
                 };
-                let ntot = p - lo + m;
+                let ntot = pl - lo + m;
                 if !ly.local && ntot > 2048 { long_ctx = true; }
                 meta[l * 2] = lo as i32;
             }
             for (l, ly) in self.layers.iter().enumerate() {
                 let lo = meta[l * 2] as usize;
-                let ntot = p - lo + m;
+                let pl = if ly.local { p_loc } else { p };
+                let ntot = pl - lo + m;
                 let fixed_s = if ly.local || !long_ctx { 8usize } else { SMAX };
                 let per = (ntot.div_ceil(fixed_s).max(32)).div_ceil(32) * 32;
                 meta[l * 2 + 1] = per as i32;
@@ -1997,6 +2143,7 @@ impl DwarpDev {
             s16: f(ml * 16)?,
             sd: f(ml * d)?,
             pos_blk: i(rows)?,
+            pos_blk_local: i(rows)?,
             mode: i(rows)?,
             aux_toks: i(rows)?,
             kv_ptrs,
@@ -2062,6 +2209,8 @@ impl DwarpDev {
         let mut s16_h = Vec::with_capacity(nl * 16);
         let mut sd_h = Vec::with_capacity(nl * d);
         let mut pos_blk = vec![0i32; rows];
+        let mut pos_blk_local = vec![0i32; rows];
+        let mut eff_local_per: Vec<Option<usize>> = Vec::with_capacity(nl);
         let mut mode = vec![0i32; rows];
         let mut aux_toks = vec![0i32; rows];
         let mut tok_h = vec![0i32; rows];
@@ -2070,6 +2219,9 @@ impl DwarpDev {
         let mut delta13_ptrs = Vec::with_capacity(nl);
         let mut frnn_ptrs = Vec::with_capacity(nl);
         for (l, r) in reqs.iter().enumerate() {
+            let eff_l = self.repack_hidraft_local(dev, k.stream.get(), &lanes[r.lane], r.p)?;
+            eff_local_per.push(eff_l);
+            let p_loc = eff_l.unwrap_or(r.p);
             let (s16, sd) = self.encode_sampler_host(r.temp, r.top_p);
             s16_h.extend_from_slice(&s16);
             sd_h.extend_from_slice(&sd);
@@ -2081,6 +2233,7 @@ impl DwarpDev {
             aux_toks[l * m_blk] = r.anchor as i32;
             for j in 0..m_blk {
                 pos_blk[l * m_blk + j] = (r.p + j) as i32;
+                pos_blk_local[l * m_blk + j] = (p_loc + j) as i32;
             }
             if self.opts.edit && !r.carry.is_empty() {
                 let nc = r.carry.len().min(k_draft);
@@ -2098,6 +2251,7 @@ impl DwarpDev {
         k.htod_async(dp(&b.s16), &s16_h)?;
         k.htod_async(dp(&b.sd), &sd_h)?;
         k.htod_async(dp(&b.pos_blk), &pos_blk)?;
+        k.htod_async(dp(&b.pos_blk_local), &pos_blk_local)?;
         k.htod_async(dp(&b.mode), &mode)?;
         k.htod_async(dp(&b.aux_toks), &aux_toks)?;
         k.htod_async(dp(&b.tok), &tok_h)?;
@@ -2121,15 +2275,17 @@ impl DwarpDev {
         for (li, ly) in self.layers.iter().enumerate() {
             let mut max_ntot = 0usize;
             let mut los = [0usize; DWARP_LMAX];
+            let mut ps_l = [0usize; DWARP_LMAX];
             for (l, r) in reqs.iter().enumerate() {
                 let ln = &lanes[r.lane];
-                let lo = if ly.local {
-                    r.p.saturating_sub(self.cfg.sliding_window)
+                let (lo, pl) = if ly.local {
+                    if let Some(el) = eff_local_per[l] { (0usize, el) } else { (r.p.saturating_sub(self.cfg.sliding_window), r.p) }
                 } else {
-                    r.p.saturating_sub(ln.cap[li].saturating_sub(m_blk))
+                    (r.p.saturating_sub(ln.cap[li].saturating_sub(m_blk)), r.p)
                 };
                 los[l] = lo;
-                max_ntot = max_ntot.max(r.p - lo + m_blk);
+                ps_l[l] = pl;
+                max_ntot = max_ntot.max(pl - lo + m_blk);
             }
             let s_cnt = if ly.local || max_ntot <= 2048 { 8usize } else { SMAX };
             let mut kvp = Vec::with_capacity(nl * 4);
@@ -2138,9 +2294,9 @@ impl DwarpDev {
                 let ln = &lanes[r.lane];
                 let (ks_p, vs_p) = match (&ln.ks, &ln.vs) { (Some(a), Some(c_)) => (dp(&a[li]), dp(&c_[li])), _ => (0, 0) };
                 kvp.extend_from_slice(&[dp(&ln.kc[li]), dp(&ln.vc[li]), ks_p, vs_p]);
-                let ntot = r.p - los[l] + m_blk;
+                let ntot = ps_l[l] - los[l] + m_blk;
                 let per = (ntot.div_ceil(s_cnt).max(32)).div_ceil(32) * 32;
-                am.extend_from_slice(&[(ln.cap[li] - 1) as i32, los[l] as i32, per as i32, r.p as i32]);
+                am.extend_from_slice(&[(ln.cap[li] - 1) as i32, los[l] as i32, per as i32, ps_l[l] as i32]);
             }
             k.htod_async(dp(&b.kv_ptrs[li]), &kvp)?;
             k.htod_async(dp(&b.attn_meta[li]), &am)?;
@@ -2156,7 +2312,7 @@ impl DwarpDev {
             k.launch("ink7_qk_rope_16", (rows as u32, 1, 1), ((nkv * 32) as u32, 1, 1), 0,
                      KArgs::new().v(dp(&b.y)).v(ly.qkv.n_pad() as i32).v(nh as i32).v(nkv as i32).v(gqa as i32)
                          .v(dp(&ly.q_norm)).v(dp(&ly.k_norm)).v(dp(&b.qf)).v(dp(&b.bk)).v(dp(&b.bv))
-                         .v(dp(&b.pos_blk)).v(eps).v(theta))?;
+                         .v(if ly.local { dp(&b.pos_blk_local) } else { dp(&b.pos_blk) }).v(eps).v(theta))?;
             k.launch("ink7_dattn_16_batch", (gx, s_cnt as u32, (nl * gz) as u32), (256, 1, 1), 0,
                      KArgs::new().v(dp(&b.qf)).v(dp(&b.kv_ptrs[li])).v(dp(&b.attn_meta[li]))
                          .v(dp(&b.bk)).v(dp(&b.bv)).v(m_blk as i32).v(nh as i32).v(nkv as i32).v(gqa as i32)
@@ -2340,6 +2496,7 @@ impl DwarpDev {
         k.htod_async(dp(&w.depths), depths)?;
         k.htod_async(dp(&w.parent_idx), parent_idx)?;
         k.htod_async(dp(&w.pos_blk), &pos_blk)?;
+        k.htod_async(dp(&w.pos_blk_local), &pos_blk)?;
         k.htod_async(dp(&w.mode), &mode)?;
         k.htod_async(dp(&w.h), anchor_emb)?;
         k.htod_async(dp(&w.aux_emb), carry_emb)?;
@@ -2403,7 +2560,11 @@ pub fn accept_sparse_trunc_sub(
     v: f64,
 ) -> (usize, u32) {
     let it = 1.0f64 / (t as f64);
+    let c_neural = lse_q.len();
     let q_of = |j: usize, id: u32| -> f64 {
+        if j >= c_neural {
+            return if id == drafts[j] { 1.0 } else { 0.0 };
+        }
         let ids = &sub_id[j * s_len..(j + 1) * s_len];
         let lgs = &sub_logit[j * s_len..(j + 1) * s_len];
         for s in 0..s_len {

@@ -449,6 +449,31 @@ impl CopySpan {
         s
     }
 
+    /// Spawn `CopySpan::new` asynchronously onto the zero-idle-CPU big-core background pool so
+    /// long-prompt n-gram indexing overlaps GPU prefill with zero launch-core stall.
+    pub fn spawn_new(prompt: Vec<u32>, cfg: CopySpanCfg) -> crate::host_pool::BgTask<Self> {
+        crate::host_pool::spawn_bg(move || Self::new(&prompt, cfg))
+    }
+
+    /// Append trailing prompt / seam tokens (`[last]`) to a newly built `CopySpan` without
+    /// touching any round counters. State-identical to constructing `CopySpan::new(&[prompt, tail])`.
+    pub fn push_prompt_tail(&mut self, tail: &[u32]) {
+        self.push_tokens(tail);
+    }
+
+    /// Helper for serving admission: builds inline for short prompts (`< 8192` tokens) or spawns
+    /// onto the zero-idle big-core background pool for long prompts so indexing overlaps GPU prefill.
+    pub fn start_admit(
+        prompt: &[u32],
+        cfg: CopySpanCfg,
+    ) -> (Option<Self>, Option<crate::host_pool::BgTask<Self>>) {
+        if prompt.len() >= 8192 && crate::host_pool::concurrency() > 1 {
+            (None, Some(Self::spawn_new(prompt.to_vec(), cfg)))
+        } else {
+            (Some(Self::new(prompt, cfg)), None)
+        }
+    }
+
     /// Lane recycling: equal to `CopySpan::new(prompt, cfg)` (counters included), keeping the
     /// allocations. Harvest `counters()` before calling.
     pub fn reset(&mut self, prompt: &[u32]) {
@@ -480,6 +505,56 @@ impl CopySpan {
         }
         if self.cfg.has_diag() {
             self.diag.reserve(prompt.len());
+        }
+        // For long prompts (>= 8K tokens), compute per-position reverse hashes across the
+        // persistent big-core pool and insert into each independent length map in parallel in
+        // strictly ascending `p` order (preserving exact "most recent wins" semantics bit-for-bit).
+        if prompt.len() >= 8192 && crate::host_pool::concurrency() > 1 {
+            self.ctx.extend_from_slice(prompt);
+            let n = self.ctx.len();
+            let cfg = self.cfg;
+            let n_lens = cfg.max_n - cfg.min_n + 1;
+            let has_diag = cfg.has_diag();
+            let diag_n = if has_diag { cfg.diag_n } else { 0 };
+            let total_maps = n_lens + usize::from(has_diag);
+            let mut key_bufs: Vec<Vec<u64>> = (0..total_maps).map(|_| vec![0u64; n]).collect();
+            let key_ptrs: Vec<crate::host_pool::SendMutPtr<u64>> = key_bufs
+                .iter_mut()
+                .map(|v| crate::host_pool::SendMutPtr(v.as_mut_ptr()))
+                .collect();
+            let ctx_ref: &[u32] = &self.ctx;
+            crate::host_pool::parallel_for(n, 2048, |s, e| {
+                for p in s.max(1)..e {
+                    let top = cfg.max_n.min(p);
+                    let mut h = HSEED;
+                    for l in 1..=top {
+                        h = hstep(h, ctx_ref[p - l]);
+                        if l >= cfg.min_n {
+                            unsafe { key_ptrs[l - cfg.min_n].write_at(p, hfin(h)); }
+                        } else if l == diag_n {
+                            unsafe { key_ptrs[n_lens].write_at(p, hfin(h)); }
+                        }
+                    }
+                }
+            });
+            // Insert each independent map in ascending `p` order across big-core workers.
+            let idx_ptr = crate::host_pool::SendMutPtr(self.index.as_mut_ptr());
+            let diag_ptr = crate::host_pool::SendMutPtr(&mut self.diag as *mut KeyMap);
+            let keys_ref = &key_bufs;
+            crate::host_pool::parallel_for(total_maps, 1, |m0, m1| {
+                for mi in m0..m1 {
+                    let (l, map): (usize, &mut KeyMap) = if mi < n_lens {
+                        (cfg.min_n + mi, unsafe { idx_ptr.get_mut(mi) })
+                    } else {
+                        (diag_n, unsafe { diag_ptr.get_mut(0) })
+                    };
+                    let ks = &keys_ref[mi];
+                    for p in l..n {
+                        map.insert(ks[p], (p - l) as u32);
+                    }
+                }
+            });
+            return;
         }
         self.push_tokens(prompt);
     }

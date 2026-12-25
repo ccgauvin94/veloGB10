@@ -90,21 +90,7 @@ fn push_internal_system(out: &mut Vec<EncodeSegment>, msg_type: &str, body: &str
 }
 
 fn deep_sort_json(v: &Value) -> Value {
-    match v {
-        Value::Object(m) => {
-            let mut sorted: BTreeMap<&String, Value> = BTreeMap::new();
-            for (k, val) in m {
-                sorted.insert(k, deep_sort_json(val));
-            }
-            let mut out = Map::new();
-            for (k, val) in sorted {
-                out.insert(k.clone(), val);
-            }
-            Value::Object(out)
-        }
-        Value::Array(a) => Value::Array(a.iter().map(deep_sort_json).collect()),
-        other => other.clone(),
-    }
+    crate::prefix_audit::canonicalize_json(v)
 }
 
 fn json_compact(v: &Value) -> String {
@@ -112,7 +98,11 @@ fn json_compact(v: &Value) -> String {
 }
 
 fn render_tool_declare(out: &mut Vec<EncodeSegment>, tools: &[Value], dynamic: bool) {
-    let schema = json_compact(&Value::Array(tools.to_vec()));
+    let schema = if crate::prefix_audit::Mode::canon_enabled() {
+        serde_json::to_string(&crate::prefix_audit::canonicalize_tools(tools)).unwrap_or_else(|_| "[]".into())
+    } else {
+        json_compact(&Value::Array(tools.to_vec()))
+    };
     let body = if dynamic {
         format!(
             "## New Tools Available\n\
@@ -168,7 +158,7 @@ pub fn extract_image_urls(messages: &[ChatMessage]) -> Vec<String> {
         if let Value::Array(arr) = &msg.content {
             for part in arr {
                 let ty = part.get("type").and_then(Value::as_str).unwrap_or("text");
-                if ty == "image_url" || ty == "image" {
+                if matches!(ty, "image_url" | "image" | "input_image") {
                     let url = part
                         .get("image_url")
                         .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(Value::as_str)))
@@ -386,6 +376,15 @@ pub fn render_chat_segments_with_boundaries_and_images(
                 "tool-choice",
                 "The system is invoked with `tool_choice=none`.\nYou MUST NOT call any tools in the next message.",
             ),
+            "auto" => {}
+            name if !name.is_empty() => push_internal_system(
+                &mut out,
+                "tool-choice",
+                &format!(
+                    "The system is invoked with `tool_choice={{\"type\":\"function\",\"function\":{{\"name\":\"{name}\"}}}}`.\n\
+                     You MUST call the function `{name}` with appropriate arguments in the next message. Do not answer in plain text."
+                ),
+            ),
             _ => {}
         }
     }
@@ -474,7 +473,7 @@ fn render_content_value(
         Value::Array(arr) => {
             for part in arr {
                 let ty = part.get("type").and_then(Value::as_str).unwrap_or("text");
-                if ty == "image" || ty == "image_url" {
+                if matches!(ty, "image" | "image_url" | "input_image") {
                     push_image_framing(out, image_specs, img_cursor);
                 } else if let Some(txt) = part.get("text").and_then(Value::as_str) {
                     push_text_with_placeholders(txt, out, image_specs, img_cursor);
@@ -825,17 +824,36 @@ impl XtmlStreamParser {
     }
 }
 
-/// Safe byte prefix length that won't slice inside a UTF-8 char or a potential `<|...` tag sequence.
-/// Zero holdback when no `<|` tag or trailing `<` is present -> instant token-by-token SSE streaming!
+/// Safe byte prefix length that won't slice inside a UTF-8 char or a potential XTML closing marker.
+/// Only holds back a trailing prefix that can still match one of the XTML closing markers,
+/// so literal `<|` inside code/markdown never stalls streaming permanently.
 fn safe_prefix_len(s: &str, _reserve: usize) -> usize {
-    if let Some(lt) = s.find("<|") {
-        // Hold back from the FIRST `<|` onward until the full `<|close|>...<|sep|>` sequence arrives.
-        return lt;
+    const TAGS: [&str; 4] = [
+        "<|close|>think<|sep|>",
+        "<|close|>response<|sep|>",
+        "<|close|>message<|sep|>",
+        "<|end_of_msg|>",
+    ];
+    let bytes = s.as_bytes();
+    let max_len = bytes.len();
+    let mut best_hold = 0usize;
+    for tag in TAGS {
+        let tb = tag.as_bytes();
+        let max_k = max_len.min(tb.len().saturating_sub(1));
+        for k in (1..=max_k).rev() {
+            if bytes[max_len - k..] == tb[..k] {
+                if k > best_hold {
+                    best_hold = k;
+                }
+                break;
+            }
+        }
     }
-    if s.ends_with('<') {
-        return s.len() - 1;
+    let mut end = max_len - best_hold;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
     }
-    s.len()
+    end
 }
 
 fn extract_attr(header: &str, key: &str) -> Option<String> {

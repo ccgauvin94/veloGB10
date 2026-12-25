@@ -37,6 +37,7 @@ pub const MODULE: &str = "gpu_dsv41";
 pub fn all_fns() -> Vec<&'static str> {
     let mut v: Vec<&'static str> = abi::FNS.to_vec();
     for leg in [crate::dsv41::weights::exl3::FNS, crate::dsv41::weights::native::dense::FNS, crate::dsv41::weights::native::moe::FNS,
+                crate::dsv41::weights::tfq5::FNS,
                 kv::FNS, indexer::FNS, attn::FNS, mixers::FNS, engram::FNS, dspark::FNS, crate::dsv41::fwd::FNS,
                 crate::dsv41::vision::tower::FNS] {
         v.extend_from_slice(leg);

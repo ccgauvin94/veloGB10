@@ -108,23 +108,160 @@ impl GpuModel {
     /// `--probe-splitk` must time the same dispatch geometry production would run).
     pub(super) fn launch_gemm_fp4_s(&self, c: u64, qw: u64, sc: u64, gs: u64, x: u64,
                          outn: usize, inn: usize, batch: usize, cf: u64, ns: usize, pdl: bool) {
+        // W4A16 SMEM-tiled NVFP4 GEMMs for wide concurrent forest verify (`N = 33..=128`): keeps
+        // 100% exact BF16 activations while cutting X L2 traffic 4x-8x vs 16-row/CTA kernels.
+        // Gated on `in_concurrent_decode` so solo verify, `--probe-binv`, and `--numerics bitwise`
+        // stay 0-ULP bit-identical across all `N = 1..=128` on the 8-warp-K path.
+        if self.in_concurrent_decode.load(std::sync::atomic::Ordering::Relaxed)
+            && (!pdl || self.e9_handle("gemm_mma_fp4_b").is_none())
+            && !crate::numerics::numerics_bitwise()
+            && batch > 32
+            && batch <= 128
+            && outn % 32 == 0
+            && inn % 32 == 0
+        {
+            if outn >= 16384 {
+                if batch > 64 {
+                    blaunch!(self, "gemm_mma_fp4_tile128_b", (outn.div_ceil(128) as u32, 1, 1), (256, 1, 1), 31_488,
+                        (c, qw, sc, gs, x, outn as i32, inn as i32, batch as i32, cf));
+                } else {
+                    blaunch!(self, "gemm_mma_fp4_tile128x64_b", (outn.div_ceil(128) as u32, 1, 1), (256, 1, 1), 25_600,
+                        (c, qw, sc, gs, x, outn as i32, inn as i32, batch as i32, cf));
+                }
+                return;
+            }
+            if outn >= 4096 {
+                if batch > 64 {
+                    blaunch!(self, "gemm_mma_fp4_tile64x128_b", (outn.div_ceil(64) as u32, 1, 1), (256, 1, 1), 28_032,
+                        (c, qw, sc, gs, x, outn as i32, inn as i32, batch as i32, cf));
+                } else {
+                    blaunch!(self, "gemm_mma_fp4_tile64_b", (outn.div_ceil(64) as u32, 1, 1), (256, 1, 1), 20_992,
+                        (c, qw, sc, gs, x, outn as i32, inn as i32, batch as i32, cf));
+                }
+                return;
+            }
+            let ntm32 = outn / 32;
+            let ntn64 = batch.div_ceil(64);
+            let base_ctas = ntm32 * ntn64;
+            let nk32 = inn / 32;
+            let sms = device_sm_count();
+            let ns_t = if sms > 48 && base_ctas < sms && nk32 >= 32 {
+                let max_by_k = (nk32 / 8).min(8);
+                let max_by_buf = self.splitk_partials.len() / (base_ctas * 2048).max(1);
+                let cap = max_by_k.min(max_by_buf);
+                sms.div_ceil(base_ctas).min(cap).max(1)
+            } else {
+                1
+            };
+            if ns_t >= 2 {
+                let p = d(&self.splitk_partials);
+                blaunch!(self, "gemm_mma_fp4_tile32_splitk_b", (ntm32 as u32, ntn64 as u32, ns_t as u32), (256, 1, 1), 18_688,
+                    (p, qw, sc, x, outn as i32, inn as i32, batch as i32, ns_t as i32));
+                blaunch!(self, "gemm_mma_fp4_tile32_splitk_reduce_b", (ntm32 as u32, ntn64 as u32, 1), (256, 1, 1), 0,
+                    (c, p, gs, outn as i32, batch as i32, ns_t as i32, cf));
+            } else {
+                blaunch!(self, "gemm_mma_fp4_tile32_b", (ntm32 as u32, ntn64 as u32, 1), (256, 1, 1), 18_688,
+                    (c, qw, sc, gs, x, outn as i32, inn as i32, batch as i32, cf));
+            }
+            return;
+        }
         let ntm = outn / 16;
         if ns > 1 {
-            assert!(!pdl,
-                "E9 PDL launch on a split-K shape (outn={outn} inn={inn} ns={ns}) — the qkv/GDN \
-                 consumer never splits (K < 8192); a shape that does needs the E9 preamble in \
-                 gemm_mma_splitk_reduce_b before it can be a programmatic secondary");
+            // Split-K already launches a wide multi-split grid; run it without E9 PDL preamble
+            // (gemm_mma_splitk_reduce_b does not carry a griddepcontrol.wait preamble).
+            let _ = pdl;
             let p = d(&self.splitk_partials);
-            let grid = (ntm * ns).min(GB10_SMS * MMA_FP4_BLOCKS_PER_SM) as u32;
-            blaunch!(self, "gemm_mma_fp4_splitk_b", (grid,1,1), (256,1,1), 0,
-                (p, qw, sc, x, outn as i32, inn as i32, batch as i32, ns as i32));
-            blaunch!(self, "gemm_mma_splitk_reduce_b", (ntm as u32,1,1), (256,1,1), 0,
-                (c, p, gs, outn as i32, batch as i32, ns as i32, cf));
+            if batch > 64 && batch <= 128 && ntm * ns * 2048 <= self.splitk_partials.len() {
+                let grid_n128 = (ntm * ns).min(device_sm_count() * 2) as u32;
+                blaunch!(self, "gemm_mma_fp4_splitk_n128_b", (grid_n128, 1, 1), (256, 1, 1), 0,
+                    (p, qw, sc, x, outn as i32, inn as i32, batch as i32, ns as i32));
+                blaunch!(self, "gemm_mma_splitk_reduce_n128_b", (ntm as u32, 8, 1), (256, 1, 1), 0,
+                    (c, p, gs, outn as i32, batch as i32, ns as i32, cf));
+                return;
+            }
+            if batch > 32 && ntm * ns * 1024 <= self.splitk_partials.len() {
+                let grid_n64 = (ntm * ns).min(device_sm_count() * 2) as u32;
+                let grid_n32 = (ntm * ns).min(device_sm_count() * 4) as u32;
+                let grid_n16 = (ntm * ns).min(device_sm_count() * MMA_FP4_BLOCKS_PER_SM) as u32;
+                for c0 in (0..batch).step_by(64) {
+                    let cb = 64usize.min(batch - c0);
+                    let x_off = x + (c0 * inn) as u64 * 2;
+                    let c_off = if c != 0 { c + (c0 * outn) as u64 * 2 } else { 0 };
+                    let cf_off = if cf != 0 { cf + (c0 * outn) as u64 * 4 } else { 0 };
+                    if cb > 32 {
+                        blaunch!(self, "gemm_mma_fp4_splitk_n64_b", (grid_n64, 1, 1), (256, 1, 1), 0,
+                            (p, qw, sc, x_off, outn as i32, inn as i32, cb as i32, ns as i32));
+                        blaunch!(self, "gemm_mma_splitk_reduce_n64_b", (ntm as u32, 4, 1), (256, 1, 1), 0,
+                            (c_off, p, gs, outn as i32, cb as i32, ns as i32, cf_off));
+                    } else if cb > 16 {
+                        blaunch!(self, "gemm_mma_fp4_splitk_n32_b", (grid_n32, 1, 1), (256, 1, 1), 0,
+                            (p, qw, sc, x_off, outn as i32, inn as i32, cb as i32, ns as i32));
+                        blaunch!(self, "gemm_mma_splitk_reduce_n32_b", (ntm as u32, 2, 1), (256, 1, 1), 0,
+                            (c_off, p, gs, outn as i32, cb as i32, ns as i32, cf_off));
+                    } else {
+                        blaunch!(self, "gemm_mma_fp4_splitk_b", (grid_n16, 1, 1), (256, 1, 1), 0,
+                            (p, qw, sc, x_off, outn as i32, inn as i32, cb as i32, ns as i32));
+                        blaunch!(self, "gemm_mma_splitk_reduce_b", (ntm as u32, 1, 1), (256, 1, 1), 0,
+                            (c_off, p, gs, outn as i32, cb as i32, ns as i32, cf_off));
+                    }
+                }
+                return;
+            }
+            if batch > 16 && ntm * ns * 512 <= self.splitk_partials.len() {
+                let grid_n32 = (ntm * ns).min(device_sm_count() * 4) as u32;
+                let grid_n16 = (ntm * ns).min(device_sm_count() * MMA_FP4_BLOCKS_PER_SM) as u32;
+                for c0 in (0..batch).step_by(32) {
+                    let cb = 32usize.min(batch - c0);
+                    let x_off = x + (c0 * inn) as u64 * 2;
+                    let c_off = if c != 0 { c + (c0 * outn) as u64 * 2 } else { 0 };
+                    let cf_off = if cf != 0 { cf + (c0 * outn) as u64 * 4 } else { 0 };
+                    if cb > 16 {
+                        blaunch!(self, "gemm_mma_fp4_splitk_n32_b", (grid_n32, 1, 1), (256, 1, 1), 0,
+                            (p, qw, sc, x_off, outn as i32, inn as i32, cb as i32, ns as i32));
+                        blaunch!(self, "gemm_mma_splitk_reduce_n32_b", (ntm as u32, 2, 1), (256, 1, 1), 0,
+                            (c_off, p, gs, outn as i32, cb as i32, ns as i32, cf_off));
+                    } else {
+                        blaunch!(self, "gemm_mma_fp4_splitk_b", (grid_n16, 1, 1), (256, 1, 1), 0,
+                            (p, qw, sc, x_off, outn as i32, inn as i32, cb as i32, ns as i32));
+                        blaunch!(self, "gemm_mma_splitk_reduce_b", (ntm as u32, 1, 1), (256, 1, 1), 0,
+                            (c_off, p, gs, outn as i32, cb as i32, ns as i32, cf_off));
+                    }
+                }
+                return;
+            }
+            let grid = (ntm * ns).min(device_sm_count() * MMA_FP4_BLOCKS_PER_SM) as u32;
+            // Chunk by 16 columns so N=17..=MAX_VERIFY stays 0-ULP batch-invariant with N<=16
+            // using the exact same splitk_partials buffer.
+            for c0 in (0..batch).step_by(16) {
+                let cb = 16usize.min(batch - c0);
+                let x_off = x + (c0 * inn) as u64 * 2;
+                let c_off = if c != 0 { c + (c0 * outn) as u64 * 2 } else { 0 };
+                let cf_off = if cf != 0 { cf + (c0 * outn) as u64 * 4 } else { 0 };
+                blaunch!(self, "gemm_mma_fp4_splitk_b", (grid,1,1), (256,1,1), 0,
+                    (p, qw, sc, x_off, outn as i32, inn as i32, cb as i32, ns as i32));
+                blaunch!(self, "gemm_mma_splitk_reduce_b", (ntm as u32,1,1), (256,1,1), 0,
+                    (c_off, p, gs, outn as i32, cb as i32, ns as i32, cf_off));
+            }
             return;
         }
         // Persistent grid: one block per resident slot, each looping over 16-row tiles.
-        // The tile->block map depends on the weight shape only, never on N (probe-binv).
-        let grid = ntm.min(GB10_SMS * MMA_FP4_BLOCKS_PER_SM) as u32;
+        // For N=17..=128 (forest verify), use single-weight-read multi-N kernels (`n32`/`n64`/`n128`)
+        // to eliminate 2x-8x redundant DRAM weight reads while staying 0-ULP batch-invariant with N=1.
+        if !pdl && batch > 16 && batch <= 128 {
+            let (kname, max_blks_per_sm) = if batch <= 32 {
+                ("gemm_mma_fp4_n32_b", 4usize)
+            } else if batch <= 64 {
+                ("gemm_mma_fp4_n64_b", 2usize)
+            } else {
+                ("gemm_mma_fp4_n128_b", 2usize)
+            };
+            let grid_x = ntm.min(device_sm_count() * max_blks_per_sm) as u32;
+            blaunch!(self, kname, (grid_x, 1, 1), (256, 1, 1), 0,
+                (c, qw, sc, gs, x, outn as i32, inn as i32, batch as i32, cf));
+            return;
+        }
+        let grid_x = ntm.min(device_sm_count() * MMA_FP4_BLOCKS_PER_SM) as u32;
+        let grid_y = batch.div_ceil(16) as u32;
         if pdl {
             // E9: programmatic launch — the kernel's `pdl=1` prologue streams the block's weight
             // bytes into L2, then griddepcontrol.wait gates the (barrier-reduced) activation.
@@ -136,14 +273,67 @@ impl GpuModel {
                                   gs.as_kernel_param(), x.as_kernel_param(), mo.as_kernel_param(),
                                   ki.as_kernel_param(), ba.as_kernel_param(),
                                   cf.as_kernel_param(), pdl_one.as_kernel_param()];
-                unsafe { self.launch_pss(f, (grid, 1, 1), (256, 1, 1), 0, &mut params); }
+                unsafe { self.launch_pss(f, (grid_x, grid_y, 1), (256, 1, 1), 0, &mut params); }
                 return;
             }
             // No handle (single-node / escape / load failure) — fall through to the plain launch
             // with pdl=0, which is exactly the pre-E9 kernel.
         }
-        blaunch!(self, "gemm_mma_fp4_b", (grid,1,1), (256,1,1), 0,
+        blaunch!(self, "gemm_mma_fp4_b", (grid_x, grid_y, 1), (256,1,1), 0,
             (c, qw, sc, gs, x, outn as i32, inn as i32, batch as i32, cf, 0i32));
+    }
+
+    /// Ternary Q2 MMA launch mirror of `launch_gemm_fp4_s` (fixed K-visit, 0-ULP batch-invariant).
+    pub(super) fn launch_gemm_q2(
+        &self, c: u64, codes: u64, scales: u64, x: u64,
+        outn: usize, inn: usize, batch: usize, cf: u64,
+    ) {
+        let ntm = outn / 16;
+        let ns = gemm_fp4_nsplit(outn, inn);
+        if ns > 1 {
+            let p = d(&self.splitk_partials);
+            let grid = (ntm * ns) as u32;
+            for c0 in (0..batch).step_by(16) {
+                let cb = 16usize.min(batch - c0);
+                let x_off = x + (c0 * inn) as u64 * 2;
+                let c_off = if c != 0 { c + (c0 * outn) as u64 * 2 } else { 0 };
+                let cf_off = if cf != 0 { cf + (c0 * outn) as u64 * 4 } else { 0 };
+                let (sk_kern, red_threads) = if cb <= 8 {
+                    ("gemm_mma_q2_splitk_n8_b", 128u32)
+                } else {
+                    ("gemm_mma_q2_splitk_b", 256u32)
+                };
+                blaunch!(self, sk_kern, (grid, 1, 1), (128, 1, 1), 0,
+                    (p, codes, scales, x_off, outn as i32, inn as i32, cb as i32, ns as i32));
+                blaunch!(self, "gemm_mma_q2_splitk_reduce_b", (ntm as u32, 1, 1), (red_threads, 1, 1), 0,
+                    (c_off, p, outn as i32, cb as i32, ns as i32, cf_off));
+            }
+            return;
+        }
+        if batch > 16 && batch <= 128 {
+            for c0 in (0..batch).step_by(64) {
+                let cb = 64usize.min(batch - c0);
+                let x_off = x + (c0 * inn) as u64 * 2;
+                let c_off = if c != 0 { c + (c0 * outn) as u64 * 2 } else { 0 };
+                let cf_off = if cf != 0 { cf + (c0 * outn) as u64 * 4 } else { 0 };
+                if cb > 32 {
+                    blaunch!(self, "gemm_mma_q2_n64_b", (ntm as u32, 1, 1), (128, 1, 1), 0,
+                        (c_off, codes, scales, x_off, outn as i32, inn as i32, cb as i32, cf_off));
+                } else if cb > 16 {
+                    blaunch!(self, "gemm_mma_q2_n32_b", (ntm as u32, 1, 1), (128, 1, 1), 0,
+                        (c_off, codes, scales, x_off, outn as i32, inn as i32, cb as i32, cf_off));
+                } else {
+                    let kname = if cb <= 8 { "gemm_mma_q2_n8_b" } else { "gemm_mma_q2_b" };
+                    blaunch!(self, kname, (ntm as u32, 1, 1), (128, 1, 1), 0,
+                        (c_off, codes, scales, x_off, outn as i32, inn as i32, cb as i32, cf_off, 0i32));
+                }
+            }
+            return;
+        }
+        let kname = if batch <= 8 { "gemm_mma_q2_n8_b" } else { "gemm_mma_q2_b" };
+        let grid_y = batch.div_ceil(16) as u32;
+        blaunch!(self, kname, (ntm as u32, grid_y, 1), (128, 1, 1), 0,
+            (c, codes, scales, x, outn as i32, inn as i32, batch as i32, cf, 0i32));
     }
 
     /// The MXFP4-native GEMM (`--mxfp4=on`): activation quant + the sm_121a OMMA GEMV.
@@ -151,8 +341,8 @@ impl GpuModel {
     /// scales (per-token, per-kstep), then every 16-row weight tile consumes the SAME packed
     /// fragments — the fixed instruction sequence the batch-invariance contract requires.
     /// `st` carries the lossless weight repacks (keyed by qweight ptr) + kernel handles.
-    fn launch_gemm_mxfp4(&self, c: u64, qw: &cudarc::driver::CudaSlice<u8>,
-                         sc: &cudarc::driver::CudaSlice<u8>, gs: &S, x: u64,
+    fn launch_gemm_mxfp4(&self, c: u64, qw: &crate::vmm_arena::WeightBuf<u8>,
+                         _sc: &crate::vmm_arena::WeightBuf<u8>, gs: &S, x: u64,
                          outn: usize, inn: usize, batch: usize, st: &crate::mxfp4::Mxfp4State) {
         let ptr = *qw.device_ptr() as u64;
         let (aimg, sfa) = st.w.get(&ptr).unwrap_or_else(|| {
@@ -179,7 +369,7 @@ impl GpuModel {
             } else {
                 (&st.gemv_fused16, "16")
             };
-            let grid = (ntm.min(GB10_SMS * MMA_FP4_BLOCKS_PER_SM)) as u32;
+            let grid = (ntm.min(device_sm_count() * MMA_FP4_BLOCKS_PER_SM)) as u32;
             unsafe {
                 f.clone().launch_on_stream(
                     &self.stream,
@@ -199,7 +389,7 @@ impl GpuModel {
                 .unwrap_or_else(|e| panic!("mxfp4_quant_pack_b launch: {e:?}"));
         }
         // 2) The persistent-grid OMMA GEMV (same schedule family as gemm_mma_fp4_b).
-        let grid = (ntm.min(GB10_SMS * MMA_FP4_BLOCKS_PER_SM)) as u32;
+        let grid = (ntm.min(device_sm_count() * MMA_FP4_BLOCKS_PER_SM)) as u32;
         unsafe {
             st.gemv.clone().launch_on_stream(
                 &self.stream,
@@ -207,6 +397,573 @@ impl GpuModel {
                 (c, aimg, sfa, d(gs), d(&st.bp), d(&st.sfb),
                  ntm as i32, nks as i32, outn as i32, batch as i32))
                 .unwrap_or_else(|e| panic!("mxfp4_gemv_native_b launch: {e:?}"));
+        }
+    }
+
+    /// Lossless `bf12` serving GEMM dispatcher (shared by BF16 `gemm_act` and FP32 `gemm_act_f32`).
+    /// Narrow-M shapes (`gemm_bf12_nsplit >= 2`) run 2-stage fixed-order split-K (`gemm_bf12_splitk_b`
+    /// + `gemm_bf12_splitk_reduce[_f32]_b`) so shapes like Qwen4 `hc_down` (`outn=256, inn=8192`)
+    /// saturate all SMs instead of launching 8 blocks. Wide-M shapes (`lm_head`) stay on `gemm_bf12[_n32|_n64]_b`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn launch_gemm_bf12(
+        &self,
+        out_ptr: u64,
+        buf_ptr: u64,
+        esc_off_ptr: u64,
+        esc_kv_ptr: u64,
+        e_base: u32,
+        x_ptr: u64,
+        outn: usize,
+        inn: usize,
+        batch: usize,
+        ntiles: usize,
+        out_f32: bool,
+    ) {
+        let ns = gemm_bf12_nsplit(ntiles, inn);
+        if ns > 1 {
+            let p = d(&self.splitk_partials);
+            let elem_bytes: usize = if out_f32 { 4 } else { 2 };
+            let red_kern = if out_f32 { "gemm_bf12_splitk_reduce_f32_b" } else { "gemm_bf12_splitk_reduce_b" };
+            let red_n32 = if out_f32 { "gemm_bf12_splitk_reduce_f32_n32_b" } else { "gemm_bf12_splitk_reduce_n32_b" };
+            if batch > 16 && ntiles * ns * 512 <= self.splitk_partials.len() {
+                for c0 in (0..batch).step_by(32) {
+                    let cb = 32usize.min(batch - c0);
+                    let x_off = x_ptr + (c0 * inn) as u64 * 2;
+                    let c_off = out_ptr + (c0 * outn) as u64 * elem_bytes as u64;
+                    if cb > 16 {
+                        blaunch!(self, "gemm_bf12_splitk_n32_b", (ntiles as u32, ns as u32, 1), (128, 1, 1), 0,
+                            (p, buf_ptr, esc_off_ptr, esc_kv_ptr, e_base, x_off,
+                             inn as i32, cb as i32, ntiles as i32, ns as i32));
+                        blaunch!(self, red_n32, (ntiles as u32, 2, 1), (256, 1, 1), 0,
+                            (c_off, p, outn as i32, cb as i32, ns as i32));
+                    } else {
+                        blaunch!(self, "gemm_bf12_splitk_b", (ntiles as u32, ns as u32, 1), (128, 1, 1), 0,
+                            (p, buf_ptr, esc_off_ptr, esc_kv_ptr, e_base, x_off,
+                             inn as i32, cb as i32, ntiles as i32, ns as i32));
+                        blaunch!(self, red_kern, (ntiles as u32, 1, 1), (256, 1, 1), 0,
+                            (c_off, p, outn as i32, cb as i32, ns as i32));
+                    }
+                }
+                return;
+            }
+            for c0 in (0..batch).step_by(16) {
+                let cb = 16usize.min(batch - c0);
+                let x_off = x_ptr + (c0 * inn) as u64 * 2;
+                let c_off = out_ptr + (c0 * outn) as u64 * elem_bytes as u64;
+                blaunch!(self, "gemm_bf12_splitk_b", (ntiles as u32, ns as u32, 1), (128, 1, 1), 0,
+                    (p, buf_ptr, esc_off_ptr, esc_kv_ptr, e_base, x_off,
+                     inn as i32, cb as i32, ntiles as i32, ns as i32));
+                blaunch!(self, red_kern, (ntiles as u32, 1, 1), (256, 1, 1), 0,
+                    (c_off, p, outn as i32, cb as i32, ns as i32));
+            }
+            return;
+        }
+        let grid_x = ntiles.div_ceil(2) as u32;
+        let (kname, grid_y) = match (out_f32, batch) {
+            (false, 0..=16)   => ("gemm_bf12_b", 1u32),
+            (false, 17..=32)  => ("gemm_bf12_n32_b", 1u32),
+            (false, 33..=64)  => ("gemm_bf12_n64_b", 1u32),
+            (false, 65..=128) => ("gemm_bf12_n128_b", 1u32),
+            (false, _)        => ("gemm_bf12_b", batch.div_ceil(16) as u32),
+            (true,  0..=16)   => ("gemm_bf12_f32_b", 1u32),
+            (true,  17..=32)  => ("gemm_bf12_f32_n32_b", 1u32),
+            (true,  33..=64)  => ("gemm_bf12_f32_n64_b", 1u32),
+            (true,  65..=128) => ("gemm_bf12_f32_n128_b", 1u32),
+            (true,  _)        => ("gemm_bf12_f32_b", batch.div_ceil(16) as u32),
+        };
+        blaunch!(self, kname, (grid_x, grid_y, 1), (256, 1, 1), 0,
+            (out_ptr, buf_ptr, esc_off_ptr, esc_kv_ptr, e_base, x_ptr,
+             outn as i32, inn as i32, batch as i32, ntiles as i32));
+    }
+
+    /// Unified `INT8_g128` (`W::Int8Grp { k32: true }`) serving GEMM dispatcher (shared by BF16
+    /// `gemm_act` and FP32 `gemm_act_f32`). High-SM discrete Blackwell GPUs run fixed-order split-K
+    /// when `gemm_i8g128_nsplit >= 2`, and `N = 17..=32` uses single-weight-read `_n32_b` kernels.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn launch_gemm_i8g128(
+        &self,
+        c: u64,
+        data_ptr: u64,
+        grp_scale_ptr: u64,
+        x_ptr: u64,
+        outn: usize,
+        inn: usize,
+        batch: usize,
+        cf: u64,
+    ) {
+        // W8A16 SMEM-tiled INT8_g128 GEMMs for wide concurrent forest verify (`N = 33..=128`):
+        // exact BF16 activations and exact FP32 per-128-K group scale folding, 4x-8x less X L2
+        // traffic vs 16-row/CTA. Gated on `in_concurrent_decode` so solo verify, `--probe-binv`,
+        // and `--numerics bitwise` stay 0-ULP bit-identical across all `N = 1..=128`.
+        if self.in_concurrent_decode.load(std::sync::atomic::Ordering::Relaxed)
+            && !crate::numerics::numerics_bitwise()
+            && batch > 32
+            && batch <= 128
+            && outn % 32 == 0
+            && inn % 128 == 0
+        {
+            if outn >= 4096 {
+                if batch > 64 {
+                    blaunch!(self, "gemm_mma_i8g128_k32_tile64x128_b", (outn.div_ceil(64) as u32, 1, 1), (256, 1, 1), 30_720,
+                        (c, data_ptr, grp_scale_ptr, x_ptr, outn as i32, inn as i32, batch as i32, cf));
+                } else {
+                    blaunch!(self, "gemm_mma_i8g128_k32_tile64_b", (outn.div_ceil(64) as u32, 1, 1), (256, 1, 1), 24_576,
+                        (c, data_ptr, grp_scale_ptr, x_ptr, outn as i32, inn as i32, batch as i32, cf));
+                }
+                return;
+            }
+            let ntm32 = outn / 32;
+            let ntn64 = batch.div_ceil(64);
+            let base_ctas = ntm32 * ntn64;
+            let ng = inn / 128;
+            let sms = device_sm_count();
+            let ns = if sms > 48 && base_ctas < sms && ng >= 8 {
+                let max_by_k = (ng / 2).min(8);
+                let max_by_buf = self.splitk_partials.len() / (base_ctas * 2048).max(1);
+                let cap = max_by_k.min(max_by_buf);
+                sms.div_ceil(base_ctas).min(cap).max(1)
+            } else {
+                1
+            };
+            if ns >= 2 {
+                let p = d(&self.splitk_partials);
+                blaunch!(self, "gemm_mma_i8g128_k32_tile32_splitk_b", (ntm32 as u32, ntn64 as u32, ns as u32), (256, 1, 1), 20_480,
+                    (p, data_ptr, grp_scale_ptr, x_ptr, outn as i32, inn as i32, batch as i32, ns as i32));
+                blaunch!(self, "gemm_mma_mx8_tile32_splitk_reduce_b", (ntm32 as u32, ntn64 as u32, 1), (256, 1, 1), 0,
+                    (c, p, outn as i32, batch as i32, ns as i32, cf));
+            } else {
+                blaunch!(self, "gemm_mma_i8g128_k32_tile32_b", (ntm32 as u32, ntn64 as u32, 1), (256, 1, 1), 20_480,
+                    (c, data_ptr, grp_scale_ptr, x_ptr, outn as i32, inn as i32, batch as i32, cf));
+            }
+            return;
+        }
+        let ntm = outn / 16;
+        let ns = gemm_i8g128_nsplit(outn, inn);
+        if ns > 1 {
+            let p = d(&self.splitk_partials);
+            if batch > 32 && ntm * ns * 1024 <= self.splitk_partials.len() {
+                for c0 in (0..batch).step_by(64) {
+                    let cb = 64usize.min(batch - c0);
+                    let x_off = x_ptr + (c0 * inn) as u64 * 2;
+                    let c_off = if c != 0 { c + (c0 * outn) as u64 * 2 } else { 0 };
+                    let cf_off = if cf != 0 { cf + (c0 * outn) as u64 * 4 } else { 0 };
+                    if cb > 32 {
+                        blaunch!(self, "gemm_mma_i8g128_k32_splitk_n64_b", (ntm as u32, ns as u32, 1), (256, 1, 1), 0,
+                            (p, data_ptr, grp_scale_ptr, x_off, outn as i32, inn as i32, cb as i32, ns as i32));
+                        blaunch!(self, "gemm_mma_splitk_reduce_n64_b", (ntm as u32, 4, 1), (256, 1, 1), 0,
+                            (c_off, p, 0u64, outn as i32, cb as i32, ns as i32, cf_off));
+                    } else if cb > 16 {
+                        blaunch!(self, "gemm_mma_i8g128_k32_splitk_n32_b", (ntm as u32, ns as u32, 1), (256, 1, 1), 0,
+                            (p, data_ptr, grp_scale_ptr, x_off, outn as i32, inn as i32, cb as i32, ns as i32));
+                        blaunch!(self, "gemm_mma_splitk_reduce_n32_b", (ntm as u32, 2, 1), (256, 1, 1), 0,
+                            (c_off, p, 0u64, outn as i32, cb as i32, ns as i32, cf_off));
+                    } else {
+                        blaunch!(self, "gemm_mma_i8g128_k32_splitk_b", (ntm as u32, ns as u32, 1), (256, 1, 1), 0,
+                            (p, data_ptr, grp_scale_ptr, x_off, outn as i32, inn as i32, cb as i32, ns as i32));
+                        blaunch!(self, "gemm_mma_splitk_reduce_b", (ntm as u32, 1, 1), (256, 1, 1), 0,
+                            (c_off, p, 0u64, outn as i32, cb as i32, ns as i32, cf_off));
+                    }
+                }
+                return;
+            }
+            if batch > 16 && ntm * ns * 512 <= self.splitk_partials.len() {
+                for c0 in (0..batch).step_by(32) {
+                    let cb = 32usize.min(batch - c0);
+                    let x_off = x_ptr + (c0 * inn) as u64 * 2;
+                    let c_off = if c != 0 { c + (c0 * outn) as u64 * 2 } else { 0 };
+                    let cf_off = if cf != 0 { cf + (c0 * outn) as u64 * 4 } else { 0 };
+                    if cb > 16 {
+                        blaunch!(self, "gemm_mma_i8g128_k32_splitk_n32_b", (ntm as u32, ns as u32, 1), (256, 1, 1), 0,
+                            (p, data_ptr, grp_scale_ptr, x_off, outn as i32, inn as i32, cb as i32, ns as i32));
+                        blaunch!(self, "gemm_mma_splitk_reduce_n32_b", (ntm as u32, 2, 1), (256, 1, 1), 0,
+                            (c_off, p, 0u64, outn as i32, cb as i32, ns as i32, cf_off));
+                    } else {
+                        blaunch!(self, "gemm_mma_i8g128_k32_splitk_b", (ntm as u32, ns as u32, 1), (256, 1, 1), 0,
+                            (p, data_ptr, grp_scale_ptr, x_off, outn as i32, inn as i32, cb as i32, ns as i32));
+                        blaunch!(self, "gemm_mma_splitk_reduce_b", (ntm as u32, 1, 1), (256, 1, 1), 0,
+                            (c_off, p, 0u64, outn as i32, cb as i32, ns as i32, cf_off));
+                    }
+                }
+                return;
+            }
+            for c0 in (0..batch).step_by(16) {
+                let cb = 16usize.min(batch - c0);
+                let x_off = x_ptr + (c0 * inn) as u64 * 2;
+                let c_off = if c != 0 { c + (c0 * outn) as u64 * 2 } else { 0 };
+                let cf_off = if cf != 0 { cf + (c0 * outn) as u64 * 4 } else { 0 };
+                blaunch!(self, "gemm_mma_i8g128_k32_splitk_b", (ntm as u32, ns as u32, 1), (256, 1, 1), 0,
+                    (p, data_ptr, grp_scale_ptr, x_off, outn as i32, inn as i32, cb as i32, ns as i32));
+                blaunch!(self, "gemm_mma_splitk_reduce_b", (ntm as u32, 1, 1), (256, 1, 1), 0,
+                    (c_off, p, 0u64, outn as i32, cb as i32, ns as i32, cf_off));
+            }
+            return;
+        }
+        if batch > 16 && batch <= 128 {
+            for c0 in (0..batch).step_by(64) {
+                let cb = 64usize.min(batch - c0);
+                let x_off = x_ptr + (c0 * inn) as u64 * 2;
+                let c_off = if c != 0 { c + (c0 * outn) as u64 * 2 } else { 0 };
+                let cf_off = if cf != 0 { cf + (c0 * outn) as u64 * 4 } else { 0 };
+                let kname = if cb <= 16 {
+                    "gemm_mma_i8g128_k32_b"
+                } else if cb <= 32 {
+                    "gemm_mma_i8g128_k32_n32_b"
+                } else {
+                    "gemm_mma_i8g128_k32_n64_b"
+                };
+                blaunch!(self, kname, (ntm as u32, 1, 1), (256, 1, 1), 0,
+                    (c_off, data_ptr, grp_scale_ptr, x_off, outn as i32, inn as i32, cb as i32, cf_off));
+            }
+        } else if batch <= 8 && outn >= 4096 && ntm % 2 == 0 && ntm >= device_sm_count() * 8 {
+            blaunch!(self, "gemm_mma_i8g128_k32_t2_b", ((ntm / 2) as u32, 1, 1), (256, 1, 1), 0,
+                (c, data_ptr, grp_scale_ptr, x_ptr, outn as i32, inn as i32, batch as i32, cf));
+        } else {
+            let grid_y = batch.div_ceil(16) as u32;
+            blaunch!(self, "gemm_mma_i8g128_k32_b", (ntm as u32, grid_y, 1), (256, 1, 1), 0,
+                (c, data_ptr, grp_scale_ptr, x_ptr, outn as i32, inn as i32, batch as i32, cf));
+        }
+    }
+
+    /// Unified native OCP MXFP8 (`W::Mx8`: k32 E4M3 panels + `[M/16, K/32, 16]` UE8M0 scales) serving
+    /// GEMM dispatcher (shared by BF16 `gemm_act` and FP32 `gemm_act_f32`). 0-ULP exact weights,
+    /// high-SM fixed-order split-K (`gemm_fp8_nsplit`), and single-weight-read `_n32`/`_n64` kernels.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn launch_gemm_mx8(
+        &self,
+        c: u64,
+        data_ptr: u64,
+        blk_scale_ptr: u64,
+        x_ptr: u64,
+        outn: usize,
+        inn: usize,
+        batch: usize,
+        cf: u64,
+    ) {
+        // W8A16 SMEM-tiled OCP MXFP8 GEMMs for wide concurrent forest verify (`N = 33..=128`):
+        // keeps 100% exact BF16 activations while cutting X L2 traffic 4x-8x vs 16-row/CTA.
+        // Gated on `in_concurrent_decode` so solo verify, `--probe-binv`, and `--numerics bitwise`
+        // stay 0-ULP bit-identical across all `N = 1..=128`.
+        if self.in_concurrent_decode.load(std::sync::atomic::Ordering::Relaxed)
+            && !crate::numerics::numerics_bitwise()
+            && batch > 32
+            && batch <= 128
+            && outn % 32 == 0
+            && inn % 32 == 0
+        {
+            if outn >= 16384 {
+                if batch > 64 {
+                    blaunch!(self, "gemm_mma_mx8_k32_tile128_b", (outn.div_ceil(128) as u32, 1, 1), (256, 1, 1), 37_248,
+                        (c, data_ptr, blk_scale_ptr, x_ptr, outn as i32, inn as i32, batch as i32, cf));
+                } else {
+                    blaunch!(self, "gemm_mma_mx8_k32_tile128x64_b", (outn.div_ceil(128) as u32, 1, 1), (256, 1, 1), 33_280,
+                        (c, data_ptr, blk_scale_ptr, x_ptr, outn as i32, inn as i32, batch as i32, cf));
+                }
+                return;
+            }
+            if outn >= 4096 {
+                if batch > 64 {
+                    blaunch!(self, "gemm_mma_mx8_k32_tile64x128_b", (outn.div_ceil(64) as u32, 1, 1), (256, 1, 1), 30_912,
+                        (c, data_ptr, blk_scale_ptr, x_ptr, outn as i32, inn as i32, batch as i32, cf));
+                } else {
+                    blaunch!(self, "gemm_mma_mx8_k32_tile64_b", (outn.div_ceil(64) as u32, 1, 1), (256, 1, 1), 24_832,
+                        (c, data_ptr, blk_scale_ptr, x_ptr, outn as i32, inn as i32, batch as i32, cf));
+                }
+                return;
+            }
+            let ntm32 = outn / 32;
+            let ntn64 = batch.div_ceil(64);
+            let base_ctas = ntm32 * ntn64;
+            let nk32 = inn / 32;
+            let sms = device_sm_count();
+            // Split-K only when CTAs genuinely underfill the GPU (`base_ctas < sms`) AND K is deep
+            // enough (`nk32 >= 32`, i.e. K >= 1024) to amortize the FP32 partial reduce (eliminates
+            // 40 wasted reduce launches/step on `shared_down` K=512 and halves partial DRAM traffic).
+            let ns = if sms > 48 && base_ctas < sms && nk32 >= 32 {
+                let max_by_k = (nk32 / 8).min(8);
+                let max_by_buf = self.splitk_partials.len() / (base_ctas * 2048).max(1);
+                let cap = max_by_k.min(max_by_buf);
+                sms.div_ceil(base_ctas).min(cap).max(1)
+            } else {
+                1
+            };
+            if ns >= 2 {
+                let p = d(&self.splitk_partials);
+                blaunch!(self, "gemm_mma_mx8_k32_tile32_splitk_b", (ntm32 as u32, ntn64 as u32, ns as u32), (256, 1, 1), 20_608,
+                    (p, data_ptr, blk_scale_ptr, x_ptr, outn as i32, inn as i32, batch as i32, ns as i32));
+                blaunch!(self, "gemm_mma_mx8_tile32_splitk_reduce_b", (ntm32 as u32, ntn64 as u32, 1), (256, 1, 1), 0,
+                    (c, p, outn as i32, batch as i32, ns as i32, cf));
+            } else {
+                blaunch!(self, "gemm_mma_mx8_k32_tile32_b", (ntm32 as u32, ntn64 as u32, 1), (256, 1, 1), 20_608,
+                    (c, data_ptr, blk_scale_ptr, x_ptr, outn as i32, inn as i32, batch as i32, cf));
+            }
+            return;
+        }
+        let ntm = outn / 16;
+        let ns = gemm_i8g128_nsplit(outn, inn);
+        if ns > 1 {
+            let p = d(&self.splitk_partials);
+            if batch > 64 && batch <= 128 && ntm * ns * 2048 <= self.splitk_partials.len() {
+                blaunch!(self, "gemm_mma_mx8_k32_splitk_n128_b", (ntm as u32, ns as u32, 1), (256, 1, 1), 0,
+                    (p, data_ptr, blk_scale_ptr, x_ptr, outn as i32, inn as i32, batch as i32, ns as i32));
+                blaunch!(self, "gemm_mma_splitk_reduce_n128_b", (ntm as u32, 8, 1), (256, 1, 1), 0,
+                    (c, p, 0u64, outn as i32, batch as i32, ns as i32, cf));
+                return;
+            }
+            if batch > 32 && ntm * ns * 1024 <= self.splitk_partials.len() {
+                for c0 in (0..batch).step_by(64) {
+                    let cb = 64usize.min(batch - c0);
+                    let x_off = x_ptr + (c0 * inn) as u64 * 2;
+                    let c_off = if c != 0 { c + (c0 * outn) as u64 * 2 } else { 0 };
+                    let cf_off = if cf != 0 { cf + (c0 * outn) as u64 * 4 } else { 0 };
+                    if cb > 32 {
+                        blaunch!(self, "gemm_mma_mx8_k32_splitk_n64_b", (ntm as u32, ns as u32, 1), (256, 1, 1), 0,
+                            (p, data_ptr, blk_scale_ptr, x_off, outn as i32, inn as i32, cb as i32, ns as i32));
+                        blaunch!(self, "gemm_mma_splitk_reduce_n64_b", (ntm as u32, 4, 1), (256, 1, 1), 0,
+                            (c_off, p, 0u64, outn as i32, cb as i32, ns as i32, cf_off));
+                    } else if cb > 16 {
+                        blaunch!(self, "gemm_mma_mx8_k32_splitk_n32_b", (ntm as u32, ns as u32, 1), (256, 1, 1), 0,
+                            (p, data_ptr, blk_scale_ptr, x_off, outn as i32, inn as i32, cb as i32, ns as i32));
+                        blaunch!(self, "gemm_mma_splitk_reduce_n32_b", (ntm as u32, 2, 1), (256, 1, 1), 0,
+                            (c_off, p, 0u64, outn as i32, cb as i32, ns as i32, cf_off));
+                    } else {
+                        blaunch!(self, "gemm_mma_mx8_k32_splitk_b", (ntm as u32, ns as u32, 1), (256, 1, 1), 0,
+                            (p, data_ptr, blk_scale_ptr, x_off, outn as i32, inn as i32, cb as i32, ns as i32));
+                        blaunch!(self, "gemm_mma_splitk_reduce_b", (ntm as u32, 1, 1), (256, 1, 1), 0,
+                            (c_off, p, 0u64, outn as i32, cb as i32, ns as i32, cf_off));
+                    }
+                }
+                return;
+            }
+            if batch > 16 && ntm * ns * 512 <= self.splitk_partials.len() {
+                for c0 in (0..batch).step_by(32) {
+                    let cb = 32usize.min(batch - c0);
+                    let x_off = x_ptr + (c0 * inn) as u64 * 2;
+                    let c_off = if c != 0 { c + (c0 * outn) as u64 * 2 } else { 0 };
+                    let cf_off = if cf != 0 { cf + (c0 * outn) as u64 * 4 } else { 0 };
+                    if cb > 16 {
+                        blaunch!(self, "gemm_mma_mx8_k32_splitk_n32_b", (ntm as u32, ns as u32, 1), (256, 1, 1), 0,
+                            (p, data_ptr, blk_scale_ptr, x_off, outn as i32, inn as i32, cb as i32, ns as i32));
+                        blaunch!(self, "gemm_mma_splitk_reduce_n32_b", (ntm as u32, 2, 1), (256, 1, 1), 0,
+                            (c_off, p, 0u64, outn as i32, cb as i32, ns as i32, cf_off));
+                    } else {
+                        blaunch!(self, "gemm_mma_mx8_k32_splitk_b", (ntm as u32, ns as u32, 1), (256, 1, 1), 0,
+                            (p, data_ptr, blk_scale_ptr, x_off, outn as i32, inn as i32, cb as i32, ns as i32));
+                        blaunch!(self, "gemm_mma_splitk_reduce_b", (ntm as u32, 1, 1), (256, 1, 1), 0,
+                            (c_off, p, 0u64, outn as i32, cb as i32, ns as i32, cf_off));
+                    }
+                }
+                return;
+            }
+            for c0 in (0..batch).step_by(16) {
+                let cb = 16usize.min(batch - c0);
+                let x_off = x_ptr + (c0 * inn) as u64 * 2;
+                let c_off = if c != 0 { c + (c0 * outn) as u64 * 2 } else { 0 };
+                let cf_off = if cf != 0 { cf + (c0 * outn) as u64 * 4 } else { 0 };
+                blaunch!(self, "gemm_mma_mx8_k32_splitk_b", (ntm as u32, ns as u32, 1), (256, 1, 1), 0,
+                    (p, data_ptr, blk_scale_ptr, x_off, outn as i32, inn as i32, cb as i32, ns as i32));
+                blaunch!(self, "gemm_mma_splitk_reduce_b", (ntm as u32, 1, 1), (256, 1, 1), 0,
+                    (c_off, p, 0u64, outn as i32, cb as i32, ns as i32, cf_off));
+            }
+            return;
+        }
+        if batch > 16 && batch <= 128 {
+            let kname = if batch <= 32 {
+                "gemm_mma_mx8_k32_n32_b"
+            } else if batch <= 64 {
+                "gemm_mma_mx8_k32_n64_b"
+            } else {
+                "gemm_mma_mx8_k32_n128_b"
+            };
+            blaunch!(self, kname, (ntm as u32, 1, 1), (256, 1, 1), 0,
+                (c, data_ptr, blk_scale_ptr, x_ptr, outn as i32, inn as i32, batch as i32, cf));
+        } else if batch <= 16 && outn >= 4096 && ntm % 2 == 0 && ntm >= device_sm_count() * 8 {
+            blaunch!(self, "gemm_mma_mx8_k32_t2_b", ((ntm / 2) as u32, 1, 1), (256, 1, 1), 0,
+                (c, data_ptr, blk_scale_ptr, x_ptr, outn as i32, inn as i32, batch as i32, cf));
+        } else {
+            let grid_y = batch.div_ceil(16) as u32;
+            blaunch!(self, "gemm_mma_mx8_k32_b", (ntm as u32, grid_y, 1), (256, 1, 1), 0,
+                (c, data_ptr, blk_scale_ptr, x_ptr, outn as i32, inn as i32, batch as i32, cf));
+        }
+    }
+
+    /// Unified per-row `FP8` (`W::Fp8`) serving GEMM dispatcher (shared by BF16 `gemm_act` and
+    /// FP32 `gemm_act_f32`). High-SM discrete Blackwell GPUs (`sms > 48`) run fixed-order split-K
+    /// when `k32 && gemm_fp8_nsplit >= 2` (0.0000000 batch-invariant across N=1..=MAX_VERIFY).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn launch_gemm_fp8(
+        &self,
+        c: u64,
+        data_ptr: u64,
+        row_scale_ptr: u64,
+        k32: bool,
+        x_ptr: u64,
+        outn: usize,
+        inn: usize,
+        batch: usize,
+        cf: u64,
+    ) {
+        // W8A16 SMEM-tiled per-row FP8 k32 GEMMs for wide concurrent forest verify (`N = 33..=128`):
+        // exact BF16 activations, 4x-8x less X L2 traffic vs 16-row/CTA kernels.
+        // Gated on `in_concurrent_decode` so solo verify, `--probe-binv`, and `--numerics bitwise`
+        // stay 0-ULP bit-identical across all `N = 1..=128`.
+        if k32
+            && self.in_concurrent_decode.load(std::sync::atomic::Ordering::Relaxed)
+            && !crate::numerics::numerics_bitwise()
+            && batch > 32
+            && batch <= 128
+            && outn % 32 == 0
+            && inn % 32 == 0
+        {
+            if outn >= 16384 {
+                if batch > 64 {
+                    blaunch!(self, "gemm_mma_fp8_k32_tile128_b", (outn.div_ceil(128) as u32, 1, 1), (256, 1, 1), 36_864,
+                        (c, data_ptr, row_scale_ptr, x_ptr, outn as i32, inn as i32, batch as i32, cf));
+                } else {
+                    blaunch!(self, "gemm_mma_fp8_k32_tile128x64_b", (outn.div_ceil(128) as u32, 1, 1), (256, 1, 1), 32_768,
+                        (c, data_ptr, row_scale_ptr, x_ptr, outn as i32, inn as i32, batch as i32, cf));
+                }
+                return;
+            }
+            if outn >= 4096 {
+                if batch > 64 {
+                    blaunch!(self, "gemm_mma_fp8_k32_tile64x128_b", (outn.div_ceil(64) as u32, 1, 1), (256, 1, 1), 30_720,
+                        (c, data_ptr, row_scale_ptr, x_ptr, outn as i32, inn as i32, batch as i32, cf));
+                } else {
+                    blaunch!(self, "gemm_mma_fp8_k32_tile64_b", (outn.div_ceil(64) as u32, 1, 1), (256, 1, 1), 24_576,
+                        (c, data_ptr, row_scale_ptr, x_ptr, outn as i32, inn as i32, batch as i32, cf));
+                }
+                return;
+            }
+            let ntm32 = outn / 32;
+            let ntn64 = batch.div_ceil(64);
+            let base_ctas = ntm32 * ntn64;
+            let nk32 = inn / 32;
+            let sms = device_sm_count();
+            let ns = if sms > 48 && base_ctas < sms && nk32 >= 32 {
+                let max_by_k = (nk32 / 8).min(8);
+                let max_by_buf = self.splitk_partials.len() / (base_ctas * 2048).max(1);
+                let cap = max_by_k.min(max_by_buf);
+                sms.div_ceil(base_ctas).min(cap).max(1)
+            } else {
+                1
+            };
+            if ns >= 2 {
+                let p = d(&self.splitk_partials);
+                blaunch!(self, "gemm_mma_fp8_k32_tile32_splitk_b", (ntm32 as u32, ntn64 as u32, ns as u32), (256, 1, 1), 20_480,
+                    (p, data_ptr, x_ptr, outn as i32, inn as i32, batch as i32, ns as i32));
+                blaunch!(self, "gemm_mma_fp8_tile32_splitk_reduce_b", (ntm32 as u32, ntn64 as u32, 1), (256, 1, 1), 0,
+                    (c, p, row_scale_ptr, outn as i32, batch as i32, ns as i32, cf));
+            } else {
+                blaunch!(self, "gemm_mma_fp8_k32_tile32_b", (ntm32 as u32, ntn64 as u32, 1), (256, 1, 1), 20_480,
+                    (c, data_ptr, row_scale_ptr, x_ptr, outn as i32, inn as i32, batch as i32, cf));
+            }
+            return;
+        }
+        let ntm = outn / 16;
+        let ns = if k32 { gemm_fp8_nsplit(outn, inn) } else { 1 };
+        if ns > 1 {
+            let p = d(&self.splitk_partials);
+            if batch > 64 && batch <= 128 && ntm * ns * 2048 <= self.splitk_partials.len() {
+                blaunch!(self, "gemm_mma_fp8_k32_splitk_n128_b", (ntm as u32, ns as u32, 1), (256, 1, 1), 0,
+                    (p, data_ptr, x_ptr, outn as i32, inn as i32, batch as i32, ns as i32));
+                blaunch!(self, "gemm_mma_splitk_reduce_row_n128_b", (ntm as u32, 8, 1), (256, 1, 1), 0,
+                    (c, p, row_scale_ptr, outn as i32, batch as i32, ns as i32, cf));
+                return;
+            }
+            if batch > 32 && ntm * ns * 1024 <= self.splitk_partials.len() {
+                for c0 in (0..batch).step_by(64) {
+                    let cb = 64usize.min(batch - c0);
+                    let x_off = x_ptr + (c0 * inn) as u64 * 2;
+                    let c_off = if c != 0 { c + (c0 * outn) as u64 * 2 } else { 0 };
+                    let cf_off = if cf != 0 { cf + (c0 * outn) as u64 * 4 } else { 0 };
+                    if cb > 32 {
+                        blaunch!(self, "gemm_mma_fp8_k32_splitk_n64_b", (ntm as u32, ns as u32, 1), (256, 1, 1), 0,
+                            (p, data_ptr, x_off, outn as i32, inn as i32, cb as i32, ns as i32));
+                        blaunch!(self, "gemm_mma_splitk_reduce_row_n64_b", (ntm as u32, 4, 1), (256, 1, 1), 0,
+                            (c_off, p, row_scale_ptr, outn as i32, cb as i32, ns as i32, cf_off));
+                    } else if cb > 16 {
+                        blaunch!(self, "gemm_mma_fp8_k32_splitk_n32_b", (ntm as u32, ns as u32, 1), (256, 1, 1), 0,
+                            (p, data_ptr, x_off, outn as i32, inn as i32, cb as i32, ns as i32));
+                        blaunch!(self, "gemm_mma_splitk_reduce_row_n32_b", (ntm as u32, 2, 1), (256, 1, 1), 0,
+                            (c_off, p, row_scale_ptr, outn as i32, cb as i32, ns as i32, cf_off));
+                    } else {
+                        blaunch!(self, "gemm_mma_fp8_k32_splitk_b", (ntm as u32, ns as u32, 1), (256, 1, 1), 0,
+                            (p, data_ptr, x_off, outn as i32, inn as i32, cb as i32, ns as i32));
+                        blaunch!(self, "gemm_mma_splitk_reduce_row_b", (ntm as u32, 1, 1), (256, 1, 1), 0,
+                            (c_off, p, row_scale_ptr, outn as i32, cb as i32, ns as i32, cf_off));
+                    }
+                }
+                return;
+            }
+            if batch > 16 && ntm * ns * 512 <= self.splitk_partials.len() {
+                for c0 in (0..batch).step_by(32) {
+                    let cb = 32usize.min(batch - c0);
+                    let x_off = x_ptr + (c0 * inn) as u64 * 2;
+                    let c_off = if c != 0 { c + (c0 * outn) as u64 * 2 } else { 0 };
+                    let cf_off = if cf != 0 { cf + (c0 * outn) as u64 * 4 } else { 0 };
+                    if cb > 16 {
+                        blaunch!(self, "gemm_mma_fp8_k32_splitk_n32_b", (ntm as u32, ns as u32, 1), (256, 1, 1), 0,
+                            (p, data_ptr, x_off, outn as i32, inn as i32, cb as i32, ns as i32));
+                        blaunch!(self, "gemm_mma_splitk_reduce_row_n32_b", (ntm as u32, 2, 1), (256, 1, 1), 0,
+                            (c_off, p, row_scale_ptr, outn as i32, cb as i32, ns as i32, cf_off));
+                    } else {
+                        blaunch!(self, "gemm_mma_fp8_k32_splitk_b", (ntm as u32, ns as u32, 1), (256, 1, 1), 0,
+                            (p, data_ptr, x_off, outn as i32, inn as i32, cb as i32, ns as i32));
+                        blaunch!(self, "gemm_mma_splitk_reduce_row_b", (ntm as u32, 1, 1), (256, 1, 1), 0,
+                            (c_off, p, row_scale_ptr, outn as i32, cb as i32, ns as i32, cf_off));
+                    }
+                }
+                return;
+            }
+            for c0 in (0..batch).step_by(16) {
+                let cb = 16usize.min(batch - c0);
+                let x_off = x_ptr + (c0 * inn) as u64 * 2;
+                let c_off = if c != 0 { c + (c0 * outn) as u64 * 2 } else { 0 };
+                let cf_off = if cf != 0 { cf + (c0 * outn) as u64 * 4 } else { 0 };
+                blaunch!(self, "gemm_mma_fp8_k32_splitk_b", (ntm as u32, ns as u32, 1), (256, 1, 1), 0,
+                    (p, data_ptr, x_off, outn as i32, inn as i32, cb as i32, ns as i32));
+                blaunch!(self, "gemm_mma_splitk_reduce_row_b", (ntm as u32, 1, 1), (256, 1, 1), 0,
+                    (c_off, p, row_scale_ptr, outn as i32, cb as i32, ns as i32, cf_off));
+            }
+            return;
+        }
+        if k32 && batch > 64 && batch <= 128 {
+            blaunch!(self, "gemm_mma_fp8_k32_n128_b", (ntm as u32, 1, 1), (256, 1, 1), 0,
+                (c, data_ptr, row_scale_ptr, x_ptr, outn as i32, inn as i32, batch as i32, cf));
+        } else if !k32 && batch > 64 && batch <= 128 {
+            for c0 in (0..batch).step_by(64) {
+                let cb = 64usize.min(batch - c0);
+                let x_off = x_ptr + (c0 * inn) as u64 * 2;
+                let c_off = if c != 0 { c + (c0 * outn) as u64 * 2 } else { 0 };
+                let cf_off = if cf != 0 { cf + (c0 * outn) as u64 * 4 } else { 0 };
+                let kname = if cb <= 16 {
+                    "gemm_mma_fp8_b"
+                } else if cb <= 32 {
+                    "gemm_mma_fp8_n32_b"
+                } else {
+                    "gemm_mma_fp8_n64_b"
+                };
+                blaunch!(self, kname, (ntm as u32, 1, 1), (256, 1, 1), 0,
+                    (c_off, data_ptr, row_scale_ptr, x_off, outn as i32, inn as i32, cb as i32, cf_off));
+            }
+        } else if batch > 16 && batch <= 64 {
+            let kname = match (k32, batch <= 32) {
+                (true,  true)  => "gemm_mma_fp8_k32_n32_b",
+                (true,  false) => "gemm_mma_fp8_k32_n64_b",
+                (false, true)  => "gemm_mma_fp8_n32_b",
+                (false, false) => "gemm_mma_fp8_n64_b",
+            };
+            blaunch!(self, kname, (ntm as u32, 1, 1), (256, 1, 1), 0,
+                (c, data_ptr, row_scale_ptr, x_ptr, outn as i32, inn as i32, batch as i32, cf));
+        } else if batch <= 8 && outn >= 4096 && ntm % 2 == 0 && ntm >= device_sm_count() * 8 {
+            let kname = if k32 { "gemm_mma_fp8_k32_t2_b" } else { "gemm_mma_fp8_t2_b" };
+            blaunch!(self, kname, ((ntm / 2) as u32, 1, 1), (256, 1, 1), 0,
+                (c, data_ptr, row_scale_ptr, x_ptr, outn as i32, inn as i32, batch as i32, cf));
+        } else {
+            let kname = if k32 { "gemm_mma_fp8_k32_b" } else { "gemm_mma_fp8_b" };
+            let grid_y = batch.div_ceil(16) as u32;
+            blaunch!(self, kname, (ntm as u32, grid_y, 1), (256, 1, 1), 0,
+                (c, data_ptr, row_scale_ptr, x_ptr, outn as i32, inn as i32, batch as i32, cf));
         }
     }
 
@@ -218,6 +975,33 @@ impl GpuModel {
     /// weights are read once per many tokens, bandwidth stops being the constraint, and it is cheaper
     /// to dequantize once into scratch and let cuBLAS's tensor cores do the work.
     pub(super) fn gemm_act(&self, w: &W, x: &B, out: &mut B, inn: usize, outn: usize, batch: usize) {
+        // Per-weight activation rotation (MR-GPTQ Hadamard16 or Q2 Hadamard1024); x itself stays untouched.
+        let _rot_guard;
+        let x: &B = match self.rot_x_for(w, x, inn, batch) {
+            Some(g) => { _rot_guard = g; &*_rot_guard }
+            None => x,
+        };
+        self.gemm_act_inner(w, x, out, inn, outn, batch);
+    }
+
+    /// Run two sibling projections reading the exact same input activation, rotating `x` once via
+    /// H1024 when both weights require Hadamard1024 rotation.
+    pub(super) fn gemm_act_pair(
+        &self, w1: &W, out1: &mut B, outn1: usize,
+        w2: &W, out2: &mut B, outn2: usize,
+        x: &B, inn: usize, batch: usize,
+    ) {
+        if self.is_h1024_rotated(w1) && self.is_h1024_rotated(w2) {
+            let rot_guard = self.rot_x_h1024(x, inn, batch);
+            self.gemm_act_inner(w1, &*rot_guard, out1, inn, outn1, batch);
+            self.gemm_act_inner(w2, &*rot_guard, out2, inn, outn2, batch);
+            return;
+        }
+        self.gemm_act(w1, x, out1, inn, outn1, batch);
+        self.gemm_act(w2, x, out2, inn, outn2, batch);
+    }
+
+    fn gemm_act_inner(&self, w: &W, x: &B, out: &mut B, inn: usize, outn: usize, batch: usize) {
         // BF16 batch-invariance boundary: gemm_binv_b at EVERY verify width. The old cutoff
         // (batch <= 2) silently fell to cuBLAS at widths 3..MAX_VERIFY — cuBLAS picks a different
         // kernel per (M,N,K), so col-0 of a wide verify diverged from decode (probe-binv: bf16
@@ -229,8 +1013,6 @@ impl GpuModel {
         // P10 batch-invariance fix pinned: the binv kernel owns EVERY verify width, not
         // just N<=2. Const-asserted so a future merge cannot silently revert it (TRAP 5).
         const _: () = assert!(BINV_BATCH == MAX_VERIFY, "BINV_BATCH must stay MAX_VERIFY (P10 binv fix)");
-        // MR-GPTQ: a rotated weight reads the micro-rotated activation (scratch, x untouched).
-        let _rot_guard; let x: &B = if self.is_rotated(w) { _rot_guard = self.rot_x(x, inn, batch); &*_rot_guard } else { x };
 
         // Explicit EXPERIMENTAL narrow W4A4 fork. --w4a4-verify selects groups for both N=1
         // and N<=MAX_VERIFY, but the full lossless gate still fails (other batched operations
@@ -254,7 +1036,16 @@ impl GpuModel {
                 if let Some(st) = &self.mxfp4 {
                     let ptr = *qweight.device_ptr() as u64;
                     if !st.allow_bf16.read().unwrap().contains(&ptr) {
-                        self.launch_gemm_mxfp4(d(out), qweight, scales, gs, d(x), outn, inn, batch, st);
+                        let chunk = crate::mxfp4::MXFP4_GROUPS * 8;
+                        for c0 in (0..batch).step_by(chunk) {
+                            let cb = chunk.min(batch - c0);
+                            self.launch_gemm_mxfp4(
+                                d(out) + (c0 * outn) as u64 * 2,
+                                qweight, scales, gs,
+                                d(x) + (c0 * inn) as u64 * 2,
+                                outn, inn, cb, st,
+                            );
+                        }
                         crate::dispatch_assert::record(crate::dispatch_assert::FMT_MXFP4, batch,
                             crate::dispatch_assert::ARM_MXFP4_NATIVE, MAX_VERIFY, "gemm_act/mxfp4");
                         return;
@@ -267,10 +1058,10 @@ impl GpuModel {
                 return;
             }
             W::Fp8 { data, row_scale, k32, .. } if batch <= MAX_VERIFY => {
-                let kname = if *k32 { "gemm_mma_fp8_k32_b" } else { "gemm_mma_fp8_b" };
-                blaunch!(self, kname, ((outn / 16) as u32,1,1), (256,1,1), 0,
-                    (d(out), *data.device_ptr() as u64, d(row_scale),
-                     d(x), outn as i32, inn as i32, batch as i32, 0u64));
+                self.launch_gemm_fp8(
+                    d(out), *data.device_ptr() as u64, d(row_scale), *k32, d(x),
+                    outn, inn, batch, 0u64,
+                );
                 crate::dispatch_assert::record(crate::dispatch_assert::FMT_FP8, batch,
                     crate::dispatch_assert::ARM_MMA, MAX_VERIFY, "gemm_act/fp8");
                 return;
@@ -278,7 +1069,8 @@ impl GpuModel {
             W::Fp8Blk { data, blk_scale, .. } if batch <= MAX_VERIFY => {
                 // Qwen block-128 FP8: fixed-order per-128-K spans folded ×scale_inv inside the
                 // kernel — same N-independent column arithmetic contract as gemm_mma_fp8_b.
-                blaunch!(self, "gemm_mma_fp8_blk_b", ((outn / 16) as u32,1,1), (256,1,1), 0,
+                let grid_y = batch.div_ceil(16) as u32;
+                blaunch!(self, "gemm_mma_fp8_blk_b", ((outn / 16) as u32, grid_y, 1), (256,1,1), 0,
                     (d(out), *data.device_ptr() as u64, d(blk_scale),
                      d(x), outn as i32, inn as i32, batch as i32, 0u64));
                 crate::dispatch_assert::record(crate::dispatch_assert::FMT_FP8_BLK, batch,
@@ -288,17 +1080,49 @@ impl GpuModel {
             W::Bf12 { buf, esc_off, esc_kv, e_base, ntiles, .. } if batch <= MAX_VERIFY => {
                 // Lossless bf12 B32-native GEMM: exact 0-ULP weights, 0.0000000 batch-invariant
                 // across N=1..=MAX_VERIFY, -25.0% DRAM bandwidth vs BF16.
-                let grid_x = ntiles.div_ceil(2) as u32;
-                let grid_y = batch.div_ceil(16) as u32;
-                blaunch!(self, "gemm_bf12_b", (grid_x, grid_y, 1), (256, 1, 1), 0,
-                    (d(out), *buf.device_ptr() as u64, *esc_off.device_ptr() as u64,
-                     *esc_kv.device_ptr() as u64, *e_base, d(x),
-                     outn as i32, inn as i32, batch as i32, *ntiles as i32));
+                self.launch_gemm_bf12(
+                    d(out),
+                    *buf.device_ptr() as u64,
+                    *esc_off.device_ptr() as u64,
+                    *esc_kv.device_ptr() as u64,
+                    *e_base,
+                    d(x),
+                    outn,
+                    inn,
+                    batch,
+                    *ntiles,
+                    false,
+                );
                 crate::dispatch_assert::record(crate::dispatch_assert::FMT_BF16, batch,
                     crate::dispatch_assert::ARM_BF16_BINV, MAX_VERIFY, "gemm_act/bf12");
                 return;
             }
-            W::Nvfp4 { .. } | W::Fp8 { .. } | W::Fp8Blk { .. } | W::Bf12 { .. } => {
+            W::Int8Grp { data, grp_scale, k32: true, .. } if batch <= MAX_VERIFY => {
+                self.launch_gemm_i8g128(
+                    d(out), *data.device_ptr() as u64, d(grp_scale), d(x),
+                    outn, inn, batch, 0u64,
+                );
+                crate::dispatch_assert::record(crate::dispatch_assert::FMT_FP8, batch,
+                    crate::dispatch_assert::ARM_MMA, MAX_VERIFY, "gemm_act/i8g128");
+                return;
+            }
+            W::Mx8 { data, blk_scale, .. } if batch <= MAX_VERIFY => {
+                self.launch_gemm_mx8(
+                    d(out), *data.device_ptr() as u64, *blk_scale.device_ptr() as u64, d(x),
+                    outn, inn, batch, 0u64,
+                );
+                crate::dispatch_assert::record(crate::dispatch_assert::FMT_FP8, batch,
+                    crate::dispatch_assert::ARM_MMA, MAX_VERIFY, "gemm_act/mx8");
+                return;
+            }
+            W::Q2 { codes, scales, .. } if batch <= MAX_VERIFY => {
+                self.launch_gemm_q2(d(out), *codes.device_ptr() as u64, *scales.device_ptr() as u64,
+                                    d(x), outn, inn, batch, 0);
+                crate::dispatch_assert::record(crate::dispatch_assert::FMT_Q2, batch,
+                    crate::dispatch_assert::ARM_MMA, MAX_VERIFY, "gemm_act/q2");
+                return;
+            }
+            W::Nvfp4 { .. } | W::Fp8 { .. } | W::Fp8Blk { .. } | W::Bf12 { .. } | W::Int8Grp { .. } | W::Mx8 { .. } | W::Q2 { .. } => {
                 // F8 diagnostic (--trace-wide): a quantized GEMM reached the PREFILL branch.
                 // Prints shape+caller for the first calls — catches any decode/verify-width leak.
                 static WIDE_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -316,8 +1140,9 @@ impl GpuModel {
                 }
                 let dfmt = match w {
                     W::Nvfp4 { .. } => crate::dispatch_assert::FMT_NVFP4,
-                    W::Fp8 { .. } => crate::dispatch_assert::FMT_FP8,
+                    W::Fp8 { .. } | W::Int8Grp { .. } | W::Mx8 { .. } => crate::dispatch_assert::FMT_FP8,
                     W::Bf12 { .. } => crate::dispatch_assert::FMT_BF16,
+                    W::Q2 { .. } => crate::dispatch_assert::FMT_Q2,
                     _ => crate::dispatch_assert::FMT_FP8_BLK,
                 };
                 crate::dispatch_assert::record(dfmt, batch,
@@ -331,16 +1156,27 @@ impl GpuModel {
         let w = match w { W::Bf16(b) => b, _ => unreachable!() };
 
         if batch <= BINV_BATCH {
-            if outn >= 16 && inn % 8 == 0 {
+            let use_tc_bf16 = self.in_concurrent_decode.load(std::sync::atomic::Ordering::Relaxed)
+                && batch >= 8
+                && inn % 16 == 0
+                && !crate::numerics::numerics_bitwise();
+            if use_tc_bf16 {
+                blaunch!(self, "gemm_bf16_mma_det_b", (outn.div_ceil(16) as u32, batch.div_ceil(16) as u32, 1), (256, 1, 1), 0,
+                    (d(out), d(w), d(x), outn as i32, inn as i32, batch as i32));
+            } else if outn >= 1 && inn % 8 == 0 {
                 blaunch!(self, "gemm_bf16_vec_b", (outn.div_ceil(4) as u32, batch.div_ceil(16) as u32, 1), (128,1,1), 0,
                     (d(out), d(w), d(x), outn as i32, inn as i32, batch as i32));
             } else if inn % 16 == 0 {
                 blaunch!(self, "gemm_bf16_mma_det_b", (outn.div_ceil(16) as u32, batch.div_ceil(16) as u32, 1), (256,1,1), 0,
                     (d(out), d(w), d(x), outn as i32, inn as i32, batch as i32));
             } else {
-                let smem = (batch * 256 * 4) as u32;
-                blaunch!(self, "gemm_binv_b", (outn as u32,1,1), (256,1,1), smem,
-                    (d(out), d(w), d(x), outn as i32, inn as i32, batch as i32));
+                for c0 in (0..batch).step_by(16) {
+                    let cb = 16usize.min(batch - c0);
+                    let smem = (cb * 256 * 4) as u32;
+                    blaunch!(self, "gemm_binv_b", (outn as u32,1,1), (256,1,1), smem,
+                        (d(out) + (c0 * outn) as u64 * 2, d(w),
+                         d(x) + (c0 * inn) as u64 * 2, outn as i32, inn as i32, cb as i32));
+                }
             }
             crate::dispatch_assert::record(crate::dispatch_assert::FMT_BF16, batch,
                 crate::dispatch_assert::ARM_BF16_BINV, MAX_VERIFY, "gemm_act/bf16-binv");
@@ -359,8 +1195,8 @@ impl GpuModel {
                 blaunch!(self, "gemm_bf16_mma_det_b", (outn.div_ceil(16) as u32, batch.div_ceil(16) as u32, 1), (256,1,1), 0,
                     (d(out), d(w), d(x), outn as i32, inn as i32, batch as i32));
             } else {
-                for c0 in (0..batch).step_by(BINV_BATCH) {
-                    let cb = BINV_BATCH.min(batch - c0);
+                for c0 in (0..batch).step_by(16) {
+                    let cb = 16usize.min(batch - c0);
                     let smem = (cb * 256 * 4) as u32;
                     blaunch!(self, "gemm_binv_b", (outn as u32,1,1), (256,1,1), smem,
                         (d(out) + (c0 * outn) as u64 * 2, d(w),
@@ -369,6 +1205,22 @@ impl GpuModel {
             }
             crate::dispatch_assert::record(crate::dispatch_assert::FMT_BF16, batch,
                 crate::dispatch_assert::ARM_BF16_SLICE, MAX_VERIFY, "gemm_act/bf16-slice");
+            return;
+        }
+        if crate::numerics::numerics_bitwise() {
+            use cudarc::cublaslt::sys as ltsys;
+            crate::numerics::cublaslt_gemm_canonical(
+                self.stream.stream,
+                OP::CUBLAS_OP_T, OP::CUBLAS_OP_N,
+                outn as i32, batch as i32, inn as i32,
+                1.0,
+                d(w), ltsys::cudaDataType_t::CUDA_R_16BF, inn as i64, 0,
+                d(x), ltsys::cudaDataType_t::CUDA_R_16BF, inn as i64, 0,
+                0.0,
+                d(out), ltsys::cudaDataType_t::CUDA_R_16BF, outn as i64, 0,
+                1,
+                ltsys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+            ).expect("canonical gemm bf16 act");
             return;
         }
         let cfg = GemmConfig::<half::bf16> {
@@ -389,7 +1241,11 @@ impl GpuModel {
     pub(super) fn gemm_act_pdl(&self, w: &W, x: &B, out: &mut B, inn: usize, outn: usize, batch: usize) {
         if let W::Nvfp4 { qweight, scales, gs, .. } = w {
             if batch <= MAX_VERIFY && self.mxfp4.is_none() {
-                let _rot_guard; let x: &B = if self.is_rotated(w) { _rot_guard = self.rot_x(x, inn, batch); &*_rot_guard } else { x };
+                let _rot_guard;
+                let x: &B = match self.rot_x_for(w, x, inn, batch) {
+                    Some(g) => { _rot_guard = g; &*_rot_guard }
+                    None => x,
+                };
                 self.launch_gemm_fp4_pdl(d(out), *qweight.device_ptr() as u64, *scales.device_ptr() as u64,
                                          d(gs), d(x), outn, inn, batch, 0);
                 return;
@@ -413,16 +1269,32 @@ impl GpuModel {
             // there; quantized weights are already batch-invariant via the mma path.
             _ => { self.gemm_act(w, x, out, inn, outn, batch); return; }
         };
-        if outn >= 16 && inn % 8 == 0 {
+        let use_tc_bf16 = self.in_concurrent_decode.load(std::sync::atomic::Ordering::Relaxed)
+            && batch >= 8
+            && inn % 16 == 0
+            && !crate::numerics::numerics_bitwise();
+        if use_tc_bf16 {
+            blaunch!(self, "gemm_bf16_mma_det_b", (outn.div_ceil(16) as u32, batch.div_ceil(16) as u32, 1), (256, 1, 1), 0,
+                (d(out), d(w), d(x), outn as i32, inn as i32, batch as i32));
+        } else if is_high_sm_gpu()
+            && outn >= 32 && outn <= 512 && inn >= 1024 && inn % 8 == 0
+        {
+            blaunch!(self, "gemm_bf16_vec_hi_b", (outn as u32, batch.div_ceil(8) as u32, 1), (256, 1, 1), 0,
+                (d(out), d(w), d(x), outn as i32, inn as i32, batch as i32));
+        } else if outn >= 1 && inn % 8 == 0 {
             blaunch!(self, "gemm_bf16_vec_b", (outn.div_ceil(4) as u32, batch.div_ceil(16) as u32, 1), (128,1,1), 0,
                 (d(out), d(w), d(x), outn as i32, inn as i32, batch as i32));
         } else if inn % 16 == 0 {
             blaunch!(self, "gemm_bf16_mma_det_b", (outn.div_ceil(16) as u32, batch.div_ceil(16) as u32, 1), (256,1,1), 0,
                 (d(out), d(w), d(x), outn as i32, inn as i32, batch as i32));
         } else {
-            let smem = (batch * 256 * 4) as u32;
-            blaunch!(self, "gemm_binv_b", (outn as u32,1,1), (256,1,1), smem,
-                (d(out), d(w), d(x), outn as i32, inn as i32, batch as i32));
+            for c0 in (0..batch).step_by(16) {
+                let cb = 16usize.min(batch - c0);
+                let smem = (cb * 256 * 4) as u32;
+                blaunch!(self, "gemm_binv_b", (outn as u32,1,1), (256,1,1), smem,
+                    (d(out) + (c0 * outn) as u64 * 2, d(w),
+                     d(x) + (c0 * inn) as u64 * 2, outn as i32, inn as i32, cb as i32));
+            }
         }
     }
 }

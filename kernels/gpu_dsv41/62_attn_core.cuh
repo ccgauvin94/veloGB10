@@ -15,6 +15,20 @@
 #pragma once
 
 #define D41A_FULL 0xffffffffu
+#define D41A_LOG2E 1.4426950408889634074f
+
+// Certunda (2612.12468) integer ceiling base-2 softmax helpers: exact power-of-2 rescaling (0-ULP
+// mantissa shift across tile/split merges) and single-instruction ex2.approx.ftz.f32.
+__device__ __forceinline__ float d41a_pow2_nonpos(float d) {
+    if (d <= -126.0f) return 0.0f;
+    const int k = __float2int_rn(d);
+    return __uint_as_float((unsigned)(127 + k) << 23);
+}
+__device__ __forceinline__ float d41a_exp2(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
 
 // Per-thread softmax state of one split (or of the merged total).
 struct d41a_acc {
@@ -84,21 +98,26 @@ __device__ __forceinline__ void d41a_block(unsigned char* sm, const d41a_row& r,
             a1 = __fadd_rn(a1, sv[dq * 16 * D41A_SP_STRIDE + 1]);
         }
         const volatile int* kvf = reinterpret_cast<const volatile int*>(sm + D41A_SM_KV);
-        const float s0 = kvf[k0] != 0 ? __fmul_rn(a0, scale) : -INFINITY;
-        const float s1 = kvf[k0 + 1] != 0 ? __fmul_rn(a1, scale) : -INFINITY;
+        const float scale2 = __fmul_rn(scale, D41A_LOG2E);
+        const float s0 = kvf[k0] != 0 ? __fmul_rn(a0, scale2) : -INFINITY;
+        const float s1 = kvf[k0 + 1] != 0 ? __fmul_rn(a1, scale2) : -INFINITY;
         float bm = fmaxf(s0, s1);
 #pragma unroll
         for (int o = 16; o >= 1; o >>= 1) bm = fmaxf(bm, __shfl_xor_sync(D41A_FULL, bm, o));
-        const float mn = fmaxf(A.om, bm);
-        const float corr = expf(A.om - mn);
-        const float p0 = expf(s0 - mn), p1 = expf(s1 - mn);
-        float bs = __fadd_rn(p0, p1);
+        const float mn = (bm > -1e29f) ? fmaxf(A.om, ceilf(bm)) : A.om;
+        const float corr = d41a_pow2_nonpos(A.om - mn);
+        const float p0 = (s0 > -1e29f) ? d41a_exp2(s0 - mn) : 0.f;
+        const float p1 = (s1 > -1e29f) ? d41a_exp2(s1 - mn) : 0.f;
+        const unsigned p_pack = d41a_pack_bf16x2(p0, p1);
+        const float pr0 = __bfloat162float(__ushort_as_bfloat16((unsigned short)(p_pack & 0xFFFFu)));
+        const float pr1 = __bfloat162float(__ushort_as_bfloat16((unsigned short)(p_pack >> 16)));
+        float bs = __fadd_rn(pr0, pr1);
 #pragma unroll
         for (int o = 16; o >= 1; o >>= 1) bs = __fadd_rn(bs, __shfl_xor_sync(D41A_FULL, bs, o));
         A.ol = __fmaf_rn(A.ol, corr, bs);
         A.om = mn;
         // P row h (bf16) over the first 128 B of SP quarter 0 row h (read above by this warp only)
-        *reinterpret_cast<volatile unsigned*>(sm + d41a_swz_p(h, lane >> 2) + 4 * (lane & 3)) = d41a_pack_bf16x2(p0, p1);
+        *reinterpret_cast<volatile unsigned*>(sm + d41a_swz_p(h, lane >> 2) + 4 * (lane & 3)) = p_pack;
         if (lane == 0) { hs[h] = corr; hs[16 + h] = mn; hs[32 + h] = A.ol; }
     }
     __syncthreads();
@@ -151,8 +170,8 @@ __device__ __forceinline__ void d41a_acc_load_ml(const unsigned char* sm, d41a_a
 //   Mn = max(M, m); e = exp(M - Mn); f = exp(m - Mn); L = fma(L, e, l * f); O = fma(O, e, a * f); M = Mn
 __device__ __forceinline__ void d41a_merge(d41a_acc& T, const d41a_acc& S) {
     const float n0 = fmaxf(T.m0, S.m0), n1 = fmaxf(T.m1, S.m1);
-    const float e0 = expf(T.m0 - n0), f0 = expf(S.m0 - n0);
-    const float e1 = expf(T.m1 - n1), f1 = expf(S.m1 - n1);
+    const float e0 = d41a_pow2_nonpos(T.m0 - n0), f0 = d41a_pow2_nonpos(S.m0 - n0);
+    const float e1 = d41a_pow2_nonpos(T.m1 - n1), f1 = d41a_pow2_nonpos(S.m1 - n1);
     T.l0 = __fmaf_rn(T.l0, e0, __fmul_rn(S.l0, f0));
     T.l1 = __fmaf_rn(T.l1, e1, __fmul_rn(S.l1, f1));
 #pragma unroll
@@ -218,7 +237,7 @@ __device__ __forceinline__ void d41a_epilogue(const unsigned char* sm, const d41
         const float M = hh ? T.m1 : T.m0;
         const float Ls = hh ? T.l1 : T.l0;
         const float sink = reinterpret_cast<const volatile float*>(sm + D41A_SM_SK)[r0 + 8 * hh];
-        const float Lf = __fadd_rn(Ls, expf(sink - M));
+        const float Lf = __fadd_rn(Ls, d41a_exp2(__fmul_rn(sink, D41A_LOG2E) - M));
         float x[4][2];
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {

@@ -68,21 +68,38 @@ pub fn b32_pack_bf16(bits: &[u16], n: usize, k: usize) -> (Vec<u16>, usize) {
     let ntiles = n.div_ceil(16);
     let g_cnt = k / 32;
     let mut out = vec![0u16; ntiles * g_cnt * 512];
-    for t in 0..ntiles {
-        for g in 0..g_cnt {
-            let gbase = (t * g_cnt + g) * 512;
-            for h in 0..2usize {
-                for lane in 0..32usize {
-                    let (gid, tig) = (lane >> 2, lane & 3);
-                    let row = t * 16 + h * 8 + gid;
-                    if row < n {
-                        let src = &bits[row * k + g * 32 + tig * 8..row * k + g * 32 + tig * 8 + 8];
-                        let dst = &mut out[gbase + h * 256 + lane * 8..gbase + h * 256 + lane * 8 + 8];
-                        dst.copy_from_slice(src);
+    let pack_range = |t_lo: usize, t_hi: usize, dst_base: *mut u16| {
+        for t in t_lo..t_hi {
+            for g in 0..g_cnt {
+                let gbase = (t * g_cnt + g) * 512;
+                for h in 0..2usize {
+                    for lane in 0..32usize {
+                        let (gid, tig) = (lane >> 2, lane & 3);
+                        let row = t * 16 + h * 8 + gid;
+                        if row < n {
+                            let src =
+                                &bits[row * k + g * 32 + tig * 8..row * k + g * 32 + tig * 8 + 8];
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    dst_base.add(gbase + h * 256 + lane * 8),
+                                    8,
+                                )
+                            };
+                            dst.copy_from_slice(src);
+                        }
                     }
                 }
             }
         }
+    };
+    let out_ptr = crate::host_pool::SendMutPtr(out.as_mut_ptr());
+    if ntiles >= 16 {
+        crate::host_pool::parallel_for_all_cores(ntiles, 4, 20, |lo, hi| {
+            let p = &out_ptr;
+            pack_range(lo, hi, p.0);
+        });
+    } else {
+        pack_range(0, ntiles, out_ptr.0);
     }
     (out, ntiles)
 }
@@ -235,14 +252,47 @@ pub fn b32_pack_nvfp4(q_rm: &[u8], s_rm: &[u8], n: usize, k: usize) -> (Vec<u8>,
 
 /// Fast per-output-row 4/6-MSE NVFP4 quantizer (`[n, k]` f32 -> `(codes [n, k/2], scales [n, k/16], gs_row [ntiles*16])`).
 /// Eliminates the `4,562x-6,910x` Q/K vs V scale crush in fused QKV / `all_kv_proj` matrices at zero K-loop ALU cost!
+    /// Compute per-row NVFP4 global scales `(amax / 1536.0)` across full `[n, k]` rows
+    /// prior to column-sharded TP slicing so TP>1 matches TP=1 `s2` parity.
+pub fn nvfp4_row_global_scales_per_row(w: &[f32], n: usize, k: usize) -> Vec<f32> {
+    assert_eq!(w.len(), n * k);
+    (0..n)
+        .map(|r| {
+            let mut rmax = 0.0f32;
+            for &x in &w[r * k..(r + 1) * k] {
+                rmax = rmax.max(x.abs());
+            }
+            if rmax == 0.0 {
+                1.0f32
+            } else {
+                (rmax / 1536.0f32).max(1e-20f32)
+            }
+        })
+        .collect()
+}
+
 pub fn quantize_nvfp4_46mse_per_row(
     w: &[f32],
     n: usize,
     k: usize,
     max_threads: usize,
 ) -> (Vec<u8>, Vec<u8>, Vec<f32>) {
+    quantize_nvfp4_46mse_with_gs(w, n, k, None, max_threads)
+}
+
+/// Same per-row 4/6 MSE NVFP4 quantization with optional full-row precomputed `gs_override`.
+pub fn quantize_nvfp4_46mse_with_gs(
+    w: &[f32],
+    n: usize,
+    k: usize,
+    gs_override: Option<&[f32]>,
+    max_threads: usize,
+) -> (Vec<u8>, Vec<u8>, Vec<f32>) {
     assert_eq!(w.len(), n * k);
     assert!(k % 32 == 0);
+    if let Some(gs) = gs_override {
+        assert!(gs.len() >= n, "gs_override len {} < n={n}", gs.len());
+    }
     let ntiles = n.div_ceil(16);
     let mut codes = vec![0u8; n * (k / 2)];
     let mut scales = vec![0u8; n * (k / 16)];
@@ -333,10 +383,11 @@ pub fn quantize_nvfp4_46mse_per_row(
                         rmax = rmax.max(x.abs());
                     }
                     if rmax == 0.0 {
-                        g_chunk[r] = 1.0f32;
+                        g_chunk[r] = gs_override.map_or(1.0f32, |g| g[r0 + r].max(1e-20f32));
                         continue;
                     }
-                    let gs = (rmax / 1536.0f32).max(1e-20f32);
+                    let gs = gs_override
+                        .map_or_else(|| (rmax / 1536.0f32).max(1e-20f32), |g| g[r0 + r].max(1e-20f32));
                     g_chunk[r] = gs;
                     for b in 0..nb {
                         let blk = &wr[b * 16..(b + 1) * 16];

@@ -490,7 +490,7 @@ pub(super) fn dsv4_tp_serve_server(
     if gb10_inference::boot_report::debug() {
         println!("[dsv4-server] model ID: {model_id_str}");
     }
-    let dev = CudaDevice::new(0)?;
+    let dev = CudaDevice::new(gb10_inference::tp::cuda_device_ordinal())?;
     // max_seq_len (KV-ring depth): env --max-seq-len (operator override) > the shipped
     // TpConfig (--max-seq-len on the head, zero-config to the node) > 4096.
     let max_seq_len = gb10_inference::opts::var(gb10_inference::opt!("max-seq-len")).ok()

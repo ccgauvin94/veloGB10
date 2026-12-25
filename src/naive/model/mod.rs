@@ -99,8 +99,8 @@ pub struct GpuIndexer {
     pub wp: GpuQuad,
     pub kn_w: CudaSlice<u16>,
     pub kn_b: CudaSlice<u16>,
-    pub kq: CudaSlice<u8>,   // [max_pos][ihd]
-    pub ks: CudaSlice<f32>,  // [max_pos]
+    pub kq: crate::kv_vmm::planes::KvBuf<u8>,   // [max_pos][ihd]
+    pub ks: CudaSlice<f32>,                     // [max_pos] (tiny sidecar: 4 B/row)
 }
 
 pub struct GpuMoe {
@@ -122,6 +122,11 @@ pub struct GpuMoe {
     pub mi_l: usize,
     /// the experts held on this rank (the local index space of `offs_g` / `offs_d`): all of them under expert TP
     pub el: usize,
+    /// Optional `moe_tier::BlobTierManager` layer index + persistent per-local-expert L1 u16 word offset tables.
+    pub tier_layer: Option<usize>,
+    pub tier_offs_g: Option<CudaSlice<u64>>,
+    pub tier_offs_u: Option<CudaSlice<u64>>,
+    pub tier_offs_d: Option<CudaSlice<u64>>,
 }
 
 /// Expert TP resolution for a load: a shipped shard says it in its deal (`NaivePack::etp`); the whole pack (the head,
@@ -150,8 +155,8 @@ pub struct GpuLayer {
     pub sink: Option<CudaSlice<u16>>,
     pub idx: Option<GpuIndexer>,
     pub mlp: GpuMlp,
-    pub kc: CudaSlice<u16>,
-    pub vc: CudaSlice<u16>,
+    pub kc: crate::kv_vmm::planes::KvBuf<u16>,
+    pub vc: crate::kv_vmm::planes::KvBuf<u16>,
     pub slots: usize, // S
 }
 
@@ -186,6 +191,48 @@ pub struct GpuModel {
     pub sids_buf: CudaSlice<i32>,
     /// F13: the fused split-K combine's per-tile arrival counters (zeroed once; self-resetting)
     pub fuse_cnt: CudaSlice<i32>,
+    /// Opt-in inline block-16 NVFP4 KV cache (`--kv-cache nvfp4`: `108 B/row` K @ `hd=192`, `72 B/row` V @ `vd=128`).
+    pub kv_nvfp4: bool,
+    /// Shared CUDA VMM pool backing DSA layers' `kc`, `vc`, `kq` slabs (`--kv-pool lazy|full`; declared AFTER `layers` for clean drop order).
+    pub vmm_pool: Option<crate::kv_vmm::planes::PlanePool>,
+    /// Optional UMA-HiDraft middle DSA-layer score reducer (0 B `k_page_mean`; reduces `nv_idx_score` directly).
+    pub hidraft: Option<crate::hidraft::HidraftTrunkScorer>,
+    /// Optional format-agnostic `BlobTierManager` streaming EXL3 expert trellises (L1 VRAM <-> L2 RAM / L3 NVMe).
+    pub blob_tier: Option<Arc<crate::moe_tier::BlobTierManager>>,
+}
+
+impl GpuModel {
+    /// Initialize UMA-HiDraft middle DSA-layer score reducer before decode graph capture.
+    pub fn ensure_hidraft(&mut self) -> Result<()> {
+        if self.hidraft.is_some() {
+            return Ok(());
+        }
+        let dsa_layers: Vec<usize> = (0..self.cfg.num_layers)
+            .filter(|&l| matches!(self.cfg.attn[l], crate::naive::config::AttnKind::Dsa))
+            .collect();
+        if dsa_layers.is_empty() {
+            return Ok(());
+        }
+        let mid_layer = dsa_layers[dsa_layers.len() / 2];
+        self.hidraft = Some(crate::hidraft::HidraftTrunkScorer::new_dsa(
+            &self.dev,
+            mid_layer,
+            self.max_pos,
+            MAX_ROWS,
+        )?);
+        Ok(())
+    }
+    /// Stored `u16` elements per head-token row in `kc` (`hd` for F16, `(hd * 9) / 32 = 54` for inline NVFP4).
+    #[inline]
+    pub fn kv_k_u16(&self) -> usize {
+        if self.kv_nvfp4 { (self.cfg.head_dim * 9) / 32 } else { self.cfg.head_dim }
+    }
+
+    /// Stored `u16` elements per head-token row in `vc` (`vd` for F16, `(vd * 9) / 32 = 36` for inline NVFP4).
+    #[inline]
+    pub fn kv_v_u16(&self) -> usize {
+        if self.kv_nvfp4 { (self.cfg.v_head_dim * 9) / 32 } else { self.cfg.v_head_dim }
+    }
 }
 
 // The stream handle is only ever used from the thread that owns the model (the serve loop / a probe).

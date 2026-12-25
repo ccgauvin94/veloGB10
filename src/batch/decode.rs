@@ -12,30 +12,38 @@ impl BatchScheduler {
     fn schema_decode_masks(&self, batch_idx: &[usize]) -> (Vec<u32>, Vec<i32>, bool) {
         let words = crate::gpu::mask_words_for(self.gpu.cfg().vocab_size);
         let any = batch_idx.iter()
-            .any(|&i| self.lanes[i].as_ref().map_or(false, |l| l.schema.is_some()));
+            .any(|&i| self.lanes[i].as_ref().map_or(false, |l| l.is_schema_armed()));
         if !any { return (Vec::new(), Vec::new(), false); }
         let mut w = vec![0u32; words * batch_idx.len()];
         let mut f = vec![0i32; batch_idx.len()];
         for (k, &i) in batch_idx.iter().enumerate() {
             if let Some(l) = self.lanes[i].as_ref() {
-                if let Some(sm) = &l.schema {
-                    let bits = sm.allowed(l.schema_state);
-                    let len = bits.len().min(words);
-                    w[k * words..k * words + len].copy_from_slice(&bits[..len]);
-                    f[k] = 1;
+                if l.is_schema_armed() {
+                    if let Some(sm) = &l.schema {
+                        let bits = sm.allowed(l.schema_state);
+                        let len = bits.len().min(words);
+                        w[k * words..k * words + len].copy_from_slice(&bits[..len]);
+                        f[k] = 1;
+                    }
                 }
             }
         }
         (w, f, true)
     }
 
-    /// W2: advance a lane's schema FSM by the tokens it just COMMITTED. Returns true when the
-    /// document is complete (the turn is over: the JSON is finished) or the machine hit a state
-    /// that can never be completed.
+    /// W2 + Wave D2: advance a lane's schema FSM by the tokens it just COMMITTED. Handles deferred
+    /// schemas (arms when `defer_until` arrives) and returns true when the JSON document is complete
+    /// or reached a dead state.
     pub(super) fn schema_advance(&mut self, i: usize, toks: &[u32]) -> bool {
         let lane = self.lanes[i].as_mut().unwrap();
         let sm = match lane.schema.clone() { Some(sm) => sm, None => return false };
         for &t in toks {
+            if !lane.schema_armed {
+                if sm.defer_until() == Some(t) {
+                    lane.schema_armed = true;
+                }
+                continue;
+            }
             lane.schema_state = match sm.step(lane.schema_state, t) {
                 Some(ns) => ns,
                 None => {
@@ -45,7 +53,7 @@ impl BatchScheduler {
                 }
             };
         }
-        sm.is_complete(lane.schema_state)
+        lane.schema_armed && sm.is_complete(lane.schema_state)
     }
 
     /// Wave 3 (#3): Ensure `df2`'s active ring holds lane `i`'s committed prefix at `lane.pos`.
@@ -81,6 +89,13 @@ impl BatchScheduler {
     pub(super) fn decode_step(&mut self, b: usize) {
         crate::metrics::sched_step(); // v0.7.3 gauge: rounds + busy
         crate::thermal::pace(); // NIGHT1: the thermal governor (once per scheduler step)
+        // Shared KV pool map-ahead: every arm below writes at or just past a lane's
+        // position — map the extent here, the one place all decode rounds pass. If the
+        // pool cannot grow, ONE victim lane ends finish=length per iteration so survivors continue.
+        let b = self.kv_pool_decode_sweep(b);
+        if b == 0 {
+            return;
+        }
         let mut finished = vec![false; b];
         // Cancel lanes whose client is gone (disconnect, or the SSE generator dropped the receiver
         // on a stop-string hit): every send would silently fail and the lane would otherwise decode
@@ -100,8 +115,25 @@ impl BatchScheduler {
                     && !self.lanes[i].as_ref().map_or(false, |l| l.tp_cancelled || l.tx.is_closed()) {
                     crate::metrics::stream_backlog_cancel();
                     crate::reprintln!("[req] lane {i}: stream cancelled — unconsumed event backlog at the --stream-backlog-events limit (reader stalled; LR-5)");
+                    if let Some(l) = self.lanes[i].as_mut() {
+                        l.finish_reason = "error: stream backlog exceeded";
+                    }
                 }
                 finished[i] = true;
+            } else if let Some(l) = self.lanes[i].as_mut() {
+                // PR #70 universal budget & prefill-EOS guard (T=0 AND T>0, all Phase-A drafters & Phase-B):
+                // a lane that already emitted an EOS token or met its budget on prefill's first token
+                // finishes here before any speculative or decode round can emit an extra token.
+                if l.generated == 1
+                    && self.eos.contains(&l.last_tok)
+                    && crate::request_opts::eos_stop_allowed(0, l.min_new, l.ignore_eos)
+                {
+                    l.finish_reason = "stop";
+                    finished[i] = true;
+                } else if l.generated >= l.max_new {
+                    l.finish_reason = "length";
+                    finished[i] = true;
+                }
             }
         }
 
@@ -132,14 +164,16 @@ impl BatchScheduler {
         //  MAX_VERIFY/p − 1), default OFF pending the promote-or-kill measurement. The b==1
         //  split stands only for the ROUND-based drafters (df2/dspark own one shared ring).)
         let policy_active = self.mtp.active();
+        let ext_active = self.mtp.ext_active();
         // S5F: which speculation source is live THIS step. DFlash2 (S4F's integrated round) runs
         // ONLY at b==1 (AGENTS §4 — same as the MTP chain), for a lane that primed the round and
         // never went stale. The MTP path stays live for the Mtp/Dspark sources AND as the DFlash2
         // fallback (unprimed lane, failed prime, or a lane that went stale). Plain never speculates.
         let src = self.mtp.spec_source();
-        let df2_live = policy_active && is_df2_src(src) && self.df2.is_some() && b == 1
+        let df2_live = ext_active && is_df2_src(src) && self.df2.is_some() && b == 1
+            && !finished[0]
             && !self.lanes.get(0).and_then(|l| l.as_ref())
-                   .map_or(false, |l| l.schema.is_some());
+                   .map_or(false, |l| l.is_schema_armed() || l.think_near_budget() || l.logprobs.is_some());
         // Cadence (`--cadence auto|on|off`, default auto): extend packed multi-lane DWarp beyond
         // the legacy c <= 4 cap inside ONE MAX_VERIFY=16 forest verify (exact Leviathan T>0 +
         // greedy T=0, SPMD-identical). Live GB10 A/Bs on BOTH TP=1 (152 vs 163 tok/s) AND TP=2
@@ -155,8 +189,9 @@ impl BatchScheduler {
                 _ => 1u8, // auto
             }
         });
+        let mv_live = self.max_verify_live;
         let max_batched_p = self.df2.as_ref().map_or(0, |d| {
-            (2..=8).rev().find(|&k| d.packed_b_lane_for(k).is_some()).unwrap_or(0)
+            (2..=32).rev().find(|&k| d.packed_ragged_cap(k, mv_live).is_some() || d.packed_b_lane_for(k, mv_live).is_some()).unwrap_or(0)
         });
         let max_packed_lanes = match cadence_mode {
             0 => 4usize,
@@ -165,7 +200,7 @@ impl BatchScheduler {
                     self.cadence_cooldown -= 1;
                     4usize
                 } else if m == 2 {
-                    8usize
+                    max_batched_p.max(8)
                 } else if max_batched_p >= 5 {
                     max_batched_p
                 } else if crate::dflash2::hidden() <= 1024 {
@@ -175,7 +210,7 @@ impl BatchScheduler {
                 }
             }
         };
-        let df2_packed_lanes: Vec<usize> = if policy_active
+        let df2_packed_lanes: Vec<usize> = if ext_active
             && is_df2_src(src)
             && self.df2.is_some()
             && self.df2_sink_tree.is_some()
@@ -186,7 +221,12 @@ impl BatchScheduler {
         {
             (0..b).filter(|&i| {
                 let Some(l) = self.lanes[i].as_ref() else { return false; };
-                if !l.df2_primed || l.df2_stale || l.schema.is_some() || finished[i] {
+                if !l.df2_primed || l.df2_stale || l.is_schema_armed() || l.think_near_budget() || l.logprobs.is_some() || finished[i] {
+                    return false;
+                }
+                // NUMERICS-BITWISE: packed forest verifies sampled lanes by ratio rule; a sampled
+                // lane in a batch decodes plain (position-keyed draws == solo stream).
+                if crate::numerics::numerics_bitwise() && !l.greedy {
                     return false;
                 }
                 let eff = df2_effective_src(src, l.domain, self.prose_lane_greedy, l.greedy);
@@ -201,22 +241,19 @@ impl BatchScheduler {
             let _ = self.ensure_df2_ring_for_lane(0);
         }
         // WI1: the DSpark lane owns the step exactly like df2_live (b==1, primed, not stale).
-        let dspark_live = policy_active && !df2_live && !df2_packed_live && src == SpecSource::Dspark
-            && self.dspark.is_some() && b == 1
+        let dspark_live = ext_active && !df2_live && !df2_packed_live && src == SpecSource::Dspark
+            && self.dspark.is_some() && b == 1 && !finished[0]
             && !self.lanes.get(0).and_then(|l| l.as_ref())
-                   .map_or(false, |l| l.schema.is_some());
-        // P14: the DFlash v1 lane is a single-sequence block drafter — b == 1 only, exactly like
-        // the other round-based lanes (AGENTS §4: above one lane, batching beats speculation).
-        // W2 (Phase 13): a lane step that does not arm the JSON-schema mask would emit
-        // UNCONSTRAINED tokens for a schema request (`df2/dspark/dflash/tree/forest/sampled` lane
-        // steps are schema-blind today; only the greedy MTP chain step is wired). A schema lane is
-        // therefore kept OFF every schema-blind source: it is served by the MTP chain when that is
-        // live, else by the masked Phase-B decode — never silently by an unmasked lane.
+                   .map_or(false, |l| l.is_schema_armed() || l.think_near_budget() || l.logprobs.is_some());
         let schema_lane = self.lanes.get(0).and_then(|l| l.as_ref())
-            .map_or(false, |l| l.schema.is_some() && b == 1);
-        let dflash_live = policy_active && !df2_live && !df2_packed_live && !dspark_live && src == SpecSource::DFlash
-            && self.dflash.is_some() && b == 1 && !schema_lane;
-        let mtp_live = policy_active && !df2_live && !df2_packed_live && !dspark_live && !dflash_live && src != SpecSource::Plain;
+            .map_or(false, |l| l.is_schema_armed() && b == 1);
+        let logprobs_lane0 = self.lanes.get(0).and_then(|l| l.as_ref())
+            .map_or(false, |l| l.logprobs.is_some() && b == 1);
+        let think_boundary_lane0 = self.lanes.get(0).and_then(|l| l.as_ref())
+            .map_or(false, |l| l.think_near_budget() && b == 1);
+        let dflash_live = ext_active && !df2_live && !df2_packed_live && !dspark_live && src == SpecSource::DFlash
+            && self.dflash.is_some() && b == 1 && !finished[0] && !schema_lane && !think_boundary_lane0 && !logprobs_lane0;
+        let mtp_live = policy_active && self.mtp.head_present() && !df2_live && !df2_packed_live && !dspark_live && !dflash_live && src != SpecSource::Plain;
         // `served[i]` = lane i was served by Phase A (speculation) this step — Phase B decodes
         // exactly the lanes Phase A did NOT serve (a lane is never double-served, never stranded).
         let mut served = vec![false; b];
@@ -237,7 +274,12 @@ impl BatchScheduler {
         // forced-token chains (`|V_valid| == 1`, 100% lossless at any T>=0) and DWarp schema-spliced
         // drafts verified under `set_verify_mask` BEFORE falling back to MTP or Phase-B decode.
         let mut gaad_served = false;
-        if b == 1 && !finished[0] && schema_lane {
+        // NUMERICS-BITWISE: GaaD accepts sampled schema drafts by its own draws, so sampled schema
+        // lanes decode plain; greedy schema lanes keep GaaD (forced tokens == masked argmax).
+        let gaad_ok = !(crate::numerics::numerics_bitwise()
+            && self.lanes[0].as_ref().is_some_and(|l| !l.greedy));
+        if b == 1 && !finished[0] && schema_lane && !logprobs_lane0 && gaad_ok {
+            self.gpu.flush_all_gdn_journals(&mut self.state);
             if let Some(done) = self.gaad_schema_step(0) {
                 gaad_served = true;
                 served[0] = true;
@@ -253,8 +295,11 @@ impl BatchScheduler {
                 // a lane without live drafter state still takes BARE copy rounds when the verify's
                 // checkpoint band exists (MTP head present): they replace plain decode steps
                 let bare = |r: CopySkip| if self.mtp.head_present() { Ok(CopyMode::Bare) } else { Err(r) };
-                let mode = if lane.schema.is_some() {
+                let mode = if lane.is_schema_armed() || lane.think_near_budget() || lane.logprobs.is_some() {
                     Err(CopySkip::Schema)
+                } else if crate::numerics::numerics_bitwise() && !lane.greedy {
+                    // NUMERICS-BITWISE: copy-span / GaaD-tools rounds accept sampled drafts by p(draft) draws.
+                    Err(CopySkip::SpecOff)
                 } else if !policy_active {
                     bare(CopySkip::SpecOff)
                 } else if df2_live {
@@ -283,6 +328,7 @@ impl BatchScheduler {
                             p = Self::copy_tp_agree(p);
                         }
                         if let Some(p) = p {
+                            self.gpu.flush_all_gdn_journals(&mut self.state);
                             copy_served = true;
                             served[0] = true;
                             if self.copy_lane_step(0, m, &p) { finished[0] = true; }
@@ -294,6 +340,9 @@ impl BatchScheduler {
         if gaad_served || copy_served {
             // served by GaaD or copy-span this step
         } else if df2_packed_live {
+            if !self.gpu.gdn_forest_replay_enabled() {
+                self.gpu.flush_all_gdn_journals(&mut self.state);
+            }
             for &i in &df2_packed_lanes { served[i] = true; }
             for (i, fin) in self.df2_packed_step(&df2_packed_lanes) {
                 if fin { finished[i] = true; }
@@ -309,6 +358,9 @@ impl BatchScheduler {
                           self.df2.as_ref().map_or(0, |d| d.nprev()), lane.pos);
             }
             if lane.df2_primed && !lane.df2_stale && ring_ok {
+                if !self.gpu.gdn_forest_replay_enabled() || self.cov_trace {
+                    self.gpu.flush_all_gdn_journals(&mut self.state);
+                }
                 crate::metrics::df2_round();
                 served[0] = true;
                 // S8F (S6F adjudication): `DFlash2Auto` resolves to the per-request lane (greedy
@@ -318,15 +370,22 @@ impl BatchScheduler {
                 // routes GREEDY (temp-0) General requests to the greedy-draft lane (the quad
                 // sweep's +10.5% prose tau); sampled-temp General keeps the real-q walk.
                 let src = df2_effective_src(src, lane.domain, self.prose_lane_greedy, lane.greedy);
+                // NUMERICS-BITWISE: a sampled solo lane takes the coupled chain (point-mass drafts,
+                // position-keyed target draws), never the real-q walk or tree.
+                let src = if crate::numerics::numerics_bitwise() && !lane.greedy { SpecSource::DFlash2 } else { src };
                 let done = match src {
                     SpecSource::DFlash2Rq => self.df2_lane_step_sample_rq(0),
-                    // PLAN/25 Phase 1: the tree lane (greedy v0; sampled falls back to the rq walk).
+                    // Wave D2: exact 2-branch without-replacement Pivot-Tree at BOTH T == 0 and T > 0!
                     SpecSource::DFlash2Tree if lane.greedy => self.df2_tree_step(0),
+                    SpecSource::DFlash2Tree => self.df2_lane_step_sample_rq_impl(0, true),
                     _ if lane.greedy => self.df2_lane_step(0),
                     _ => self.df2_lane_step_sample(0),
                 };
                 if done { finished[0] = true; }
             } else if lane.use_mtp(true) {
+                if !self.gpu.gdn_forest_replay_enabled() || self.cov_trace {
+                    self.gpu.flush_all_gdn_journals(&mut self.state);
+                }
                 // The DFlash2 lane degraded (never primed / prime failed / went stale): serve via
                 // the MTP path — the standing directive's fallback, never a hard failure.
                 served[0] = true;
@@ -337,16 +396,23 @@ impl BatchScheduler {
                 if done { finished[0] = true; }
             }
         } else if dflash_live {
+            self.gpu.flush_all_gdn_journals(&mut self.state);
             let lane = self.lanes[0].as_ref().unwrap();
+            let frontier_ok = self.dflash_frontier_at(lane.phys, lane.pos);
             // `df2_primed` is the generic "this lane's drafter state was primed at admit" flag
             // (the v1 prime is a ctx-feature copy, the DF2 prime a ring walk — same contract).
-            if lane.greedy && (lane.df2_primed || self.dflash_prime_done) && !lane.df2_stale {
+            // Wave D2 + Wave 4: DFlash v1 runs at BOTH T == 0 AND T > 0 (exact Sun Alg. 2 block
+            // verify) and cleanly falls back to MTP if the frontier diverged (e.g. after a b >= 2 burst).
+            if crate::numerics::numerics_bitwise() && !lane.greedy {
+                // NUMERICS-BITWISE: DFlash v1 sampled verify uses its own acceptance draws, not the
+                // plain sampler's position-keyed stream: lane decodes plain (Phase B).
+                if lane.df2_primed { self.lanes[0].as_mut().unwrap().df2_stale = true; }
+            } else if (lane.df2_primed || self.dflash_prime_done) && !lane.df2_stale && frontier_ok {
                 served[0] = true;
-                let done = self.dflash_lane_step(0);
+                let done = if lane.greedy { self.dflash_lane_step(0) } else { self.dflash_lane_step_sample(0) };
                 if done { finished[0] = true; }
             } else if lane.use_mtp(true) {
-                // Unprimed (prefix-cache reuse) or stale: the standing MTP fallback — never silent,
-                // the admit path logs the reason once.
+                // Unprimed (prefix-cache miss on carry) or stale: the standing MTP fallback.
                 served[0] = true;
                 let was_primed = lane.df2_primed;
                 let is_greedy = lane.greedy;
@@ -355,13 +421,18 @@ impl BatchScheduler {
                 if done { finished[0] = true; }
             }
         } else if dspark_live {
+            self.gpu.flush_all_gdn_journals(&mut self.state);
             let lane = self.lanes[0].as_ref().unwrap();
             let ring_ok = self.dspark_ring_at(lane.pos);
             if lane.df2_primed && !lane.df2_stale && !ring_ok {
                 crate::reprintln!("[dspark] ring frontier {} != lane pos {}: lane continues on MTP",
                           self.dspark.as_ref().map_or(0, |d| d.nprev()), lane.pos);
             }
-            if lane.df2_primed && !lane.df2_stale && ring_ok {
+            if crate::numerics::numerics_bitwise() && !lane.greedy {
+                // NUMERICS-BITWISE: DSpark sampled verify uses its own acceptance draws, not the
+                // plain sampler's position-keyed stream: lane decodes plain (Phase B).
+                if lane.df2_primed { self.lanes[0].as_mut().unwrap().df2_stale = true; }
+            } else if lane.df2_primed && !lane.df2_stale && ring_ok {
                 served[0] = true;
                 // WI1 v1: the greedy drafts on greedy lanes, the q=1 rejection-sampling verify on
                 // sampled lanes (the DF2 lane pair's shape; DSpark has no tree/selector variants).
@@ -379,28 +450,42 @@ impl BatchScheduler {
             }
         } else if mtp_live {
             if self.mtp_lanes {
-                // FOREST: pack the greedy, primed, non-stale lanes (penalty carried per-column) into ONE
-                // verify. Overflow beyond the column budget and any single leftover run the single-lane
-                // MTP path, so NO eligible lane sits out (which strands it on plain decode via mtp_stale).
+                // Wave D2: pack ALL eligible primed non-schema lanes (greedy AND sampled T > 0 on
+                // BF16 LM-head models!) into ONE CUDA-graphed forest verify!
+                let allow_sampled_forest = !self.gpu.cfg().lm_head_fp32;
                 let forest: Vec<usize> = (0..b).filter(|&i| {
+                    if finished[i] { return false; }
                     let l = self.lanes[i].as_ref().unwrap();
-                    l.greedy && l.use_mtp(true)
+                    !l.is_schema_armed() && l.use_mtp(true) && (l.greedy || allow_sampled_forest)
                 }).collect();
                 for &i in &forest { served[i] = true; }
-                let take = forest.len().min(5);   // 16-column budget: p=5 ⇒ depth 2; p=6 ⇒ depth 1 (no drafts — useless)
-                if take >= 2 {
-                    let packed: Vec<usize> = forest[..take].to_vec();
-                    for (i, fin) in self.mtp_forest_step(&packed) { if fin { finished[i] = true; } }
-                    for &i in &forest[take..] { if self.mtp_lane_step(i) { finished[i] = true; } }
-                } else {
-                    for &i in &forest { if self.mtp_lane_step(i) { finished[i] = true; } }
+                // Pack up to `max_verify_live / 2` (up to 32 lanes: `32 x d=2 = 64` or `16 x d=4 = 64`)
+                // concurrent lanes into ONE CUDA-graphed forest verify (chunked if > max_pack).
+                let max_pack = (self.max_verify_live / 2).min(32).max(2);
+                let single_use_forest_j = self.gpu.gdn_forest_replay_enabled()
+                    && !self.gpu.cfg().lm_head_fp32
+                    && self.mtp.depth() >= 2
+                    && self.audit_bufs.is_none();
+                for chunk in forest.chunks(max_pack) {
+                    if chunk.len() >= 2 || (chunk.len() == 1 && single_use_forest_j) {
+                        for (i, fin) in self.mtp_forest_step(chunk) { if fin { finished[i] = true; } }
+                    } else {
+                        self.gpu.flush_all_gdn_journals(&mut self.state);
+                        let i = chunk[0];
+                        let is_g = self.lanes[i].as_ref().unwrap().greedy;
+                        let fin = if is_g { self.mtp_lane_step(i) } else { self.mtp_lane_step_sample(i) };
+                        if fin { finished[i] = true; }
+                    }
                 }
-                // Sampling (non-greedy) primed lanes keep the single-lane stochastic path (v1).
+                // Any remaining eligible lanes (schema-armed or lm_head_fp32 sampled lanes) take single-lane MTP.
                 for i in 0..b {
+                    if served[i] || finished[i] { continue; }
                     let l = self.lanes[i].as_ref().unwrap();
-                    if l.use_mtp(true) && !l.greedy {
+                    if l.use_mtp(true) {
+                        self.gpu.flush_all_gdn_journals(&mut self.state);
                         served[i] = true;
-                        if self.mtp_lane_step_sample(i) { finished[i] = true; }
+                        let fin = if l.greedy { self.mtp_lane_step(i) } else { self.mtp_lane_step_sample(i) };
+                        if fin { finished[i] = true; }
                     }
                 }
                 // A DFlash2-primed lane that just took an MTP/forest step can never resume the
@@ -411,7 +496,7 @@ impl BatchScheduler {
                         self.lanes[i].as_mut().unwrap().df2_stale = true;
                     }
                 }
-            } else if b == 1 {
+            } else if b == 1 && !finished[0] {
                 let lane = self.lanes[0].as_ref().unwrap();
                 let is_greedy = lane.greedy;
                 if mtp_dispatch_trace() {
@@ -419,6 +504,9 @@ impl BatchScheduler {
                               lane.use_mtp(true), lane.mtp_primed, lane.mtp_stale, lane.greedy, lane.schema.is_some());
                 }
                 if lane.use_mtp(true) {
+                    if !self.gpu.gdn_forest_replay_enabled() || self.cov_trace {
+                        self.gpu.flush_all_gdn_journals(&mut self.state);
+                    }
                     served[0] = true;
                     if lane.df2_primed && !lane.df2_stale {
                         // DFlash2 was live for this lane but this step runs MTP (e.g. the source
@@ -456,12 +544,29 @@ impl BatchScheduler {
 
         // Phase B: batched decode for the lanes Phase A did NOT serve (the served set is the
         // single source of truth — a source switch can never strand or double-serve a lane).
-        let batch_idx: Vec<usize> = (0..b).filter(|&i| !served[i]).collect();
+        // A lane whose budget is already spent (e.g. `max_tokens: 1`, where prefill emitted its
+        // only token — including deferred-schema lanes whose `generated == 1`) must not take a
+        // Phase-B step, which emits unconditionally and would otherwise return `max_tokens + 1`.
+        // Immediate-schema lanes start at `generated == 0 < max_new` (`max_tokens == 0` is 400).
+        for i in 0..b {
+            if !served[i] && !finished[i]
+                && self.lanes[i].as_ref().is_some_and(|l| l.generated >= l.max_new)
+            {
+                if let Some(l) = self.lanes[i].as_mut() {
+                    l.finish_reason = "length";
+                }
+                finished[i] = true;
+            }
+        }
+        let batch_idx: Vec<usize> = (0..b)
+            .filter(|&i| !served[i] && !finished[i])
+            .collect();
         if mtp_dispatch_trace() && policy_active && !batch_idx.is_empty() {
             crate::reprintln!("[b31-trace] phaseB: b={} unserved={:?} (policy active but lanes fell to plain decode)",
                       b, batch_idx);
         }
         if !batch_idx.is_empty() {
+            self.gpu.flush_all_gdn_journals(&mut self.state);
             // W2 (Phase 13): ARM THE DECODE MASK for this batch. `batched_decode` already refuses
             // the resident loop and the captured graphs for a schema batch, but the mask itself was
             // never uploaded (`schema_decode_masks` / `upload_decode_masks` had no caller), so a
@@ -470,14 +575,14 @@ impl BatchScheduler {
             //
             // While no lane carries a schema this block does NOTHING — not one upload, not one
             // allocation — so the hot decode path is untouched by it.
-            let armed = if batch_idx.iter().any(|&i| self.lanes[i].as_ref().is_some_and(|l| l.schema.is_some())) {
+            let armed = if batch_idx.iter().any(|&i| self.lanes[i].as_ref().is_some_and(|l| l.is_schema_armed())) {
                 let (words, flags, any) = self.schema_decode_masks(&batch_idx);
                 if any { self.gpu.upload_decode_masks(&mut self.bufs, &words, &flags, true); }
                 any
             } else {
                 false
             };
-            let next_toks = self.batched_decode(&batch_idx);
+            let (next_toks, mut next_lp_rows) = self.batched_decode(&batch_idx);
             // The mask kernel is armed for exactly this step: disarm it immediately after, so a
             // later non-schema caller can never inherit a stale mask.
             if armed { self.gpu.upload_decode_masks(&mut self.bufs, &[], &[], false); }
@@ -495,10 +600,14 @@ impl BatchScheduler {
                 None
             };
             for (k, &i) in batch_idx.iter().enumerate() {
-                let t = next_toks[k];
+                let t_raw = next_toks[k];
+                let t = {
+                    let lane = self.lanes[i].as_mut().unwrap();
+                    crate::think_budget::filter_tok(&mut lane.think_budget, t_raw)
+                };
                 let (phys, pre_pos, want_df2_keep) = {
                     let lane = self.lanes[i].as_ref().unwrap();
-                    (lane.phys, lane.pos, lane.df2_primed && !lane.df2_stale && lane.schema.is_none())
+                    (lane.phys, lane.pos, lane.df2_primed && !lane.df2_stale && !lane.is_schema_armed())
                 };
                 let kept_df2 = if want_df2_keep {
                     let gstream = self.gpu.stream_raw();
@@ -521,6 +630,10 @@ impl BatchScheduler {
                     lane.df2_carry_tail.clear();
                     lane.df2_burst_b16 = false;
                 }
+                if let (Some(top_n), Some(ref row)) = (lane.logprobs, next_lp_rows[k].take()) {
+                    let tlp = crate::request_opts::compute_token_logprob_f32(row, t, top_n as usize);
+                    let _ = lane.tx.send(TokEvent::Logprob { logprob: tlp.logprob, top: tlp.top });
+                }
                 let _ = lane.tx.send(TokEvent::Tok(t));
                 // THE CACHE RECORDS WHAT THE STATE HAS CONSUMED, NOT WHAT WE EMITTED. This step fed the
                 // PREVIOUS token (`last_tok`) through the model at position `pos`; `t` is the model's
@@ -537,11 +650,11 @@ impl BatchScheduler {
                 self.slot_cache[phys].push(fed);
                 debug_assert_eq!(self.slot_cache[phys].len(), new_pos);
                 lane.hist_trim();
-                let eos_hit = self.eos.contains(&t) && !lane.ignore_eos && lane.generated >= lane.min_new;
+                let eos_hit = self.eos.contains(&t) && crate::request_opts::eos_stop_allowed(lane.generated - 1, lane.min_new, lane.ignore_eos);
                 if eos_hit || lane.generated >= lane.max_new {
                     finished[i] = true;
                 }
-                if self.prefix_cache && new_pos % RING_CKPT_STRIDE == 0 {
+                if self.prefix_cache && new_pos % RING_CKPT_STRIDE == 0 && !crate::numerics::numerics_bitwise() {
                     self.record_ring_ckpt(phys, phys, new_pos);
                 }
                 // W2: advance the schema FSM over the token this step actually emitted, and end the
@@ -576,16 +689,51 @@ impl BatchScheduler {
                 e.0 += 1; e.1 += nt as u64; e.2 += us;
                 if kind == 0 { l.acct_depth[ph][acct_depth_now.min(MAX_AUTO_DEPTH)] += 1; }
                 let hl = l.history.len();
-                let tail: Vec<u32> = l.history[hl.saturating_sub(nt)..].to_vec();
-                l.in_reason = think_state_after(l.in_reason, &tail);
+                let tail = &l.history[hl.saturating_sub(nt)..];
+                l.in_reason = think_state_after(l.in_reason, tail);
+                // Wave D2: advance thinking-budget state on Phase-A tokens (tracks natural `</think>`),
+                // arm deferred JSON schema if `defer_until` arrived during Phase-A, and run streaming
+                // loop detection uniformly across EVERY Phase-A and Phase-B lane!
+                if served[i] && l.think_budget.is_some() {
+                    for &t in tail {
+                        let _ = crate::think_budget::filter_tok(&mut l.think_budget, t);
+                    }
+                }
+                if served[i] && l.schema.is_some() && !l.schema_armed {
+                    if let Some(dt) = l.schema_defer_tok() {
+                        if tail.contains(&dt) {
+                            l.schema_armed = true;
+                        }
+                    }
+                }
+                if !finished[i] && !l.is_schema_armed() {
+                    if let Some(ref mut ld) = l.loop_det {
+                        for &t in tail {
+                            if ld.feed(t) {
+                                let period = ld.fundamental_period().or_else(|| ld.period()).unwrap_or(0);
+                                crate::boot_report::warn(&format!(
+                                    "nvfp4 lane {i} loop_detected: stopped after {} tokens (period={period})",
+                                    ld.total()
+                                ));
+                                l.finish_reason = "loop_detected";
+                                finished[i] = true;
+                                break;
+                            }
+                        }
+                    }
+                }
             }
         }
+        // A finished lane's final position is published before the lane is dropped;
+        // the loop-top publication next step would already see a free slot and lose it.
+        if finished[..b].iter().any(|&f| f) { self.publish_kv(); }
         // compact: keep non-finished lanes front-packed. Each lane keeps its physical slot —
         // finished lanes return their slot to the free list; no state copying needed.
         let mut write = 0usize;
         for i in 0..b {
             if finished[i] {
                 let lane = self.lanes[i].take().unwrap();
+                self.gpu.flush_gdn_journal_slots(&mut self.state, &[lane.phys]);
                 {
                     let n = ACCT_REQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let f = |a: &[(u64, u64, u64); 3], d: &[u64; MAX_AUTO_DEPTH + 1]| {
@@ -603,7 +751,13 @@ impl BatchScheduler {
                     }
                 }
                 self.free_slots.push(lane.phys);
-                let reason = if lane.generated >= lane.max_new { "length" } else { "stop" };
+                let reason = if lane.finish_reason != "stop" {
+                    lane.finish_reason
+                } else if lane.generated >= lane.max_new {
+                    "length"
+                } else {
+                    "stop"
+                };
                 let _ = lane.tx.send(TokEvent::Finish { reason: reason.to_string() });
                 // PLAN/25 Phase 0: close the serving dump job (no-op when none is open; in bench
                 // mode run_spec_bench's own job_end then no-ops the same way — taps are written
@@ -647,23 +801,17 @@ impl BatchScheduler {
         debug_assert_eq!(extra.len(), cap * crate::gpu::PEN_EXTRA);
         self.mtp_pen_slots_host[..cap].copy_from_slice(slots);
         self.mtp_pen_extra_host[..cap * crate::gpu::PEN_EXTRA].copy_from_slice(extra);
-        let stream = self.gpu.stream_raw();
+        let stream = self.gpu.stream_ref();
         let slots_ptr = *self.mtp_pen_slots.as_ref().unwrap().device_ptr();
         let extra_ptr = *self.mtp_pen_extra.as_ref().unwrap().device_ptr();
         let rep_pen_ptr = *self.mtp_pen_rep.as_ref().unwrap().device_ptr();
         let presence_ptr = *self.mtp_pen_presence.as_ref().unwrap().device_ptr();
         let freq_ptr = *self.mtp_pen_freq.as_ref().unwrap().device_ptr();
-        // Stream-ordered async H2D on `gpu.stream`: eliminates NULL-stream `CU_CTX_SCHED_SPIN`
-        // host blocking on every penalized speculative verify step while ordering strictly before
-        // the verify kernels that read these descriptors.
-        unsafe {
-            cudarc::driver::result::memcpy_htod_async(
-                slots_ptr as cudarc::driver::sys::CUdeviceptr, &self.mtp_pen_slots_host[..cap], stream
-            ).expect("htod_async mtp_pen_slots");
-            cudarc::driver::result::memcpy_htod_async(
-                extra_ptr as cudarc::driver::sys::CUdeviceptr, &self.mtp_pen_extra_host[..cap * crate::gpu::PEN_EXTRA], stream
-            ).expect("htod_async mtp_pen_extra");
-        }
+        // Single 1-CTA DEVICEMAP DMA-bypass scatter (collapses 2-5 pageable H2D calls -> 1 launch).
+        let mut ring = self.gpu.dma_ring().lock();
+        let mut up = ring.begin_upload(stream);
+        up.push_slice(slots_ptr as u64, &self.mtp_pen_slots_host[..cap]).expect("dma mtp_pen_slots");
+        up.push_slice(extra_ptr as u64, &self.mtp_pen_extra_host[..cap * crate::gpu::PEN_EXTRA]).expect("dma mtp_pen_extra");
         match (uniform, per_col) {
             (Some((rep_pen, presence_pen, freq_pen)), _) => {
                 // The VALUES are request-constant: upload them only when they (or the width) change.
@@ -672,17 +820,9 @@ impl BatchScheduler {
                     self.mtp_pen_rep_host[..cap].fill(rep_pen);
                     self.mtp_pen_presence_host[..cap].fill(presence_pen);
                     self.mtp_pen_freq_host[..cap].fill(freq_pen);
-                    unsafe {
-                        cudarc::driver::result::memcpy_htod_async(
-                            rep_pen_ptr as cudarc::driver::sys::CUdeviceptr, &self.mtp_pen_rep_host[..cap], stream
-                        ).expect("htod_async mtp_pen_rep");
-                        cudarc::driver::result::memcpy_htod_async(
-                            presence_ptr as cudarc::driver::sys::CUdeviceptr, &self.mtp_pen_presence_host[..cap], stream
-                        ).expect("htod_async mtp_pen_presence");
-                        cudarc::driver::result::memcpy_htod_async(
-                            freq_ptr as cudarc::driver::sys::CUdeviceptr, &self.mtp_pen_freq_host[..cap], stream
-                        ).expect("htod_async mtp_pen_freq");
-                    }
+                    up.push_slice(rep_pen_ptr as u64, &self.mtp_pen_rep_host[..cap]).expect("dma mtp_pen_rep");
+                    up.push_slice(presence_ptr as u64, &self.mtp_pen_presence_host[..cap]).expect("dma mtp_pen_presence");
+                    up.push_slice(freq_ptr as u64, &self.mtp_pen_freq_host[..cap]).expect("dma mtp_pen_freq");
                     self.pen_const_key = Some(key);
                 }
             }
@@ -690,22 +830,16 @@ impl BatchScheduler {
                 self.mtp_pen_rep_host[..cap].copy_from_slice(&rv[..cap]);
                 self.mtp_pen_presence_host[..cap].copy_from_slice(&pv[..cap]);
                 self.mtp_pen_freq_host[..cap].copy_from_slice(&fv[..cap]);
-                unsafe {
-                    cudarc::driver::result::memcpy_htod_async(
-                        rep_pen_ptr as cudarc::driver::sys::CUdeviceptr, &self.mtp_pen_rep_host[..cap], stream
-                    ).expect("htod_async mtp_pen_rep");
-                    cudarc::driver::result::memcpy_htod_async(
-                        presence_ptr as cudarc::driver::sys::CUdeviceptr, &self.mtp_pen_presence_host[..cap], stream
-                    ).expect("htod_async mtp_pen_presence");
-                    cudarc::driver::result::memcpy_htod_async(
-                        freq_ptr as cudarc::driver::sys::CUdeviceptr, &self.mtp_pen_freq_host[..cap], stream
-                    ).expect("htod_async mtp_pen_freq");
-                }
+                up.push_slice(rep_pen_ptr as u64, &self.mtp_pen_rep_host[..cap]).expect("dma mtp_pen_rep");
+                up.push_slice(presence_ptr as u64, &self.mtp_pen_presence_host[..cap]).expect("dma mtp_pen_presence");
+                up.push_slice(freq_ptr as u64, &self.mtp_pen_freq_host[..cap]).expect("dma mtp_pen_freq");
                 // Per-column values overwrote the cached uniform ones: the next uniform caller re-uploads.
                 self.pen_const_key = None;
             }
             (None, None) => unreachable!("verify_pen_upload: no values"),
         }
+        up.commit().expect("dma verify_pen commit");
+        drop(ring);
         crate::gpu::VerifyPenalty {
             slots_ptr,
             extra_ptr,
@@ -783,19 +917,60 @@ impl BatchScheduler {
         Some(self.verify_pen_upload(&slots, &extra, Some((rep_pen, presence_pen, freq_pen)), None))
     }
 
+    /// Phase B: arbitrary-tree per-column penalty (each node `col` inherits its lane's committed
+    /// output PLUS all ancestor draft tokens along `path(col)` in `tokens[1..]` via `parent[]`).
+    pub(super) fn make_penalty_ctree(
+        &mut self,
+        i: usize,
+        tokens: &[u32],
+        parent: &[i32],
+        rep_pen: f32,
+        presence_pen: f32,
+        freq_pen: f32,
+        has_penalty: bool,
+    ) -> Option<crate::gpu::VerifyPenalty> {
+        if !has_penalty { return None; }
+        self.pen_sync(&[i]);
+        let phys = self.lanes[i].as_ref().unwrap().phys as i32;
+        let cap = crate::gpu::MAX_VERIFY;
+        let pe = crate::gpu::PEN_EXTRA;
+        let slots = vec![phys; cap];
+        let mut extra = vec![-1i32; cap * pe];
+        let n = tokens.len().min(cap);
+        for col in 1..n {
+            // Collect ancestor draft tokens (excluding root col 0 which is already in committed output)
+            let mut anc: Vec<u32> = Vec::with_capacity(16);
+            let mut cur = col as i32;
+            while cur > 0 {
+                anc.push(tokens[cur as usize]);
+                cur = parent[cur as usize];
+            }
+            anc.reverse();
+            for (k, &tok) in anc.iter().take(pe).enumerate() {
+                extra[col * pe + k] = tok as i32;
+            }
+        }
+        Some(self.verify_pen_upload(&slots, &extra, Some((rep_pen, presence_pen, freq_pen)), None))
+    }
+
     /// FOREST per-column penalty: column c gets ITS lane's rep/presence/freq penalty over that lane's
-    /// committed output. `lanes` is (start, len, rep, presence, freq, lane index) per packed lane;
+    /// committed output PLUS intra-block draft history from `tokens[start + 1 .. start + r]`.
+    /// `lanes` is (start, len, rep, presence, freq, lane index) per packed lane;
     /// columns outside any lane and past the packed width are no-ops (slot -1, neutral values).
     /// Returns None if NO packed lane has a penalty. LOOPFIX: whole output, was the last <= 64.
-    pub(super) fn make_forest_penalty(&mut self, lanes: &[(usize, usize, f32, f32, f32, usize)])
-                           -> Option<crate::gpu::VerifyPenalty> {
+    pub(super) fn make_forest_penalty(
+        &mut self,
+        lanes: &[(usize, usize, f32, f32, f32, usize)],
+        tokens: &[u32],
+    ) -> Option<crate::gpu::VerifyPenalty> {
         let any = lanes.iter().any(|(_, _, r, pr, f, _)| *r > 1.0 || *pr > 0.0 || *f > 0.0);
         if !any { return None; }
         let idx: Vec<usize> = lanes.iter().map(|l| l.5).collect();
         self.pen_sync(&idx);
         let cap = crate::gpu::MAX_VERIFY;
+        let pe = crate::gpu::PEN_EXTRA;
         let mut slots = vec![-1i32; cap];
-        let extra = vec![-1i32; cap * crate::gpu::PEN_EXTRA];
+        let mut extra = vec![-1i32; cap * pe];
         let mut rep_v = vec![1.0f32; cap];
         let mut pres_v = vec![0.0f32; cap];
         let mut freq_v = vec![0.0f32; cap];
@@ -803,9 +978,18 @@ impl BatchScheduler {
             let lane = self.lanes[li].as_ref().unwrap();
             if !lane.has_penalty() { continue; } // its counts are not maintained: leave its columns neutral
             let phys = lane.phys as i32;
-            for c in start..(start + len).min(cap) {
+            for r in 0..len {
+                let c = start + r;
+                if c >= cap { break; }
                 slots[c] = phys;
                 rep_v[c] = rep; pres_v[c] = pres; freq_v[c] = freq;
+                // Column `start + r` predicts the token AFTER `tokens[start + r]`, so its
+                // intra-block uncommitted history is `tokens[start + 1 ..= start + r]` (r drafts).
+                for k in 0..r.min(pe) {
+                    if let Some(&tok) = tokens.get(start + 1 + k) {
+                        extra[c * pe + k] = tok as i32;
+                    }
+                }
             }
         }
         Some(self.verify_pen_upload(&slots, &extra, None, Some((rep_v, pres_v, freq_v))))
@@ -815,19 +999,19 @@ impl BatchScheduler {
     /// arrays (tokens/positions/penalties/slot map), uploads them, runs the appropriate forward path
     /// (greedy graph / GPU-sample graph / CPU-sample / non-graph greedy), and returns the next token
     /// per lane (length = batch_idx.len()).
-    fn batched_decode(&mut self, batch_idx: &[usize]) -> Vec<u32> {
+    fn batched_decode(&mut self, batch_idx: &[usize]) -> (Vec<u32>, Vec<Option<Vec<f32>>>) {
         // LOOPFIX: the step's penalty reads each penalized lane's whole-output counts — bring them up
         // to date with everything committed since the last sync (any path: decode, MTP, DF2, ...).
         self.pen_sync(batch_idx);
         let s = batch_idx.len();
         let mb = self.max_batch;
-        // W2: a schema lane in this batch disables the resident loop AND the captured graphs —
-        // both bake their kernel sequence (and the mask kernel's operands) at capture/admission
-        // time, while the mask content changes every step. Schema batches take the eager core.
-        let any_schema = batch_idx.iter().any(|&i| self.lanes[i].as_ref().unwrap().schema.is_some());
-        let resident = crate::gpu::GpuModel::device_loop_on() && !any_schema;
+        // W2 + Wave D4: a schema or logprobs lane disables the resident loop AND captured graphs —
+        // both bake their kernel sequence at capture/admission time. Such batches take the eager core.
+        let any_schema = batch_idx.iter().any(|&i| self.lanes[i].as_ref().unwrap().is_schema_armed());
+        let any_logprobs = batch_idx.iter().any(|&i| self.lanes[i].as_ref().unwrap().logprobs.is_some());
+        let resident = crate::gpu::GpuModel::device_loop_on() && !any_schema && !any_logprobs;
         let any_sampling = batch_idx.iter().any(|&i| !self.lanes[i].as_ref().unwrap().greedy);
-        let can_graph = !any_sampling && !any_schema && self.graphs.contains_key(&s);
+        let can_graph = !any_sampling && !any_schema && !any_logprobs && self.graphs.contains_key(&s);
         let max_pc = batch_idx.iter()
             .map(|&i| self.lanes[i].as_ref().unwrap().pos + 1).max().unwrap_or(1);
 
@@ -871,42 +1055,39 @@ impl BatchScheduler {
                 self.bufs.rep_pen_host[..mb].copy_from_slice(&rep_pen);
                 self.bufs.presence_host[..mb].copy_from_slice(&presence_pen);
                 self.bufs.frequency_host[..mb].copy_from_slice(&frequency_pen);
-                let gstream = self.gpu.stream_raw();
-                unsafe {
-                    use cudarc::driver::result::memcpy_htod_async;
-                    use cudarc::driver::sys::CUdeviceptr;
-                    memcpy_htod_async(*self.bufs.token_ids_dev.device_ptr() as CUdeviceptr, &self.bufs.tokens_host[..mb], gstream).unwrap();
-                    memcpy_htod_async(*self.bufs.pos_dev.device_ptr() as CUdeviceptr, &self.bufs.pos_host[..mb], gstream).unwrap();
-                    memcpy_htod_async(*self.bufs.slot_ids_dev.device_ptr() as CUdeviceptr, &self.bufs.slot_ids_host[..mb], gstream).unwrap();
-                    memcpy_htod_async(*self.bufs.rep_pen_dev.device_ptr() as CUdeviceptr, &self.bufs.rep_pen_host[..mb], gstream).unwrap();
-                    memcpy_htod_async(*self.bufs.presence_dev.device_ptr() as CUdeviceptr, &self.bufs.presence_host[..mb], gstream).unwrap();
-                    memcpy_htod_async(*self.bufs.frequency_dev.device_ptr() as CUdeviceptr, &self.bufs.frequency_host[..mb], gstream).unwrap();
-                }
-                if any_sampling {
-                    // Sampling params are per-request constants; upload them with the keys (the
-                    // draws themselves are produced on-device by seed_advance_b from the keys —
-                    // seeds_dev is NEVER uploaded under the resident loop).
-                    self.bufs.temps_host[..mb].fill(1.0);
-                    self.bufs.topk_host[..mb].fill(1);
-                    self.bufs.topp_host[..mb].fill(1.0);
-                    self.bufs.minp_host[..mb].fill(0.0);
-                    for (k, &i) in batch_idx.iter().enumerate() {
-                        let lane = self.lanes[i].as_ref().unwrap();
-                        self.bufs.temps_host[k] = lane.temperature;
-                        self.bufs.topk_host[k] = crate::sampler::gpu_top_k(lane.top_k);
-                        self.bufs.topp_host[k] = lane.top_p;
-                        self.bufs.minp_host[k] = lane.min_p;
+        let gstream = self.gpu.stream_ref();
+        {
+            let mut ring = self.gpu.dma_ring().lock();
+            let mut up = ring.begin_upload(gstream);
+                    up.push_slice(*self.bufs.token_ids_dev.device_ptr() as u64, &self.bufs.tokens_host[..mb]).unwrap();
+                    up.push_slice(*self.bufs.pos_dev.device_ptr() as u64, &self.bufs.pos_host[..mb]).unwrap();
+                    up.push_slice(*self.bufs.slot_ids_dev.device_ptr() as u64, &self.bufs.slot_ids_host[..mb]).unwrap();
+                    up.push_slice(*self.bufs.rep_pen_dev.device_ptr() as u64, &self.bufs.rep_pen_host[..mb]).unwrap();
+                    up.push_slice(*self.bufs.presence_dev.device_ptr() as u64, &self.bufs.presence_host[..mb]).unwrap();
+                    up.push_slice(*self.bufs.frequency_dev.device_ptr() as u64, &self.bufs.frequency_host[..mb]).unwrap();
+                    if any_sampling {
+                        // Sampling params are per-request constants; upload them with the keys (the
+                        // draws themselves are produced on-device by seed_advance_b from the keys —
+                        // seeds_dev is NEVER uploaded under the resident loop).
+                        self.bufs.temps_host[..mb].fill(1.0);
+                        self.bufs.topk_host[..mb].fill(1);
+                        self.bufs.topp_host[..mb].fill(1.0);
+                        self.bufs.minp_host[..mb].fill(0.0);
+                        for (k, &i) in batch_idx.iter().enumerate() {
+                            let lane = self.lanes[i].as_ref().unwrap();
+                            self.bufs.temps_host[k] = lane.temperature;
+                            self.bufs.topk_host[k] = crate::sampler::gpu_top_k(lane.top_k);
+                            self.bufs.topp_host[k] = lane.top_p;
+                            self.bufs.minp_host[k] = lane.min_p;
+                        }
+                        self.bufs.seeds_key_host[..mb].copy_from_slice(&keys);
+                        up.push_slice(*self.bufs.temps_dev.device_ptr() as u64, &self.bufs.temps_host[..mb]).unwrap();
+                        up.push_slice(*self.bufs.topk_dev.device_ptr() as u64, &self.bufs.topk_host[..mb]).unwrap();
+                        up.push_slice(*self.bufs.topp_dev.device_ptr() as u64, &self.bufs.topp_host[..mb]).unwrap();
+                        up.push_slice(*self.bufs.minp_dev.device_ptr() as u64, &self.bufs.minp_host[..mb]).unwrap();
+                        up.push_slice(*self.bufs.seeds_key_dev.device_ptr() as u64, &self.bufs.seeds_key_host[..mb]).unwrap();
                     }
-                    self.bufs.seeds_key_host[..mb].copy_from_slice(&keys);
-                    unsafe {
-                        use cudarc::driver::result::memcpy_htod_async;
-                        use cudarc::driver::sys::CUdeviceptr;
-                        memcpy_htod_async(*self.bufs.temps_dev.device_ptr() as CUdeviceptr, &self.bufs.temps_host[..mb], gstream).unwrap();
-                        memcpy_htod_async(*self.bufs.topk_dev.device_ptr() as CUdeviceptr, &self.bufs.topk_host[..mb], gstream).unwrap();
-                        memcpy_htod_async(*self.bufs.topp_dev.device_ptr() as CUdeviceptr, &self.bufs.topp_host[..mb], gstream).unwrap();
-                        memcpy_htod_async(*self.bufs.minp_dev.device_ptr() as CUdeviceptr, &self.bufs.minp_host[..mb], gstream).unwrap();
-                        memcpy_htod_async(*self.bufs.seeds_key_dev.device_ptr() as CUdeviceptr, &self.bufs.seeds_key_host[..mb], gstream).unwrap();
-                    }
+                    up.commit().unwrap();
                 }
                 self.resident_dirty = false;
             }
@@ -973,8 +1154,15 @@ impl BatchScheduler {
                     lane.seed = splitmix64(lane.seed);
                 }
             }
-            toks
+            (toks, vec![None; s])
         } else {
+            // Non-resident step: if `--device-loop on` is active (we exited resident mode for a
+            // schema or logprobs batch), `tokens_dev`/`pos_dev` now hold current non-resident
+            // values; invalidate resident bookkeeping so the next resident step re-uploads cleanly
+            // AND dispatch through the explicitly non-resident `*_eager` entry points below.
+            if crate::gpu::GpuModel::device_loop_on() {
+                self.resident_dirty = true;
+            }
             // ---- non-resident path (stream-ordered async H2D, zero NULL-stream spin) ----
             self.bufs.tokens_host[..mb].fill(0);
             self.bufs.pos_host[..mb].fill(0);
@@ -993,26 +1181,69 @@ impl BatchScheduler {
                     self.bufs.frequency_host[k] = lane.frequency_penalty;
                 }
             }
-            let gstream = self.gpu.stream_raw();
-            unsafe {
-                use cudarc::driver::result::memcpy_htod_async;
-                use cudarc::driver::sys::CUdeviceptr;
-                memcpy_htod_async(*self.bufs.tokens_dev.device_ptr() as CUdeviceptr, &self.bufs.tokens_host[..mb], gstream).unwrap();
-                memcpy_htod_async(*self.bufs.pos_dev.device_ptr() as CUdeviceptr, &self.bufs.pos_host[..mb], gstream).unwrap();
-                memcpy_htod_async(*self.bufs.slot_ids_dev.device_ptr() as CUdeviceptr, &self.bufs.slot_ids_host[..mb], gstream).unwrap();
-            }
+            let gstream = self.gpu.stream_ref();
             let any_pen = batch_idx.iter().any(|&i| self.lanes[i].as_ref().unwrap().has_penalty());
-            if any_pen || self.pen_had {
-                unsafe {
-                    use cudarc::driver::result::memcpy_htod_async;
-                    use cudarc::driver::sys::CUdeviceptr;
-                    memcpy_htod_async(*self.bufs.rep_pen_dev.device_ptr() as CUdeviceptr, &self.bufs.rep_pen_host[..mb], gstream).unwrap();
-                    memcpy_htod_async(*self.bufs.presence_dev.device_ptr() as CUdeviceptr, &self.bufs.presence_host[..mb], gstream).unwrap();
-                    memcpy_htod_async(*self.bufs.frequency_dev.device_ptr() as CUdeviceptr, &self.bufs.frequency_host[..mb], gstream).unwrap();
+            {
+                let mut ring = self.gpu.dma_ring().lock();
+                let mut up = ring.begin_upload(gstream);
+                up.push_slice(*self.bufs.tokens_dev.device_ptr() as u64, &self.bufs.tokens_host[..mb]).unwrap();
+                up.push_slice(*self.bufs.pos_dev.device_ptr() as u64, &self.bufs.pos_host[..mb]).unwrap();
+                up.push_slice(*self.bufs.slot_ids_dev.device_ptr() as u64, &self.bufs.slot_ids_host[..mb]).unwrap();
+                if any_pen || self.pen_had {
+                    up.push_slice(*self.bufs.rep_pen_dev.device_ptr() as u64, &self.bufs.rep_pen_host[..mb]).unwrap();
+                    up.push_slice(*self.bufs.presence_dev.device_ptr() as u64, &self.bufs.presence_host[..mb]).unwrap();
+                    up.push_slice(*self.bufs.frequency_dev.device_ptr() as u64, &self.bufs.frequency_host[..mb]).unwrap();
+                    self.pen_had = any_pen;
                 }
-                self.pen_had = any_pen;
+                up.commit().unwrap();
             }
 
+            if any_logprobs {
+                let want_lp: Vec<bool> = batch_idx.iter().map(|&i| self.lanes[i].as_ref().unwrap().logprobs.is_some()).collect();
+                if any_sampling {
+                    let temps: Vec<f32> = batch_idx.iter().map(|&i| self.lanes[i].as_ref().unwrap().temperature).collect();
+                    let tks: Vec<usize> = batch_idx.iter().map(|&i| self.lanes[i].as_ref().unwrap().top_k).collect();
+                    let tps: Vec<f32> = batch_idx.iter().map(|&i| self.lanes[i].as_ref().unwrap().top_p).collect();
+                    let mps: Vec<f32> = batch_idx.iter().map(|&i| self.lanes[i].as_ref().unwrap().min_p).collect();
+                    if self.gpu_sample {
+                        self.bufs.temps_host[..mb].fill(1.0);
+                        self.bufs.topk_host[..mb].fill(1);
+                        self.bufs.topp_host[..mb].fill(1.0);
+                        self.bufs.minp_host[..mb].fill(0.0);
+                        self.bufs.seeds_host[..mb].fill(0);
+                        for k in 0..s {
+                            self.bufs.temps_host[k] = temps[k];
+                            self.bufs.topk_host[k] = crate::sampler::gpu_top_k(tks[k]);
+                            self.bufs.topp_host[k] = tps[k];
+                            self.bufs.minp_host[k] = mps[k];
+                            let lane = self.lanes[batch_idx[k]].as_mut().unwrap();
+                            self.bufs.seeds_host[k] = rng_u32(lane.seed, RNG_DOM_SAMPLE, 0);
+                            lane.seed = splitmix64(lane.seed);
+                        }
+                        {
+                            let mut ring = self.gpu.dma_ring().lock();
+                            let mut up = ring.begin_upload(gstream);
+                            up.push_slice(*self.bufs.temps_dev.device_ptr() as u64, &self.bufs.temps_host[..mb]).unwrap();
+                            up.push_slice(*self.bufs.topk_dev.device_ptr() as u64, &self.bufs.topk_host[..mb]).unwrap();
+                            up.push_slice(*self.bufs.topp_dev.device_ptr() as u64, &self.bufs.topp_host[..mb]).unwrap();
+                            up.push_slice(*self.bufs.minp_dev.device_ptr() as u64, &self.bufs.minp_host[..mb]).unwrap();
+                            up.push_slice(*self.bufs.seeds_dev.device_ptr() as u64, &self.bufs.seeds_host[..mb]).unwrap();
+                            up.commit().unwrap();
+                        }
+                        self.gpu.forward_decode_with_logprobs(
+                            &mut self.pool, &mut self.bufs, &mut self.state, self.kv_stride, max_pc, s,
+                            true, None, &want_lp)
+                    } else {
+                        self.gpu.forward_decode_with_logprobs(
+                            &mut self.pool, &mut self.bufs, &mut self.state, self.kv_stride, max_pc, s,
+                            true, Some((&temps, &tks, &tps, &mps)), &want_lp)
+                    }
+                } else {
+                    self.gpu.forward_decode_with_logprobs(
+                        &mut self.pool, &mut self.bufs, &mut self.state, self.kv_stride, max_pc, s,
+                        false, None, &want_lp)
+                }
+            } else {
             let toks = if can_graph {
                 let graph = self.graphs.get(&s).unwrap();
                 self.gpu.replay_decode(&self.bufs, graph, s)
@@ -1036,14 +1267,15 @@ impl BatchScheduler {
                         self.bufs.seeds_host[k] = rng_u32(lane.seed, RNG_DOM_SAMPLE, 0);
                         lane.seed = splitmix64(lane.seed);
                     }
-                    unsafe {
-                        use cudarc::driver::result::memcpy_htod_async;
-                        use cudarc::driver::sys::CUdeviceptr;
-                        memcpy_htod_async(*self.bufs.temps_dev.device_ptr() as CUdeviceptr, &self.bufs.temps_host[..mb], gstream).unwrap();
-                        memcpy_htod_async(*self.bufs.topk_dev.device_ptr() as CUdeviceptr, &self.bufs.topk_host[..mb], gstream).unwrap();
-                        memcpy_htod_async(*self.bufs.topp_dev.device_ptr() as CUdeviceptr, &self.bufs.topp_host[..mb], gstream).unwrap();
-                        memcpy_htod_async(*self.bufs.minp_dev.device_ptr() as CUdeviceptr, &self.bufs.minp_host[..mb], gstream).unwrap();
-                        memcpy_htod_async(*self.bufs.seeds_dev.device_ptr() as CUdeviceptr, &self.bufs.seeds_host[..mb], gstream).unwrap();
+                    {
+                        let mut ring = self.gpu.dma_ring().lock();
+                        let mut up = ring.begin_upload(gstream);
+                        up.push_slice(*self.bufs.temps_dev.device_ptr() as u64, &self.bufs.temps_host[..mb]).unwrap();
+                        up.push_slice(*self.bufs.topk_dev.device_ptr() as u64, &self.bufs.topk_host[..mb]).unwrap();
+                        up.push_slice(*self.bufs.topp_dev.device_ptr() as u64, &self.bufs.topp_host[..mb]).unwrap();
+                        up.push_slice(*self.bufs.minp_dev.device_ptr() as u64, &self.bufs.minp_host[..mb]).unwrap();
+                        up.push_slice(*self.bufs.seeds_dev.device_ptr() as u64, &self.bufs.seeds_host[..mb]).unwrap();
+                        up.commit().unwrap();
                     }
                     // No dev().synchronize(): host-blocking NULL-stream copies + the blocking compute
                     // stream already order these before the sample kernels/replay (invariant I1).
@@ -1053,11 +1285,11 @@ impl BatchScheduler {
                         if let Some(g) = self.sample_graphs.get(&s) {
                             self.gpu.replay_decode_sample(&self.bufs, g, s)
                         } else {
-                            self.gpu.forward_decode_sample_gpu(
+                            self.gpu.forward_decode_sample_gpu_eager(
                                 &mut self.pool, &mut self.bufs, &mut self.state, self.kv_stride, max_pc, s)
                         }
                     } else {
-                        self.gpu.forward_decode_sample_gpu(
+                        self.gpu.forward_decode_sample_gpu_eager(
                             &mut self.pool, &mut self.bufs, &mut self.state, self.kv_stride, max_pc, s)
                     }
                 } else {
@@ -1066,10 +1298,11 @@ impl BatchScheduler {
                         &temps, &tks, &tps, &mps)
                 }
             } else {
-                self.gpu.forward_decode(
+                self.gpu.forward_decode_eager(
                     &mut self.pool, &mut self.bufs, &mut self.state, self.kv_stride, max_pc, s)
             };
-            toks
+            (toks, vec![None; s])
+            }
         }
     }
 }

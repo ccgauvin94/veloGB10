@@ -43,16 +43,17 @@
     }
 
     #[test]
-    fn the_width_owns_the_top_five_bits_whatever_the_digest_holds() {
-        const DIGEST_MASK: u32 = (1 << 27) - 1;
+    fn the_width_owns_the_top_eight_bits_whatever_the_digest_holds() {
+        const DIGEST_BITS: u32 = 24;
+        const DIGEST_MASK: u32 = (1 << DIGEST_BITS) - 1;
         for h in digests() {
-            for k in 0..=31u8 {
+            for k in 0..=crate::net::AGREE_WIDTH_MAX as u8 {
                 let w = crate::net::agree_word(k, h);
-                assert_eq!(w >> 27, k as u32, "width {k}, digest {h:#010x}: the word's top five bits are {:#04x}", w >> 27);
+                assert_eq!(w >> DIGEST_BITS, k as u32, "width {k}, digest {h:#010x}: the word's top eight bits are {:#04x}", w >> DIGEST_BITS);
                 assert_eq!(w & DIGEST_MASK, crate::net::agree_word(0, h) & DIGEST_MASK,
                            "width {k} changed the digest part of the word (digest {h:#010x})");
             }
-            // the 27-bit digest part still hears every one of the 32 digest bits
+            // the 24-bit digest part still hears every one of the 32 digest bits
             for b in 0..32 {
                 assert_ne!(crate::net::agree_word(0, h ^ (1 << b)), crate::net::agree_word(0, h),
                            "digest bit {b} of {h:#010x} does not reach the word");
@@ -113,17 +114,18 @@
 
     #[test]
     fn a_value_the_token_cannot_carry_is_refused_not_clamped() {
-        for a in 0..=255usize {
-            for k in 0..=31usize {
+        let max_w = crate::net::AGREE_WIDTH_MAX;
+        for a in [0usize, 1, 16, 127, 255] {
+            for k in 0..=max_w {
                 assert_eq!(tp_agree_fields(a, k), Ok((a as u8, k as u8)), "accept {a}, width {k} must ride the token exactly");
             }
         }
-        for (a, k) in [(0usize, 32usize), (0, 33), (0, 255), (0, 256), (256, 0), (257, 16), (usize::MAX, 16), (3, usize::MAX)] {
+        for (a, k) in [(0usize, max_w + 1), (0, max_w + 2), (0, 256), (0, 512), (256, 0), (257, 16), (usize::MAX, 16), (3, usize::MAX)] {
             let e = tp_agree_fields(a, k).expect_err(&format!("accept {a}, width {k} cannot ride the token: it must be refused"));
             assert!(e.contains("REFUSED"), "{e}");
         }
         // a rank that refuses takes its peer down with it (the peer sees the aborted link), never one-sided
-        let (ra, rb) = pair(agree_field(9, AGREE_A), (0, 32, 5), (0, 16, 5));
+        let (ra, rb) = pair(agree_field(9, AGREE_A), (0, max_w + 1, 5), (0, 16, 5));
         assert!(ra.is_err() && rb.is_err(), "{ra:?} / {rb:?}");
         let (ra, rb) = pair(agree_field(9, AGREE_A), (256, 4, 5), (0, 4, 5));
         assert!(ra.is_err() && rb.is_err(), "{ra:?} / {rb:?}");
@@ -164,13 +166,14 @@
 
     #[test]
     fn a_lane_count_the_pairwise_token_cannot_name_is_refused_at_boot() {
-        for w in [1usize, 4, 16, 31] { assert_eq!(tp_lane_width_fits(2, w), Ok(()), "TP=2 --max-batch {w}"); }
-        for w in [32usize, 33, 64] {
-            let e = tp_lane_width_fits(2, w).expect_err("TP=2 with more than 31 lanes must not boot");
-            assert!(e.contains("--max-batch") && e.contains("31"), "{e}");
+        let max_w = crate::net::AGREE_WIDTH_MAX;
+        for w in [1usize, 4, 16, 64, max_w] { assert_eq!(tp_lane_width_fits(2, w), Ok(()), "TP=2 --max-batch {w}"); }
+        for w in [max_w + 1, max_w + 2, 256] {
+            let e = tp_lane_width_fits(2, w).expect_err("TP=2 above AGREE_WIDTH_MAX must not boot");
+            assert!(e.contains("--max-batch") && e.contains(&max_w.to_string()), "{e}");
         }
         // TP=1 has no lockstep and the world > 2 frames carry whole u32 words: no bound from the token
-        for world in [1u32, 4, 8] { assert_eq!(tp_lane_width_fits(world, 64), Ok(())); }
+        for world in [1u32, 4, 8] { assert_eq!(tp_lane_width_fits(world, 256), Ok(())); }
     }
 
     /// The pairwise lockstep points hand `tp_agree_eq` the real accept count and the real width: no

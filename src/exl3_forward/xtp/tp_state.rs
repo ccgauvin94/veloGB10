@@ -103,7 +103,7 @@ impl TpState {
 
     /// In-place FP32 sum-all-reduce of `n` floats at device address `p` via unified Velo-Fabric
     /// (supports TP2/3/4/6/8, dual-rail GPU-validated PDL single-stage, dual-rail RS+AG, and 2-rail Pipe).
-    pub(super) fn all_reduce_f32(&self, l: &Launcher, p: u64, n: usize) -> Result<()> {
+    pub(in crate::exl3_forward) fn all_reduce_f32(&self, l: &Launcher, p: u64, n: usize) -> Result<()> {
         self.rail2_check()?;
         self.velo.all_reduce_raw(l.stream.stream, l.stream, p, n, None)
     }

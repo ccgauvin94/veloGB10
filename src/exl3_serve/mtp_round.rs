@@ -541,7 +541,8 @@ sparse switch (depth {k_eff} -> {kd}; --qsa-row-regime 0 = rounds may straddle i
             lane.arms.push(if packed { 'P' } else if control { 'c' } else if plain_step { 'p' } else { 'S' }, out.emitted.len());
             // WIDEVERIFY1 refinement 2: a wide copy round consumes drafts+1 > k+1 rows; never hand a
             // row counter it used to the next round (max is a no-op for every round of <= k drafts)
-            lane.ctr = lane.ctr.wrapping_add(if plain_step { 1 } else { (k + 1).max(out.drafts.len() + 1) as u32 });
+            lane.ctr = lane.ctr.wrapping_add(crate::numerics::ctr_advance(
+                crate::numerics::numerics_bitwise(), plain_step, (k + 1).max(out.drafts.len() + 1), out.emitted.len()));
             // WP24: past every draft counter this round could use (passes 0..k_eff-1 incl. a
             // HOST speculative pass the DDS then stopped before; k_eff <= k)
             if rq_ratio { lane.dctr = lane.dctr.wrapping_add(k as u32); }
@@ -740,7 +741,7 @@ ms/tok vs plain {:.2}; backoff reset to {}", cfg.probe_window, cost, plain_ref, 
                 if let Some(r) = lane.rec_reply.as_mut() { r.push(t); } // COPYREC1
                 if lane.first_toks.len() < FIRST_TOKS { lane.first_toks.push(t); }
                 let fin = lane.generated >= lane.max_new
-                    || (self.eos.contains(&t) && !lane.ignore_eos && lane.generated >= lane.min_new);
+                    || (self.eos.contains(&t) && crate::request_opts::eos_stop_allowed(lane.generated - 1, lane.min_new, lane.ignore_eos));
                 let rsn = if lane.generated >= lane.max_new { "length" }
                     else if fin { "stop" } else { "" };
                 if fin {

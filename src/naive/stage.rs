@@ -50,10 +50,13 @@ pub struct LoadOpts {
     pub cache: bool,
     pub verify: bool,
     pub workers: usize,
+    /// When `moe_tier::BlobTierManager` streams expert trellises on demand, skip reading
+    /// `g_tr`/`u_tr`/`d_tr` at boot (still validates geometry and reads tiny `suh`/`svh`/`router`).
+    pub skip_moe_trellis: bool,
 }
 
 impl Default for LoadOpts {
-    fn default() -> Self { LoadOpts { cache: true, verify: true, workers: 4 } }
+    fn default() -> Self { LoadOpts { cache: true, verify: true, workers: 4, skip_moe_trellis: false } }
 }
 
 impl LoadOpts {
@@ -67,6 +70,7 @@ impl LoadOpts {
             cache: on_unless_off(true, crate::opts::var(crate::opt!("naive-load-cache")).ok()),
             verify: on_unless_off(true, crate::opts::var(crate::opt!("naive-load-verify")).ok()),
             workers,
+            skip_moe_trellis: false,
         }
     }
 }
@@ -222,6 +226,16 @@ pub fn check_interm_div(l: usize, s: &StagedMoe, div: f32) -> Result<()> {
 /// Stage one layer: every read, le_u16, slice and concat the old `load_layer` did host-side, in
 /// the same order with the same `ensure!`s — no device work.
 pub fn stage_layer(pack: &NaivePack, l: usize, shard: &Shard) -> Result<StagedLayer> {
+    stage_layer_with_opts(pack, l, shard, false)
+}
+
+/// Same as [`stage_layer`], optionally skipping expert trellis reads when `BlobTierManager` is active.
+pub fn stage_layer_with_opts(
+    pack: &NaivePack,
+    l: usize,
+    shard: &Shard,
+    skip_moe_trellis: bool,
+) -> Result<StagedLayer> {
     let c = &pack.cfg;
     let h = c.hidden_size;
     let hd = c.head_dim;
@@ -290,10 +304,12 @@ pub fn stage_layer(pack: &NaivePack, l: usize, shard: &Shard) -> Result<StagedLa
             if s.bpb == 0 {
                 let w = g.bits.words();
                 s.bpb = w;
-                let per_exp_tr = (h / 16) * (mi_l / 16) * w;
-                s.g_tr.reserve_exact(n_ex * per_exp_tr);
-                s.u_tr.reserve_exact(n_ex * per_exp_tr);
-                s.d_tr.reserve_exact(n_ex * per_exp_tr);
+                if !(skip_moe_trellis && !etp) {
+                    let per_exp_tr = (h / 16) * (mi_l / 16) * w;
+                    s.g_tr.reserve_exact(n_ex * per_exp_tr);
+                    s.u_tr.reserve_exact(n_ex * per_exp_tr);
+                    s.d_tr.reserve_exact(n_ex * per_exp_tr);
+                }
             }
             let w = s.bpb;
             if etp && !pre {
@@ -317,9 +333,11 @@ pub fn stage_layer(pack: &NaivePack, l: usize, shard: &Shard) -> Result<StagedLa
                 pack.reader.read_u16_into_at(&mut scratch, &d.suh.shard, d.suh.offset as u64 + (ia * 2) as u64, mi_l * 2, &d.suh.name)?;
                 s.suh_d.extend_from_slice(&scratch);
             } else {
-                pack.reader.read_u16_into(&mut scratch, &g.trellis)?; s.g_tr.extend_from_slice(&scratch);
-                pack.reader.read_u16_into(&mut scratch, &u.trellis)?; s.u_tr.extend_from_slice(&scratch);
-                pack.reader.read_u16_into(&mut scratch, &d.trellis)?; s.d_tr.extend_from_slice(&scratch);
+                if !skip_moe_trellis {
+                    pack.reader.read_u16_into(&mut scratch, &g.trellis)?; s.g_tr.extend_from_slice(&scratch);
+                    pack.reader.read_u16_into(&mut scratch, &u.trellis)?; s.u_tr.extend_from_slice(&scratch);
+                    pack.reader.read_u16_into(&mut scratch, &d.trellis)?; s.d_tr.extend_from_slice(&scratch);
+                }
                 pack.reader.read_u16_into(&mut scratch, &g.svh)?; s.svh_g.extend_from_slice(&scratch);
                 pack.reader.read_u16_into(&mut scratch, &u.svh)?; s.svh_u.extend_from_slice(&scratch);
                 pack.reader.read_u16_into(&mut scratch, &d.suh)?; s.suh_d.extend_from_slice(&scratch);
@@ -698,7 +716,7 @@ impl<'a> Shared<'a> {
         };
         let s = match cached {
             Some(s) => { self.warm.fetch_add(1, Ordering::Relaxed); return self.order.submit(l, s); }
-            None => match stage_layer(self.pack, l, &self.shard) {
+            None => match stage_layer_with_opts(self.pack, l, &self.shard, self.opts.skip_moe_trellis) {
                 Ok(s) => s,
                 Err(e) => { self.order.set_err(format!("{e:#}")); self.gate.fail(); return; }
             },
@@ -743,7 +761,7 @@ where F: FnMut(Item<'_>) -> Result<()>
     let key = format!("{}-w{}r{}L{}",
                       fp.get("pack_dir").map(|s| s.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_' && c != '.', "-")).unwrap_or_default(),
                       fp["world"], fp["rank"], fp["n_layers"]);
-    let dir = if opts.cache { Some(cache_root().join("naive-load").join(key)) } else { None };
+    let dir = if opts.cache && !opts.skip_moe_trellis { Some(cache_root().join("naive-load").join(key)) } else { None };
     let mut manifest = Manifest { version: CACHE_VERSION, fingerprint: fp.clone(), ..Default::default() };
     let mut cache_writes_init = true;
     if let Some(d) = dir.as_ref() {

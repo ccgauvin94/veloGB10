@@ -32,12 +32,18 @@ pub struct MiniCpm5GenRequest {
     pub req_id: String,
     pub prompt_ids: Vec<u32>,
     pub max_tokens: usize,
+    pub min_tokens: usize,
+    pub ignore_eos: bool,
     pub sampling: SamplingParams,
     pub seed: u64,
     pub stop_strings: Vec<String>,
     pub is_chat: bool,
     pub prompt_started_in_think: bool,
     pub think_budget: Option<usize>,
+    pub max_calls: Option<usize>,
+    pub schema: Option<Arc<crate::json_schema::SchemaMask>>,
+    pub loop_detect: Option<(usize, usize)>,
+    pub logprobs: Option<u8>,
     pub cancelled: Arc<AtomicBool>,
 }
 
@@ -45,9 +51,11 @@ pub struct MiniCpm5GenRequest {
 pub enum MiniCpm5StreamEvent {
     Delta(StreamDelta),
     RawText(String),
+    Logprob(crate::request_opts::TokenLogprob),
     Done {
         finish_reason: String,
         prompt_tokens: usize,
+        cached_tokens: usize,
         completion_tokens: usize,
     },
     Error(String),
@@ -59,13 +67,18 @@ struct ActiveLane {
     tx: tmpsc::UnboundedSender<MiniCpm5StreamEvent>,
     parser: MiniCpm5StreamParser,
     pos: usize,
+    cached_tokens: usize,
     anchor_tok: u32,
     gen_tokens: usize,
     think_tokens: usize,
     in_think: bool,
+    think_budget: Option<crate::think_budget::ThinkBudget>,
     step_idx: u64,
     all_toks: Vec<u32>,
-    raw_generated: String,
+    stop_matcher: crate::request_opts::StopMatcher,
+    calls_emitted: usize,
+    schema_tr: Option<crate::json_schema::SchemaTracker>,
+    loop_det: Option<crate::loop_detect::LoopDetector>,
 }
 
 struct PrefillingLane {
@@ -73,6 +86,7 @@ struct PrefillingLane {
     req: MiniCpm5GenRequest,
     tx: tmpsc::UnboundedSender<MiniCpm5StreamEvent>,
     start_pos: usize,
+    cached_tokens: usize,
     dwarp_tail_start: usize,
     save_boundary: Option<(usize, u64, u64)>,
     saved_pfx: bool,
@@ -105,13 +119,22 @@ impl MiniCpm5ServeWorker {
     ) -> Self {
         let max_seq_len = engine.opts.max_seq_len;
         let max_lanes = engine.opts.max_lanes;
+    crate::metrics::kv_pool_init(max_lanes, engine.opts.max_seq_len);
+    {
+        let kv_b = engine.kv.phys_bytes as u64;
+        crate::metrics::kv_pool_add_bytes(0, kv_b);
+        crate::metrics::kv_pool_add_bytes(1, 0);
+        crate::metrics::kv_pool_add_bytes(2, 0);
+    }
         let (tx, rx) = mpsc::sync_channel(max_waiting.max(16));
         let tok_c = tokenizer.clone();
         m::WORKER_ALIVE.store(true, Ordering::Relaxed);
         std::thread::Builder::new()
             .name("minicpm5-worker".into())
             .spawn(move || {
-                crate::cpu_affinity::pin_worker();
+                if !crate::cpu_affinity::pin_tp1_launch_core(5) {
+                    crate::cpu_affinity::pin_worker();
+                }
                 let res = worker_loop(engine, spec, streams, tok_c, rx);
                 m::WORKER_ALIVE.store(false, Ordering::Relaxed);
                 if let Err(e) = res {
@@ -147,6 +170,119 @@ pub fn verify_safe_block_len(
     want.min(verify_cap)
 }
 
+/// Common prefix length in tokens between two sequences.
+#[inline]
+fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+/// Deterministic LRU selection of idle lanes to truncate so `free_pages + freed >= need_pages`.
+/// Returns `Some(victims)` if achievable, or `None` if even evicting every eligible idle lane is insufficient.
+fn pick_vmm_victims(
+    pool: &crate::kv_vmm::planes::PlanePool,
+    free_lanes: &VecDeque<usize>,
+    exclude_a: usize,
+    exclude_b: Option<usize>,
+    lane_last_used: &[u64],
+    need_pages: usize,
+) -> Result<Option<Vec<usize>>> {
+    let free_now = pool.free_pages();
+    if free_now >= need_pages {
+        return Ok(Some(Vec::new()));
+    }
+    let floor = pool.floor_extent();
+    let mut cands: Vec<(u64, usize)> = free_lanes
+        .iter()
+        .copied()
+        .filter(|&l| {
+            l != exclude_a
+                && exclude_b != Some(l)
+                && (pool.high_water_rows(l) > floor || pool.mapped_rows(l) > floor)
+        })
+        .map(|l| (lane_last_used.get(l).copied().unwrap_or(0), l))
+        .collect();
+    cands.sort_unstable();
+    let mut victims = Vec::new();
+    for (_, l) in cands {
+        victims.push(l);
+        if free_now + pool.victims_pages_freed(&victims)? >= need_pages {
+            return Ok(Some(victims));
+        }
+    }
+    Ok(None)
+}
+
+/// Find the best zero-copy active-lane (or warm-idle) `/btw` fork source `(src_lane, raw_lcp, reuse_eff, copy_dwarp)`
+/// for `prompt_ids` under `--kv-pool lazy`.
+fn find_vmm_fork_source(
+    engine: &MiniCpm5GpuEngine,
+    spec: &MiniCpm5SpecController,
+    active: &[ActiveLane],
+    prefilling: &[PrefillingLane],
+    free_lanes: &VecDeque<usize>,
+    lane_toks: &[Vec<u32>],
+    prompt_ids: &[u32],
+) -> Option<(usize, usize, usize, bool)> {
+    if prompt_ids.len() < 65 || free_lanes.is_empty() {
+        return None;
+    }
+    let max_usable = prompt_ids.len() - 1;
+    let mut best: Option<(usize, usize, usize, bool)> = None;
+    let mut consider = |src: usize, src_toks: &[u32]| {
+        // Must have at least one free destination lane != src
+        if !free_lanes.iter().any(|&fl| fl != src) {
+            return;
+        }
+        let lcp = common_prefix_len(src_toks, prompt_ids).min(max_usable);
+        if lcp < 64 {
+            return;
+        }
+        let (reuse_eff, _fork_seal) = engine.kv.fork_effective_reuse(src, lcp);
+        if reuse_eff < 64 {
+            return;
+        }
+        let (dw_ok, copy_dw) = if let Some(ref dw) = spec.dwarp {
+            let src_ctx = dw.lane_ctx_len_host.get(src).copied().unwrap_or(0).max(0) as usize;
+            let ring = crate::minicpm5::model::dwarp::DWARP_RING_CAP;
+            let suffix_refills = prompt_ids.len().saturating_sub(reuse_eff) >= ring;
+            if suffix_refills {
+                (true, false)
+            } else if src_ctx >= reuse_eff
+                && (src_ctx <= ring || src_ctx <= prompt_ids.len() || src_ctx <= reuse_eff + ring / 2)
+            {
+                (true, true)
+            } else {
+                (false, false)
+            }
+        } else {
+            (true, false)
+        };
+        if !dw_ok {
+            return;
+        }
+        if best.map_or(true, |b| reuse_eff > b.2) {
+            best = Some((src, lcp, reuse_eff, copy_dw));
+        }
+    };
+
+    for al in active {
+        let len = al.pos.min(al.all_toks.len());
+        consider(al.lane_id, &al.all_toks[..len]);
+    }
+    for pf in prefilling {
+        let len = pf.start_pos.min(pf.req.prompt_ids.len());
+        consider(pf.lane_id, &pf.req.prompt_ids[..len]);
+    }
+    for &lid in free_lanes {
+        if let Some(toks) = lane_toks.get(lid) {
+            if toks.len() >= 64 {
+                consider(lid, toks);
+            }
+        }
+    }
+    best
+}
+
 fn worker_loop(
     mut engine: MiniCpm5GpuEngine,
     mut spec: MiniCpm5SpecController,
@@ -159,6 +295,9 @@ fn worker_loop(
     let mut prefilling: Vec<PrefillingLane> = Vec::new();
     let mut active: Vec<ActiveLane> = Vec::new();
     let mut free_lanes: VecDeque<usize> = (0..max_lanes).collect();
+    let mut lane_toks: Vec<Vec<u32>> = vec![Vec::new(); max_lanes];
+    let mut lane_last_used: Vec<u64> = vec![0u64; max_lanes];
+    let mut vmm_clock: u64 = 0;
     let mut last_hb = Instant::now();
     let mut copy_rec = CopyRecord::memory(
         CopyIdentity::from_tokenizer_bytes(b"minicpm5", engine.model.cfg.vocab_size as u32),
@@ -167,6 +306,12 @@ fn worker_loop(
     );
 
     loop {
+        {
+            let mut used = vec![0usize; max_lanes];
+            for pf in &prefilling { if pf.lane_id < max_lanes { used[pf.lane_id] = pf.start_pos; } }
+            for al in &active { if al.lane_id < max_lanes { used[al.lane_id] = al.pos; } }
+            crate::metrics::kv_publish(used.into_iter().map(|u| (u, 0)));
+        }
         // 1. Drain incoming requests (blocking cleanly when completely idle!)
         if active.is_empty() && prefilling.is_empty() && waiting.is_empty() {
             match rx.recv_timeout(Duration::from_millis(250)) {
@@ -192,7 +337,21 @@ fn worker_loop(
             waiting.push((req, tx, Instant::now()));
         }
 
-        // 2. Kelly-Stall admission of waiting requests into free lanes (sets up KV + PrefixPool!)
+        // 1b. UMA memory pressure relief: drop cached GPU prefix snapshots in lockstep when OS is tight.
+        if engine.prefix_cache.used_bytes() > 0 && crate::prefix_pool::uma_pressure_deficit_live() > 0 {
+            let _ = broadcast_tp_op(&mut streams, &MiniCpm5TpOp::PrefixClear);
+            if let Ok(freed) = engine.prefix_cache.clear_synced(engine.kernels) {
+                if freed > 0 {
+                    crate::uma_mem::trim(&engine.dev);
+                    crate::boot_report::warn(&format!(
+                        "prefix-pool: UMA pressure evicted {:.1} MiB of MiniCPM5 prefix snapshots",
+                        freed as f64 / (1024.0 * 1024.0)
+                    ));
+                }
+            }
+        }
+
+        // 2. Kelly-Stall admission of waiting requests into free lanes (sets up KV + VMM + PrefixPool!)
         let sched_pol = crate::kelly_sched::sched_policy();
         while !waiting.is_empty() && !free_lanes.is_empty() {
             let now = Instant::now();
@@ -200,26 +359,169 @@ fn worker_loop(
                 (waiting[i].0.prompt_ids.len(), waiting[i].2)
             })
             .unwrap_or(0);
-            let (req, tx, arrived_at) = waiting.remove(pick);
-            if req.cancelled.load(Ordering::Relaxed) {
+            if waiting[pick].0.cancelled.load(Ordering::Relaxed) {
+                waiting.remove(pick);
                 continue;
             }
-            if req.prompt_ids.is_empty() || req.prompt_ids.len() >= engine.opts.max_seq_len {
+            let plen = waiting[pick].0.prompt_ids.len();
+            if plen == 0 || plen + 18 >= engine.opts.max_seq_len {
+                let (req, tx, _) = waiting.remove(pick);
                 let _ = tx.send(MiniCpm5StreamEvent::Error(format!(
-                    "prompt length {} exceeds max_seq_len {}",
+                    "prompt length {} exceeds available max_seq_len {} (needs 18-token decode headroom)",
                     req.prompt_ids.len(),
                     engine.opts.max_seq_len
                 )));
                 continue;
             }
-            let lane_id = free_lanes.pop_front().unwrap();
+
+            // Under `--kv-pool lazy`, dry-run pool pages & plan active-lane `/btw` fork or LRU eviction
+            // BEFORE popping the request, so temporary pool pressure cleanly defers admission!
+            let mut forked_plan: Option<(usize, usize, usize, bool, Vec<usize>)> = None;
+            let mut prep_victims: Vec<usize> = Vec::new();
+            let mut chosen_lane_pos: usize = 0;
+
+            if engine.kv.vmm_lazy() {
+                let want = (plen + 32).min(engine.opts.max_seq_len);
+                let fork_cand = find_vmm_fork_source(
+                    &engine,
+                    &spec,
+                    &active,
+                    &prefilling,
+                    &free_lanes,
+                    &lane_toks,
+                    &waiting[pick].0.prompt_ids,
+                );
+                let mut admitted = false;
+                if let Some((src, lcp, reuse_eff, copy_dw)) = fork_cand {
+                    // Pick oldest idle lane != src as dst.
+                    if let Some((pos_idx, &dst)) = free_lanes
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &l)| l != src)
+                        .min_by_key(|&(_, &l)| lane_last_used[l])
+                    {
+                        let pool = engine.kv.vmm_pool.as_ref().unwrap();
+                        let alias_rows = if engine.kv.dtype.is_sealkv() {
+                            engine.kv.fork_effective_reuse(src, lcp).1
+                        } else {
+                            reuse_eff
+                        };
+                        let need = pool.fork_pages_needed(src, dst, alias_rows, want)?;
+                        if let Some(victims) =
+                            pick_vmm_victims(pool, &free_lanes, dst, Some(src), &lane_last_used, need)?
+                        {
+                            chosen_lane_pos = pos_idx;
+                            forked_plan = Some((src, lcp, reuse_eff, copy_dw, victims));
+                            admitted = true;
+                        }
+                    }
+                }
+                if !admitted {
+                    // Standard (non-fork) admission: pick oldest idle lane.
+                    let (pos_idx, &dst) = free_lanes
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|&(_, &l)| lane_last_used[l])
+                        .unwrap();
+                    let pool = engine.kv.vmm_pool.as_ref().unwrap();
+                    let need = pool.net_pages_needed(dst, want, 0)?;
+                    match pick_vmm_victims(pool, &free_lanes, dst, None, &lane_last_used, need)? {
+                        Some(victims) => {
+                            chosen_lane_pos = pos_idx;
+                            prep_victims = victims;
+                            admitted = true;
+                        }
+                        None => {
+                            if !active.is_empty() || !prefilling.is_empty() {
+                                // Pool temporarily full; wait for in-flight lanes to finish.
+                                break;
+                            }
+                            let (_req, tx, _) = waiting.remove(pick);
+                            let _ = tx.send(MiniCpm5StreamEvent::Error(format!(
+                                "kv-vmm: pool too small for prompt of {plen} tokens (need {need} pages, {} free) — raise --kv-pool-gb",
+                                pool.free_pages()
+                            )));
+                            continue;
+                        }
+                    }
+                }
+                let _ = admitted;
+            }
+
+            let (req, tx, arrived_at) = waiting.remove(pick);
+            let lane_id = free_lanes.remove(chosen_lane_pos).unwrap();
+            vmm_clock += 1;
+            lane_last_used[lane_id] = vmm_clock;
+            lane_toks[lane_id].clear();
             m::REQS_TOTAL.fetch_add(1, Ordering::Relaxed);
             m::PROMPT_TOKS.fetch_add(req.prompt_ids.len() as u64, Ordering::Relaxed);
-            match begin_prefill(&mut engine, &mut spec, &mut streams, lane_id, req, tx, arrived_at) {
+
+            let want = (req.prompt_ids.len() + 32).min(engine.opts.max_seq_len);
+            let begin_res: Result<PrefillingLane> = if let Some((src, lcp, _reuse_eff, copy_dw, victims)) = forked_plan {
+                for &v in &victims {
+                    lane_toks[v].clear();
+                }
+                broadcast_tp_op(
+                    &mut streams,
+                    &MiniCpm5TpOp::VmmFork {
+                        src,
+                        dst: lane_id,
+                        reuse: lcp,
+                        want,
+                        victims: victims.clone(),
+                        prompt_toks: req.prompt_ids.clone(),
+                        copy_dwarp: copy_dw,
+                    },
+                )?;
+                let (reuse_eff, shared_p, copy_b) =
+                    engine.kv.vmm_fork_from(engine.kernels, src, lane_id, lcp, want, &victims)?;
+                engine.hist_reset_lane(lane_id, &req.prompt_ids)?;
+                spec.reset_lane_state_only(lane_id);
+                if let Some(ref mut dw) = spec.dwarp {
+                    if copy_dw {
+                        dw.copy_lane(src, lane_id, reuse_eff)?;
+                    } else {
+                        dw.reset_lane(lane_id)?;
+                    }
+                    dw.hist_reset_lane(lane_id, &req.prompt_ids)?;
+                }
+                if let Some(ref trk) = engine.hidraft {
+                    trk.copy_lane_means(engine.kernels.stream, src, lane_id)?;
+                }
+                crate::drprintln!(
+                    "[kv-vmm] active-lane fork (minicpm5): slot {src} -> {lane_id}, reuse {reuse_eff} of {} tokens, \
+                     {shared_p} pages aliased, {:.1} MiB tail copied",
+                    req.prompt_ids.len(),
+                    copy_b as f64 / (1024.0 * 1024.0)
+                );
+                begin_prefill(&mut engine, &mut spec, &mut streams, lane_id, req, tx.clone(), arrived_at, Some(reuse_eff))
+            } else {
+                if engine.kv.vmm_lazy() {
+                    for &v in &prep_victims {
+                        lane_toks[v].clear();
+                    }
+                    broadcast_tp_op(
+                        &mut streams,
+                        &MiniCpm5TpOp::VmmPrepare {
+                            lane_id,
+                            keep: 0,
+                            want,
+                            victims: prep_victims.clone(),
+                        },
+                    )?;
+                    engine.kv.vmm_prepare(lane_id, 0, want, &prep_victims, engine.kernels.stream)?;
+                }
+                begin_prefill(&mut engine, &mut spec, &mut streams, lane_id, req, tx.clone(), arrived_at, None)
+            };
+
+            match begin_res {
                 Ok(pf) => prefilling.push(pf),
                 Err(e) => {
+                    lane_toks[lane_id].clear();
                     free_lanes.push_back(lane_id);
-                    crate::rprintln!("[minicpm5-worker] begin_prefill error: {e:#}");
+                    let msg = format!("begin_prefill failed: {e:#}");
+                    crate::rprintln!("[minicpm5-worker] {msg}");
+                    let _ = tx.send(MiniCpm5StreamEvent::Error(msg));
                 }
             }
         }
@@ -241,6 +543,7 @@ fn worker_loop(
             let pf_idx = crate::kelly_sched::pick_prefill_lane(&cands, sched_pol).unwrap_or(0);
             if prefilling[pf_idx].req.cancelled.load(Ordering::Relaxed) {
                 let pf = prefilling.remove(pf_idx);
+                lane_toks[pf.lane_id].clear();
                 free_lanes.push_back(pf.lane_id);
             } else {
                 let chunk_cap = crate::kelly_sched::prefill_chunk_size(
@@ -250,7 +553,7 @@ fn worker_loop(
                     active.len(),
                 );
                 crate::thermal::pace();
-                match advance_prefill_chunk(
+                let pf_res = advance_prefill_chunk(
                     &mut engine,
                     &mut spec,
                     &mut streams,
@@ -258,35 +561,101 @@ fn worker_loop(
                     &mut copy_rec,
                     &mut prefilling[pf_idx],
                     chunk_cap,
-                ) {
+                );
+                crate::thermal::work_done();
+                match pf_res {
                     Ok(PrefillProgress::More) => {}
                     Ok(PrefillProgress::Ready(lane)) => {
                         prefilling.remove(pf_idx);
                         active.push(lane);
                     }
                     Ok(PrefillProgress::Finished(lid)) => {
-                        prefilling.remove(pf_idx);
+                        let pf = prefilling.remove(pf_idx);
+                        vmm_clock += 1;
+                        lane_last_used[lid] = vmm_clock;
+                        lane_toks[lid] = pf.req.prompt_ids;
                         free_lanes.push_back(lid);
                     }
                     Err(e) => {
                         let pf = prefilling.remove(pf_idx);
+                        lane_toks[pf.lane_id].clear();
                         free_lanes.push_back(pf.lane_id);
-                        crate::rprintln!("[minicpm5-worker] prefill chunk error: {e:#}");
+                        let msg = format!("prefill chunk error: {e:#}");
+                        crate::rprintln!("[minicpm5-worker] {msg}");
+                        let _ = pf.tx.send(MiniCpm5StreamEvent::Error(msg));
                     }
                 }
             }
         }
 
         m::REQS_ACTIVE.store((active.len() + prefilling.len()) as u64, Ordering::Relaxed);
+        {
+            let mut used = vec![0usize; max_lanes];
+            for pf in &prefilling { if pf.lane_id < max_lanes { used[pf.lane_id] = pf.start_pos; } }
+            for al in &active { if al.lane_id < max_lanes { used[al.lane_id] = al.pos; } }
+            crate::metrics::kv_publish(used.into_iter().map(|u| (u, 0)));
+        }
         if active.is_empty() {
             continue;
+        }
+
+        // 3b. Under `--kv-pool lazy`, ensure every active lane has mapped private headroom before decode/verify!
+        if engine.kv.vmm_lazy() {
+            let mut exhausted_idx: Vec<usize> = Vec::new();
+            for (idx, al) in active.iter().enumerate() {
+                let want = (al.pos + 32).min(engine.opts.max_seq_len);
+                let pool = engine.kv.vmm_pool.as_ref().unwrap();
+                let need_grow = pool.mapped_rows(al.lane_id) < pool.extent_rows(want);
+                let need_cow = pool.needs_privatize(al.lane_id, al.pos)?;
+                if need_grow || need_cow {
+                    let need_pages = pool
+                        .net_pages_needed(al.lane_id, want, al.pos)?
+                        .max(pool.cow_pages_needed(al.lane_id, al.pos)?);
+                    match pick_vmm_victims(pool, &free_lanes, al.lane_id, None, &lane_last_used, need_pages)? {
+                        Some(victims) => {
+                            for &v in &victims {
+                                lane_toks[v].clear();
+                            }
+                            broadcast_tp_op(
+                                &mut streams,
+                                &MiniCpm5TpOp::VmmPrepare {
+                                    lane_id: al.lane_id,
+                                    keep: al.pos,
+                                    want,
+                                    victims: victims.clone(),
+                                },
+                            )?;
+                            engine.kv.vmm_prepare(al.lane_id, al.pos, want, &victims, engine.kernels.stream)?;
+                        }
+                        None => {
+                            exhausted_idx.push(idx);
+                        }
+                    }
+                }
+            }
+            for &idx in exhausted_idx.iter().rev() {
+                let mut al = active.remove(idx);
+                flush_lane_end(&mut al, "length");
+                crate::kv_vmm::LENGTH_ENDS.fetch_add(1, Ordering::Relaxed);
+                vmm_clock += 1;
+                lane_last_used[al.lane_id] = vmm_clock;
+                let keep = al.pos.min(al.all_toks.len());
+                lane_toks[al.lane_id] = al.all_toks[..keep].to_vec();
+                free_lanes.push_front(al.lane_id);
+            }
+            if active.is_empty() {
+                continue;
+            }
         }
 
         // 4. Execute ONE batched speculative (or pure decode) step across ALL `active` lanes (`c = 1..32`)!
         crate::thermal::pace();
         let finished_lanes =
             step_active_batch(&mut engine, &mut spec, &mut streams, &tok, &mut copy_rec, &mut active)?;
-        for lid in finished_lanes {
+        for (lid, committed_toks) in finished_lanes {
+            vmm_clock += 1;
+            lane_last_used[lid] = vmm_clock;
+            lane_toks[lid] = committed_toks;
             free_lanes.push_front(lid);
         }
         m::REQS_ACTIVE.store((active.len() + prefilling.len()) as u64, Ordering::Relaxed);
@@ -302,35 +671,40 @@ fn begin_prefill(
     req: MiniCpm5GenRequest,
     tx: tmpsc::UnboundedSender<MiniCpm5StreamEvent>,
     arrived_at: Instant,
+    forked_reuse: Option<usize>,
 ) -> Result<PrefillingLane> {
-    broadcast_tp_op(streams, &MiniCpm5TpOp::LaneReset { lane_id, prompt_toks: req.prompt_ids.clone() })?;
-    engine.kv.reset_lane(engine.kernels, lane_id)?;
-    engine.hist_reset_lane(lane_id, &req.prompt_ids)?;
-    spec.reset_lane(lane_id)?;
-    if let Some(ref dw) = spec.dwarp {
-        dw.hist_reset_lane(lane_id, &req.prompt_ids)?;
-    }
-
     let n_prompt = req.prompt_ids.len();
     let capture_taps = spec.has_dwarp();
-    let mut start_pos = 0usize;
+    let mut start_pos = forked_reuse.unwrap_or(0);
 
-    // ST-PF-001: Longest-prefix GPU DtoD cache lookup (restores BOTH target KV & 4K DWarp ring!)
-    if engine.opts.prefix_cache && n_prompt >= 65 {
-        if let Some((hit_key, hit_len)) = engine.prefix_cache.find_longest_prefix(&req.prompt_ids, capture_taps) {
-            broadcast_tp_op(streams, &MiniCpm5TpOp::PrefixRestore { lane_id, key: hit_key })?;
-            if let Some(restored) = engine.prefix_cache.restore_lane(
-                engine.kernels,
-                &mut engine.kv,
-                spec.dwarp.as_mut(),
-                lane_id,
-                hit_key,
-            )? {
-                start_pos = restored.min(hit_len).min(n_prompt - 1);
-                m::PREFIX_HITS.fetch_add(1, Ordering::Relaxed);
+    if forked_reuse.is_some() {
+        m::PREFIX_HITS.fetch_add(1, Ordering::Relaxed);
+    } else {
+        broadcast_tp_op(streams, &MiniCpm5TpOp::LaneReset { lane_id, prompt_toks: req.prompt_ids.clone() })?;
+        engine.kv.reset_lane(engine.kernels, lane_id)?;
+        engine.hist_reset_lane(lane_id, &req.prompt_ids)?;
+        spec.reset_lane(lane_id)?;
+        if let Some(ref dw) = spec.dwarp {
+            dw.hist_reset_lane(lane_id, &req.prompt_ids)?;
+        }
+
+        // ST-PF-001: Longest-prefix GPU DtoD cache lookup (restores BOTH target KV & 4K DWarp ring!)
+        if engine.opts.prefix_cache && n_prompt >= 65 {
+            if let Some((hit_key, hit_len)) = engine.prefix_cache.find_longest_prefix(&req.prompt_ids, capture_taps) {
+                broadcast_tp_op(streams, &MiniCpm5TpOp::PrefixRestore { lane_id, key: hit_key })?;
+                if let Some(restored) = engine.prefix_cache.restore_lane(
+                    engine.kernels,
+                    &mut engine.kv,
+                    spec.dwarp.as_mut(),
+                    lane_id,
+                    hit_key,
+                )? {
+                    start_pos = restored.min(hit_len).min(n_prompt - 1);
+                    m::PREFIX_HITS.fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
+                m::PREFIX_MISSES.fetch_add(1, Ordering::Relaxed);
             }
-        } else {
-            m::PREFIX_MISSES.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -350,17 +724,23 @@ fn begin_prefill(
         None
     };
 
-    let dwarp_tail_start = if let Some((pfx_len, _, _)) = save_boundary {
+    let dwarp_tail_start = if spec.dwarp.as_ref().is_some_and(|d| d.hidraft.is_some()) {
+        0
+    } else if let Some((pfx_len, _, _)) = save_boundary {
         pfx_len.saturating_sub(crate::minicpm5::model::dwarp::DWARP_RING_CAP)
     } else {
         n_prompt.saturating_sub(crate::minicpm5::model::dwarp::DWARP_RING_CAP)
     };
+
+    let cached_tokens = start_pos;
+    crate::metrics::record_prompt_tokens_cached(cached_tokens as u64);
 
     Ok(PrefillingLane {
         lane_id,
         req,
         tx,
         start_pos,
+        cached_tokens,
         dwarp_tail_start,
         save_boundary,
         saved_pfx: false,
@@ -411,11 +791,20 @@ fn advance_prefill_chunk(
 
     if let Some((pfx_len, k1, k2)) = pf.save_boundary {
         if !pf.saved_pfx && pf.start_pos == pfx_len {
+            let parent_key = engine
+                .prefix_cache
+                .best_parent_for_tokens(&pf.req.prompt_ids[..pfx_len], spec.dwarp.is_some());
             broadcast_tp_op(
                 streams,
-                &MiniCpm5TpOp::PrefixSave { lane_id: pf.lane_id, key: k1, alt_hash: k2, seq_len: pfx_len },
+                &MiniCpm5TpOp::PrefixSave {
+                    lane_id: pf.lane_id,
+                    key: k1,
+                    alt_hash: k2,
+                    seq_len: pfx_len,
+                    parent_key,
+                },
             )?;
-            let _ = engine.prefix_cache.save_lane(
+            let _ = engine.prefix_cache.save_lane_with_parent(
                 &engine.dev,
                 engine.kernels,
                 &engine.kv,
@@ -424,6 +813,7 @@ fn advance_prefill_chunk(
                 k1,
                 k2,
                 pfx_len,
+                parent_key,
             )?;
             pf.saved_pfx = true;
         }
@@ -433,7 +823,25 @@ fn advance_prefill_chunk(
         return Ok(PrefillProgress::More);
     }
 
-    let last_logits = lg.unwrap_or_default();
+    let mut last_logits = lg.unwrap_or_default();
+    if (pf.req.sampling.rep_penalty - 1.0).abs() > 1e-6 && !last_logits.is_empty() {
+        let rep = pf.req.sampling.rep_penalty;
+        let mut seen = vec![false; last_logits.len()];
+        for &tid in &pf.req.prompt_ids {
+            let idx = tid as usize;
+            if idx < last_logits.len() && !seen[idx] {
+                seen[idx] = true;
+                let l = last_logits[idx];
+                last_logits[idx] = if l > 0.0 { l / rep } else { l * rep };
+            }
+        }
+    }
+    let mut schema_tr = pf.req.schema.as_ref().map(|m| crate::json_schema::SchemaTracker::new(m.clone()));
+    if let Some(ref mut tr) = schema_tr {
+        if tr.is_armed() && !last_logits.is_empty() {
+            tr.mask_f32_slice(&mut last_logits, 0);
+        }
+    }
     let probs = build_target_probs(&last_logits, &pf.req.sampling);
     let first_tok = if pf.req.sampling.is_greedy() {
         probs.first().map(|x| x.0).unwrap_or(0)
@@ -446,28 +854,58 @@ fn advance_prefill_chunk(
     }
 
     let lane_id = pf.lane_id;
+    let loop_det = pf.req.loop_detect.map(|(w, r)| crate::loop_detect::LoopDetector::for_stop_on_loop(w, r));
+    let think_budget = pf.req.think_budget.and_then(|b| {
+        let open_id = tok.special.think_open?;
+        let close_id = tok.special.think_close?;
+        let markers = crate::think_budget::Markers::new(
+            vec![open_id],
+            vec![close_id],
+            vec![close_id],
+        )
+        .with_cognitive_tokens(|s| tok.encode(s, false).ok());
+        crate::metrics::think_budget_applied();
+        let open_slice = [open_id];
+        let init_prompt: &[u32] = if pf.req.prompt_started_in_think {
+            &open_slice
+        } else {
+            &pf.req.prompt_ids
+        };
+        Some(crate::think_budget::ThinkBudget::new(b, markers, init_prompt))
+    });
     let mut lane = ActiveLane {
         lane_id,
         parser: MiniCpm5StreamParser::new(pf.req.prompt_started_in_think, format!("call_{}", pf.req.req_id)),
         in_think: pf.req.prompt_started_in_think,
+        think_budget,
         pos: n_prompt,
+        cached_tokens: pf.cached_tokens,
         anchor_tok: first_tok,
         gen_tokens: 0,
         think_tokens: 0,
         step_idx: 1,
         all_toks: pf.req.prompt_ids.clone(),
-        raw_generated: String::new(),
+        stop_matcher: crate::request_opts::StopMatcher::new(pf.req.stop_strings.clone()),
+        calls_emitted: 0,
+        schema_tr,
+        loop_det,
         req: pf.req.clone(),
         tx: pf.tx.clone(),
     };
 
-    if emit_tokens(&mut lane, tok, &[first_tok]) {
+    let first_lp = (!last_logits.is_empty()).then_some(last_logits.as_slice());
+    let (done, _kept, forced_close) = emit_tokens(&mut lane, tok, &[first_tok], first_lp);
+    if let Some(cid) = forced_close {
+        lane.anchor_tok = cid;
+    }
+    if done {
         return Ok(PrefillProgress::Finished(lane_id));
     }
-    broadcast_tp_op(streams, &MiniCpm5TpOp::HistBump { lane_id, toks: vec![first_tok] })?;
-    engine.hist_bump_lane(lane_id, &[first_tok])?;
+    let committed_first = lane.anchor_tok;
+    broadcast_tp_op(streams, &MiniCpm5TpOp::HistBump { lane_id, toks: vec![committed_first] })?;
+    engine.hist_bump_lane(lane_id, &[committed_first])?;
     if let Some(ref dw) = spec.dwarp {
-        dw.hist_bump_lane(lane_id, &[first_tok])?;
+        dw.hist_bump_lane(lane_id, &[committed_first])?;
     }
     Ok(PrefillProgress::Ready(lane))
 }
@@ -489,19 +927,28 @@ fn step_active_batch(
     tok: &MiniCpm5Tokenizer,
     copy_rec: &mut CopyRecord,
     active: &mut Vec<ActiveLane>,
-) -> Result<Vec<usize>> {
+) -> Result<Vec<(usize, Vec<u32>)>> {
     let c = active.len();
     let has_dwarp = spec.has_dwarp();
 
     // 1. Batched Multi-Lane DWarp-v1 Draft (`c = 1..32` in ONE pass!) + Suffix/CopyRecord extension!
-    let mut lane_drafts: Vec<Vec<u32>> = Vec::with_capacity(c);
-    let mut lane_confs: Vec<Vec<f32>> = Vec::with_capacity(c);
-    let mut lane_dists: Vec<Vec<Vec<(u32, f64)>>> = Vec::with_capacity(c);
+    //    Schema-armed lanes skip speculative drafting so every emitted token sees its exact FSM mask.
+    let mut lane_drafts: Vec<Vec<u32>> = vec![Vec::new(); c];
+    let mut lane_confs: Vec<Vec<f32>> = vec![Vec::new(); c];
+    let mut lane_dists: Vec<Vec<Vec<(u32, f64)>>> = vec![Vec::new(); c];
 
     if has_dwarp {
         let mut reqs = Vec::with_capacity(c);
-        for lane in active.iter() {
-            let max_rem = lane.req.max_tokens.saturating_sub(lane.gen_tokens + 1);
+        let mut req_lane_indices = Vec::with_capacity(c);
+        for (i, lane) in active.iter().enumerate() {
+            if lane.schema_tr.as_ref().is_some_and(|t| t.is_armed()) || lane.req.logprobs.is_some() {
+                continue;
+            }
+            let max_rem_raw = lane.req.max_tokens.saturating_sub(lane.gen_tokens + 1);
+            let max_rem = crate::think_budget::clamp_drafts(max_rem_raw, lane.think_budget.as_ref());
+            if max_rem == 0 {
+                continue;
+            }
             let b = verify_safe_block_len(spec, lane.lane_id, c, &engine.opts).min(max_rem.max(1));
             let mut edit_toks = Vec::new();
             if engine.opts.draft_edit && !spec.carry_edit[lane.lane_id].is_empty() {
@@ -513,6 +960,7 @@ fn step_active_batch(
                     }
                 }
             }
+            req_lane_indices.push(i);
             reqs.push(DwarpLaneReq {
                 lane_id: lane.lane_id,
                 anchor_tok: lane.anchor_tok,
@@ -533,46 +981,58 @@ fn step_active_batch(
                 custom_depths: Vec::new(),
             });
         }
-        let conf_off = spec.dwarp.as_ref().unwrap().conf_bias_offset;
-        broadcast_tp_op(streams, &MiniCpm5TpOp::DwarpDraftBatch { reqs: reqs.clone(), conf_bias_offset: conf_off })?;
-        let outs = spec.dwarp.as_mut().unwrap().draft_batch(
-            engine.model.embed_ptr(),
-            &engine.xport,
-            &engine.opts,
-            &reqs,
-        )?;
-        for (i, mut o) in outs.into_iter().enumerate() {
-            // ST-SPEC-002/001/035: Free host-side Suffix + CopyRecord extension inside the SAME 16-row TC tile!
-            // 100% lossless at BOTH T == 0 AND T > 0 (one-hot proposal q = 1_{d_ext}!)
-            if c == 1 && engine.opts.suffix_draft && !engine.opts.draft_tree {
-                let max_rem = active[i].req.max_tokens.saturating_sub(active[i].gen_tokens + 1);
-                let tile_room = 15usize.min(max_rem).saturating_sub(o.drafts.len());
-                if tile_room > 0 && !o.drafts.is_empty() {
-                    let ext = crate::suffix_draft::extend_greedy_draft(
-                        &active[i].all_toks,
-                        &o.drafts,
-                        tile_room,
-                        Some(copy_rec),
+        if !reqs.is_empty() {
+            let conf_off = spec.dwarp.as_ref().unwrap().conf_bias_offset;
+            broadcast_tp_op(streams, &MiniCpm5TpOp::DwarpDraftBatch { reqs: reqs.clone(), conf_bias_offset: conf_off })?;
+            let outs = spec.dwarp.as_mut().unwrap().draft_batch(
+                engine.model.embed_ptr(),
+                &engine.xport,
+                &engine.opts,
+                &reqs,
+            )?;
+            for (k, mut o) in outs.into_iter().enumerate() {
+                let i = req_lane_indices[k];
+                // ST-SPEC-002/001/035: Free host-side Suffix + CopyRecord extension inside the SAME 16-row TC tile!
+                // 100% lossless at BOTH T == 0 AND T > 0 (one-hot proposal q = 1_{d_ext}!)
+                if c == 1 && engine.opts.suffix_draft && !engine.opts.draft_tree {
+                    let max_rem = crate::think_budget::clamp_drafts(
+                        active[i].req.max_tokens.saturating_sub(active[i].gen_tokens + 1),
+                        active[i].think_budget.as_ref(),
                     );
-                    let sampled = !active[i].req.sampling.is_greedy();
-                    for &d_ext in &ext {
-                        o.drafts.push(d_ext);
-                        o.confs.push(0.90);
-                        if sampled {
-                            o.sparse_dists.push(vec![(d_ext, 1.0)]);
+                    let tile_room = 15usize.min(max_rem).saturating_sub(o.drafts.len());
+                    if tile_room > 0 && !o.drafts.is_empty() {
+                        let ext = crate::suffix_draft::extend_greedy_draft(
+                            &active[i].all_toks,
+                            &o.drafts,
+                            tile_room,
+                            Some(copy_rec),
+                        );
+                        let sampled = !active[i].req.sampling.is_greedy();
+                        for &d_ext in &ext {
+                            o.drafts.push(d_ext);
+                            o.confs.push(0.90);
+                            if sampled {
+                                o.sparse_dists.push(vec![(d_ext, 1.0)]);
+                            }
                         }
                     }
                 }
+                lane_drafts[i] = o.drafts;
+                lane_confs[i] = o.confs;
+                lane_dists[i] = o.sparse_dists;
             }
-            lane_drafts.push(o.drafts);
-            lane_confs.push(o.confs);
-            lane_dists.push(o.sparse_dists);
         }
     } else if engine.opts.suffix_draft {
         // No neural drafter loaded -> zero-GPU-cost lossless Suffix + CopyRecord drafter (`T == 0` AND `T > 0`!)
         let verify_cap = (MAX_DECODE_ROWS / c.max(1)).saturating_sub(1).min(8);
-        for lane in active.iter() {
-            let max_rem = lane.req.max_tokens.saturating_sub(lane.gen_tokens + 1);
+        for (i, lane) in active.iter().enumerate() {
+            if lane.schema_tr.as_ref().is_some_and(|t| t.is_armed()) || lane.req.logprobs.is_some() {
+                continue;
+            }
+            let max_rem = crate::think_budget::clamp_drafts(
+                lane.req.max_tokens.saturating_sub(lane.gen_tokens + 1),
+                lane.think_budget.as_ref(),
+            );
             let max_ext = verify_cap.min(max_rem);
             let prop = crate::suffix_draft::propose_from_ctx(&lane.all_toks, max_ext, Some(copy_rec));
             let sampled = !lane.req.sampling.is_greedy();
@@ -581,15 +1041,9 @@ fn step_active_batch(
             } else {
                 Vec::new()
             };
-            lane_confs.push(vec![0.85; prop.len()]);
-            lane_drafts.push(prop);
-            lane_dists.push(dists);
-        }
-    } else {
-        for _ in 0..c {
-            lane_drafts.push(Vec::new());
-            lane_confs.push(Vec::new());
-            lane_dists.push(Vec::new());
+            lane_confs[i] = vec![0.85; prop.len()];
+            lane_drafts[i] = prop;
+            lane_dists[i] = dists;
         }
     }
 
@@ -598,6 +1052,8 @@ fn step_active_batch(
     if c == 1
         && has_dwarp
         && engine.opts.draft_tree
+        && !active[0].schema_tr.as_ref().is_some_and(|t| t.is_armed())
+        && active[0].req.logprobs.is_none()
         && !active[0].req.sampling.is_greedy()
         && lane_drafts[0].len() >= 2
         && lane_drafts[0].len() <= 13
@@ -624,7 +1080,10 @@ fn step_active_batch(
             }
         }
         if let Some((p_star, d_b, q_b)) = chosen_pivot {
-            let max_rem = lane.req.max_tokens.saturating_sub(lane.gen_tokens + 1);
+            let max_rem = crate::think_budget::clamp_drafts(
+                lane.req.max_tokens.saturating_sub(lane.gen_tokens + 1),
+                lane.think_budget.as_ref(),
+            );
             let k_b = (15usize.saturating_sub(len_a))
                 .min(max_rem.saturating_sub(p_star))
                 .min(len_a - p_star)
@@ -696,12 +1155,14 @@ fn step_active_batch(
     let mut v_pos = Vec::with_capacity(MAX_DECODE_ROWS);
     let mut v_lanes = Vec::with_capacity(MAX_DECODE_ROWS);
     let mut v_inv_t = Vec::with_capacity(MAX_DECODE_ROWS);
+    let mut row_masks: Vec<Option<Vec<u32>>> = Vec::with_capacity(MAX_DECODE_ROWS);
+    let mut any_schema_mask = false;
     let mut row_ranges = Vec::with_capacity(c);
     let mut pen = MiniCpm5BatchPenalties::none(engine.opts.max_lanes);
     let mut tree_mask_opt: Option<Vec<u16>> = None;
     let mut kv_pos_opt: Option<Vec<i32>> = None;
 
-    for (i, lane) in active.iter().enumerate() {
+    for (i, lane) in active.iter_mut().enumerate() {
         let r0 = v_toks.len();
         let inv_t = if lane.req.sampling.is_greedy() { 0.0 } else { 1.0 / lane.req.sampling.temperature };
         let sp = &lane.req.sampling;
@@ -715,11 +1176,22 @@ fn step_active_batch(
         v_pos.push(lane.pos as i32);
         v_lanes.push(lane.lane_id as i32);
         v_inv_t.push(inv_t);
+        if let Some(ref tr) = lane.schema_tr {
+            if let Some(bits) = tr.allowed_bitset() {
+                row_masks.push(Some(bits.as_ref().clone()));
+                any_schema_mask = true;
+            } else {
+                row_masks.push(None);
+            }
+        } else {
+            row_masks.push(None);
+        }
         for (k, &d) in lane_drafts[i].iter().enumerate() {
             v_toks.push(d as i32);
             v_pos.push((lane.pos + 1 + k) as i32);
             v_lanes.push(lane.lane_id as i32);
             v_inv_t.push(inv_t);
+            row_masks.push(None);
         }
         if i == 0 {
             if let Some(ref pt) = pivot_tree {
@@ -739,6 +1211,7 @@ fn step_active_batch(
                     v_pos.push((lane.pos + 1 + pt.p_star + j) as i32);
                     v_lanes.push(lane.lane_id as i32);
                     v_inv_t.push(inv_t);
+                    row_masks.push(None);
                     tm.push(shared_mask | ((((1u32 << (j + 1)) - 1) as u16) << pt.base_b));
                     kp.push((lane.pos + r) as i32);
                 }
@@ -750,6 +1223,10 @@ fn step_active_batch(
     }
 
     // 3. Target Verify Forward (1 CUDA-graphed call + 1-RTT VP-Top64 AllGather!)
+    if any_schema_mask {
+        broadcast_tp_op(streams, &MiniCpm5TpOp::SchemaMask { row_masks: row_masks.clone() })?;
+        engine.stage_schema_mask(&row_masks)?;
+    }
     broadcast_tp_op(
         streams,
         &MiniCpm5TpOp::DecodeVerifyVpTopS {
@@ -902,41 +1379,68 @@ fn step_active_batch(
             spec.record_outcome(lane.lane_id, &lane_drafts[i], &lane_confs[i], accepted);
         }
 
-        // If Branch B won on Pivot-Tree, relocate its KV slots `[base_b..)` -> `[p_star+1..)` across all ranks!
-        let n_commit = accepted + 1;
-        if let Some((p_star, base_b, b_cnt)) = branch_b_taken {
-            let dst_pos0 = lane.pos + 1 + p_star;
-            let src_pos0 = lane.pos + base_b;
-            broadcast_tp_op(
-                streams,
-                &MiniCpm5TpOp::RelocateBranchB { lane_id: lane.lane_id, dst_pos0, src_pos0, count: b_cnt },
-            )?;
-            engine.kv.relocate_slots(engine.kernels, lane.lane_id, dst_pos0, src_pos0, b_cnt)?;
-            if has_dwarp {
-                let p_pos: Vec<i32> = (0..=p_star).map(|k| (lane.pos + k) as i32).collect();
-                let p_lns = vec![lane.lane_id as i32; p_star + 1];
-                pv_commits.push((r0, p_pos, p_lns));
-                let b_pos: Vec<i32> = (0..b_cnt).map(|k| (dst_pos0 + k) as i32).collect();
-                let b_lns = vec![lane.lane_id as i32; b_cnt];
-                pv_commits.push((r0 + base_b, b_pos, b_lns));
+        let full_lp_logits: Option<Vec<f32>> = if lane.req.logprobs.is_some() {
+            broadcast_tp_op(streams, &MiniCpm5TpOp::GatherFullLogits { row: r0 })?;
+            Some(engine.gather_full_logits_row(r0)?)
+        } else {
+            None
+        };
+        let (emitted_done, kept_len, forced_close) = emit_tokens(lane, tok, &emitted, full_lp_logits.as_deref());
+        let mut emitted_hist = emitted[..kept_len.min(emitted.len())].to_vec();
+        if let Some(close_id) = forced_close {
+            // Keep model KV and client output 100% synchronized: next step feeds `</think>` into KV!
+            if let Some(last) = emitted_hist.last_mut() {
+                *last = close_id;
             }
-        } else if has_dwarp {
-            let c_pos: Vec<i32> = (0..n_commit).map(|k| (lane.pos + k) as i32).collect();
-            let c_lns = vec![lane.lane_id as i32; n_commit];
-            pv_commits.push((r0, c_pos, c_lns));
         }
 
-        lane.pos += n_commit;
-        lane.anchor_tok = *emitted.last().unwrap();
+        // If Branch B won on Pivot-Tree, relocate its KV slots `[base_b..)` -> `[p_star+1..)` across all ranks!
+        let n_commit = emitted_hist.len();
+        if n_commit > 0 {
+            if let Some((p_star, base_b, b_cnt)) = branch_b_taken {
+                let p_keep = (p_star + 1).min(n_commit);
+                let b_keep = n_commit.saturating_sub(p_star + 1).min(b_cnt);
+                if b_keep > 0 {
+                    let dst_pos0 = lane.pos + 1 + p_star;
+                    let src_pos0 = lane.pos + base_b;
+                    broadcast_tp_op(
+                        streams,
+                        &MiniCpm5TpOp::RelocateBranchB { lane_id: lane.lane_id, dst_pos0, src_pos0, count: b_keep },
+                    )?;
+                    engine.kv.relocate_slots(engine.kernels, lane.lane_id, dst_pos0, src_pos0, b_keep)?;
+                }
+                if has_dwarp {
+                    let p_pos: Vec<i32> = (0..p_keep).map(|k| (lane.pos + k) as i32).collect();
+                    let p_lns = vec![lane.lane_id as i32; p_keep];
+                    pv_commits.push((r0, p_pos, p_lns));
+                    if b_keep > 0 {
+                        let dst_pos0 = lane.pos + 1 + p_star;
+                        let b_pos: Vec<i32> = (0..b_keep).map(|k| (dst_pos0 + k) as i32).collect();
+                        let b_lns = vec![lane.lane_id as i32; b_keep];
+                        pv_commits.push((r0 + base_b, b_pos, b_lns));
+                    }
+                }
+            } else if has_dwarp {
+                let c_pos: Vec<i32> = (0..n_commit).map(|k| (lane.pos + k) as i32).collect();
+                let c_lns = vec![lane.lane_id as i32; n_commit];
+                pv_commits.push((r0, c_pos, c_lns));
+            }
+
+            lane.pos += n_commit;
+            lane.anchor_tok = *emitted_hist.last().unwrap();
+            pv_hist_bumps.push((lane.lane_id, emitted_hist));
+            if engine.kv.needs_seal(lane.lane_id, lane.pos) {
+                pv_seal_kvs.push((lane.lane_id, lane.pos));
+            }
+        }
         lane.step_idx += 1;
 
-        pv_hist_bumps.push((lane.lane_id, emitted.clone()));
-        if engine.kv.needs_seal(lane.lane_id, lane.pos) {
-            pv_seal_kvs.push((lane.lane_id, lane.pos));
+        let ctx_hit = !emitted_done && lane.pos + 18 >= engine.opts.max_seq_len;
+        if ctx_hit {
+            flush_lane_end(lane, "length");
         }
-
-        let done = emit_tokens(lane, tok, &emitted)
-            || lane.pos + 18 >= engine.opts.max_seq_len
+        let done = emitted_done
+            || ctx_hit
             || lane.req.cancelled.load(Ordering::Relaxed);
         if done {
             if engine.opts.suffix_draft && lane.gen_tokens >= 8 {
@@ -944,7 +1448,8 @@ fn step_active_batch(
                 copy_rec.ids.add(&lane.all_toks[start_rec..]);
             }
             finished_indices.push(i);
-            finished_lane_ids.push(lane.lane_id);
+            let keep = lane.pos.min(lane.all_toks.len());
+            finished_lane_ids.push((lane.lane_id, lane.all_toks[..keep].to_vec()));
         }
     }
 
@@ -961,6 +1466,7 @@ fn step_active_batch(
         }
         if let Some(ref mut dw) = spec.dwarp {
             dw.commit_taps_multi(*engine.d_taps_bf16.device_ptr(), &pv_commits)?;
+            dw.commit_hidraft_scores(engine, &pv_commits)?;
         }
         for (lid, toks) in &pv_hist_bumps {
             engine.hist_bump_lane(*lid, toks)?;
@@ -973,89 +1479,186 @@ fn step_active_batch(
         }
     }
 
+    crate::thermal::work_done();
     for &idx in finished_indices.iter().rev() {
         active.remove(idx);
     }
     Ok(finished_lane_ids)
 }
 
-/// Stream emitted tokens to client; returns `true` when request is finished (EOS, max_tokens, stop string, cancel).
-fn emit_tokens(lane: &mut ActiveLane, tok: &MiniCpm5Tokenizer, toks: &[u32]) -> bool {
-    for &tid in toks {
+/// Stream emitted tokens to client; returns `(finished, kept_len, forced_think_close_id)`.
+fn emit_tokens(
+    lane: &mut ActiveLane,
+    tok: &MiniCpm5Tokenizer,
+    toks: &[u32],
+    full_lp_logits: Option<&[f32]>,
+) -> (bool, usize, Option<u32>) {
+    let mut forced_close_id: Option<u32> = None;
+    for (idx, &raw_tid) in toks.iter().enumerate() {
         if lane.req.cancelled.load(Ordering::Relaxed) {
-            return true;
+            return (true, idx, forced_close_id);
         }
-        if tok.is_stop(tid) {
-            let tail = lane.parser.finish();
-            if !tail.reasoning.is_empty() || !tail.content.is_empty() || !tail.tool_calls.is_empty() {
-                let _ = lane.tx.send(MiniCpm5StreamEvent::Delta(tail));
+        let mut tid = raw_tid;
+        let mut truncate_here = false;
+        // Enforce thinking budget / `--cognitive-max-think` via shared `ThinkBudget`:
+        // any substituted token (soft wrap-up, forced `</think>`, or blocked `<think>` reopen)
+        // truncates the speculative tail so model KV and client output stay 100% synchronized!
+        if lane.think_budget.is_some() {
+            let out = crate::think_budget::filter_tok(&mut lane.think_budget, tid);
+            if out != tid {
+                tid = out;
+                forced_close_id = Some(out);
+                truncate_here = true;
             }
-            let _ = lane.tx.send(MiniCpm5StreamEvent::Done {
-                finish_reason: "stop".into(),
-                prompt_tokens: lane.req.prompt_ids.len(),
-                completion_tokens: lane.gen_tokens,
-            });
-            return true;
+            lane.in_think = lane.think_budget.as_ref().is_some_and(|tb| tb.in_think());
+        } else if lane.in_think {
+            let raw_piece = tok.decode_single_token(tid);
+            if raw_piece.contains("</think>") {
+                lane.in_think = false;
+            } else if let Some(b) = lane.req.think_budget {
+                if lane.think_tokens >= b {
+                    lane.in_think = false;
+                    if let Some(cid) = tok.special.think_close {
+                        tid = cid;
+                        forced_close_id = Some(cid);
+                        truncate_here = true;
+                    } else {
+                        let delta = lane.parser.push("\n</think>\n\n");
+                        let _ = lane.tx.send(MiniCpm5StreamEvent::Delta(delta));
+                    }
+                } else {
+                    lane.think_tokens += 1;
+                }
+            } else {
+                lane.think_tokens += 1;
+            }
+        }
+        if tok.is_stop(tid)
+            && crate::request_opts::eos_stop_allowed(
+                lane.gen_tokens,
+                lane.req.min_tokens,
+                lane.req.ignore_eos,
+            )
+        {
+            flush_lane_end(lane, "stop");
+            return (true, idx, forced_close_id);
         }
         lane.gen_tokens += 1;
         lane.all_toks.push(tid);
         m::GEN_TOKS.fetch_add(1, Ordering::Relaxed);
 
-        let piece = tok.decode_single_token(tid);
-        lane.raw_generated.push_str(&piece);
-
-        // Enforce optional `--think-budget`
-        if lane.in_think {
-            lane.think_tokens += 1;
-            if piece.contains("</think>") {
-                lane.in_think = false;
-            } else if let Some(b) = lane.req.think_budget {
-                if lane.think_tokens >= b {
-                    let close = "\n</think>\n\n";
-                    let delta = lane.parser.push(close);
-                    let _ = lane.tx.send(MiniCpm5StreamEvent::Delta(delta));
-                    lane.in_think = false;
-                }
+        if idx == 0 {
+            if let (Some(top_n), Some(full_lg)) = (lane.req.logprobs, full_lp_logits) {
+                let tlp = crate::request_opts::compute_token_logprob_f32(full_lg, tid, top_n as usize);
+                let _ = lane.tx.send(MiniCpm5StreamEvent::Logprob(tlp));
             }
         }
 
+        let piece = tok.decode_single_token(tid);
         if lane.req.is_chat {
-            let delta = lane.parser.push(&piece);
+            let mut delta = lane.parser.push(&piece);
+            if !delta.content.is_empty() {
+                delta.content = lane.stop_matcher.push(&delta.content);
+            }
+            if let Some(mc) = lane.req.max_calls {
+                let rem = mc.saturating_sub(lane.calls_emitted);
+                delta.tool_calls.truncate(rem);
+                lane.calls_emitted += delta.tool_calls.len();
+            }
             if !delta.reasoning.is_empty() || !delta.content.is_empty() || !delta.tool_calls.is_empty() {
                 let _ = lane.tx.send(MiniCpm5StreamEvent::Delta(delta));
             }
-        } else if !piece.is_empty() {
-            let _ = lane.tx.send(MiniCpm5StreamEvent::RawText(piece));
+        } else {
+            let emit = lane.stop_matcher.push(&piece);
+            if !emit.is_empty() {
+                let _ = lane.tx.send(MiniCpm5StreamEvent::RawText(emit));
+            }
         }
 
-        // Stop string match
-        for st in &lane.req.stop_strings {
-            if !st.is_empty() && lane.raw_generated.ends_with(st) {
-                let tail = lane.parser.finish();
-                if !tail.reasoning.is_empty() || !tail.content.is_empty() || !tail.tool_calls.is_empty() {
-                    let _ = lane.tx.send(MiniCpm5StreamEvent::Delta(tail));
+        if lane.stop_matcher.stopped {
+            let _ = lane.tx.send(MiniCpm5StreamEvent::Done {
+                finish_reason: "stop".into(),
+                prompt_tokens: lane.req.prompt_ids.len(),
+                cached_tokens: lane.cached_tokens,
+                completion_tokens: lane.gen_tokens,
+            });
+            return (true, idx + 1, forced_close_id);
+        }
+
+        if let Some(ref mut tr) = lane.schema_tr {
+            let was_armed = tr.is_armed();
+            let outcome = tr.step(tid);
+            if matches!(
+                outcome,
+                crate::json_schema::SchemaStep::Complete | crate::json_schema::SchemaStep::Invalid
+            ) {
+                flush_lane_end(lane, "stop");
+                return (true, idx + 1, forced_close_id);
+            }
+            if !was_armed && tr.is_armed() {
+                // Schema just armed (e.g. `</think>` closed): discard any speculative tail tokens
+                // that were predicted unmasked and re-anchor next step with GPU masking active!
+                truncate_here = true;
+            }
+        }
+
+        let schema_armed = lane.schema_tr.as_ref().is_some_and(|t| t.is_armed());
+        if !schema_armed {
+            if let Some(ref mut ld) = lane.loop_det {
+                if ld.feed(tid) {
+                    let period = ld.fundamental_period().or_else(|| ld.period()).unwrap_or(0);
+                    crate::boot_report::warn(&format!(
+                        "loop-detect: minicpm5 req {} stopped after {} tokens (period={period})",
+                        lane.req.req_id, ld.total()
+                    ));
+                    flush_lane_end(lane, "stop");
+                    return (true, idx + 1, forced_close_id);
                 }
-                let _ = lane.tx.send(MiniCpm5StreamEvent::Done {
-                    finish_reason: "stop".into(),
-                    prompt_tokens: lane.req.prompt_ids.len(),
-                    completion_tokens: lane.gen_tokens,
-                });
-                return true;
             }
         }
 
         if lane.gen_tokens >= lane.req.max_tokens {
-            let tail = lane.parser.finish();
-            if !tail.reasoning.is_empty() || !tail.content.is_empty() || !tail.tool_calls.is_empty() {
-                let _ = lane.tx.send(MiniCpm5StreamEvent::Delta(tail));
-            }
-            let _ = lane.tx.send(MiniCpm5StreamEvent::Done {
-                finish_reason: "length".into(),
-                prompt_tokens: lane.req.prompt_ids.len(),
-                completion_tokens: lane.gen_tokens,
-            });
-            return true;
+            flush_lane_end(lane, "length");
+            return (true, idx + 1, forced_close_id);
+        }
+        if truncate_here {
+            return (false, idx + 1, forced_close_id);
         }
     }
-    false
+    (false, toks.len(), forced_close_id)
+}
+
+fn flush_lane_end(lane: &mut ActiveLane, finish_reason: &str) {
+    if lane.req.is_chat {
+        let mut tail = lane.parser.finish();
+        if !tail.content.is_empty() {
+            tail.content = lane.stop_matcher.push(&tail.content);
+        }
+        if !lane.stop_matcher.stopped {
+            let rem = lane.stop_matcher.finish();
+            if !rem.is_empty() {
+                tail.content.push_str(&rem);
+            }
+        }
+        if let Some(mc) = lane.req.max_calls {
+            let rem = mc.saturating_sub(lane.calls_emitted);
+            tail.tool_calls.truncate(rem);
+            lane.calls_emitted += tail.tool_calls.len();
+        }
+        if !tail.reasoning.is_empty() || !tail.content.is_empty() || !tail.tool_calls.is_empty() {
+            let _ = lane.tx.send(MiniCpm5StreamEvent::Delta(tail));
+        }
+    } else {
+        let rem = lane.stop_matcher.finish();
+        if !rem.is_empty() {
+            let _ = lane.tx.send(MiniCpm5StreamEvent::RawText(rem));
+        }
+    }
+    let fr = if lane.stop_matcher.stopped { "stop" } else { finish_reason };
+    let _ = lane.tx.send(MiniCpm5StreamEvent::Done {
+        finish_reason: fr.into(),
+        prompt_tokens: lane.req.prompt_ids.len(),
+        cached_tokens: lane.cached_tokens,
+        completion_tokens: lane.gen_tokens,
+    });
 }

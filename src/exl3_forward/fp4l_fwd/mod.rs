@@ -292,7 +292,7 @@ pub(super) fn xf_co_residency(name: &str) -> u32 {
     let mut per_sm: std::ffi::c_int = 0;
     if unsafe { sys::cuOccupancyMaxActiveBlocksPerMultiprocessor(&mut per_sm, f, 256, 0) } != sys::CUresult::CUDA_SUCCESS { return 0; }
     let mut dh: sys::CUdevice = 0;
-    if unsafe { sys::cuDeviceGet(&mut dh, 0) } != sys::CUresult::CUDA_SUCCESS { return 0; }
+    if unsafe { sys::cuDeviceGet(&mut dh, crate::tp::ipc_cuda_device()) } != sys::CUresult::CUDA_SUCCESS { return 0; }
     let mut sms: std::ffi::c_int = 0;
     if unsafe { sys::cuDeviceGetAttribute(&mut sms, sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dh) }
         != sys::CUresult::CUDA_SUCCESS { return 0; }

@@ -74,14 +74,51 @@ impl Exl3Scheduler {
         let Some(free) = self.model.vmm_free_pages() else { return GateDecision::Ship { pages: 0 } };
         // no lane to pick: the apply answers "server busy" exactly as today, nothing is mapped
         let Some(lane) = self.pick_lane(req, scoped, pending_free) else { return GateDecision::Ship { pages: 0 } };
-        let need = match self.model.vmm_pages_needed(lane, self.gate_rows(req.prompt.len())) {
-            Ok(n) => n,
-            Err(e) => return GateDecision::Refuse(format!("error: kv pool gate failed: {e:#}")),
+        let plen = req.prompt.len();
+        let end = plen.saturating_sub(1);
+        let bw = crate::numerics::numerics_bitwise();
+        let c_grid = self.chunk.max(1);
+        let own_cache = match &self.cache[lane] {
+            Some(t) if t.len() <= end && req.prompt[..t.len()] == t[..] && (!bw || t.len() % c_grid == 0) => t.len(),
+            _ => 0,
+        };
+        let own_q = self.wp16.as_ref().map_or(0, |st| st.resume_point(lane, &req.prompt, end, c_grid).0);
+        let pool_best = if !bw && self.pool.on() && !self.pool.is_empty() {
+            self.pool.best(&req.prompt, end)
+                .filter(|r| r.full || (self.wp16.is_some()
+                    && self.pool.get(r.i).map_or(false, |e| e.buf.ckpt_c == c_grid)))
+                .map_or(0, |r| r.at)
+        } else {
+            0
+        };
+        let fork = if req.image_spans.is_empty() {
+            self.active_fork_candidate(&req.prompt, end, own_cache.max(own_q).max(pool_best), pending_free)
+        } else {
+            None
+        };
+        let rows_needed = self.gate_rows(plen);
+        let (need, keep): (usize, Vec<usize>) = if let Some(f) = fork {
+            match self.model.vmm_fork_pages_needed(f.src, lane, f.reuse, plen) {
+                Ok(n) => (n, vec![lane, f.src]),
+                Err(e) => return GateDecision::Refuse(format!("error: kv pool gate failed: {e:#}")),
+            }
+        } else {
+            let keep_rows = if own_cache > 0 { own_cache } else if pool_best > own_q { 0 } else { own_q };
+            match self.model.vmm_slot_net_pages_needed(lane, rows_needed, keep_rows) {
+                Ok(n) => (n, vec![lane]),
+                Err(e) => return GateDecision::Refuse(format!("error: kv pool gate failed: {e:#}")),
+            }
         };
         let victims: Vec<usize> = if TP_EVICTS {
-            self.vmm_idle_victims(&[lane]).iter()
-                .filter(|&&(_, v)| !pending_free.contains(&v))
-                .map(|&(_, v)| self.model.vmm_pages_freed(v, 0).unwrap_or(0)).collect()
+            let vslots: Vec<usize> = self.vmm_all_idle_victims(&keep).into_iter()
+                .map(|(_, v)| v)
+                .filter(|v| !pending_free.contains(v))
+                .collect();
+            // Compute exact cumulative reclaimable pages (handles idle-to-idle aliased pages!).
+            match self.model.vmm_victims_pages_freed(&vslots) {
+                Ok(total) if total > 0 => vec![total],
+                _ => Vec::new(),
+            }
         } else { Vec::new() };
         // "a lane will still decode" must include an Admit this head already shipped in this iteration: it has
         // not APPLIED yet, so `self.lanes` still shows that slot free, and reading only the applied state refused

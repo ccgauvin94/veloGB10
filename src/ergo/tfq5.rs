@@ -15,6 +15,7 @@ use anyhow::{ensure, Context, Result};
 use std::fs::File;
 use std::io::Write;
 use std::os::unix::fs::FileExt;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 pub const PWV5_MAGIC: u32 = 0x3556_5750; // ASCII "PWV5"
@@ -32,6 +33,10 @@ pub const TFP5_ALIGN: u64 = 16_384; // 16 KiB section alignment
 pub const TFP5_FLAG_HAS_SU: u32 = 0x1;
 pub const TFP5_FLAG_HAS_SV: u32 = 0x2;
 pub const TFP5_FLAG_PER_ROWBLK_RATE: u32 = 0x4;
+/// Container stores pre-sliced `1/W` Inner-TP `[0..moe_ns)` weights (header/metas reflect sliced dims).
+pub const TFP5_FLAG_TP_SLICED: u32 = 0x10;
+/// Container stores pre-sliced `EP` rank-local experts `0..n_local_experts` in global `gids` order.
+pub const TFP5_FLAG_EP_SLICED: u32 = 0x20;
 pub const TFP5_NO_VEC: u32 = 0xFFFF_FFFF;
 
 pub const TFQ5_BLOCK: usize = 128;
@@ -870,8 +875,25 @@ impl Tfq5LayerReader {
     /// on EVERY loaded expert tensor!
     pub fn load_experts_ep(&self, expert_gids: &[usize], verify_hash: bool) -> Result<Tfq5LayerHost> {
         ensure!(!expert_gids.is_empty(), "load_experts_ep: empty expert list");
-        let m0_up = &self.metas[2 * expert_gids[0]];
-        let m0_dn = &self.metas[2 * expert_gids[0] + 1];
+        unsafe {
+            libc::posix_fadvise(
+                self.file.as_raw_fd(),
+                0,
+                self.file_len as i64,
+                libc::POSIX_FADV_WILLNEED,
+            );
+        }
+        let is_ep_presliced =
+            (self.hdr.flags & TFP5_FLAG_EP_SLICED) != 0 && self.num_experts() == expert_gids.len();
+        let meta_idx = |local_k: usize, gid: usize| -> usize {
+            if is_ep_presliced {
+                local_k
+            } else {
+                gid
+            }
+        };
+        let m0_up = &self.metas[2 * meta_idx(0, expert_gids[0])];
+        let m0_dn = &self.metas[2 * meta_idx(0, expert_gids[0]) + 1];
         let up_rate_x2 = m0_up.rate_x2;
         let down_rate_x2 = m0_dn.rate_x2;
         let moe_ns = m0_up.r as usize;
@@ -881,19 +903,19 @@ impl Tfq5LayerReader {
         let down_words_per_e = m0_dn.word_count as usize;
         let n_loc = expert_gids.len();
 
-        let mut up_w = Vec::with_capacity(n_loc * up_words_per_e);
-        let mut down_w = Vec::with_capacity(n_loc * down_words_per_e);
-        let mut up_scales = Vec::with_capacity(n_loc * n_sc);
-        let mut down_scales = Vec::with_capacity(n_loc * n_sc);
-        let mut up_su = Vec::with_capacity(n_loc * hidden);
-        let mut up_sv = Vec::with_capacity(n_loc * moe_ns);
-        let mut down_su = Vec::with_capacity(n_loc * moe_ns);
-        let mut down_sv = Vec::with_capacity(n_loc * hidden);
+        let mut up_w = vec![0u32; n_loc * up_words_per_e];
+        let mut down_w = vec![0u32; n_loc * down_words_per_e];
+        let mut up_scales = vec![0u16; n_loc * n_sc];
+        let mut down_scales = vec![0u16; n_loc * n_sc];
+        let mut up_su = vec![f32_to_f16_rne(1.0); n_loc * hidden];
+        let mut up_sv = vec![f32_to_f16_rne(1.0); n_loc * moe_ns];
+        let mut down_su = vec![f32_to_f16_rne(1.0); n_loc * moe_ns];
+        let mut down_sv = vec![f32_to_f16_rne(1.0); n_loc * hidden];
 
-        let one_f16 = f32_to_f16_rne(1.0);
-        for &gid in expert_gids {
-            let mu = &self.metas[2 * gid];
-            let md = &self.metas[2 * gid + 1];
+        for (local_k, &gid) in expert_gids.iter().enumerate() {
+            let eidx = meta_idx(local_k, gid);
+            let mu = &self.metas[2 * eidx];
+            let md = &self.metas[2 * eidx + 1];
             ensure!(
                 (mu.flags & TFP5_FLAG_PER_ROWBLK_RATE) == 0 && (md.flags & TFP5_FLAG_PER_ROWBLK_RATE) == 0,
                 "{}: mixed per-rowblk rate not yet wired for GPU grouped MoE (e={gid})",
@@ -908,54 +930,97 @@ impl Tfq5LayerReader {
                 up_rate_x2,
                 down_rate_x2
             );
-
-            let uw = self.read_u32_section(self.hdr.off_weights, mu.word_off, mu.word_count as usize, "up_w")?;
-            let dw = self.read_u32_section(self.hdr.off_weights, md.word_off, md.word_count as usize, "dn_w")?;
-            if verify_hash {
-                let hu = xxh64(bytemuck::cast_slice(&uw), 0);
-                ensure!(
-                    hu == mu.weight_xxh64,
-                    "{} {}: weight_xxh64 mismatch got={hu:#018x} expected={:#018x}",
-                    self.path.display(),
-                    mu.name_str(),
-                    mu.weight_xxh64
-                );
-                let hd = xxh64(bytemuck::cast_slice(&dw), 0);
-                ensure!(
-                    hd == md.weight_xxh64,
-                    "{} {}: weight_xxh64 mismatch got={hd:#018x} expected={:#018x}",
-                    self.path.display(),
-                    md.name_str(),
-                    md.weight_xxh64
-                );
-            }
-            up_w.extend_from_slice(&uw);
-            down_w.extend_from_slice(&dw);
-
-            up_scales.extend_from_slice(&self.read_u16_section(self.hdr.off_scales, mu.sc_off, n_sc, "up_sc")?);
-            down_scales.extend_from_slice(&self.read_u16_section(self.hdr.off_scales, md.sc_off, n_sc, "dn_sc")?);
-
-            if (mu.flags & TFP5_FLAG_HAS_SU) != 0 && mu.su_off != TFP5_NO_VEC {
-                up_su.extend_from_slice(&self.read_u16_section(self.hdr.off_su_sv, mu.su_off, hidden, "up_su")?);
-            } else {
-                up_su.resize(up_su.len() + hidden, one_f16);
-            }
-            if (mu.flags & TFP5_FLAG_HAS_SV) != 0 && mu.sv_off != TFP5_NO_VEC {
-                up_sv.extend_from_slice(&self.read_u16_section(self.hdr.off_su_sv, mu.sv_off, moe_ns, "up_sv")?);
-            } else {
-                up_sv.resize(up_sv.len() + moe_ns, one_f16);
-            }
-            if (md.flags & TFP5_FLAG_HAS_SU) != 0 && md.su_off != TFP5_NO_VEC {
-                down_su.extend_from_slice(&self.read_u16_section(self.hdr.off_su_sv, md.su_off, moe_ns, "dn_su")?);
-            } else {
-                down_su.resize(down_su.len() + moe_ns, one_f16);
-            }
-            if (md.flags & TFP5_FLAG_HAS_SV) != 0 && md.sv_off != TFP5_NO_VEC {
-                down_sv.extend_from_slice(&self.read_u16_section(self.hdr.off_su_sv, md.sv_off, hidden, "dn_sv")?);
-            } else {
-                down_sv.resize(down_sv.len() + hidden, one_f16);
-            }
+            ensure!(
+                mu.word_count as usize == up_words_per_e && md.word_count as usize == down_words_per_e,
+                "{}: expert {gid} word_count mismatch",
+                self.path.display()
+            );
         }
+
+        let n_workers = crate::load_pf::tfq5_io_workers(n_loc);
+        let band = n_loc.div_ceil(n_workers);
+        std::thread::scope(|sc| -> Result<()> {
+            let mut uw_r = up_w.as_mut_slice();
+            let mut dw_r = down_w.as_mut_slice();
+            let mut usc_r = up_scales.as_mut_slice();
+            let mut dsc_r = down_scales.as_mut_slice();
+            let mut usu_r = up_su.as_mut_slice();
+            let mut usv_r = up_sv.as_mut_slice();
+            let mut dsu_r = down_su.as_mut_slice();
+            let mut dsv_r = down_sv.as_mut_slice();
+            let mut handles = Vec::with_capacity(n_workers);
+            for b in 0..n_workers {
+                let lo = b * band;
+                let hi = (lo + band).min(n_loc);
+                if lo >= hi { break; }
+                let cnt = hi - lo;
+                let (uw_b, r) = uw_r.split_at_mut(cnt * up_words_per_e); uw_r = r;
+                let (dw_b, r) = dw_r.split_at_mut(cnt * down_words_per_e); dw_r = r;
+                let (usc_b, r) = usc_r.split_at_mut(cnt * n_sc); usc_r = r;
+                let (dsc_b, r) = dsc_r.split_at_mut(cnt * n_sc); dsc_r = r;
+                let (usu_b, r) = usu_r.split_at_mut(cnt * hidden); usu_r = r;
+                let (usv_b, r) = usv_r.split_at_mut(cnt * moe_ns); usv_r = r;
+                let (dsu_b, r) = dsu_r.split_at_mut(cnt * moe_ns); dsu_r = r;
+                let (dsv_b, r) = dsv_r.split_at_mut(cnt * hidden); dsv_r = r;
+                let gids_b = &expert_gids[lo..hi];
+                handles.push(sc.spawn(move || -> Result<()> {
+                    for (k, &gid) in gids_b.iter().enumerate() {
+                        let eidx = meta_idx(lo + k, gid);
+                        let mu = &self.metas[2 * eidx];
+                        let md = &self.metas[2 * eidx + 1];
+                        let uw = &mut uw_b[k * up_words_per_e..(k + 1) * up_words_per_e];
+                        let dw = &mut dw_b[k * down_words_per_e..(k + 1) * down_words_per_e];
+                        crate::load_pf::pread_u32_into(&self.file, self.hdr.off_weights + mu.word_off * 4, uw, PREAD_CHUNK_BYTES)
+                            .with_context(|| "pread ergo up_w")?;
+                        crate::load_pf::pread_u32_into(&self.file, self.hdr.off_weights + md.word_off * 4, dw, PREAD_CHUNK_BYTES)
+                            .with_context(|| "pread ergo dn_w")?;
+                        if verify_hash {
+                            let hu = xxh64(bytemuck::cast_slice(uw), 0);
+                            ensure!(
+                                hu == mu.weight_xxh64,
+                                "{} {}: weight_xxh64 mismatch got={hu:#018x} expected={:#018x}",
+                                self.path.display(),
+                                mu.name_str(),
+                                mu.weight_xxh64
+                            );
+                            let hd = xxh64(bytemuck::cast_slice(dw), 0);
+                            ensure!(
+                                hd == md.weight_xxh64,
+                                "{} {}: weight_xxh64 mismatch got={hd:#018x} expected={:#018x}",
+                                self.path.display(),
+                                md.name_str(),
+                                md.weight_xxh64
+                            );
+                        }
+                        crate::load_pf::pread_u16_into(&self.file, self.hdr.off_scales + (mu.sc_off as u64) * 2, &mut usc_b[k * n_sc..(k + 1) * n_sc], PREAD_CHUNK_BYTES)
+                            .with_context(|| "pread ergo up_sc")?;
+                        crate::load_pf::pread_u16_into(&self.file, self.hdr.off_scales + (md.sc_off as u64) * 2, &mut dsc_b[k * n_sc..(k + 1) * n_sc], PREAD_CHUNK_BYTES)
+                            .with_context(|| "pread ergo dn_sc")?;
+                        if (mu.flags & TFP5_FLAG_HAS_SU) != 0 && mu.su_off != TFP5_NO_VEC {
+                            crate::load_pf::pread_u16_into(&self.file, self.hdr.off_su_sv + (mu.su_off as u64) * 2, &mut usu_b[k * hidden..(k + 1) * hidden], PREAD_CHUNK_BYTES)
+                                .with_context(|| "pread ergo up_su")?;
+                        }
+                        if (mu.flags & TFP5_FLAG_HAS_SV) != 0 && mu.sv_off != TFP5_NO_VEC {
+                            crate::load_pf::pread_u16_into(&self.file, self.hdr.off_su_sv + (mu.sv_off as u64) * 2, &mut usv_b[k * moe_ns..(k + 1) * moe_ns], PREAD_CHUNK_BYTES)
+                                .with_context(|| "pread ergo up_sv")?;
+                        }
+                        if (md.flags & TFP5_FLAG_HAS_SU) != 0 && md.su_off != TFP5_NO_VEC {
+                            crate::load_pf::pread_u16_into(&self.file, self.hdr.off_su_sv + (md.su_off as u64) * 2, &mut dsu_b[k * moe_ns..(k + 1) * moe_ns], PREAD_CHUNK_BYTES)
+                                .with_context(|| "pread ergo dn_su")?;
+                        }
+                        if (md.flags & TFP5_FLAG_HAS_SV) != 0 && md.sv_off != TFP5_NO_VEC {
+                            crate::load_pf::pread_u16_into(&self.file, self.hdr.off_su_sv + (md.sv_off as u64) * 2, &mut dsv_b[k * hidden..(k + 1) * hidden], PREAD_CHUNK_BYTES)
+                                .with_context(|| "pread ergo dn_sv")?;
+                        }
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                h.join().map_err(|_| anyhow::anyhow!("ergo tfq5 reader thread panicked"))??;
+            }
+            Ok(())
+        })?;
 
         Ok(Tfq5LayerHost {
             n_local_experts: n_loc,
@@ -977,11 +1042,21 @@ impl Tfq5LayerReader {
     }
 
     /// Load an `InnerTp` `128`-aligned inner-channel slice `[moe_i0 .. moe_i0 + moe_ns)` across all `E` experts.
+    /// Automatically handles pre-sliced `TFP5_FLAG_TP_SLICED` files, hints Linux `POSIX_FADV_WILLNEED`,
+    /// and reads expert payloads in parallel across `host_pool::parallel_for_all_cores` (`ST-IO-019`).
     pub fn load_inner_tp(&self, moe_i0: usize, moe_ns: usize) -> Result<Tfq5LayerHost> {
         ensure!(
             moe_i0 % TFQ5_BLOCK == 0 && moe_ns % TFQ5_BLOCK == 0 && moe_ns > 0,
             "load_inner_tp: [{moe_i0}..+{moe_ns}] must be 128-aligned!"
         );
+        unsafe {
+            libc::posix_fadvise(
+                self.file.as_raw_fd(),
+                0,
+                self.file_len as i64,
+                libc::POSIX_FADV_WILLNEED,
+            );
+        }
         let n_exp = self.num_experts();
         let m0_up = &self.metas[0];
         let m0_dn = &self.metas[1];
@@ -989,9 +1064,14 @@ impl Tfq5LayerReader {
         let down_rate_x2 = m0_dn.rate_x2;
         let full_inter = m0_up.r as usize;
         let hidden = m0_up.c as usize;
-        ensure!(moe_i0 + moe_ns <= full_inter, "inner_tp slice out of bounds");
+        let is_presliced = (self.hdr.flags & TFP5_FLAG_TP_SLICED) != 0 && full_inter == moe_ns;
+        let eff_i0 = if is_presliced { 0 } else { moe_i0 };
+        ensure!(
+            eff_i0 + moe_ns <= full_inter,
+            "inner_tp slice [{eff_i0}..+{moe_ns}] out of bounds ({full_inter})"
+        );
 
-        let br0 = moe_i0 / TFQ5_BLOCK;
+        let br0 = eff_i0 / TFQ5_BLOCK;
         let nbr_sub = moe_ns / TFQ5_BLOCK;
         let nbc_full = full_inter / TFQ5_BLOCK;
         let nbr_dn = hidden / TFQ5_BLOCK;
@@ -1024,10 +1104,7 @@ impl Tfq5LayerReader {
         let one_f16 = f32_to_f16_rne(1.0);
         let dn_row_words_full = nbc_full * dn_blk_words;
         let dn_row_words_sub = nbr_sub * dn_blk_words;
-        // Reusable single-expert buffer (~12 MiB) converts 64 tiny random 24 KiB preads/expert
-        // (~1.03M syscalls across 63 layers!) into 1 sequential 12 MiB pread (~9x faster NVMe load!).
         let dn_full_words = nbr_dn * dn_row_words_full;
-        let mut dn_tmp = vec![0u32; dn_full_words];
 
         for e in 0..n_exp {
             let mu = &self.metas[2 * e];
@@ -1051,13 +1128,13 @@ impl Tfq5LayerReader {
                 up_su.resize(up_su.len() + hidden, one_f16);
             }
             if (mu.flags & TFP5_FLAG_HAS_SV) != 0 && mu.sv_off != TFP5_NO_VEC {
-                let s0 = mu.sv_off as usize + moe_i0;
+                let s0 = mu.sv_off as usize + eff_i0;
                 up_sv.extend_from_slice(&all_su_sv[s0..s0 + moe_ns]);
             } else {
                 up_sv.resize(up_sv.len() + moe_ns, one_f16);
             }
             if (md.flags & TFP5_FLAG_HAS_SU) != 0 && md.su_off != TFP5_NO_VEC {
-                let s0 = md.su_off as usize + moe_i0;
+                let s0 = md.su_off as usize + eff_i0;
                 down_su.extend_from_slice(&all_su_sv[s0..s0 + moe_ns]);
             } else {
                 down_su.resize(down_su.len() + moe_ns, one_f16);
@@ -1068,30 +1145,66 @@ impl Tfq5LayerReader {
             } else {
                 down_sv.resize(down_sv.len() + hidden, one_f16);
             }
+        }
 
-            // Weights: up is contiguous [br0 .. br0+nbr_sub] rows; down is read sequentially into `dn_tmp`
-            // (12 MiB) and sliced in RAM to eliminate 1M tiny random NVMe reads!
-            let up_off = self.hdr.off_weights + (mu.word_off + (br0 * nbc_up * up_blk_words) as u64) * 4;
-            pread_exact_chunked(
-                &self.file,
-                up_off,
-                bytemuck::cast_slice_mut(&mut up_w[e * up_words_per_e..(e + 1) * up_words_per_e]),
-                "inner_tp_up_w",
-            )?;
-
-            let dn_off = self.hdr.off_weights + md.word_off * 4;
-            pread_exact_chunked(
-                &self.file,
-                dn_off,
-                bytemuck::cast_slice_mut(&mut dn_tmp),
-                "inner_tp_dn_w",
-            )?;
-            let dn_dst = &mut down_w[e * down_words_per_e..(e + 1) * down_words_per_e];
-            for r_blk in 0..nbr_dn {
-                let s0 = r_blk * dn_row_words_full + br0 * dn_blk_words;
-                let dst_slice = &mut dn_dst[r_blk * dn_row_words_sub..(r_blk + 1) * dn_row_words_sub];
-                dst_slice.copy_from_slice(&dn_tmp[s0..s0 + dn_row_words_sub]);
+        // Parallelize per-expert preads across cores (`ST-IO-019`).
+        let uw_ptr = crate::host_pool::SendMutPtr(up_w.as_mut_ptr());
+        let dw_ptr = crate::host_pool::SendMutPtr(down_w.as_mut_ptr());
+        let n_workers = crate::load_pf::tfq5_io_workers(n_exp).max(8).min(n_exp.max(1));
+        let err_slot: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+        let has_err = std::sync::atomic::AtomicBool::new(false);
+        crate::host_pool::parallel_for_all_cores(n_exp, n_exp.div_ceil(n_workers).max(1), n_workers, |lo, hi| {
+            let (uw_p, dw_p) = (&uw_ptr, &dw_ptr);
+            if has_err.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
             }
+            let mut dn_tmp = if is_presliced {
+                Vec::new()
+            } else {
+                vec![0u32; dn_full_words]
+            };
+            for e in lo..hi {
+                if has_err.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let mu = &self.metas[2 * e];
+                let md = &self.metas[2 * e + 1];
+                let uw_dst = unsafe {
+                    std::slice::from_raw_parts_mut(uw_p.0.add(e * up_words_per_e), up_words_per_e)
+                };
+                let dw_dst = unsafe {
+                    std::slice::from_raw_parts_mut(dw_p.0.add(e * down_words_per_e), down_words_per_e)
+                };
+                let res = (|| -> Result<()> {
+                    let up_off = self.hdr.off_weights
+                        + (mu.word_off + (br0 * nbc_up * up_blk_words) as u64) * 4;
+                    crate::load_pf::pread_u32_into(&self.file, up_off, uw_dst, PREAD_CHUNK_BYTES)?;
+                    let dn_off = self.hdr.off_weights + md.word_off * 4;
+                    if is_presliced {
+                        crate::load_pf::pread_u32_into(&self.file, dn_off, dw_dst, PREAD_CHUNK_BYTES)?;
+                    } else {
+                        crate::load_pf::pread_u32_into(&self.file, dn_off, &mut dn_tmp, PREAD_CHUNK_BYTES)?;
+                        for r_blk in 0..nbr_dn {
+                            let s0 = r_blk * dn_row_words_full + br0 * dn_blk_words;
+                            let d0 = r_blk * dn_row_words_sub;
+                            dw_dst[d0..d0 + dn_row_words_sub]
+                                .copy_from_slice(&dn_tmp[s0..s0 + dn_row_words_sub]);
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = res {
+                    has_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let mut g = err_slot.lock().unwrap();
+                    if g.is_none() {
+                        *g = Some(e);
+                    }
+                    break;
+                }
+            }
+        });
+        if let Some(e) = err_slot.into_inner().unwrap() {
+            return Err(e);
         }
 
         Ok(Tfq5LayerHost {
@@ -1111,6 +1224,373 @@ impl Tfq5LayerReader {
             up_words_per_e,
             down_words_per_e,
         })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Tfp5CopyRange {
+    src_off: u64,
+    len: u64,
+}
+
+fn push_tfp5_range(ranges: &mut Vec<Tfp5CopyRange>, src_off: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    if let Some(last) = ranges.last_mut() {
+        if last.src_off + last.len == src_off {
+            last.len += len;
+            return;
+        }
+    }
+    ranges.push(Tfp5CopyRange { src_off, len });
+}
+
+/// `ST-IO-018`: Zero-disk-copy `1/W` streaming `.tffp5` slice generator for `Ergo` / `NemoChonk`
+/// `VeloQ1` containers (`InnerTp`, `Ep`, or `Ep2d`) implementing `crate::shard_plan::GenSource`.
+#[derive(Debug)]
+pub struct ErgoTfp5SliceGenSource {
+    src_path: PathBuf,
+    cache_key: String,
+    total_size: u64,
+    header_and_meta: Vec<u8>,
+    scales_ranges: Vec<Tfp5CopyRange>,
+    pad_after_scales: usize,
+    su_sv_ranges: Vec<Tfp5CopyRange>,
+    pad_after_su_sv: usize,
+    weight_ranges: Vec<Tfp5CopyRange>,
+}
+
+impl ErgoTfp5SliceGenSource {
+    /// Build a zero-copy streaming `TFP5` slice:
+    /// - `expert_gids: None` keeps all experts (`InnerTp`), `Some(gids)` keeps strictly `gids` (`Ep`).
+    /// - `[moe_i0..moe_i0+moe_ns)` slices along intermediate dim (`128`-aligned).
+    pub fn build(
+        src_path: &Path,
+        expert_gids: Option<&[usize]>,
+        moe_i0: usize,
+        moe_ns: usize,
+    ) -> Result<Self> {
+        ensure!(
+            moe_i0 % TFQ5_BLOCK == 0 && moe_ns % TFQ5_BLOCK == 0 && moe_ns > 0,
+            "ErgoTfp5SliceGenSource: slice [{moe_i0}..+{moe_ns}] not 128-aligned"
+        );
+        let reader = Tfq5LayerReader::open(src_path)?;
+        let n_all = reader.num_experts();
+        ensure!(n_all > 0, "empty TFP5 {}", src_path.display());
+        let full_inter = reader.metas[0].r as usize;
+        let hidden = reader.metas[0].c as usize;
+        ensure!(
+            moe_i0 + moe_ns <= full_inter,
+            "ErgoTfp5SliceGenSource: [{moe_i0}..+{moe_ns}] > {full_inter}"
+        );
+
+        let gids: Vec<usize> = match expert_gids {
+            Some(g) => g.to_vec(),
+            None => (0..n_all).collect(),
+        };
+        let is_tp_sliced = moe_i0 > 0 || moe_ns < full_inter;
+        let is_ep_sliced = expert_gids.is_some();
+
+        let md = std::fs::metadata(src_path)?;
+        let mtime_ns = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let canon = std::fs::canonicalize(src_path).unwrap_or_else(|_| src_path.to_path_buf());
+        let ep_tag = match expert_gids {
+            Some(g) => format!("e{}..{}x{}", g[0], g[g.len() - 1], g.len()),
+            None => format!("eall{n_all}"),
+        };
+        let cache_key = format!(
+            "ergo-tfp5-v1|{}|{}|{}|{ep_tag}|mi{moe_i0}..{}",
+            canon.display(),
+            md.len(),
+            mtime_ns,
+            moe_i0 + moe_ns
+        );
+
+        let br0 = moe_i0 / TFQ5_BLOCK;
+        let nbr_sub = moe_ns / TFQ5_BLOCK;
+        let nbc_full = full_inter / TFQ5_BLOCK;
+        let nbr_dn = hidden / TFQ5_BLOCK;
+        let nbc_up = hidden / TFQ5_BLOCK;
+        let n_sc_sub = (nbr_sub * nbc_up) as u64;
+
+        let num_tensors = gids.len() * 2;
+        let off_meta: u64 = 64;
+        let off_scales = align_up_u64(off_meta + (num_tensors * 128) as u64, TFP5_ALIGN);
+
+        let mut scales_ranges = Vec::new();
+        let mut su_sv_ranges = Vec::new();
+        let mut weight_ranges = Vec::new();
+        let mut cur_sc = 0u64;
+        let mut cur_susv = 0u64;
+        let mut cur_w = 0u64;
+        let mut new_metas = Vec::with_capacity(num_tensors);
+
+        for &gid in &gids {
+            ensure!(gid < n_all, "expert gid {gid} >= {n_all}");
+            let mu = &reader.metas[2 * gid];
+            let md = &reader.metas[2 * gid + 1];
+            ensure!(
+                (mu.flags & TFP5_FLAG_PER_ROWBLK_RATE) == 0
+                    && (md.flags & TFP5_FLAG_PER_ROWBLK_RATE) == 0,
+                "rowblk rates unsupported in slice streamer"
+            );
+            let up_blk_words = (TFQ5_TILES_PER_BLK * 4 * (mu.rate_x2 as usize)) as u64;
+            let dn_blk_words = (TFQ5_TILES_PER_BLK * 4 * (md.rate_x2 as usize)) as u64;
+
+            // UP: [moe_ns, hidden]
+            let up_w_words = (nbr_sub * nbc_up) as u64 * up_blk_words;
+            push_tfp5_range(
+                &mut scales_ranges,
+                reader.hdr.off_scales + ((mu.sc_off as usize + br0 * nbc_up) as u64) * 2,
+                n_sc_sub * 2,
+            );
+            let mut nmu = *mu;
+            nmu.r = moe_ns as u32;
+            nmu.c = hidden as u32;
+            nmu.sc_off = cur_sc as u32;
+            if (mu.flags & TFP5_FLAG_HAS_SU) != 0 && mu.su_off != TFP5_NO_VEC {
+                push_tfp5_range(
+                    &mut su_sv_ranges,
+                    reader.hdr.off_su_sv + (mu.su_off as u64) * 2,
+                    (hidden as u64) * 2,
+                );
+                nmu.su_off = cur_susv as u32;
+                cur_susv += hidden as u64;
+            }
+            if (mu.flags & TFP5_FLAG_HAS_SV) != 0 && mu.sv_off != TFP5_NO_VEC {
+                push_tfp5_range(
+                    &mut su_sv_ranges,
+                    reader.hdr.off_su_sv + ((mu.sv_off as usize + moe_i0) as u64) * 2,
+                    (moe_ns as u64) * 2,
+                );
+                nmu.sv_off = cur_susv as u32;
+                cur_susv += moe_ns as u64;
+            }
+            push_tfp5_range(
+                &mut weight_ranges,
+                reader.hdr.off_weights
+                    + (mu.word_off + (br0 * nbc_up) as u64 * up_blk_words) * 4,
+                up_w_words * 4,
+            );
+            nmu.word_off = cur_w;
+            nmu.word_count = up_w_words;
+            if is_tp_sliced {
+                nmu.weight_xxh64 = 0;
+            }
+            cur_sc += n_sc_sub;
+            cur_w += up_w_words;
+            new_metas.push(nmu);
+
+            // DOWN: [hidden, moe_ns]
+            let dn_w_words = (nbr_dn * nbr_sub) as u64 * dn_blk_words;
+            for r_blk in 0..nbr_dn {
+                let sc_row0 = md.sc_off as usize + r_blk * nbc_full + br0;
+                push_tfp5_range(
+                    &mut scales_ranges,
+                    reader.hdr.off_scales + (sc_row0 as u64) * 2,
+                    (nbr_sub as u64) * 2,
+                );
+            }
+            let mut nmd = *md;
+            nmd.r = hidden as u32;
+            nmd.c = moe_ns as u32;
+            nmd.sc_off = cur_sc as u32;
+            if (md.flags & TFP5_FLAG_HAS_SU) != 0 && md.su_off != TFP5_NO_VEC {
+                push_tfp5_range(
+                    &mut su_sv_ranges,
+                    reader.hdr.off_su_sv + ((md.su_off as usize + moe_i0) as u64) * 2,
+                    (moe_ns as u64) * 2,
+                );
+                nmd.su_off = cur_susv as u32;
+                cur_susv += moe_ns as u64;
+            }
+            if (md.flags & TFP5_FLAG_HAS_SV) != 0 && md.sv_off != TFP5_NO_VEC {
+                push_tfp5_range(
+                    &mut su_sv_ranges,
+                    reader.hdr.off_su_sv + (md.sv_off as u64) * 2,
+                    (hidden as u64) * 2,
+                );
+                nmd.sv_off = cur_susv as u32;
+                cur_susv += hidden as u64;
+            }
+            for r_blk in 0..nbr_dn {
+                let w_off = md.word_off + ((r_blk * nbc_full + br0) as u64) * dn_blk_words;
+                push_tfp5_range(
+                    &mut weight_ranges,
+                    reader.hdr.off_weights + w_off * 4,
+                    (nbr_sub as u64) * dn_blk_words * 4,
+                );
+            }
+            nmd.word_off = cur_w;
+            nmd.word_count = dn_w_words;
+            if is_tp_sliced {
+                nmd.weight_xxh64 = 0;
+            }
+            cur_sc += n_sc_sub;
+            cur_w += dn_w_words;
+            new_metas.push(nmd);
+        }
+
+        let scales_bytes = cur_sc * 2;
+        let off_su_sv = align_up_u64(off_scales + scales_bytes, TFP5_ALIGN);
+        let pad_after_scales = (off_su_sv - (off_scales + scales_bytes)) as usize;
+        let su_sv_bytes = cur_susv * 2;
+        let off_weights = align_up_u64(off_su_sv + su_sv_bytes, TFP5_ALIGN);
+        let pad_after_su_sv = (off_weights - (off_su_sv + su_sv_bytes)) as usize;
+        let total_size = off_weights + cur_w * 4;
+
+        let mut hdr_flags = reader.hdr.flags & !(TFP5_FLAG_TP_SLICED | TFP5_FLAG_EP_SLICED);
+        if is_tp_sliced {
+            hdr_flags |= TFP5_FLAG_TP_SLICED;
+        }
+        if is_ep_sliced {
+            hdr_flags |= TFP5_FLAG_EP_SLICED;
+        }
+        let new_hdr = Tfp5Header {
+            magic: TFP5_MAGIC,
+            version: TFP5_VERSION,
+            num_tensors: num_tensors as u32,
+            flags: hdr_flags,
+            off_meta,
+            off_scales,
+            off_su_sv,
+            off_weights,
+            total_scale_halfs: cur_sc,
+            total_weight_words: cur_w,
+        };
+        let mut header_and_meta = Vec::with_capacity(off_scales as usize);
+        header_and_meta.extend_from_slice(&new_hdr.to_bytes());
+        for nm in &new_metas {
+            header_and_meta.extend_from_slice(&nm.to_bytes());
+        }
+        header_and_meta.resize(off_scales as usize, 0u8);
+
+        Ok(Self {
+            src_path: src_path.to_path_buf(),
+            cache_key,
+            total_size,
+            header_and_meta,
+            scales_ranges,
+            pad_after_scales,
+            su_sv_ranges,
+            pad_after_su_sv,
+            weight_ranges,
+        })
+    }
+
+    fn stream_ranges(
+        file: &File,
+        file_len: u64,
+        ranges: &[Tfp5CopyRange],
+        buf: &mut [u8],
+        w: &mut dyn Write,
+    ) -> Result<()> {
+        let mut win_off: u64 = 0;
+        let mut win_len: usize = 0;
+        for rg in ranges {
+            if rg.len == 0 {
+                continue;
+            }
+            if rg.len as usize >= buf.len() {
+                let mut off = rg.src_off;
+                let mut rem = rg.len as usize;
+                while rem > 0 {
+                    let take = rem.min(buf.len());
+                    file.read_exact_at(&mut buf[..take], off)?;
+                    w.write_all(&buf[..take])?;
+                    off += take as u64;
+                    rem -= take;
+                }
+                win_len = 0;
+                continue;
+            }
+            let end = rg.src_off + rg.len;
+            if win_len == 0 || rg.src_off < win_off || end > win_off + win_len as u64 {
+                win_off = rg.src_off;
+                let avail = file_len.saturating_sub(win_off) as usize;
+                let want = avail.min(buf.len());
+                ensure!(
+                    want >= rg.len as usize,
+                    "ErgoTfp5SliceGenSource range [{}..{}) exceeds len {}",
+                    rg.src_off,
+                    end,
+                    file_len
+                );
+                file.read_exact_at(&mut buf[..want], win_off)?;
+                win_len = want;
+            }
+            let s = (rg.src_off - win_off) as usize;
+            w.write_all(&buf[s..s + rg.len as usize])?;
+        }
+        Ok(())
+    }
+}
+
+impl crate::shard_plan::GenSource for ErgoTfp5SliceGenSource {
+    fn size(&self) -> u64 {
+        self.total_size
+    }
+
+    fn key(&self) -> String {
+        self.cache_key.clone()
+    }
+
+    fn known_hash(&self) -> Option<String> {
+        None
+    }
+
+    fn source_path(&self) -> Option<&Path> {
+        Some(&self.src_path)
+    }
+
+    fn hash(&self) -> Result<String> {
+        struct HashWriter(crate::net::bulk::FastSha256);
+        impl Write for HashWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.update(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut hw = HashWriter(crate::net::bulk::FastSha256::new());
+        self.write_to(&mut hw)?;
+        Ok(hw.0.finalize_hex())
+    }
+
+    fn write_to(&self, w: &mut dyn Write) -> Result<()> {
+        let file = File::open(&self.src_path)
+            .with_context(|| format!("ErgoTfp5SliceGenSource open {}", self.src_path.display()))?;
+        let file_len = file.metadata()?.len();
+        unsafe {
+            libc::posix_fadvise(
+                file.as_raw_fd(),
+                0,
+                file_len as i64,
+                libc::POSIX_FADV_WILLNEED,
+            );
+        }
+        let zeros = [0u8; TFP5_ALIGN as usize];
+        let mut buf = vec![0u8; 8 << 20];
+        w.write_all(&self.header_and_meta)?;
+        Self::stream_ranges(&file, file_len, &self.scales_ranges, &mut buf, w)?;
+        if self.pad_after_scales > 0 {
+            w.write_all(&zeros[..self.pad_after_scales])?;
+        }
+        Self::stream_ranges(&file, file_len, &self.su_sv_ranges, &mut buf, w)?;
+        if self.pad_after_su_sv > 0 {
+            w.write_all(&zeros[..self.pad_after_su_sv])?;
+        }
+        Self::stream_ranges(&file, file_len, &self.weight_ranges, &mut buf, w)?;
+        crate::cluster::evict_file_cache(&file, 0, 0);
+        Ok(())
     }
 }
 
@@ -1587,6 +2067,45 @@ mod tests {
                 y_tp_sum[i]
             );
         }
+
+        // Verify zero-copy streaming `ErgoTfp5SliceGenSource` matches direct `load_inner_tp` & `load_experts_ep`!
+        use crate::shard_plan::GenSource;
+        let sliced_tp = std::env::temp_dir().join("ergo_tfp5_slice_tp_test.tffp5");
+        let gen_tp = ErgoTfp5SliceGenSource::build(&tmp, None, 128, 128).unwrap();
+        {
+            let mut f = File::create(&sliced_tp).unwrap();
+            <ErgoTfp5SliceGenSource as crate::shard_plan::GenSource>::write_to(&gen_tp, &mut f).unwrap();
+        }
+        assert_eq!(std::fs::metadata(&sliced_tp).unwrap().len(), gen_tp.size());
+        let rdr_tp = Tfq5LayerReader::open(&sliced_tp).unwrap();
+        let loaded_tp = rdr_tp.load_inner_tp(128, 128).unwrap();
+        assert_eq!(loaded_tp.up_w, itp1.up_w);
+        assert_eq!(loaded_tp.down_w, itp1.down_w);
+        assert_eq!(loaded_tp.up_scales, itp1.up_scales);
+        assert_eq!(loaded_tp.down_scales, itp1.down_scales);
+        assert_eq!(loaded_tp.up_su, itp1.up_su);
+        assert_eq!(loaded_tp.up_sv, itp1.up_sv);
+        assert_eq!(loaded_tp.down_su, itp1.down_su);
+        assert_eq!(loaded_tp.down_sv, itp1.down_sv);
+
+        let ep_sub_gids = vec![1usize, 3, 6];
+        let ep_ref = rdr.load_experts_ep(&ep_sub_gids, true).unwrap();
+        let sliced_ep = std::env::temp_dir().join("ergo_tfp5_slice_ep_test.tffp5");
+        let gen_ep = ErgoTfp5SliceGenSource::build(&tmp, Some(&ep_sub_gids), 0, 256).unwrap();
+        {
+            let mut f = File::create(&sliced_ep).unwrap();
+            <ErgoTfp5SliceGenSource as crate::shard_plan::GenSource>::write_to(&gen_ep, &mut f).unwrap();
+        }
+        assert_eq!(std::fs::metadata(&sliced_ep).unwrap().len(), gen_ep.size());
+        let rdr_ep = Tfq5LayerReader::open(&sliced_ep).unwrap();
+        let loaded_ep = rdr_ep.load_experts_ep(&ep_sub_gids, true).unwrap();
+        assert_eq!(loaded_ep.up_w, ep_ref.up_w);
+        assert_eq!(loaded_ep.down_w, ep_ref.down_w);
+        assert_eq!(loaded_ep.up_scales, ep_ref.up_scales);
+        assert_eq!(loaded_ep.down_scales, ep_ref.down_scales);
+
+        let _ = std::fs::remove_file(&sliced_tp);
+        let _ = std::fs::remove_file(&sliced_ep);
         let _ = std::fs::remove_file(&tmp);
     }
 }

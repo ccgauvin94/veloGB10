@@ -143,6 +143,8 @@ pub enum MiniCpm5KvDtype {
     SealKvK2V2,
     /// Exact BF16 KV cache (0-ULP reference).
     Bf16,
+    /// Opt-in inline block-16 NVFP4 (E2M1 + UE4M3, 72 B/head @ HD=128 -> 3.556x smaller than BF16).
+    Nvfp4,
 }
 
 impl MiniCpm5KvDtype {
@@ -151,7 +153,8 @@ impl MiniCpm5KvDtype {
             "" | "auto" | "sealkv" | "sealkv-k4v2" | "k4v2" => Ok(Self::SealKvK4V2),
             "sealkv-k2v2" | "k2v2" => Ok(Self::SealKvK2V2),
             "bf16" | "bfloat16" => Ok(Self::Bf16),
-            other => bail!("--minicpm5-kv-dtype {other}: expected sealkv-k4v2|sealkv-k2v2|bf16"),
+            "nvfp4" | "fp4" => Ok(Self::Nvfp4),
+            other => bail!("--minicpm5-kv-dtype {other}: expected sealkv-k4v2|sealkv-k2v2|bf16|nvfp4"),
         }
     }
     pub fn as_str(self) -> &'static str {
@@ -159,6 +162,7 @@ impl MiniCpm5KvDtype {
             Self::SealKvK4V2 => "sealkv-k4v2",
             Self::SealKvK2V2 => "sealkv-k2v2",
             Self::Bf16 => "bf16",
+            Self::Nvfp4 => "nvfp4",
         }
     }
     pub fn is_sealkv(self) -> bool {
@@ -379,14 +383,20 @@ impl MiniCpm5Config {
 
     pub fn load_gen_defaults(&self, dir: &Path) -> MiniCpm5GenDefaults {
         let mut d = MiniCpm5GenDefaults::default();
+        let (temp, top_p, _top_k) =
+            crate::request_opts::load_gen_sampling_defaults(dir, d.temperature, d.top_p, 0);
+        d.temperature = temp;
+        d.top_p = top_p;
         let p = dir.join("generation_config.json");
         if let Ok(raw) = std::fs::read_to_string(&p) {
             let clean = strip_json_trailing_commas(&raw);
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&clean) {
-                if let Some(t) = v.get("temperature").and_then(|x| x.as_f64()) {
+                if v.get("do_sample").and_then(|x| x.as_bool()) == Some(false) {
+                    d.temperature = 0.0;
+                } else if let Some(t) = v.get("temperature").and_then(|x| x.as_f64()).filter(|x| x.is_finite() && *x >= 0.0) {
                     d.temperature = t as f32;
                 }
-                if let Some(tp) = v.get("top_p").and_then(|x| x.as_f64()) {
+                if let Some(tp) = v.get("top_p").and_then(|x| x.as_f64()).filter(|x| x.is_finite() && *x > 0.0 && *x <= 1.0) {
                     d.top_p = tp as f32;
                 }
                 if let Some(m) = v.get("max_new_tokens").and_then(|x| x.as_u64()) {
@@ -666,7 +676,7 @@ impl MiniCpm5Options {
         if let Some(v) = get("--minicpm5-head-dtype") {
             o.head_dtype = MiniCpm5HeadDtype::parse(&v)?;
         }
-        if let Some(v) = get("--minicpm5-kv-dtype") {
+        if let Some(v) = get("--minicpm5-kv-dtype").or_else(|| get("--kv-cache")) {
             o.kv_dtype = MiniCpm5KvDtype::parse(&v)?;
         }
         if let Some(v) = get("--minicpm5-moe-layout") {
@@ -731,7 +741,10 @@ impl MiniCpm5Options {
         if let Some(v) = get("--suffix-drafter") {
             o.suffix_draft = parse_bool_flag("--suffix-drafter", &v)?;
         }
-        if has_flag("--no-decode-graphs") {
+        if has_flag("--no-decode-graphs")
+            || has_flag("--no-cuda-graph")
+            || crate::opts::on(crate::opt!("no-decode-graphs"))
+        {
             o.cuda_graphs = false;
         }
         if let Some(v) = get("--max-seq-len") {

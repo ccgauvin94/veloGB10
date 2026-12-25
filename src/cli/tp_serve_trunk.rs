@@ -43,6 +43,9 @@ pub(super) fn tp_serve(model_dir: &str, ctx: anyhow::Result<gb10_inference::tp::
     if gb10_inference::tp::tp_config().map(|c| c.kv_k8v4).unwrap_or(false) {
         gb10_inference::opts::set(gb10_inference::opt!("kv-k8v4"), "1");
     }
+    if gb10_inference::tp::tp_config().map(|c| c.kv_nvfp4).unwrap_or(false) {
+        gb10_inference::opts::set(gb10_inference::opt!("kv-nvfp4"), "1");
+    }
     match gb10_inference::tp::tp_config().map(|c| c.kv_sealkv).unwrap_or(0) {
         1 => gb10_inference::opts::set(gb10_inference::opt!("kv-sealkv"), "k4v2"),
         2 => gb10_inference::opts::set(gb10_inference::opt!("kv-sealkv"), "k2v2"),
@@ -166,7 +169,7 @@ pub(super) fn tp_serve(model_dir: &str, ctx: anyhow::Result<gb10_inference::tp::
             }
             let kv_stride = n.max(16);
             let mut pool = gb10_inference::gpu::Pool::new(gpu.dev().clone());
-            let mut state = gpu.new_batch_state(1, 1, kv_stride);
+            let mut state = gpu.new_batch_state(1, 1, kv_stride)?;
             let dumps = gpu.capture_prefill(&mut pool, &prompt, &mut state, kv_stride);
             // --cap-debug interleaves mixer/mlp_out dumps per layer (count check only without it).
             if gb10_inference::opts::var(gb10_inference::opt!("cap-debug")).is_err() {
@@ -196,7 +199,7 @@ pub(super) fn tp_serve(model_dir: &str, ctx: anyhow::Result<gb10_inference::tp::
         // discriminator report. This is the instrument for "is the draft head weak or is the text hard".
         TpBranch::Accept(depth) => {
             let mut pool = gb10_inference::gpu::Pool::new(gpu.dev().clone());
-            let mut state = gpu.new_batch_state(1, 2 + depth, max_seq_len);
+            let mut state = gpu.new_batch_state(1, 2 + depth, max_seq_len)?;
             let (s, generated) = gpu.bench_accept(&mut pool, &mut state, &prompt, max_seq_len, depth, max_new, 0)?;
             if is_head {
                 assert!(!s.is_empty(), "bench_accept produced NO samples");
@@ -212,7 +215,7 @@ pub(super) fn tp_serve(model_dir: &str, ctx: anyhow::Result<gb10_inference::tp::
                 .or(tpc.and_then(|c| c.mtp_depth)).unwrap_or(4);
             let mut pool = gb10_inference::gpu::Pool::new(gpu.dev().clone());
             let slots = 2 + depth.saturating_sub(1).max(1);
-            let mut st = gpu.new_batch_state(slots, slots, max_seq_len);
+            let mut st = gpu.new_batch_state(slots, slots, max_seq_len)?;
             // E13: the load-time MTP-calibration forwards pollute the capture sink — reset right
             // before the bench so a PRFX/FOLDX dump holds exactly this run's prefill + steps.
             if gb10_inference::opts::var(gb10_inference::opt!("fold-xchain-dump")).is_ok() {
@@ -295,10 +298,14 @@ pub(super) fn tp_serve(model_dir: &str, ctx: anyhow::Result<gb10_inference::tp::
         TpBranch::Inkling2 => anyhow::bail!("the Inkling-2 TP program runs through inkling2::tp, never tp_serve"),
         TpBranch::Gemma4 => anyhow::bail!("the Gemma 4 TP program runs through gemma4::tp, never tp_serve"),
         TpBranch::Ling32 => anyhow::bail!("the Ling-3.2 TP program runs through ling32::tp, never tp_serve"),
+        TpBranch::Glm53 => anyhow::bail!("the GLM-5.3 TP program runs through glm53::tp, never tp_serve"),
+        TpBranch::Hy4 => anyhow::bail!("the Hy4-flash TP program runs through hy4::tp, never tp_serve"),
+        TpBranch::NemoChonk => anyhow::bail!("the NemoChonk TP program runs through nemochonk::tp, never tp_serve"),
         TpBranch::Ergo => anyhow::bail!("the Amazon Ergo TP program runs through ergo::tp, never tp_serve"),
         TpBranch::MiniCpm5 => anyhow::bail!("the MiniCPM5 TP program runs through minicpm5::tp, never tp_serve"),
         TpBranch::Flint => anyhow::bail!("the Flint TP program runs through flint::tp, never tp_serve"),
         TpBranch::Kimi31 => anyhow::bail!("the Kimi-K3.1 TP program runs through kimi31::tp, never tp_serve"),
+        TpBranch::MuseGlimmer => anyhow::bail!("the Muse-Glimmer TP program runs through muse_glimmer::tp, never tp_serve"),
     }
     let t0 = std::time::Instant::now();
     // E29-B2: the capture sink accumulates MTP-calibration steps at load (batch==1 too) — reset
@@ -453,7 +460,7 @@ pub(super) fn dsv4_tp_serve(
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or((prompt_len + max_new + 256).max(2048));
     let s_max = (prompt_len + 16).max(256).min(gb10_inference::dsv4_model::PREFILL_CHUNK);
-    let dev = CudaDevice::new(0)?;
+    let dev = CudaDevice::new(gb10_inference::tp::cuda_device_ordinal())?;
     let (mut m, load_secs) = dsv4_load_for_serve(&dev, std::path::Path::new(model_dir), &cfg,
                                                   max_seq_len, s_max, rank as usize, world as usize)
         .map_err(|e| anyhow::anyhow!("dsv4_load_for_serve {model_dir} rank {rank}: {e:#}"))?;

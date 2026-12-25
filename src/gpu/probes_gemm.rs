@@ -260,7 +260,7 @@ impl GpuModel {
             let bytes = (m * k / 2 + m * k / 16) as f64;   // fp4 weights + E4M3 per-tile scales
             // shape_s: the split the AUTO rule would pick at this shape if --splitk-gemm were on
             // (shape-only, never N); auto: what production dispatches right now (1 unless on/forced).
-            let shape_s = if m / 16 <= SPLITK_MAX_TILES && k >= 8192 { (k / 4096).clamp(1, SPLITK_MAX_S) } else { 1 };
+            let shape_s = if m / 16 <= splitk_max_tiles() && k >= 8192 { (k / 4096).clamp(1, SPLITK_MAX_S) } else { 1 };
             let auto = gemm_fp4_nsplit(m, k);
             let mut svals: Vec<usize> = vec![1, shape_s];
             for s in [2usize, 3, 4, 6, 8] { if !svals.contains(&s) { svals.push(s); } }
@@ -485,10 +485,11 @@ impl GpuModel {
             Ffn::Dense(m) => (m, self.cfg.intermediate_size),
             Ffn::Moe(moe) => (&moe.shared, self.cfg.shared_expert_intermediate_size),
         };
-        let mut cases: Vec<(&str, &W, usize, usize)> = vec![
-            ("mlp.gate", &mlp_ref.gate, h, im),
-            ("mlp.down", &mlp_ref.down, im, h),
-        ];
+        let mut cases: Vec<(&str, &W, usize, usize)> = Vec::new();
+        if im > 0 {
+            cases.push(("mlp.gate", &mlp_ref.gate, h, im));
+            cases.push(("mlp.down", &mlp_ref.down, im, h));
+        }
         if let Some(la) = &l0.la {
             cases.push(("gdn.out_proj", &la.out_proj, self.cfg.value_dim(), h));
         }
@@ -496,6 +497,18 @@ impl GpuModel {
             let nh = self.cfg.num_heads.max(1);
             let hd = self.cfg.head_dim.max(1);
             cases.push(("attn.o_proj", &fa.o_proj, nh * hd, h));
+            if let Some(idx) = &fa.indexer {
+                let qk_dim = (self.cfg.indexer_n_heads + 1) * self.cfg.indexer_head_dim;
+                cases.push(("attn.idx.qk_proj", &idx.qk_proj, h, qk_dim));
+            }
+        }
+        if let Some(ple) = self.layers.iter().find_map(|ly| ly.ple.as_ref()) {
+            let rw = self.cfg.resid_width();
+            let pdim = self.cfg.ple_embed_dim;
+            if pdim > 0 && rw > 0 {
+                cases.push(("ple.key_proj", &ple.key_proj, pdim, rw));
+                cases.push(("ple.value_proj", &ple.value_proj, pdim, h));
+            }
         }
         if let Some(lh) = &self.lm_head {
             let rows = if self.lm_head_sharded { self.cfg.vocab_size / self.shard_factor() } else { self.cfg.vocab_size };
@@ -507,11 +520,13 @@ impl GpuModel {
         println!("  posture={} MAX_VERIFY={}", da::posture_name(), MAX_VERIFY);
         let mut all_ok = true;
         for (name, w, inn, outn) in cases {
+            if matches!(w, W::Bf16(b) if b.len() < outn * inn) { continue; }
             let fmt = match w {
                 W::Nvfp4 { .. } => da::FMT_NVFP4,
-                W::Fp8 { .. } => da::FMT_FP8,
+                W::Fp8 { .. } | W::Int8Grp { .. } | W::Mx8 { .. } => da::FMT_FP8,
                 W::Fp8Blk { .. } => da::FMT_FP8_BLK,
                 W::Bf16(_) | W::Bf12 { .. } => da::FMT_BF16,
+                W::Q2 { .. } => da::FMT_Q2,
                 _ => da::FMT_NVFP4,
             };
             let nref = MAX_VERIFY + 1;
@@ -520,16 +535,20 @@ impl GpuModel {
             let x = self.dev.htod_sync_copy(&x_host).unwrap();
             self.dev.synchronize().unwrap();
 
+            let expect_arm = match w {
+                W::Bf16(_) | W::Bf12 { .. } => da::ARM_BF16_BINV,
+                _ => da::ARM_MMA,
+            };
             // ---- Leg A: the contract, N = 1..=MAX_VERIFY
             let mut mma_moves = 0u64;
             let mut prefill_in_a = 0u64;
             for n in 1..=MAX_VERIFY {
                 let mut out = unsafe { self.dev.alloc::<half::bf16>(outn * n) }.unwrap();
-                let m0 = da::count_of(fmt, da::ARM_MMA);
+                let m0 = da::count_of(fmt, expect_arm);
                 let p0 = da::count_of(fmt, da::ARM_PREFILL);
                 self.gemm_act(w, &x, &mut out, inn, outn, n);
                 self.sync_stream();
-                let dm = da::count_of(fmt, da::ARM_MMA) - m0;
+                let dm = da::count_of(fmt, expect_arm) - m0;
                 let dp = da::count_of(fmt, da::ARM_PREFILL) - p0;
                 mma_moves += dm;
                 prefill_in_a += dp;
@@ -573,10 +592,11 @@ impl GpuModel {
             Ffn::Dense(m) => (m, self.cfg.intermediate_size),
             Ffn::Moe(moe) => (&moe.shared, self.cfg.shared_expert_intermediate_size),
         };
-        let mut cases: Vec<(&str, &W, usize, usize)> = vec![
-            ("mlp.gate", &mlp_ref.gate, h, im),
-            ("mlp.down", &mlp_ref.down, im, h),
-        ];
+        let mut cases: Vec<(&str, &W, usize, usize)> = Vec::new();
+        if im > 0 {
+            cases.push(("mlp.gate", &mlp_ref.gate, h, im));
+            cases.push(("mlp.down", &mlp_ref.down, im, h));
+        }
         if let Some(la) = &l0.la {
             // The FUSED in_proj is the one that most needs this: it stacks four source tensors along M,
             // each with its own NVFP4 tensor scale, resolved by a per-tile lookup. A boundary error
@@ -604,6 +624,26 @@ impl GpuModel {
                 _ => {}
             }
             cases.push(("attn.o_proj", &fa.o_proj, nh * hd, h));
+            if let Some(idx) = &fa.indexer {
+                let qk_dim = (self.cfg.indexer_n_heads + 1) * self.cfg.indexer_head_dim;
+                cases.push(("attn.idx.qk_proj", &idx.qk_proj, h, qk_dim));
+            }
+        }
+        if let Some(ple) = self.layers.iter().find_map(|ly| ly.ple.as_ref()) {
+            let rw = self.cfg.resid_width();
+            let pdim = self.cfg.ple_embed_dim;
+            if pdim > 0 && rw > 0 {
+                cases.push(("ple.key_proj", &ple.key_proj, pdim, rw));
+                cases.push(("ple.value_proj", &ple.value_proj, pdim, h));
+            }
+        }
+        if let Some(hcm) = &self.hc_mixer {
+            let rw = self.cfg.resid_width();
+            let lr = self.cfg.hc_lowrank;
+            if lr > 0 && rw > 0 {
+                cases.push(("hc_mixer.down", &hcm.down, rw, lr));
+                cases.push(("hc_mixer.up", &hcm.up, lr, rw));
+            }
         }
         // A TP vocab-sharded head has v/2 rows — probe the shard's true shape, not cfg.vocab_size.
         if let Some(lh) = &self.lm_head {
@@ -614,6 +654,7 @@ impl GpuModel {
         println!("=== bitwise batch-invariance: col 0 of an N-wide verify vs a N=1 decode ===");
         let mut all_ok = true;
         for (name, w, inn, outn) in cases {
+            if matches!(w, W::Bf16(b) if b.len() < outn * inn) { continue; }
             // One X, MAX_VERIFY+1 columns. Column 0 is shared by every call, so any difference in the
             // result is the kernel reacting to N — which is exactly what must not happen.
             let nref = MAX_VERIFY + 1;
@@ -724,7 +765,7 @@ impl GpuModel {
         let mut reference: Option<(Vec<half::bf16>, Vec<f32>, u32)> = None;
         let mut all_ok = true;
         for n in 1..=max_n {
-            let mut state = self.new_batch_state(n.max(2), n.max(2), kv_stride);
+            let mut state = self.new_batch_state(n.max(2), n.max(2), kv_stride).expect("alloc batch state");
             self.zero_slot_state(&mut state, 0, kv_stride);
             let (a0, hout) = self.prefill_batch(&mut pool, prompt, &mut state, 0, kv_stride, 0);
             pool.release_bf16(hout, h * plen);

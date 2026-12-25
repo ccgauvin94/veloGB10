@@ -9,24 +9,24 @@ impl Df2Round {
     /// Only the first m columns are written; cols m..8 keep their previous bytes (their GEMM
     /// outputs are garbage columns that nothing downstream reads — column-independent math).
     pub fn upload_chunk(&mut self, cols: &[bf16], m: usize) -> Result<()> {
-        // htod_sync_copy_into requires EQUAL lens, so the copy is always the full BLOCK width
-        // (row-major [8, 25600]); rows >= m are garbage-but-unread (column-independent math).
+        use cudarc::driver::DeviceSlice;
         assert!(m <= block() && m >= 1);
         let need = tap_concat_dim() * block();
-        // DF2 block-16: a caller may hold only the m columns it actually has (the real-tap
-        // fixtures are narrower than a 16-wide block). Only columns < m are read downstream —
-        // the math is column-independent — so a short slab is padded rather than refused. A
-        // full-width caller (the prime path) keeps the allocation-free copy.
+        anyhow::ensure!(need <= self.staging.len(), "upload_chunk staging too small");
         if cols.len() >= need {
-            self.dev.htod_sync_copy_into(&cols[..need], &mut self.staging)
-                .context("upload tap chunk")?;
+            unsafe {
+                cudarc::driver::result::memcpy_htod_sync(d(&self.staging), &cols[..need])
+                    .context("upload tap chunk")?;
+            }
         } else {
             assert!(cols.len() >= tap_concat_dim() * m,
                 "upload_chunk needs >= m={m} columns, got {}", cols.len() / tap_concat_dim());
             let mut buf = vec![bf16::default(); need];
             buf[..cols.len()].copy_from_slice(cols);
-            self.dev.htod_sync_copy_into(&buf, &mut self.staging)
-                .context("upload tap chunk")?;
+            unsafe {
+                cudarc::driver::result::memcpy_htod_sync(d(&self.staging), &buf)
+                    .context("upload tap chunk")?;
+            }
         }
         Ok(())
     }
@@ -57,7 +57,132 @@ impl Df2Round {
         self.gemm_dsp_n(out, w, x_ptr, outn, inn, block());
     }
 
-    /// Width-parameterized block-pass linear (`n_cols` in `1..=block()`, e.g. `4`, `8`, or `16`).
+    /// Dispatch NVFP4 MMA linear across `n_cols in 1..=128` (`n <= 16` -> `gemm_mma_fp4_b`,
+    /// `17..=32` -> `gemm_mma_fp4_n32_b`, `33..=64` -> `gemm_mma_fp4_n64_b`,
+    /// `65..=128` -> `gemm_mma_fp4_n128_b`), with high-SM batch-invariant split-K on discrete
+    /// Blackwell GPUs (`sms > 48`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn gemm_nvfp4_cols(&self, out_ptr: u64, wt_ptr: u64, st_ptr: u64, gs_ptr: u64,
+                                  x_ptr: u64, m: usize, k: usize, n_cols: usize) {
+        use cudarc::driver::DeviceSlice;
+        let sms = crate::gpu::device_sm_count();
+        // W4A16 SMEM-tiled NVFP4 GEMMs for wide batched draft (`n_cols = 33..=128`):
+        // exact BF16 activations, 4x-8x less X L2 traffic vs 16-row/CTA kernels.
+        // (`n_cols <= 32` and `--numerics bitwise` stay on the 0-ULP 8-warp-K path.)
+        if !crate::numerics::numerics_bitwise()
+            && n_cols > 32
+            && n_cols <= 128
+            && m % 32 == 0
+            && k % 32 == 0
+        {
+            if m >= 16384 {
+                if n_cols > 64 {
+                    klaunch!(self, "gemm_mma_fp4_tile128_b", (m.div_ceil(128) as u32, 1, 1), (256, 1, 1), 31_488,
+                        (out_ptr, wt_ptr, st_ptr, gs_ptr, x_ptr, m as i32, k as i32, n_cols as i32, 0u64));
+                } else {
+                    klaunch!(self, "gemm_mma_fp4_tile128x64_b", (m.div_ceil(128) as u32, 1, 1), (256, 1, 1), 25_600,
+                        (out_ptr, wt_ptr, st_ptr, gs_ptr, x_ptr, m as i32, k as i32, n_cols as i32, 0u64));
+                }
+                return;
+            }
+            if m >= 4096 {
+                if n_cols > 64 {
+                    klaunch!(self, "gemm_mma_fp4_tile64x128_b", (m.div_ceil(64) as u32, 1, 1), (256, 1, 1), 28_032,
+                        (out_ptr, wt_ptr, st_ptr, gs_ptr, x_ptr, m as i32, k as i32, n_cols as i32, 0u64));
+                } else {
+                    klaunch!(self, "gemm_mma_fp4_tile64_b", (m.div_ceil(64) as u32, 1, 1), (256, 1, 1), 20_992,
+                        (out_ptr, wt_ptr, st_ptr, gs_ptr, x_ptr, m as i32, k as i32, n_cols as i32, 0u64));
+                }
+                return;
+            }
+            let ntm32 = m / 32;
+            let ntn64 = n_cols.div_ceil(64);
+            let base_ctas = ntm32 * ntn64;
+            let nk32 = k / 32;
+            let ns = if sms > 48 && base_ctas < sms && nk32 >= 32 {
+                if let Some(partials) = self.splitk_partials.as_ref() {
+                    let max_by_k = (nk32 / 8).min(8);
+                    let max_by_buf = partials.len() / (base_ctas * 2048).max(1);
+                    let cap = max_by_k.min(max_by_buf);
+                    sms.div_ceil(base_ctas).min(cap).max(1)
+                } else {
+                    1
+                }
+            } else {
+                1
+            };
+            if ns >= 2 {
+                let p = d(self.splitk_partials.as_ref().unwrap());
+                klaunch!(self, "gemm_mma_fp4_tile32_splitk_b", (ntm32 as u32, ntn64 as u32, ns as u32), (256, 1, 1), 18_688,
+                    (p, wt_ptr, st_ptr, x_ptr, m as i32, k as i32, n_cols as i32, ns as i32));
+                klaunch!(self, "gemm_mma_fp4_tile32_splitk_reduce_b", (ntm32 as u32, ntn64 as u32, 1), (256, 1, 1), 0,
+                    (out_ptr, p, gs_ptr, m as i32, n_cols as i32, ns as i32, 0u64));
+            } else {
+                klaunch!(self, "gemm_mma_fp4_tile32_b", (ntm32 as u32, ntn64 as u32, 1), (256, 1, 1), 18_688,
+                    (out_ptr, wt_ptr, st_ptr, gs_ptr, x_ptr, m as i32, k as i32, n_cols as i32, 0u64));
+            }
+            return;
+        }
+        let ntm = m / 16;
+        let ns = crate::gpu::df2_fp4_nsplit(m, k);
+        let cols_per_tile = if n_cols <= 16 { 256 } else if n_cols <= 32 { 512 } else if n_cols <= 64 { 1024 } else { 2048 };
+        if ns > 1 {
+            if let Some(partials) = self.splitk_partials.as_ref() {
+                if ntm * ns * cols_per_tile <= partials.len() {
+                    let p = d(partials);
+                    if n_cols <= 16 {
+                        let grid_x = (ntm * ns).min(sms * 6).max(1) as u32;
+                        klaunch!(self, "gemm_mma_fp4_splitk_b", (grid_x, 1, 1), (256, 1, 1), 0,
+                            (p, wt_ptr, st_ptr, x_ptr, m as i32, k as i32, n_cols as i32, ns as i32));
+                        klaunch!(self, "gemm_mma_splitk_reduce_b", (ntm as u32, 1, 1), (256, 1, 1), 0,
+                            (out_ptr, p, gs_ptr, m as i32, n_cols as i32, ns as i32, 0u64));
+                    } else if n_cols <= 32 {
+                        let grid_x = (ntm * ns).min(sms * 4).max(1) as u32;
+                        klaunch!(self, "gemm_mma_fp4_splitk_n32_b", (grid_x, 1, 1), (256, 1, 1), 0,
+                            (p, wt_ptr, st_ptr, x_ptr, m as i32, k as i32, n_cols as i32, ns as i32));
+                        klaunch!(self, "gemm_mma_splitk_reduce_n32_b", (ntm as u32, 2, 1), (256, 1, 1), 0,
+                            (out_ptr, p, gs_ptr, m as i32, n_cols as i32, ns as i32, 0u64));
+                    } else if n_cols <= 64 {
+                        let grid_x = (ntm * ns).min(sms * 2).max(1) as u32;
+                        klaunch!(self, "gemm_mma_fp4_splitk_n64_b", (grid_x, 1, 1), (256, 1, 1), 0,
+                            (p, wt_ptr, st_ptr, x_ptr, m as i32, k as i32, n_cols as i32, ns as i32));
+                        klaunch!(self, "gemm_mma_splitk_reduce_n64_b", (ntm as u32, 4, 1), (256, 1, 1), 0,
+                            (out_ptr, p, gs_ptr, m as i32, n_cols as i32, ns as i32, 0u64));
+                    } else {
+                        assert!(n_cols <= 128, "df2 gemm_nvfp4_cols n_cols={n_cols} > 128");
+                        let grid_x = (ntm * ns).min(sms * 2).max(1) as u32;
+                        klaunch!(self, "gemm_mma_fp4_splitk_n128_b", (grid_x, 1, 1), (256, 1, 1), 0,
+                            (p, wt_ptr, st_ptr, x_ptr, m as i32, k as i32, n_cols as i32, ns as i32));
+                        klaunch!(self, "gemm_mma_splitk_reduce_n128_b", (ntm as u32, 8, 1), (256, 1, 1), 0,
+                            (out_ptr, p, gs_ptr, m as i32, n_cols as i32, ns as i32, 0u64));
+                    }
+                    return;
+                }
+            }
+        }
+        let persistent = (sms * 6).min(ntm).max(1) as u32;
+        if n_cols <= 16 {
+            klaunch!(self, "gemm_mma_fp4_b", (persistent, 1, 1), (256, 1, 1), 0,
+                (out_ptr, wt_ptr, st_ptr, gs_ptr, x_ptr,
+                 m as i32, k as i32, n_cols as i32, 0u64, 0i32));
+        } else if n_cols <= 32 {
+            klaunch!(self, "gemm_mma_fp4_n32_b", (persistent, 1, 1), (256, 1, 1), 0,
+                (out_ptr, wt_ptr, st_ptr, gs_ptr, x_ptr,
+                 m as i32, k as i32, n_cols as i32, 0u64));
+        } else if n_cols <= 64 {
+            klaunch!(self, "gemm_mma_fp4_n64_b", (persistent, 1, 1), (256, 1, 1), 0,
+                (out_ptr, wt_ptr, st_ptr, gs_ptr, x_ptr,
+                 m as i32, k as i32, n_cols as i32, 0u64));
+        } else {
+            assert!(n_cols <= 128, "df2 gemm_nvfp4_cols n_cols={n_cols} > 128");
+            let grid_x = (sms * 2).min(ntm).max(1) as u32;
+            klaunch!(self, "gemm_mma_fp4_n128_b", (grid_x, 1, 1), (256, 1, 1), 0,
+                (out_ptr, wt_ptr, st_ptr, gs_ptr, x_ptr,
+                 m as i32, k as i32, n_cols as i32, 0u64));
+        }
+    }
+
+    /// Width-parameterized block-pass linear (`n_cols` in `1..=packed_col_cap()`, up to `64`).
     pub(super) fn gemm_lin_n(&self, out: &CudaSlice<bf16>, w: &Df2W, x_ptr: u64,
                              outn: usize, inn: usize, n_cols: usize) {
         match w {
@@ -65,15 +190,12 @@ impl Df2Round {
             Df2W::Nvfp4(q) => {
                 debug_assert_eq!(outn, q.m);
                 debug_assert_eq!(inn, q.k);
-                let persistent = (crate::gpu::GB10_SMS * 6).min(q.m / 16) as u32;
-                klaunch!(self, "gemm_mma_fp4_b", (persistent, 1, 1), (256, 1, 1), 0,
-                    (d(out), d(&q.wt), d(&q.st), d(&q.gs), x_ptr,
-                     q.m as i32, q.k as i32, n_cols as i32, 0u64, 0i32));
+                self.gemm_nvfp4_cols(d(out), d(&q.wt), d(&q.st), d(&q.gs), x_ptr, q.m, q.k, n_cols);
             }
             Df2W::Fp8(q) => {
                 debug_assert_eq!(outn, q.m);
                 debug_assert_eq!(inn, q.k);
-                klaunch!(self, "gemm_mma_fp8_b", (q.m as u32 / 16, 1, 1), (256, 1, 1), 0,
+                klaunch!(self, "gemm_mma_fp8_b", ((q.m / 16) as u32, n_cols.div_ceil(16) as u32, 1), (256, 1, 1), 0,
                     (d(out), d(&q.wt), d(&q.rs), x_ptr,
                      q.m as i32, q.k as i32, n_cols as i32, 0u64));
             }
@@ -108,10 +230,39 @@ impl Df2Round {
         }
     }
 
-    /// Large-M GEMM (Phase P5: cuBLAS BF16 Tensor Core for `m >= 32`, `gemm_tiled_b` for tiny `m < 32`):
+    /// Large-M GEMM (cuBLAS BF16 Tensor Core for all `m >= 1`; eliminates slow 16-thread `gemm_tiled_b`
+    /// on short-prompt `prime_window` calls `m < 32` while keeping `numerics_bitwise` canonical):
     /// out [outn, m] col-major = w [outn, k] row-major x x [k, m] col-major (FP32 accumulate, BF16 out).
     fn gemm_tiled(&self, out: &CudaSlice<bf16>, w: &CudaSlice<bf16>, x_ptr: u64, outn: usize, k: usize, m: usize) {
-        if m >= 32 {
+        if m >= 1 {
+            if crate::numerics::numerics_bitwise() {
+                use cudarc::cublaslt::sys as ltsys;
+                crate::numerics::cublaslt_gemm_canonical(
+                    self.stream.stream,
+                    cudarc::cublas::sys::cublasOperation_t::CUBLAS_OP_T,
+                    cudarc::cublas::sys::cublasOperation_t::CUBLAS_OP_N,
+                    outn as i32,
+                    m as i32,
+                    k as i32,
+                    1.0,
+                    *w.device_ptr(),
+                    ltsys::cudaDataType_t::CUDA_R_16BF,
+                    k as i64,
+                    0,
+                    x_ptr,
+                    ltsys::cudaDataType_t::CUDA_R_16BF,
+                    k as i64,
+                    0,
+                    0.0,
+                    *out.device_ptr(),
+                    ltsys::cudaDataType_t::CUDA_R_16BF,
+                    outn as i64,
+                    0,
+                    1,
+                    ltsys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                ).expect("df2 prime canonical cublasLtMatmul");
+                return;
+            }
             unsafe {
                 let alpha: f32 = 1.0;
                 let beta: f32 = 0.0;
@@ -194,8 +345,10 @@ impl Df2Round {
         let mut wrow: Vec<i32> = (0..m).map(|j| ((n0 + j) % ring) as i32).collect();
         pos.resize(block(), 0);
         wrow.resize(block(), 0);
-        self.dev.htod_sync_copy_into(&pos, &mut self.pos_c)?;
-        self.dev.htod_sync_copy_into(&wrow, &mut self.wrow_c)?;
+        unsafe {
+            cudarc::driver::result::memcpy_htod_sync(d(&self.pos_c), &pos).context("inject pos_c")?;
+            cudarc::driver::result::memcpy_htod_sync(d(&self.wrow_c), &wrow).context("inject wrow_c")?;
+        }
         if let Some(t) = timer.as_deref_mut() { t.mark(self.stream.stream); }
 
         // E0: replay the captured injection graph when this width has one (the sequence is
@@ -246,8 +399,15 @@ impl Df2Round {
             let l = &self.layers[li];
             self.gemm_lin(&self.kc, &l.k_proj, d(&self.th), nkv * head_dim(), hidden());
             self.rmsnorm_perhead(&self.kc, &l.k_norm, nkv, m);
-            self.rope(&self.kc, &self.cos_c, &self.sin_c, nkv, m);
             self.gemm_lin(&self.vc, &l.v_proj, d(&self.th), nkv * head_dim(), hidden());
+            if self.arch_cap > 0 {
+                klaunch!(self, "df2_archive_kv_fp8_b", ((m * nkv) as u32, 1, 1), (128, 1, 1), 0,
+                    (d(&self.kc), d(&self.vc),
+                     d(&self.arch_k_fp8[li]), d(&self.arch_k_sc[li]),
+                     d(&self.arch_v_fp8[li]), d(&self.arch_v_sc[li]),
+                     d(&self.pos_c), m as i32, nkv as i32, head_dim() as i32, self.arch_cap as i32));
+            }
+            self.rope(&self.kc, &self.cos_c, &self.sin_c, nkv, m);
             klaunch!(self, "write_kv_b", grid(m * nkv * head_dim()), (256, 1, 1), 0,
                 (d(&self.k_ring[li]), d(&self.v_ring[li]), d(&self.kc), d(&self.vc),
                  d(&self.wrow_c), ring_stride() as i32, nkv as i32, head_dim() as i32,
@@ -348,8 +508,15 @@ impl Df2Round {
             let l = &self.layers[li];
             self.gemm_tiled(&kc, self.kv_prime(li, Kv::K), d(&th), nkv * head_dim(), hidden(), n);
             self.rmsnorm_perhead(&kc, &l.k_norm, nkv, n);
-            self.rope(&kc, &cos_c, &sin_c, nkv, n);
             self.gemm_tiled(&vc, self.kv_prime(li, Kv::V), d(&th), nkv * head_dim(), hidden(), n);
+            if self.arch_cap > 0 {
+                klaunch!(self, "df2_archive_kv_fp8_b", ((n * nkv) as u32, 1, 1), (128, 1, 1), 0,
+                    (d(&kc), d(&vc),
+                     d(&self.arch_k_fp8[li]), d(&self.arch_k_sc[li]),
+                     d(&self.arch_v_fp8[li]), d(&self.arch_v_sc[li]),
+                     d(&pos_dev), n as i32, nkv as i32, head_dim() as i32, self.arch_cap as i32));
+            }
+            self.rope(&kc, &cos_c, &sin_c, nkv, n);
             klaunch!(self, "write_kv_b", grid(n * nkv * head_dim()), (256, 1, 1), 0,
                 (d(&self.k_ring[li]), d(&self.v_ring[li]), d(&kc), d(&vc),
                  d(&wrow_dev), ring_stride() as i32, nkv as i32, head_dim() as i32,

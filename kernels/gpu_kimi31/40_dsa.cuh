@@ -1185,29 +1185,21 @@ extern "C" __global__ __launch_bounds__(256) void k31_dsa_select_topk_radix(
 //       [320..384): 64 symmetric INT8 `k_pe` values (~49.8 dB SNR, preserves exact NIAH attention!)
 //     `kv_base[slot]`: 1 BF16 scale for `k_pe`.
 // =============================================================================
-__device__ __forceinline__ uint32_t k31_fp4_e2m1_enc(float x) {
-    const uint32_t sign = (x < 0.0f) ? 8u : 0u;
-    const float a = fabsf(x);
-    uint32_t m;
-    if (a < 0.25f)      m = 0u;
-    else if (a < 0.75f) m = 1u;
-    else if (a < 1.25f) m = 2u;
-    else if (a < 1.75f) m = 3u;
-    else if (a < 2.50f) m = 4u;
-    else if (a < 3.50f) m = 5u;
-    else if (a < 5.00f) m = 6u;
-    else                m = 7u;
-    return sign | m;
+// Encode two f32 -> packed E2M1x2 byte via sm_121a cvt.rn.satfinite.e2m1x2.f32, canonicalizing -0.0 -> +0.0.
+__device__ __forceinline__ uint8_t k31_fp4_cvt_e2m1x2_canon(float lo, float hi) {
+    uint32_t b;
+    asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; cvt.u32.u8 %0, q; }"
+        : "=r"(b) : "f"(lo), "f"(hi));
+    b &= 0x77u | (((b & 0x77u) + 0x77u) & 0x88u);
+    return (uint8_t)b;
 }
 
-__device__ __forceinline__ float k31_fp4_e2m1_dec(uint32_t nib) {
-    const uint32_t m = nib & 7u;
-    float v;
-    if (m <= 4u)      v = (float)m * 0.5f;
-    else if (m == 5u) v = 3.0f;
-    else if (m == 6u) v = 4.0f;
-    else              v = 6.0f;
-    return (nib & 8u) ? -v : v;
+__device__ __forceinline__ float2 k31_fp4_e2m1x2_dec(uint8_t byte) {
+    uint32_t h2;
+    const uint16_t packed = (uint16_t)byte;
+    asm("{ .reg .b8 b0, b1; mov.b16 {b0, b1}, %1; cvt.rn.f16x2.e2m1x2 %0, b0; }"
+        : "=r"(h2) : "h"(packed));
+    return __half22float2(*reinterpret_cast<const __half2*>(&h2));
 }
 
 // 9a. Write NVFP4-MLA compressed KV slot: RMSNorm(c_kv, 512) -> 16-group FP4 E2M1 + BF16 scales,
@@ -1229,7 +1221,7 @@ extern "C" __global__ __launch_bounds__(512) void k31_dsa_prep_kv_nvfp4(
     const float cv = __bfloat162float(row[tid]);
 
     __shared__ float s_w[16];
-    __shared__ uint8_t s_q[512];
+    __shared__ float s_cn[512];
     __shared__ float s_kmax[2];
 
     const float ws = k31_warp_sum(cv * cv);
@@ -1253,7 +1245,7 @@ extern "C" __global__ __launch_bounds__(512) void k31_dsa_prep_kv_nvfp4(
     const __nv_bfloat16 bsc = __float2bfloat16_rn(gmax * (1.0f / 6.0f));
     const float sc = __bfloat162float(bsc);
     const float sc_inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-    s_q[tid] = (uint8_t)k31_fp4_e2m1_enc(cn * sc_inv);
+    s_cn[tid] = cn * sc_inv;
 
     uint8_t* dst_slot = kv_cache_nvfp4 + (size_t)slot * 384;
     if ((tid & 15) == 0) {
@@ -1274,7 +1266,7 @@ extern "C" __global__ __launch_bounds__(512) void k31_dsa_prep_kv_nvfp4(
     __syncthreads();
 
     if (tid < 256) {
-        dst_slot[tid] = (uint8_t)((s_q[tid] & 0xFu) | ((s_q[tid + 256] & 0xFu) << 4));
+        dst_slot[tid] = k31_fp4_cvt_e2m1x2_canon(s_cn[tid], s_cn[tid + 256]);
     }
     if (tid < 64) {
         const float kmax = fmaxf(s_kmax[0], s_kmax[1]);
@@ -1327,11 +1319,12 @@ extern "C" __global__ __launch_bounds__(256) void k31_dsa_sparse_attn_nvfp4(
         const int slot = idxs[s];
         const uint8_t* kv = kv_cache_nvfp4 + (size_t)slot * 384;
         const uint16_t* sc_arr = reinterpret_cast<const uint16_t*>(kv + 256);
-        const uint32_t nib = (uint32_t)__ldg(&kv[tid]);
+        const uint8_t nib = __ldg(&kv[tid]);
         const float sc0 = __bfloat162float(__ushort_as_bfloat16(__ldg(&sc_arr[g0])));
         const float sc1 = __bfloat162float(__ushort_as_bfloat16(__ldg(&sc_arr[g1])));
-        const float v0 = k31_fp4_e2m1_dec(nib & 0xFu) * sc0;
-        const float v1 = k31_fp4_e2m1_dec(nib >> 4) * sc1;
+        const float2 p01 = k31_fp4_e2m1x2_dec(nib);
+        const float v0 = p01.x * sc0;
+        const float v1 = p01.y * sc1;
         float dot = fmaf(sq[tid], v0, sq[tid + 256] * v1);
         if (tid < 64) {
             const float ksc = __bfloat162float(__ushort_as_bfloat16(__ldg(&kv_base[slot])));
@@ -1427,11 +1420,12 @@ extern "C" __global__ __launch_bounds__(256) void k31_dsa_sparse_attn_mh_split_n
         const int slot = idxs[s];
         const uint8_t* kv = kv_cache_nvfp4 + (size_t)slot * 384;
         const uint16_t* sc_arr = reinterpret_cast<const uint16_t*>(kv + 256);
-        const uint32_t nib = (uint32_t)__ldg(&kv[tid]);
+        const uint8_t nib = __ldg(&kv[tid]);
         const float sc0 = __bfloat162float(__ushort_as_bfloat16(__ldg(&sc_arr[g0])));
         const float sc1 = __bfloat162float(__ushort_as_bfloat16(__ldg(&sc_arr[g1])));
-        const float v0 = k31_fp4_e2m1_dec(nib & 0xFu) * sc0;
-        const float v1 = k31_fp4_e2m1_dec(nib >> 4) * sc1;
+        const float2 p01 = k31_fp4_e2m1x2_dec(nib);
+        const float v0 = p01.x * sc0;
+        const float v1 = p01.y * sc1;
         float v2 = 0.0f;
         if (tid < 64) {
             const float ksc = __bfloat162float(__ushort_as_bfloat16(__ldg(&kv_base[slot])));
@@ -3697,18 +3691,14 @@ __device__ __forceinline__ void k31_dsa_sparse_attn_tc_body(
                 #pragma unroll
                 for (int w = 0; w < 4; ++w) {
                     const uint32_t v = words[w];
-                    const uint32_t b0 = v & 0xFFu;
-                    const uint32_t b1 = (v >> 8) & 0xFFu;
-                    const uint32_t b2 = (v >> 16) & 0xFFu;
-                    const uint32_t b3 = v >> 24;
-                    const __nv_bfloat162 lo0 = __floats2bfloat162_rn(
-                        k31_fp4_e2m1_dec(b0 & 0xFu) * sc0, k31_fp4_e2m1_dec(b1 & 0xFu) * sc0);
-                    const __nv_bfloat162 lo1 = __floats2bfloat162_rn(
-                        k31_fp4_e2m1_dec(b2 & 0xFu) * sc0, k31_fp4_e2m1_dec(b3 & 0xFu) * sc0);
-                    const __nv_bfloat162 hi0 = __floats2bfloat162_rn(
-                        k31_fp4_e2m1_dec(b0 >> 4) * sc1, k31_fp4_e2m1_dec(b1 >> 4) * sc1);
-                    const __nv_bfloat162 hi1 = __floats2bfloat162_rn(
-                        k31_fp4_e2m1_dec(b2 >> 4) * sc1, k31_fp4_e2m1_dec(b3 >> 4) * sc1);
+                    const float2 p0 = k31_fp4_e2m1x2_dec((uint8_t)(v & 0xFFu));
+                    const float2 p1 = k31_fp4_e2m1x2_dec((uint8_t)((v >> 8) & 0xFFu));
+                    const float2 p2 = k31_fp4_e2m1x2_dec((uint8_t)((v >> 16) & 0xFFu));
+                    const float2 p3 = k31_fp4_e2m1x2_dec((uint8_t)(v >> 24));
+                    const __nv_bfloat162 lo0 = __floats2bfloat162_rn(p0.x * sc0, p1.x * sc0);
+                    const __nv_bfloat162 lo1 = __floats2bfloat162_rn(p2.x * sc0, p3.x * sc0);
+                    const __nv_bfloat162 hi0 = __floats2bfloat162_rn(p0.y * sc1, p1.y * sc1);
+                    const __nv_bfloat162 hi1 = __floats2bfloat162_rn(p2.y * sc1, p3.y * sc1);
                     dst32[base_u + w * 2 + 0]       = *reinterpret_cast<const uint32_t*>(&lo0);
                     dst32[base_u + w * 2 + 1]       = *reinterpret_cast<const uint32_t*>(&lo1);
                     dst32[128 + base_u + w * 2 + 0] = *reinterpret_cast<const uint32_t*>(&hi0);

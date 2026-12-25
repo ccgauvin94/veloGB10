@@ -4,7 +4,7 @@
 //! Features:
 //! - Routes before `is_exl3_pack` in `src/cli/serve.rs` so EXL3 Gemma 4 packs (`igor255/*`) are
 //!   served natively by the Gemma 4 engine.
-//! - Multi-lane concurrent batching (`--max-batch 1..=16`) over contiguous `KvPool` + CUDA Graphs.
+//! - Multi-lane concurrent batching (`--max-batch 1..=32`) over contiguous `KvPool` + CUDA Graphs.
 //! - SSE streaming (`stream: true`) via `StreamParser` emitting OpenAI `reasoning_content`,
 //!   `tool_calls`, and `content` deltas cleanly without leaking control tags.
 //! - Head-only 550M Vision Tower encoding + bidirectional vision span attention.
@@ -14,14 +14,14 @@
 
 use crate::copy_span::{CopySpan, CopySpanCfg};
 use crate::gemma4::chat::parse::{parse_full, ParseEvent, StreamParser};
-use crate::gemma4::chat::request::{prepare_request, prompt_opens_thought, render_template};
+use crate::gemma4::chat::request::{prepare_request_with_defaults, prompt_opens_thought, render_template};
 use crate::gemma4::chat::special::{BOI_ID, EOI_ID, IMAGE_ID};
 use crate::gemma4::config::Gemma4Config;
 use crate::gemma4::gpu::dp;
 use crate::gemma4::model::{G4KvMode, G4Model, G4Work, KvSnapshot, Seg, TapTarget};
 use crate::gemma4::spec::{accept_greedy, DFlashDrafter, SpecOpts};
 use crate::gemma4::tp::{Op, SampleParams};
-use crate::gemma4::vision::{decode_and_prepare_image, splice_image_tokens, VisionTower, DEFAULT_VISUAL_BUDGET};
+use crate::gemma4::vision::{decode_and_prepare_image, splice_image_tokens, PreparedImage, VisionTower, DEFAULT_VISUAL_BUDGET};
 use crate::tokenizer::QwenTokenizer;
 use anyhow::{Context, Result};
 use axum::body::{Body, Bytes};
@@ -40,7 +40,7 @@ use std::time::Duration;
 use tokio_stream::wrappers::ReceiverStream;
 
 pub const DEFAULT_LANES: usize = 4;
-pub const MAX_LANES: usize = 16;
+pub const MAX_LANES: usize = 32;
 pub const DEFAULT_CTX: usize = 262_144;
 /// Deterministic prefix-cache budget (mirrored in `tp::launch::node_loop` so all ranks evict in exact lockstep):
 /// cap both entry count and total cached prefix tokens so 128K/192K prefill benchmarks neither blow up host RAM
@@ -72,11 +72,7 @@ pub fn prefix_cache_on(v: Option<&str>) -> bool {
 }
 
 pub fn default_sampling(dir: &Path) -> (f32, f32, usize) {
-    let v: Option<Value> = std::fs::read_to_string(dir.join("generation_config.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok());
-    let g = |k: &str| v.as_ref().and_then(|x| x.get(k)).and_then(Value::as_f64);
-    (g("temperature").unwrap_or(1.0) as f32, g("top_p").unwrap_or(0.95) as f32, g("top_k").unwrap_or(64.0) as usize)
+    crate::request_opts::load_gen_sampling_defaults(dir, 1.0, 0.95, 64)
 }
 
 #[derive(Clone, Debug)]
@@ -89,6 +85,7 @@ pub struct Settings {
     pub top_k: usize,
     pub image_max_tokens: usize,
     pub default_thinking: bool,
+    pub reasoning_defaults: crate::reasoning_opts::ServerReasoningDefaults,
     pub loop_detect: Option<(usize, usize)>,
 }
 
@@ -209,6 +206,8 @@ pub struct Setup {
     pub settings: Settings,
     pub lanes: usize,
     pub lanes_requested: usize,
+    pub explicit_lanes: bool,
+    pub explicit_ctx: bool,
     pub prefix_on: bool,
     pub kv_mode: G4KvMode,
     pub suffix_drafter_on: bool,
@@ -227,14 +226,16 @@ pub fn setup(args: &[String], model_dir: &str) -> Result<Setup> {
     let cfg = Gemma4Config::load(dir)?;
     let mut notices = Vec::new();
 
-    let tp_asked: usize = arg("--tp").and_then(|s| s.parse().ok()).unwrap_or(1);
+    let tp_asked: usize = crate::parse_tp_world(args).unwrap_or(1);
     let tp = match tp_asked { 0 | 1 => 1, 2 => 2, 3 => 3, 4 | 5 => 4, 6 | 7 => 6, _ => 8 };
     if tp != tp_asked.max(1) {
         notices.push(format!("--tp {tp_asked}: Gemma 4 Velo-Fabric supports TP1/2/3/4/6/8; serving TP={tp}"));
     }
 
     let default_lanes = if tp >= 2 { 8 } else { DEFAULT_LANES };
-    let lanes_requested: usize = arg("--max-batch").map(|s| s.parse()).transpose().context("--max-batch")?.unwrap_or(default_lanes);
+    let lanes_arg = arg("--max-batch");
+    let explicit_lanes = lanes_arg.is_some();
+    let lanes_requested: usize = lanes_arg.map(|s| s.parse()).transpose().context("--max-batch")?.unwrap_or(default_lanes);
     let lanes = lanes_requested.clamp(1, MAX_LANES);
     if lanes != lanes_requested {
         notices.push(format!("--max-batch {lanes_requested}: Gemma 4 server runs at most {MAX_LANES} lanes; booting with {lanes} (extra requests queue)"));
@@ -242,7 +243,9 @@ pub fn setup(args: &[String], model_dir: &str) -> Result<Setup> {
 
     let window = cfg.text.max_position_embeddings;
     let default_ctx = if tp == 1 { 65_536usize.min(window) } else { DEFAULT_CTX.min(window) };
-    let asked_ctx: usize = arg("--max-seq-len").map(|s| s.parse()).transpose().context("--max-seq-len")?.unwrap_or(default_ctx);
+    let ctx_arg = arg("--max-seq-len");
+    let explicit_ctx = ctx_arg.is_some();
+    let asked_ctx: usize = ctx_arg.map(|s| s.parse()).transpose().context("--max-seq-len")?.unwrap_or(default_ctx);
     let max_seq_len = asked_ctx.min(window);
     if max_seq_len != asked_ctx {
         notices.push(format!("--max-seq-len {asked_ctx}: trained context is {window}; serving {max_seq_len}"));
@@ -266,10 +269,8 @@ pub fn setup(args: &[String], model_dir: &str) -> Result<Setup> {
     };
 
     let (temperature, top_p, top_k) = default_sampling(dir);
-    let default_thinking = !matches!(
-        crate::opt_or_arg(args, "--reasoning-effort").map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-        Some("none" | "off" | "no_think" | "0" | "false")
-    );
+    let reasoning_defaults = crate::reasoning_opts::ServerReasoningDefaults::from_args(args);
+    let default_thinking = reasoning_defaults.default_thinking_enabled(true);
     let loop_detect = crate::ling32::serve::parse_loop_detect(args)?;
     let settings = Settings {
         model_name: crate::server::resolve_model_name(arg("--model-name").as_deref(), arg("--served-model-name").as_deref(), model_dir),
@@ -280,6 +281,7 @@ pub fn setup(args: &[String], model_dir: &str) -> Result<Setup> {
         top_k,
         image_max_tokens: arg("--image-max-tokens").and_then(|s| s.parse().ok()).filter(|&n| n > 0).unwrap_or(DEFAULT_VISUAL_BUDGET),
         default_thinking,
+        reasoning_defaults,
         loop_detect,
     };
 
@@ -302,6 +304,8 @@ pub fn setup(args: &[String], model_dir: &str) -> Result<Setup> {
         settings,
         lanes,
         lanes_requested,
+        explicit_lanes,
+        explicit_ctx,
         prefix_on: prefix_cache_on(arg("--prefix-cache").as_deref()),
         kv_mode,
         suffix_drafter_on,
@@ -355,6 +359,8 @@ impl Drop for CancelGuard {
 }
 
 enum TokenMsg {
+    Admitted(usize),
+    Logprob(crate::request_opts::TokenLogprob),
     Token(u32),
     Done {
         finish_reason: &'static str,
@@ -373,7 +379,11 @@ struct WorkReq {
     prompt_ids: Vec<u32>,
     spans: Vec<u32>,
     image_urls: Vec<String>,
+    pre_images: Vec<PreparedImage>,
+    image_splices: Vec<(usize, usize)>,
     max_tokens: usize,
+    min_tokens: usize,
+    ignore_eos: bool,
     temperature: f32,
     top_p: f32,
     min_p: f32,
@@ -384,6 +394,7 @@ struct WorkReq {
     seed: u64,
     think_budget: Option<crate::think_budget::ThinkBudget>,
     schema: Option<Arc<crate::json_schema::SchemaMask>>,
+    logprobs: Option<u8>,
     arrived: std::time::Instant,
     cancel: Arc<AtomicBool>,
     out_tx: tokio::sync::mpsc::UnboundedSender<TokenMsg>,
@@ -428,6 +439,50 @@ fn g4_apply_schema_mask(
         })?;
     }
     model.apply_schema_mask(ws, rows, words, nw, flags)
+}
+
+fn g4_compute_logprobs(
+    model: &G4Model,
+    ws: &mut G4Work,
+    total_rows: usize,
+    req_rows: &[(usize, u32, usize)], // (row_idx, chosen_id, top_n)
+    softcap: f32,
+) -> Result<Vec<crate::request_opts::TokenLogprob>> {
+    if req_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut probe_ids = vec![-1i32; total_rows];
+    for &(ridx, cid, _) in req_rows {
+        if ridx < total_rows {
+            probe_ids[ridx] = cid as i32;
+        }
+    }
+    if let Some(tp) = &model.tp {
+        tp.announce(Op::LogSoftmaxTop64 {
+            rows: total_rows,
+            probe_ids: probe_ids.clone(),
+            softcap,
+        })?;
+    }
+    let gathered = model.gather_log_softmax_and_top64(ws, total_rows, &probe_ids, softcap)?;
+    let mut out = Vec::with_capacity(req_rows.len());
+    for &(ridx, cid, top_n) in req_rows {
+        let (lse, probe_logit, ref cands) = gathered[ridx];
+        let chosen_logit = cands
+            .iter()
+            .find(|&&(_, id)| id == cid)
+            .map(|&(v, _)| v)
+            .or(probe_logit)
+            .unwrap_or(f32::NEG_INFINITY);
+        out.push(crate::request_opts::build_token_logprob_from_lse(
+            cid,
+            chosen_logit,
+            cands,
+            lse,
+            top_n,
+        ));
+    }
+    Ok(out)
 }
 
 struct PrefillLane {
@@ -540,7 +595,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
         st_w.ok_detail(Some(&format!("TP={} ({})", boot.world, boot.describe)));
         (boot.model, boot.drafter, boot.describe)
     } else {
-        let dev = cudarc::driver::CudaDevice::new(0).context("CUDA device 0")?;
+        let dev = cudarc::driver::CudaDevice::new(crate::tp::cuda_device_ordinal()).context("CUDA device 0")?;
         let m = G4Model::load_rank(dir, &dev, None)?;
         st_w.ok_detail(Some(&format!("TP=1 ({})", m.cfg.summary())));
         let d = match &su.spec {
@@ -572,23 +627,57 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     // Allocate workspace, KV pool, and DFlash state SYNCHRONOUSLY before printing SERVING!
     let st_kv = crate::boot_report::Stage::begin("kv");
     model.kv_mode = su.kv_mode;
-    if su.tp == 1 {
+    if model.tp.is_some() {
+        crate::kv_vmm::note_tp_role();
+        crate::kv_vmm::note_tp_shards(model.global_kv_heads_uniform());
+    }
+    if su.tp == 1 && !su.explicit_lanes && !su.explicit_ctx {
         let (fit_lanes, fit_ctx, notice) = model.fit_kv_budget(su.lanes, su.settings.max_seq_len);
         if let Some(msg) = notice {
             crate::boot_report::notice(&msg);
         }
         su.lanes = fit_lanes;
         su.settings.max_seq_len = fit_ctx;
+    } else {
+        let est = model.boot_kv_bytes(su.lanes, su.settings.max_seq_len, true);
+        crate::memwatch::check_boot_kv_fit(
+            "gemma4",
+            su.lanes,
+            su.settings.max_seq_len,
+            est,
+            crate::memwatch::default_boot_headroom_bytes(su.tp <= 1),
+        )?;
     }
     let max_seq_len = su.settings.max_seq_len;
     let max_lanes = su.lanes;
     let mut ws = model.new_work().context("allocate Gemma 4 activation workspace")?;
-    let mut kv = model.new_kv_pool(max_lanes, max_seq_len).context("allocate Gemma 4 dual KV pool")?;
-    let kv_gb = model.kv_pool_bytes(max_lanes, max_seq_len) as f64 / (1u64 << 30) as f64;
+    let mut kv = model.new_kv_pool_vmm(max_lanes, max_seq_len, true).context("allocate Gemma 4 dual KV pool")?;
+    if let Some(tp) = &model.tp {
+        let digest = kv.vmm_boot_digest();
+        tp.announce(Op::VmmBootAgree { digest })?;
+        if kv.vmm_pool.is_some() {
+            crate::rprintln!(
+                "[kv-vmm] Gemma4 TP={} boot agreement OK (mode={}, digest={digest:#018x})",
+                model.rank.world,
+                if kv.vmm_lazy() { "lazy" } else { "full" }
+            );
+        }
+    }
+    let kv_bytes_static = model.kv_pool_bytes(max_lanes, max_seq_len);
+    let kv_bytes_total = kv.physical_kv_bytes(kv_bytes_static);
+    crate::metrics::kv_pool_init(max_lanes, max_seq_len);
+    crate::metrics::kv_pool_add_bytes(0, kv_bytes_total);
+    crate::metrics::kv_pool_add_bytes(1, 0);
+    crate::metrics::kv_pool_add_bytes(2, 0);
+    let kv_gb = kv_bytes_total as f64 / (1u64 << 30) as f64;
     let mut dflash = match drafter {
         Some(d) => {
             let dw = d.new_work(ws.max_rows).context("allocate DFlash workspace")?;
-            let dkv = d.new_kv_pool(max_lanes).context("allocate DFlash KV ring pool")?;
+            let mut dkv = d.new_kv_pool(max_lanes).context("allocate DFlash KV ring pool")?;
+            dkv.init_hidraft(&model.dev, max_seq_len, d.cfg.sliding_window, d.rank.heads.nkv, d.cfg.head_dim)?;
+            if dkv.hidraft.is_some() {
+                model.ensure_hidraft(&mut ws, &kv)?;
+            }
             Some((d, dw, dkv))
         }
         None => None,
@@ -614,7 +703,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     let worker_alive_t = worker_alive.clone();
     crate::uma_mem::trim(&model.dev);
     crate::thermal::start();
-    let _ = crate::cpu_affinity::apply_for_serve(args, &[5, 18, 19], "gemma4")?;
+    let _ = crate::cpu_affinity::apply_for_serve(args, &[5], "gemma4")?;
 
     std::thread::Builder::new()
         .name("gemma4-gpu-worker".into())
@@ -659,6 +748,59 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
             }
             let mut prefix_pool: crate::prefix_pool::Pool<(u64, u64, KvSnapshot)> =
                 crate::prefix_pool::Pool::new(crate::prefix_pool::cap_bytes_from_opts(8));
+            const G4_FORK_MIN_REUSE: usize = 4096;
+
+            let g4_idle_victims = |kv: &crate::gemma4::model::KvPool, active: &[Option<ActiveLane>], prefilling: &[Option<PrefillLane>], keep: &[usize]| -> Vec<usize> {
+                let Some(pool) = kv.vmm_pool.as_ref().filter(|p| p.is_lazy()) else { return Vec::new() };
+                let floor = pool.floor_extent();
+                let mut v: Vec<(usize, usize)> = (0..max_lanes)
+                    .filter(|l| active[*l].is_none() && prefilling[*l].is_none() && !keep.contains(l))
+                    .map(|l| (pool.high_water_rows(l), l))
+                    .filter(|&(hw, _)| hw > floor)
+                    .collect();
+                v.sort();
+                v.into_iter().map(|(_, l)| l).collect()
+            };
+
+            let g4_vmm_prepare = |model: &G4Model, kv: &crate::gemma4::model::KvPool, active: &[Option<ActiveLane>], prefilling: &[Option<PrefillLane>],
+                                  lane: usize, keep_rows: usize, want_rows: usize, keep: &[usize]| -> Result<bool> {
+                let Some(pool) = kv.vmm_pool.as_ref().filter(|p| p.is_lazy()) else { return Ok(true) };
+                let need_ext = pool.extent_rows(want_rows);
+                let priv_needed = pool.needs_privatize(lane, keep_rows)?;
+                if !priv_needed && need_ext <= pool.mapped_rows(lane) {
+                    return Ok(true);
+                }
+                let net_need = pool.net_pages_needed(lane, want_rows, keep_rows)?;
+                let cow_need = pool.cow_pages_needed(lane, keep_rows)?;
+                let need = net_need.max(cow_need);
+                let free = pool.free_pages();
+                let mut evict = Vec::new();
+                if free < need {
+                    let cands = g4_idle_victims(kv, active, prefilling, keep);
+                    for v in cands {
+                        evict.push(v);
+                        if free.saturating_add(pool.victims_pages_freed(&evict)?) >= need {
+                            break;
+                        }
+                    }
+                    if free.saturating_add(pool.victims_pages_freed(&evict)?) < need {
+                        return Ok(false);
+                    }
+                }
+                let st = crate::gemma4::gpu::G4Kernels::global(&model.dev)?.stream.get();
+                if let Some(tp) = &model.tp {
+                    tp.announce(Op::VmmPrepare { lane, keep_rows, want_rows, evict: evict.clone() })?;
+                }
+                for v in evict {
+                    pool.truncate(v, 0, st)?;
+                    crate::kv_vmm::EVICTIONS.fetch_add(1, Ordering::Relaxed);
+                }
+                pool.privatize_past(lane, keep_rows, st)?;
+                if want_rows > 0 {
+                    pool.ensure(lane, want_rows)?;
+                }
+                Ok(true)
+            };
 
             let log_done = |al: &ActiveLane, fr: &str| {
                 let total_s = al.t_start.elapsed().as_secs_f64();
@@ -687,6 +829,10 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
             };
 
             loop {
+                crate::metrics::kv_publish((0..max_lanes).map(|i| {
+                    let u = if active[i].is_some() || prefilling[i].is_some() { kv.pos[i] } else { 0 };
+                    (u, 0)
+                }));
                 // 1. Drain newly arrived requests into `pending` (blocking only when completely idle)
                 let has_work = active.iter().any(Option::is_some)
                     || prefilling.iter().any(Option::is_some)
@@ -744,7 +890,16 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                     let mut prefix_hit = false;
                     let admit_res = (|| -> Result<Option<(usize, Vec<(usize, Vec<f32>)>)>> {
                         let mut img_feats_global: Vec<(usize, Vec<f32>)> = Vec::new();
-                        if !req.image_urls.is_empty() {
+                        if !req.pre_images.is_empty() {
+                            let vt = vision.as_ref().context("image input provided but vision tower is not loaded")?;
+                            for (p, &(r0, _)) in req.pre_images.iter().zip(&req.image_splices) {
+                                if req.cancel.load(Ordering::Relaxed) || req.out_tx.is_closed() {
+                                    return Ok(None);
+                                }
+                                let f = vt.encode(p)?;
+                                img_feats_global.push((r0, f));
+                            }
+                        } else if !req.image_urls.is_empty() {
                             let vt = vision.as_ref().context("image input provided but vision tower is not loaded")?;
                             let vc = model.cfg.vision.as_ref().context("missing vision_config")?;
                             let mut preps = Vec::with_capacity(req.image_urls.len());
@@ -766,24 +921,131 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                             }
                         }
 
-                        // Cross-lane VL-safe prefix pool lookup (cost-weighted PFXPOOL3 + image-URL digest)
+                        // Cross-lane VL-safe prefix pool lookup + Tier 3A active-lane zero-copy `/btw` fork!
                         let img_refs: Vec<&[u8]> = req.image_urls.iter().map(|s| s.as_bytes()).collect();
                         let img_digest = crate::prefix_pool::hash_vl_tag(&img_refs);
                         let mut p0 = 0usize;
-                        kv.pos[lane] = 0;
-                        if let Some((_, _, dkv)) = dflash.as_mut() { dkv.ctx_len[lane] = 0; }
-                        if prefix_on && req.prompt_ids.len() >= 64 {
-                            let end = req.prompt_ids.len() - 1;
-                            if let Some((idx, plen)) = prefix_pool.lookup_matching(&req.prompt_ids, end, |&(_, d, _)| d == img_digest) {
+                        let end = req.prompt_ids.len().saturating_sub(1);
+                        let plen = req.prompt_ids.len().max(1);
+                        let pool_cand = if prefix_on && req.prompt_ids.len() >= 64 {
+                            prefix_pool.lookup_matching(&req.prompt_ids, end, |&(_, d, _)| d == img_digest)
+                        } else {
+                            None
+                        };
+                        let pool_best = pool_cand.map_or(0, |(_, l)| l);
+
+                        // Active-lane zero-copy page-aliased fork candidate (0 recurrent layers on Gemma 4!):
+                        // checks every currently decoding lane whose sliding ring (+ optional DFlash ring) still
+                        // holds `[reuse - W .. reuse)` unmodified. Prefers zero-copy alias when `reuse >= pool_best`.
+                        let fork_cand: Option<(usize, usize)> = if prefix_on && kv.vmm_lazy() && end >= G4_FORK_MIN_REUSE {
+                            let sl_headroom = kv.sliding_cap.saturating_sub(kv.sliding_window);
+                            let mut best: Option<(usize, usize)> = None; // (reuse, src)
+                            for src in 0..max_lanes {
+                                if src == lane { continue; }
+                                let Some(al) = active[src].as_ref() else { continue };
+                                let s_refs: Vec<&[u8]> = al.req.image_urls.iter().map(|s| s.as_bytes()).collect();
+                                if crate::prefix_pool::hash_vl_tag(&s_refs) != img_digest { continue; }
+                                let s_lim = al.req.prompt_ids.len().min(end);
+                                let lcp = req.prompt_ids[..s_lim].iter().zip(&al.req.prompt_ids[..s_lim])
+                                    .take_while(|(a, b)| a == b).count();
+                                if lcp < G4_FORK_MIN_REUSE || lcp < pool_best { continue; }
+                                // Sliding window ring intact check: src must not have wrapped over `[lcp - W .. lcp)`
+                                if kv.pos[src] < lcp || kv.pos[src].saturating_sub(lcp) >= sl_headroom {
+                                    continue;
+                                }
+                                let df_ok = dflash.as_ref().map_or(true, |(d, _, dkv)| {
+                                    let dh = dkv.ctx_cap.saturating_sub(d.cfg.sliding_window);
+                                    dkv.ctx_len[src] >= lcp && dkv.ctx_len[src].saturating_sub(lcp) < dh
+                                });
+                                if !df_ok { continue; }
+                                if best.map_or(true, |(br, _)| lcp > br) {
+                                    best = Some((lcp, src));
+                                }
+                            }
+                            best.map(|(r, s)| (s, r))
+                        } else {
+                            None
+                        };
+
+                        if let Some((src, reuse)) = fork_cand {
+                            let pool = kv.vmm_pool.as_ref().unwrap();
+                            let need = pool.fork_pages_needed(src, lane, reuse, plen)?;
+                            let free = pool.free_pages();
+                            let mut evict = Vec::new();
+                            if free < need {
+                                let cands = g4_idle_victims(&kv, &active, &prefilling, &[lane, src]);
+                                for v in cands {
+                                    evict.push(v);
+                                    if free.saturating_add(pool.victims_pages_freed(&evict)?) >= need {
+                                        break;
+                                    }
+                                }
+                                if free.saturating_add(pool.victims_pages_freed(&evict)?) < need {
+                                    anyhow::bail!("kv-vmm: pool exhausted (gemma4 fork needs {need} pages)");
+                                }
+                            }
+                            let st = crate::gemma4::gpu::G4Kernels::global(&model.dev)?.stream.get();
+                            let copy_dflash = dflash.is_some();
+                            if let Some(tp) = &model.tp {
+                                tp.announce(Op::VmmFork { src, dst: lane, reuse, want_rows: plen, evict: evict.clone(), copy_dflash })?;
+                            }
+                            for v in evict {
+                                pool.truncate(v, 0, st)?;
+                                crate::kv_vmm::EVICTIONS.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let (shared_p, copy_b) = kv.vmm_fork_from(&model.dev, src, lane, reuse, plen)?;
+                            if let Some((d, _, dkv)) = dflash.as_mut() {
+                                dkv.copy_lane(&d.dev, src, lane, reuse)?;
+                            }
+                            if let Some(ref trk) = ws.hidraft {
+                                trk.copy_lane_means(st, src, lane)?;
+                            }
+                            if let Some(pool) = kv.vmm_pool.as_ref() {
+                                pool.note_fork();
+                            }
+                            crate::drprintln!(
+                                "[kv-vmm] active-lane fork (gemma4): slot {src} -> {lane}, reuse {reuse} of {plen} tokens, \
+                                 {shared_p} pages aliased, {:.1} MiB tail copied",
+                                copy_b as f64 / (1024.0 * 1024.0)
+                            );
+                            p0 = reuse;
+                            prefix_hit = true;
+                            PREFIX_HITS.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            if !g4_vmm_prepare(&model, &kv, &active, &prefilling, lane, 0, plen, &[lane])? {
+                                anyhow::bail!("kv-vmm: pool exhausted (gemma4 admit {plen} tokens)");
+                            }
+                            kv.pos[lane] = 0;
+                            if let Some((_, _, dkv)) = dflash.as_mut() {
+                                dkv.ctx_len[lane] = 0;
+                                if let Some(ref mut hd) = dkv.hidraft {
+                                    hd.reset_lane(lane);
+                                }
+                            }
+                            if let Some((idx, plen_hit)) = pool_cand {
                                 prefix_pool.touch(idx);
-                                let (key, _, snap) = &prefix_pool.get(idx).unwrap().buf;
-                                let key = *key;
-                                if let Some(tp) = &model.tp { tp.announce(Op::SnapRestore { lane, key })?; }
-                                kv.restore_snapshot(&model.dev, lane, snap)?;
-                                if let (Some((d, _, dkv)), Some(ds)) = (dflash.as_mut(), snap.dflash.as_ref()) {
+                                let mut raw_parts = prefix_pool
+                                    .row_parts(idx, plen_hit)
+                                    .unwrap_or_else(|| vec![(idx, 0, plen_hit)]);
+                                raw_parts.reverse();
+                                let tp_parts: Vec<(u64, usize, usize)> = raw_parts
+                                    .iter()
+                                    .map(|&(pi, lo, hi)| (prefix_pool.get(pi).unwrap().buf.0, lo, hi))
+                                    .collect();
+                                let key = prefix_pool.get(idx).unwrap().buf.0;
+                                if let Some(tp) = &model.tp {
+                                    tp.announce(Op::SnapRestore { lane, key, parts: tp_parts })?;
+                                }
+                                let chain: Vec<(&KvSnapshot, usize, usize)> = raw_parts
+                                    .iter()
+                                    .map(|&(pi, lo, hi)| (&prefix_pool.get(pi).unwrap().buf.2, lo, hi))
+                                    .collect();
+                                let leaf = &prefix_pool.get(idx).unwrap().buf.2;
+                                kv.restore_snapshot_chain(&model.dev, lane, &chain, leaf)?;
+                                if let (Some((d, _, dkv)), Some(ds)) = (dflash.as_mut(), leaf.dflash.as_ref()) {
                                     dkv.restore_snapshot(&d.dev, lane, ds)?;
                                 }
-                                p0 = plen;
+                                p0 = plen_hit;
                                 prefix_hit = true;
                                 PREFIX_HITS.fetch_add(1, Ordering::Relaxed);
                             }
@@ -793,7 +1055,16 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                     match admit_res {
                         Ok(None) => crate::rprintln!("[gemma4] req #{} {} cancelled during admit", req.req_id, req.kind),
                         Ok(Some((p0, img_feats_global))) => {
+                            crate::metrics::record_prompt_tokens_cached(p0 as u64);
+                            let _ = req.out_tx.send(TokenMsg::Admitted(p0));
                             prefilling[lane] = Some(PrefillLane { req, t_start, p0, prefix_hit, img_feats_global });
+                        }
+                        Err(e) if crate::kv_vmm::is_exhausted(&e)
+                            && (active.iter().any(Option::is_some) || prefilling.iter().any(Option::is_some)) =>
+                        {
+                            crate::kv_vmm::WAITS.fetch_add(1, Ordering::Relaxed);
+                            pending.push_front(req);
+                            break;
                         }
                         Err(e) => {
                             crate::reprintln!("[gemma4] req #{} admit ERROR: {e:#}", req.req_id);
@@ -823,7 +1094,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                         let p0 = pf.p0;
                         let m = pf.req.prompt_ids.len().saturating_sub(p0).min(chunk_sz).max(1);
                         let is_last = p0 + m >= pf.req.prompt_ids.len();
-                        let step_res = (|| -> Result<Option<u32>> {
+                        let step_res = (|| -> Result<Option<(u32, f32)>> {
                             let out = if is_last { vec![m - 1] } else { vec![] };
                             let sp_slice = if pf.req.spans.len() == pf.req.prompt_ids.len() {
                                 pf.req.spans[p0..p0 + m].to_vec()
@@ -835,8 +1106,9 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                 .filter(|(r0, _)| *r0 >= p0 && *r0 < p0 + m)
                                 .map(|(r0, f)| (r0 - p0, f.clone()))
                                 .collect();
-                            let want_taps = dflash.as_ref().map_or(false, |(d, _, _)| {
-                                p0 + m > pf.req.prompt_ids.len().saturating_sub(d.cfg.sliding_window)
+                            let want_taps = dflash.as_ref().map_or(false, |(d, _, dkv)| {
+                                dkv.hidraft.is_some()
+                                    || p0 + m > pf.req.prompt_ids.len().saturating_sub(d.cfg.sliding_window)
                             });
                             if let Some(tp) = &model.tp {
                                 tp.announce(Op::Forward {
@@ -887,23 +1159,40 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                     g4_apply_schema_mask(&model, &mut ws, 1, &words, nw, &flags)?;
                                 }
                             }
+                            let softcap_for_lp = if ws.pen_applied {
+                                0.0
+                            } else {
+                                model.cfg.text.final_logit_softcapping.unwrap_or(0.0)
+                            };
                             if let Some(tp) = &model.tp {
                                 let prev = tp.last.borrow().clone();
                                 tp.announce(Op::Sample { params: first_samp.to_vec(), check: prev })?;
                             }
                             let picked = model.sample(&mut ws, &first_samp)?;
                             if let Some(tp) = &model.tp { *tp.last.borrow_mut() = picked.clone(); }
-                            Ok(Some(picked[0]))
+                            Ok(Some((picked[0], softcap_for_lp)))
                         })();
 
                         match step_res {
                             Ok(None) => {
                                 prefilling[lane] = Some(pf);
                             }
-                            Ok(Some(first_tok)) => {
+                            Ok(Some((raw_first, softcap_for_lp))) => {
                                 let mut req = pf.req;
                                 let mut think_budget = req.think_budget.take();
-                                let first_tok = crate::think_budget::filter_tok(&mut think_budget, first_tok);
+                                let first_tok = crate::think_budget::filter_tok(&mut think_budget, raw_first);
+                                let first_lp = if let Some(top_n) = req.logprobs {
+                                    match g4_compute_logprobs(&model, &mut ws, 1, &[(0, first_tok, top_n as usize)], softcap_for_lp) {
+                                        Ok(mut v) => v.pop(),
+                                        Err(e) => {
+                                            crate::reprintln!("[gemma4] req #{} prefill logprobs ERROR: {e:#}", req.req_id);
+                                            let _ = req.out_tx.send(TokenMsg::Err(format!("{e:#}")));
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
                                 let mut schema = req.schema.clone().map(crate::json_schema::SchemaTracker::new);
                                 let first_schema_done = schema.as_mut().map_or(false, |st| {
                                     !matches!(st.step(first_tok), crate::json_schema::SchemaStep::Continue)
@@ -912,7 +1201,12 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                 let prefix_hit = pf.prefix_hit;
                                 let t_first = std::time::Instant::now();
                                 TOKENS_GENERATED.fetch_add(1, Ordering::Relaxed);
-                                let send_ok = req.out_tx.send(TokenMsg::Token(first_tok)).is_ok();
+                                let send_ok = if let Some(lp) = first_lp {
+                                    req.out_tx.send(TokenMsg::Logprob(lp)).is_ok()
+                                        && req.out_tx.send(TokenMsg::Token(first_tok)).is_ok()
+                                } else {
+                                    req.out_tx.send(TokenMsg::Token(first_tok)).is_ok()
+                                };
                                 if prefix_on && prefix_pool.on() && req.prompt_ids.len() >= 64 && kv.pos[lane] <= PREFIX_CACHE_MAX_TOKENS {
                                     let snap_len = req.prompt_ids.len() - 1;
                                     let img_refs: Vec<&[u8]> = req.image_urls.iter().map(|s| s.as_bytes()).collect();
@@ -922,17 +1216,30 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                         .lookup_matching(&req.prompt_ids[..snap_len], snap_len, |&(k, d, _)| k == key && d == img_digest)
                                         .is_some();
                                     if !already {
-                                        if let Ok(mut snap) = kv.save_snapshot(&model.dev, lane) {
+                                        let pfx_toks = &req.prompt_ids[..snap_len];
+                                        let parent_cand: Option<(u64, usize)> = prefix_pool
+                                            .best_parent_by_prefix(
+                                                pfx_toks,
+                                                crate::prefix_pool::PFXPOOL2_MAX_DEPTH,
+                                                |&(_, d, ref ps)| d == img_digest && ps.kv_mode == kv.kv_mode,
+                                            )
+                                            .and_then(|(pi, plen)| {
+                                                (plen >= 64 && plen < snap_len)
+                                                    .then(|| (prefix_pool.get(pi).unwrap().id, plen))
+                                            });
+                                        let row_start = parent_cand.map_or(0, |(_, r)| r);
+                                        let keep_parent = parent_cand.map(|(pid, _)| pid);
+                                        if let Ok(mut snap) = kv.save_snapshot_from(&model.dev, lane, row_start) {
                                             if let Some((d, _, dkv)) = dflash.as_ref() {
                                                 if let Ok(ds) = dkv.save_snapshot(&d.dev, lane) {
                                                     snap.dflash = Some(ds);
                                                 }
                                             }
                                             let sbytes = snap.bytes();
-                                            if let Some(evicted) = prefix_pool.make_room(sbytes, snap_len) {
+                                            if let Some(evicted) = prefix_pool.make_room_keeping(sbytes, snap_len, keep_parent) {
                                                 let mut ev_keys: Vec<u64> = evicted.iter().map(|e| e.buf.0).collect();
                                                 while prefix_pool.len() >= PREFIX_CACHE_MAX_ENTRIES {
-                                                    let popped = prefix_pool.pop_lru();
+                                                    let popped = prefix_pool.pop_lru_keeping(keep_parent);
                                                     if popped.is_empty() { break; }
                                                     ev_keys.extend(popped.iter().map(|e| e.buf.0));
                                                 }
@@ -943,9 +1250,16 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                                     }
                                                 }
                                                 if let Some(tp) = &model.tp {
-                                                    let _ = tp.announce(Op::SnapSave { lane, key });
+                                                    let _ = tp.announce(Op::SnapSave { lane, key, row_start });
                                                 }
-                                                let replaced = prefix_pool.insert(req.prompt_ids[..snap_len].to_vec(), sbytes, (key, img_digest, snap));
+                                                let (_, replaced) = prefix_pool.insert_marked(
+                                                    pfx_toks.to_vec(),
+                                                    sbytes,
+                                                    (key, img_digest, snap),
+                                                    Vec::new(),
+                                                    parent_cand,
+                                                    vec![(snap_len, key)],
+                                                );
                                                 if !replaced.is_empty() {
                                                     let rk: Vec<u64> = replaced.iter().map(|e| e.buf.0).collect();
                                                     drop(replaced);
@@ -997,8 +1311,20 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                 if !send_ok || al.is_cancelled() {
                                     g4_flush_copy_rec(&mut al, copy_rec.as_mut());
                                     log_done(&al, "cancelled");
-                                } else if first_schema_done || eos.contains(&first_tok) || 1 >= al.req.max_tokens || kv.pos[lane] + 1 >= max_seq_len {
-                                    let fr = if first_schema_done || eos.contains(&first_tok) { "stop" } else { "length" };
+                                } else if first_schema_done
+                                    || (eos.contains(&first_tok)
+                                        && crate::request_opts::eos_stop_allowed(0, al.req.min_tokens, al.req.ignore_eos))
+                                    || 1 >= al.req.max_tokens
+                                    || kv.pos[lane] + 1 >= max_seq_len
+                                {
+                                    let fr = if first_schema_done
+                                        || (eos.contains(&first_tok)
+                                            && crate::request_opts::eos_stop_allowed(0, al.req.min_tokens, al.req.ignore_eos))
+                                    {
+                                        "stop"
+                                    } else {
+                                        "length"
+                                    };
                                     g4_flush_copy_rec(&mut al, copy_rec.as_mut());
                                     log_done(&al, fr);
                                     al.send_done(fr);
@@ -1046,8 +1372,34 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                 }
 
                 // 3. Step all active lanes together!
+                crate::metrics::kv_publish((0..max_lanes).map(|i| {
+                    let u = if active[i].is_some() || prefilling[i].is_some() { kv.pos[i] } else { 0 };
+                    (u, 0)
+                }));
                 let live_lanes: Vec<usize> = active.iter().enumerate().filter_map(|(i, a)| a.as_ref().map(|_| i)).collect();
                 if live_lanes.is_empty() { break; }
+                // Tier 3A VMM guard: ensure every decoding lane has room for the next decode/verify block.
+                if kv.vmm_lazy() {
+                    let mut ended_any = false;
+                    for &l in &live_lanes {
+                        let want = (kv.pos[l] + 64).min(max_seq_len);
+                        match g4_vmm_prepare(&model, &kv, &active, &prefilling, l, kv.pos[l], want, &live_lanes) {
+                            Ok(true) => {}
+                            Ok(false) | Err(_) => {
+                                if let Some(mut al) = active[l].take() {
+                                    crate::kv_vmm::LENGTH_ENDS.fetch_add(1, Ordering::Relaxed);
+                                    g4_flush_copy_rec(&mut al, copy_rec.as_mut());
+                                    log_done(&al, "length");
+                                    al.send_done("length");
+                                    ended_any = true;
+                                }
+                            }
+                        }
+                    }
+                    if ended_any {
+                        continue;
+                    }
+                }
 
                 // Lone-lane speculative cascade:
                 //   Tier 2: COPYPF1 + ECHOPRICE prefill-width copy stretch (32/160/512..max_rows, 0-copy rollback)
@@ -1059,7 +1411,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                     let (anchor, samp0, depth_cap, has_images, lane_has_pen) = {
                         let al = active[lane].as_ref().unwrap();
                         let rem_gen = al.req.max_tokens.saturating_sub(al.gen_count);
-                        let cap = if al.schema.is_some() {
+                        let cap = if al.schema.is_some() || al.req.logprobs.is_some() {
                             0
                         } else {
                             crate::think_budget::clamp_drafts(
@@ -1142,6 +1494,12 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                         .copy
                                         .as_mut()
                                         .and_then(|cs| cs.propose_span(n_offer));
+                                    let prop = prop.filter(|p| {
+                                        !kv.vmm_lazy() || g4_vmm_prepare(
+                                            &model, &kv, &active, &prefilling, lane, pos0,
+                                            (pos0 + p.tokens.len() + 2).min(max_seq_len), &[lane],
+                                        ).unwrap_or(false)
+                                    });
                                     if let Some(prop) = prop {
                                         let n_drafted = prop.tokens.len();
                                         let mut verify_toks = Vec::with_capacity(n_drafted + 1);
@@ -1237,7 +1595,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                                     al.gen_count += 1;
                                                     al.step += 1;
                                                     al.last_tok = tok;
-                                                    if eos.contains(&tok) {
+                                                    if eos.contains(&tok) && crate::request_opts::eos_stop_allowed(al.gen_count - 1, al.req.min_tokens, al.req.ignore_eos) {
                                                         finished = Some("stop");
                                                         break;
                                                     }
@@ -1321,6 +1679,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                             taps: dflash_synced,
                                             params: ver_params.clone(),
                                             ingest_copy: Some((lane, pos0)),
+                                            ingest_lanes: Vec::new(),
                                             check: prev,
                                         })?;
                                     }
@@ -1408,7 +1767,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                         al.gen_count += 1;
                                         al.step += 1;
                                         al.last_tok = tok;
-                                        if eos.contains(&tok) {
+                                        if eos.contains(&tok) && crate::request_opts::eos_stop_allowed(al.gen_count - 1, al.req.min_tokens, al.req.ignore_eos) {
                                             finished = Some("stop");
                                             break;
                                         }
@@ -1561,6 +1920,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                         taps: true,
                                         params: ver_params.clone(),
                                         ingest_copy: Some((lane, pos0)),
+                                        ingest_lanes: Vec::new(),
                                         check: prev,
                                     })?;
                                 }
@@ -1682,7 +2042,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                             }
                                         }
                                     }
-                                    if eos.contains(&tok) {
+                                    if eos.contains(&tok) && crate::request_opts::eos_stop_allowed(al.gen_count - 1, al.req.min_tokens, al.req.ignore_eos) {
                                         finished = Some("stop");
                                         break;
                                     }
@@ -1778,6 +2138,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                                 taps: dflash_synced,
                                                 params: ver_params.clone(),
                                                 ingest_copy: Some((lane, pos0)),
+                                                ingest_lanes: Vec::new(),
                                                 check: prev,
                                             })?;
                                         }
@@ -1854,7 +2215,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                             al.gen_count += 1;
                                             al.step += 1;
                                             al.last_tok = tok;
-                                            if eos.contains(&tok) {
+                                            if eos.contains(&tok) && crate::request_opts::eos_stop_allowed(al.gen_count - 1, al.req.min_tokens, al.req.ignore_eos) {
                                                 finished = Some("stop");
                                                 break;
                                             }
@@ -1891,7 +2252,8 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                 // target verify + 1-RTT all_gather_bytes sample + 1 sharded batched tap ingest)!
                 let any_live_pen = live_lanes.iter().any(|&l| g4_has_penalties(&active[l].as_ref().unwrap().req));
                 let any_live_schema = live_lanes.iter().any(|&l| active[l].as_ref().unwrap().schema.is_some());
-                let multi_dflash_b = if live_lanes.len() >= 2 && dflash.is_some() && !any_live_schema && !(model.tp.is_some() && any_live_pen) {
+                let any_live_lp = live_lanes.iter().any(|&l| active[l].as_ref().unwrap().req.logprobs.is_some());
+                let multi_dflash_b = if live_lanes.len() >= 2 && dflash.is_some() && !any_live_schema && !any_live_lp && !(model.tp.is_some() && any_live_pen) {
                     let b_per = (32 / live_lanes.len()).min(active_block);
                     if b_per >= 2 {
                         let (_, _, dkv) = dflash.as_ref().unwrap();
@@ -2027,7 +2389,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                         al.gen_count += 1;
                                         al.step += 1;
                                         al.last_tok = tok;
-                                        if eos.contains(&tok) {
+                                        if eos.contains(&tok) && crate::request_opts::eos_stop_allowed(al.gen_count - 1, al.req.min_tokens, al.req.ignore_eos) {
                                             finished = Some("stop");
                                             break;
                                         } else if al.gen_count >= al.req.max_tokens || kv.pos[lane] + 1 >= max_seq_len {
@@ -2070,7 +2432,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                             .filter(|(_, &l)| {
                                 let al = active[l].as_ref().unwrap();
                                 let pos0 = kv.pos[l];
-                                let cap = if al.schema.is_some() {
+                                let cap = if al.schema.is_some() || al.req.logprobs.is_some() {
                                     0
                                 } else {
                                     crate::think_budget::clamp_drafts(
@@ -2091,7 +2453,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                 let l = live_lanes[idx];
                                 let pos0 = kv.pos[l];
                                 let al = active[l].as_mut().unwrap();
-                                let cap = if al.schema.is_some() {
+                                let cap = if al.schema.is_some() || al.req.logprobs.is_some() {
                                     0
                                 } else {
                                     crate::think_budget::clamp_drafts(
@@ -2110,17 +2472,28 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                     }
                 }
                 let any_packed_copy = lane_props.iter().any(Option::is_some);
-                let solo_plain_taps = live_lanes.len() == 1
-                    && dflash.as_ref().map_or(false, |(_, _, dkv)| dkv.ctx_len[live_lanes[0]] == kv.pos[live_lanes[0]]);
+                let plain_taps_idx: Vec<usize> = if let Some((_, _, dkv)) = dflash.as_ref() {
+                    live_lanes
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, &l)| dkv.ctx_len[l] == kv.pos[l])
+                        .map(|(idx, _)| idx)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let want_plain_taps = !plain_taps_idx.is_empty();
                 let t_plain = std::time::Instant::now();
                 let plain_caps_before = ws.graphs.captures;
 
-                let step_res = (|| -> Result<Vec<Vec<u32>>> {
+                let step_res = (|| -> Result<(Vec<Vec<u32>>, f32, usize, Vec<usize>)> {
                     let mut wire_segs: Vec<(usize, Vec<u32>, usize)> = Vec::with_capacity(live_lanes.len());
+                    let mut wire_offs: Vec<usize> = Vec::with_capacity(live_lanes.len());
                     let mut step_params: Vec<SampleParams> = Vec::new();
                     for (idx, &l) in live_lanes.iter().enumerate() {
                         let a = active[l].as_ref().unwrap();
                         let pos0 = kv.pos[l];
+                        wire_offs.push(step_params.len());
                         let mut toks = Vec::with_capacity(1 + lane_props[idx].as_ref().map_or(0, |p| p.tokens.len()));
                         toks.push(a.last_tok);
                         if let Some(p) = &lane_props[idx] {
@@ -2150,9 +2523,13 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                         None
                     };
                     let schema_opt = if any_live_schema {
+                        let lane_refs: Vec<Option<&crate::json_schema::SchemaTracker>> = wire_segs
+                            .iter()
+                            .map(|(l, _, _)| active[*l].as_ref().unwrap().schema.as_ref())
+                            .collect();
+                        let lane_bits = crate::json_schema::collect_bitsets_parallel(&lane_refs);
                         let mut row_masks: Vec<Option<Arc<Vec<u32>>>> = Vec::with_capacity(step_params.len());
-                        for (l, toks, _) in &wire_segs {
-                            let b = active[*l].as_ref().unwrap().schema.as_ref().and_then(|s| s.allowed_bitset());
+                        for ((_, toks, _), b) in wire_segs.iter().zip(lane_bits.into_iter()) {
                             for _ in 0..toks.len() {
                                 row_masks.push(b.clone());
                             }
@@ -2162,9 +2539,8 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                         None
                     };
                     let need_unfused = pen_opt.is_some() || schema_opt.is_some();
-                    let ingest_copy = if solo_plain_taps && !need_unfused { Some((live_lanes[0], wire_segs[0].2)) } else { None };
                     let slice_segs: Vec<(usize, &[u32])> = wire_segs.iter().map(|(l, v, _)| (*l, &v[..])).collect();
-                    let taps = if solo_plain_taps {
+                    let taps = if want_plain_taps {
                         dflash.as_ref().map(|(d, dw, _)| TapTarget {
                             layer_ids: &d.cfg.target_layer_ids,
                             dst_ptr: dp(&dw.taps_bf16),
@@ -2178,9 +2554,10 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                             tp.announce(Op::VerifyAndSample {
                                 segs: wire_segs.clone(),
                                 graph: true,
-                                taps: solo_plain_taps,
+                                taps: want_plain_taps,
                                 params: step_params.clone(),
-                                ingest_copy,
+                                ingest_copy: None,
+                                ingest_lanes: plain_taps_idx.clone(),
                                 check: prev,
                             })?;
                         }
@@ -2190,7 +2567,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                             tp.announce(Op::Verify {
                                 segs: wire_segs.clone(),
                                 graph: true,
-                                taps: solo_plain_taps,
+                                taps: want_plain_taps,
                             })?;
                         }
                         model.verify_lanes(&mut ws, &mut kv, &slice_segs, true, taps)?;
@@ -2208,20 +2585,15 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                     GRAPH_CAPTURES.store(ws.graphs.captures, Ordering::Relaxed);
                     GRAPH_REPLAYS.store(ws.graphs.replays, Ordering::Relaxed);
 
+                    let softcap_for_lp = if ws.pen_applied {
+                        0.0
+                    } else {
+                        model.cfg.text.final_logit_softcapping.unwrap_or(0.0)
+                    };
+                    let total_step_rows = step_params.len();
                     let picked = model.sample(&mut ws, &step_params)?;
                     if let Some(tp) = &model.tp {
                         *tp.last.borrow_mut() = picked.clone();
-                        if solo_plain_taps && need_unfused {
-                            tp.announce(Op::DFlashIngest { lane: live_lanes[0], n_rows: 1, pos0: wire_segs[0].2 })?;
-                        }
-                    }
-
-                    if solo_plain_taps {
-                        let l = live_lanes[0];
-                        let pos0 = wire_segs[0].2;
-                        if let Some((d, dw, dkv)) = dflash.as_mut() {
-                            d.ingest_taps(&model, &mut ws, dw, dkv, l, 1, pos0)?;
-                        }
                     }
 
                     let mut off = 0usize;
@@ -2240,12 +2612,30 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                             per_lane_emitted.push(vec![draws[0]]);
                         }
                     }
+                    if want_plain_taps {
+                        let mut ingest_spans: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(plain_taps_idx.len());
+                        for &idx in &plain_taps_idx {
+                            let (l, _, pos0) = wire_segs[idx];
+                            let n_commit = per_lane_emitted[idx].len();
+                            ingest_spans.push((l, wire_offs[idx], n_commit, pos0));
+                        }
+                        if !ingest_spans.is_empty() {
+                            if need_unfused {
+                                if let Some(tp) = &model.tp {
+                                    tp.announce(Op::DFlashIngestBatch { spans: ingest_spans.clone() })?;
+                                }
+                            }
+                            if let Some((d, dw, dkv)) = dflash.as_mut() {
+                                d.ingest_taps_batch(&model, &mut ws, dw, dkv, &ingest_spans)?;
+                            }
+                        }
+                    }
                     let _ = any_packed_copy;
-                    Ok(per_lane_emitted)
+                    Ok((per_lane_emitted, softcap_for_lp, total_step_rows, wire_offs))
                 })();
 
                 match step_res {
-                    Ok(emitted_per_lane) => {
+                    Ok((mut emitted_per_lane, softcap_for_lp, total_step_rows, wire_offs)) => {
                         let plain_ms = t_plain.elapsed().as_secs_f64() * 1e3;
                         let plain_captured = ws.graphs.captures > plain_caps_before;
                         if live_lanes.len() == 1 && !any_packed_copy && !plain_captured && plain_ms > 0.0 {
@@ -2279,12 +2669,49 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                 }
                             }
                         }
-                        for (idx, (&lane, mut emitted)) in live_lanes.iter().zip(emitted_per_lane).enumerate() {
-                            let mut finished: Option<&'static str> = None;
+                        for (idx, &lane) in live_lanes.iter().enumerate() {
                             if let Some(al) = active[lane].as_mut() {
                                 if al.think_budget.is_some() {
-                                    for t in &mut emitted { *t = crate::think_budget::filter_tok(&mut al.think_budget, *t); }
+                                    for t in &mut emitted_per_lane[idx] {
+                                        *t = crate::think_budget::filter_tok(&mut al.think_budget, *t);
+                                    }
                                 }
+                            }
+                        }
+                        let mut lane_lps: Vec<Option<crate::request_opts::TokenLogprob>> = vec![None; live_lanes.len()];
+                        if any_live_lp {
+                            let mut req_rows: Vec<(usize, u32, usize)> = Vec::new();
+                            let mut lane_map: Vec<usize> = Vec::new();
+                            for (idx, &lane) in live_lanes.iter().enumerate() {
+                                if let Some(al) = active[lane].as_ref() {
+                                    if let Some(top_n) = al.req.logprobs {
+                                        if let Some(&tok) = emitted_per_lane[idx].first() {
+                                            req_rows.push((wire_offs[idx], tok, top_n as usize));
+                                            lane_map.push(idx);
+                                        }
+                                    }
+                                }
+                            }
+                            match g4_compute_logprobs(&model, &mut ws, total_step_rows, &req_rows, softcap_for_lp) {
+                                Ok(lps) => {
+                                    for (idx, lp) in lane_map.into_iter().zip(lps) {
+                                        lane_lps[idx] = Some(lp);
+                                    }
+                                }
+                                Err(e) => {
+                                    let msg = format!("{e:#}");
+                                    for &lane in &live_lanes {
+                                        if let Some(al) = active[lane].take() {
+                                            let _ = al.req.out_tx.send(TokenMsg::Err(msg.clone()));
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        for (idx, (&lane, emitted)) in live_lanes.iter().zip(emitted_per_lane).enumerate() {
+                            let mut finished: Option<&'static str> = None;
+                            if let Some(al) = active[lane].as_mut() {
                                 if let Some(prop) = lane_props[idx].as_ref() {
                                     let n_drafted = prop.tokens.len();
                                     let n_acc = emitted.len().saturating_sub(1);
@@ -2312,9 +2739,11 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                     }
                                 }
                                 al.gen_toks.extend_from_slice(&emitted);
+                                let mut lp_once = lane_lps[idx].take();
                                 for tok in emitted {
                                     TOKENS_GENERATED.fetch_add(1, Ordering::Relaxed);
-                                    if al.is_cancelled() || al.req.out_tx.send(TokenMsg::Token(tok)).is_err() {
+                                    let lp_err = lp_once.take().map_or(false, |lp| al.req.out_tx.send(TokenMsg::Logprob(lp)).is_err());
+                                    if al.is_cancelled() || lp_err || al.req.out_tx.send(TokenMsg::Token(tok)).is_err() {
                                         finished = Some("cancelled");
                                         break;
                                     }
@@ -2335,7 +2764,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                             }
                                         }
                                     }
-                                    if eos.contains(&tok) {
+                                    if eos.contains(&tok) && crate::request_opts::eos_stop_allowed(al.gen_count - 1, al.req.min_tokens, al.req.ignore_eos) {
                                         finished = Some("stop");
                                         break;
                                     } else if al.gen_count >= al.req.max_tokens || kv.pos[lane] + 1 >= max_seq_len {
@@ -2392,7 +2821,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
         think_markers,
     });
 
-    let rt = tokio::runtime::Runtime::new()?;
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
     rt.block_on(async move {
         if let Some(sink) = otel_sink {
             tokio::spawn(crate::otel::run_sender(sink));
@@ -2432,39 +2861,27 @@ fn unix_now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-fn resolve_req_seed(body: &Value, req_id: u64, temperature: f32) -> u64 {
-    if let Some(s) = body.get("seed").and_then(Value::as_u64) {
-        return s;
-    }
-    if temperature <= 0.0 {
-        return 0;
-    }
-    let ns = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0u64, |d| d.as_nanos() as u64);
-    ns ^ req_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-}
-
-/// Parse OpenAI `"stop"` field (`"str"` or `["a", "b", ...]`), ignoring empty entries.
-fn parse_stop_seqs(body: &Value) -> Vec<String> {
-    let mut out = Vec::new();
-    match body.get("stop") {
-        Some(Value::String(s)) if !s.is_empty() => out.push(s.clone()),
-        Some(Value::Array(arr)) => {
-            for v in arr {
-                if let Some(s) = v.as_str() {
-                    if !s.is_empty() && !out.iter().any(|e| e == s) {
-                        out.push(s.to_string());
-                        if out.len() >= 16 {
-                            break;
-                        }
-                    }
-                }
+/// Parse OpenAI `"stop"` field (`"str"` or `["a", "b", ...]`), deduplicating non-empty entries.
+fn parse_stop_seqs(body: &Value) -> Result<Vec<String>, String> {
+    let raw = crate::request_opts::parse_stops(body.get("stop"))?;
+    let mut out = Vec::with_capacity(raw.len());
+    for s in raw {
+        if !out.iter().any(|e| e == &s) {
+            out.push(s);
+            if out.len() >= 16 {
+                break;
             }
         }
-        _ => {}
     }
-    out
+    Ok(out)
+}
+
+fn bad_req(msg: impl Into<String>) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"error": {"message": msg.into(), "type": "invalid_request_error"}})),
+    )
+        .into_response()
 }
 
 /// Zero-overhead, UTF-8-safe incremental stop-sequence matcher with prefix-only holdback:
@@ -2546,6 +2963,7 @@ fn sse_response(rx: tokio::sync::mpsc::Receiver<Result<Bytes, Infallible>>) -> R
 
 fn build_usage_json(
     prompt_tokens: usize,
+    cached_tokens: usize,
     completion_tokens: usize,
     reasoning_tokens: usize,
     spec_drafted: usize,
@@ -2557,6 +2975,7 @@ fn build_usage_json(
     u.insert("prompt_tokens".into(), json!(prompt_tokens));
     u.insert("completion_tokens".into(), json!(completion_tokens));
     u.insert("total_tokens".into(), json!(prompt_tokens + completion_tokens));
+    u.insert("prompt_tokens_details".into(), json!({ "cached_tokens": cached_tokens }));
     if spec_drafted > 0 {
         let rejected = spec_drafted.saturating_sub(spec_accepted);
         details.insert("accepted_prediction_tokens".into(), json!(spec_accepted));
@@ -2694,20 +3113,52 @@ async fn metrics(State(st): State<Arc<AppState>>) -> Response {
     crate::server::metrics_response(body)
 }
 
-async fn tokenize(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> impl IntoResponse {
-    let text = body.get("prompt").or_else(|| body.get("text")).and_then(Value::as_str).unwrap_or("");
-    let add_special = body.get("add_special_tokens").and_then(Value::as_bool).unwrap_or(false);
-    let ids = st.tok.encode(text, add_special).unwrap_or_default();
-    Json(json!({ "tokens": ids, "count": ids.len(), "max_model_len": st.settings.max_seq_len }))
+async fn tokenize(State(st): State<Arc<AppState>>, body_str: String) -> Response {
+    let body: Value = match serde_json::from_str(&body_str) {
+        Ok(v) => v,
+        Err(e) => return bad_req(format!("invalid JSON: {e}")),
+    };
+    let trunc_limit = match crate::request_opts::parse_truncate_prompt_tokens(&body) {
+        Ok(t) => t,
+        Err(msg) => return bad_req(msg),
+    };
+    let mut ids = if body.get("messages").is_some() {
+        let prep = match prepare_request_with_defaults(&body, st.settings.default_thinking, &st.settings.reasoning_defaults) {
+            Ok(p) => p,
+            Err(e) => return bad_req(format!("{e:#}")),
+        };
+        let rendered = match render_template(&st.template, &prep, true) {
+            Ok(r) => r,
+            Err(e) => return bad_req(format!("{e:#}")),
+        };
+        match st.tok.encode(&rendered, false) {
+            Ok(ids) => ids,
+            Err(e) => return bad_req(format!("tokenize: {e:#}")),
+        }
+    } else if let Some(text) = body.get("prompt").or_else(|| body.get("text")).and_then(Value::as_str) {
+        let add_special = body.get("add_special_tokens").and_then(Value::as_bool).unwrap_or(false);
+        st.tok.encode(text, add_special).unwrap_or_default()
+    } else {
+        return bad_req("provide 'messages' or 'prompt'");
+    };
+    if let Err(msg) = crate::request_opts::apply_truncate_prompt_tokens(&mut ids, trunc_limit, false) {
+        return bad_req(msg);
+    }
+    Json(json!({ "tokens": ids, "count": ids.len(), "max_model_len": st.settings.max_seq_len })).into_response()
 }
 
-async fn detokenize(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> impl IntoResponse {
-    let ids: Vec<u32> = body.get("tokens").and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(|x| x.as_u64().map(|u| u as u32)).collect())
-        .unwrap_or_default();
+async fn detokenize(State(st): State<Arc<AppState>>, body_str: String) -> Response {
+    let body: Value = match serde_json::from_str(&body_str) {
+        Ok(v) => v,
+        Err(e) => return bad_req(format!("invalid JSON: {e}")),
+    };
+    let Some(arr) = body.get("tokens").and_then(Value::as_array) else {
+        return bad_req("'tokens' array required");
+    };
+    let ids: Vec<u32> = arr.iter().filter_map(|x| x.as_u64().map(|u| u as u32)).collect();
     let skip = body.get("skip_special_tokens").and_then(Value::as_bool).unwrap_or(false);
     let text = st.tok.decode(&ids, skip).unwrap_or_default();
-    Json(json!({ "model": st.settings.model_name, "prompt": text, "text": text }))
+    Json(json!({ "model": st.settings.model_name, "prompt": text, "text": text })).into_response()
 }
 
 /// Encode a raw `/v1/completions` prompt for Gemma 4.
@@ -2726,32 +3177,68 @@ fn encode_completion_prompt(tok: &QwenTokenizer, prompt: &str, bos_id: u32) -> R
     Ok(ids)
 }
 
-async fn completions(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+async fn completions(State(st): State<Arc<AppState>>, body_str: String) -> Response {
     let req_id = REQUESTS_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
-    let prompt = body.get("prompt").and_then(Value::as_str).unwrap_or("");
-    let echo = body.get("echo").and_then(Value::as_bool).unwrap_or(false);
-    let prompt_ids = match encode_completion_prompt(&st.tok, prompt, st.cfg.text.bos_token_id) {
-        Ok(ids) if !ids.is_empty() => ids,
-        Ok(_) => return (StatusCode::BAD_REQUEST, Json(json!({"error": "empty prompt"}))).into_response(),
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("{e:#}")}))).into_response(),
+    let body: Value = match serde_json::from_str(&body_str) {
+        Ok(v) => v,
+        Err(e) => return bad_req(format!("invalid JSON: {e}")),
     };
+    if let Err(msg) = crate::request_opts::validate_n(&body) {
+        return bad_req(msg);
+    }
+    let trunc_limit = match crate::request_opts::parse_truncate_prompt_tokens(&body) {
+        Ok(t) => t,
+        Err(msg) => return bad_req(msg),
+    };
+    let min_tokens = match crate::request_opts::parse_min_tokens(&body) {
+        Ok(m) => m,
+        Err(msg) => return bad_req(msg),
+    };
+    let ignore_eos = match crate::request_opts::parse_ignore_eos(&body) {
+        Ok(b) => b,
+        Err(msg) => return bad_req(msg),
+    };
+    let prompt_raw = body.get("prompt").and_then(Value::as_str).unwrap_or("");
+    let echo = body.get("echo").and_then(Value::as_bool).unwrap_or(false);
+    let mut prompt_ids = match encode_completion_prompt(&st.tok, prompt_raw, st.cfg.text.bos_token_id) {
+        Ok(ids) if !ids.is_empty() => ids,
+        Ok(_) => return bad_req("empty prompt"),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"message": format!("{e:#}"), "type": "server_error"}}))).into_response(),
+    };
+    let prompt_owned: String = match crate::request_opts::apply_truncate_prompt_tokens(&mut prompt_ids, trunc_limit, false) {
+        Ok(0) => prompt_raw.to_string(),
+        Ok(_) => if echo { st.tok.decode(&prompt_ids, false).unwrap_or_default() } else { String::new() },
+        Err(msg) => return bad_req(msg),
+    };
+    let prompt = prompt_owned.as_str();
     if prompt_ids.len() >= st.settings.max_seq_len {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": {"message": format!("prompt length {} exceeds max_seq_len {}", prompt_ids.len(), st.settings.max_seq_len), "type": "invalid_request_error", "code": "context_length_exceeded"}})),
         ).into_response();
     }
-    let max_tokens = body.get("max_tokens").and_then(Value::as_u64).map(|x| x as usize)
-        .or(st.settings.default_max_tokens).unwrap_or(256);
-    let temperature = body.get("temperature").and_then(Value::as_f64).map(|x| x as f32).unwrap_or(st.settings.temperature);
-    let top_p = body.get("top_p").and_then(Value::as_f64).map(|x| (x as f32).clamp(0.0, 1.0)).unwrap_or(st.settings.top_p);
-    let top_k = body.get("top_k").and_then(Value::as_u64).map(|x| x as usize).unwrap_or(st.settings.top_k);
-    let (min_p, repetition_penalty, frequency_penalty, presence_penalty) = match crate::sampler::parse_min_p_and_penalties(&body) {
-        Ok(v) => v,
-        Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": msg, "type": "invalid_request_error"}}))).into_response(),
+    let max_tokens = match crate::request_opts::parse_max_tokens(&body, st.settings.default_max_tokens.or(Some(256)), false) {
+        Ok(Some(m)) => m,
+        Ok(None) => st.settings.max_seq_len.saturating_sub(prompt_ids.len()).max(1),
+        Err(msg) => return bad_req(msg),
     };
-    let think_budget = match crate::think_budget::parse_value(body.get("thinking_token_budget")) {
-        Ok(Some(b)) => match st.think_markers.clone() {
+    let samp = match crate::request_opts::parse_sampling(&body, st.settings.temperature, st.settings.top_p, st.settings.top_k) {
+        Ok(s) => s,
+        Err(msg) => return bad_req(msg),
+    };
+    let (temperature, top_p, top_k, min_p, repetition_penalty, frequency_penalty, presence_penalty) = (
+        samp.temperature, samp.top_p, samp.top_k, samp.min_p,
+        samp.repetition_penalty, samp.frequency_penalty, samp.presence_penalty,
+    );
+    crate::request_opts::note_top_k_shortlist(top_k, 64, "Gemma-4");
+    let tb_choice = match crate::request_opts::parse_budget_choice(body.get("thinking_token_budget"), "thinking_token_budget", true)
+        .and_then(|c| Ok(c.or_else_choice(crate::request_opts::parse_budget_choice(body.get("think_budget"), "think_budget", true)?)))
+    {
+        Ok(c) => c,
+        Err(msg) => return bad_req(msg),
+    };
+    let think_budget = match crate::think_budget::resolve_request_budget(max_tokens, tb_choice.resolve(None), true) {
+        Some(b) => match st.think_markers.clone() {
             Some(m) => {
                 crate::metrics::think_budget_applied();
                 Some(crate::think_budget::ThinkBudget::new(b, m, &prompt_ids))
@@ -2761,30 +3248,44 @@ async fn completions(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -
                 None
             }
         },
-        Ok(None) => None,
-        Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": msg, "type": "invalid_request_error"}}))).into_response(),
+        None => None,
     };
+    let schema_in = crate::request_opts::resolve_schema_input(&body);
     let req_schema = crate::json_schema::compile_request_schema(
-        body.get("response_format"),
+        schema_in.as_ref(),
         &st.tok,
         false,
         None,
     );
     let schema_enforced = req_schema.enforced();
     let schema_unenforced = req_schema.is_unenforced();
-    let seed = resolve_req_seed(&body, req_id, temperature);
-    let stops = parse_stop_seqs(&body);
+    let seed = samp.seed.unwrap_or_else(|| if temperature <= 0.0 { 0 } else { crate::request_opts::random_seed() });
+    let stops = match parse_stop_seqs(&body) {
+        Ok(s) => s,
+        Err(msg) => return bad_req(msg),
+    };
     let loop_cfg = st.settings.loop_detect;
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let include_usage = body.pointer("/stream_options/include_usage").and_then(Value::as_bool).unwrap_or(false);
+    let lp_req = match crate::request_opts::parse_completion_logprobs(&body) {
+        Ok(l) => l,
+        Err(msg) => return bad_req(msg),
+    };
+    let as_token_ids = match crate::request_opts::parse_return_tokens_as_token_ids(&body) {
+        Ok(b) => b,
+        Err(msg) => return bad_req(msg),
+    };
+    let logprobs = crate::request_opts::gate_logprobs_with_scrub(lp_req);
+    let want_lp = logprobs.is_some();
 
     let cancel = Arc::new(AtomicBool::new(false));
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<TokenMsg>();
     let prompt_len_init = prompt_ids.len();
     let req = WorkReq {
         req_id, kind: "cmpl", stream, prompt_ids, spans: vec![], image_urls: vec![],
-        max_tokens, temperature, top_p, min_p, top_k, repetition_penalty, frequency_penalty, presence_penalty,
-        seed, think_budget, schema: req_schema.mask, arrived: std::time::Instant::now(), cancel: cancel.clone(), out_tx,
+        pre_images: vec![], image_splices: vec![],
+        max_tokens, min_tokens, ignore_eos, temperature, top_p, min_p, top_k, repetition_penalty, frequency_penalty, presence_penalty,
+        seed, think_budget, schema: req_schema.mask, logprobs, arrived: std::time::Instant::now(), cancel: cancel.clone(), out_tx,
     };
     if st.tx.send(req).await.is_err() {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "worker stopped"}))).into_response();
@@ -2801,10 +3302,12 @@ async fn completions(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -
         let (btx, brx) = tokio::sync::mpsc::channel::<Result<Bytes, Infallible>>(256);
         tokio::spawn(async move {
             let mut guard = CancelGuard(cancel.clone(), true);
+            let mut lp_char_off = 0usize;
             if let Some(ep) = echo_prefix {
+                lp_char_off = ep.chars().count();
                 let chunk = json!({
                     "id": cid, "object": "text_completion", "created": created, "model": model_name,
-                    "choices": [{ "index": 0, "text": ep, "finish_reason": Value::Null }]
+                    "choices": [{ "index": 0, "text": ep, "logprobs": Value::Null, "finish_reason": Value::Null }]
                 }).to_string();
                 if btx.send(Ok(sse_bytes(&chunk))).await.is_err() { return; }
             }
@@ -2815,9 +3318,12 @@ async fn completions(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -
             let mut stop_reason: Option<&'static str> = None;
             let mut hit_stop = false;
             let mut prompt_tokens = prompt_len_init;
+            let mut cached_tokens = 0usize;
             let mut completion_tokens = 0usize;
             let mut spec_drafted = 0usize;
             let mut spec_accepted = 0usize;
+            let mut next_tok_lp: Option<crate::request_opts::TokenLogprob> = None;
+            let mut pending_lps: Vec<crate::request_opts::TokenLogprob> = Vec::new();
 
             loop {
                 let next = tokio::select! {
@@ -2834,15 +3340,33 @@ async fn completions(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -
                 };
                 let Some(msg) = next else { break };
                 match msg {
+                    TokenMsg::Admitted(c) => {
+                        cached_tokens = c;
+                    }
+                    TokenMsg::Logprob(lp) => {
+                        next_tok_lp = Some(lp);
+                    }
                     TokenMsg::Token(t) => {
+                        let tok_lp = next_tok_lp.take();
                         if eos_ids.contains(&t) { continue; }
+                        if want_lp {
+                            if let Some(lp) = tok_lp { pending_lps.push(lp); }
+                        }
                         completion_tokens += 1;
                         let raw_piece = dec.push(&tok, t);
                         let (piece, matched) = stop_matcher.push(&raw_piece);
                         if !piece.is_empty() {
+                            let lpv = if want_lp && !pending_lps.is_empty() {
+                                let items = std::mem::take(&mut pending_lps);
+                                let j = crate::request_opts::completion_logprobs_json_ex(&items, lp_char_off, |tid| tok.token_bytes(tid, false), as_token_ids);
+                                lp_char_off += piece.chars().count();
+                                j
+                            } else {
+                                Value::Null
+                            };
                             let chunk = json!({
                                 "id": cid, "object": "text_completion", "created": created, "model": model_name,
-                                "choices": [{ "index": 0, "text": piece, "finish_reason": Value::Null }]
+                                "choices": [{ "index": 0, "text": piece, "logprobs": lpv, "finish_reason": Value::Null }]
                             }).to_string();
                             if btx.send(Ok(sse_bytes(&chunk))).await.is_err() { return; }
                         }
@@ -2894,9 +3418,15 @@ async fn completions(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -
                     tail.push_str(&stop_matcher.flush());
                 }
                 if !tail.is_empty() {
+                    let lpv = if want_lp && !pending_lps.is_empty() {
+                        let items = std::mem::take(&mut pending_lps);
+                        crate::request_opts::completion_logprobs_json_ex(&items, lp_char_off, |tid| tok.token_bytes(tid, false), as_token_ids)
+                    } else {
+                        Value::Null
+                    };
                     let chunk = json!({
                         "id": cid, "object": "text_completion", "created": created, "model": model_name,
-                        "choices": [{ "index": 0, "text": tail, "finish_reason": Value::Null }]
+                        "choices": [{ "index": 0, "text": tail, "logprobs": lpv, "finish_reason": Value::Null }]
                     }).to_string();
                     let _ = btx.send(Ok(sse_bytes(&chunk))).await;
                 }
@@ -2904,6 +3434,7 @@ async fn completions(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -
             let mut end_choice = serde_json::Map::new();
             end_choice.insert("index".into(), json!(0));
             end_choice.insert("text".into(), json!(""));
+            end_choice.insert("logprobs".into(), Value::Null);
             end_choice.insert("finish_reason".into(), json!(finish_reason));
             if let Some(sr) = stop_reason {
                 end_choice.insert("stop_reason".into(), json!(sr));
@@ -2917,7 +3448,7 @@ async fn completions(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -
                 let usage_chunk = json!({
                     "id": cid, "object": "text_completion", "created": created, "model": model_name,
                     "choices": [],
-                    "usage": build_usage_json(prompt_tokens, completion_tokens, 0, spec_drafted, spec_accepted),
+                    "usage": build_usage_json(prompt_tokens, cached_tokens, completion_tokens, 0, spec_drafted, spec_accepted),
                 }).to_string();
                 let _ = btx.send(Ok(sse_bytes(&usage_chunk))).await;
             }
@@ -2934,22 +3465,40 @@ async fn completions(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -
     let mut stop_matcher = StopMatcher::new(stops);
     let mut loop_det = loop_cfg.map(|(w, r)| crate::loop_detect::LoopDetector::for_stop_on_loop(w, r));
     let mut text = if echo { prompt.to_string() } else { String::new() };
+    let start_char_off = text.chars().count();
     let mut finish_reason = "stop";
     let mut stop_reason: Option<&'static str> = None;
     let mut hit_stop = false;
     let mut prompt_tokens = prompt_len_init;
+    let mut cached_tokens = 0usize;
     let mut completion_tokens = 0usize;
     let mut gen_count = 0usize;
     let mut spec_drafted = 0usize;
     let mut spec_accepted = 0usize;
+    let mut next_tok_lp: Option<crate::request_opts::TokenLogprob> = None;
+    let mut pending_lps: Vec<crate::request_opts::TokenLogprob> = Vec::new();
+    let mut all_lps: Vec<crate::request_opts::TokenLogprob> = Vec::new();
     while let Some(msg) = out_rx.recv().await {
         match msg {
+            TokenMsg::Admitted(c) => {
+                cached_tokens = c;
+            }
+            TokenMsg::Logprob(lp) => {
+                next_tok_lp = Some(lp);
+            }
             TokenMsg::Token(t) => {
+                let tok_lp = next_tok_lp.take();
                 if st.cfg.text.eos_token_ids.contains(&t) { continue; }
+                if want_lp {
+                    if let Some(lp) = tok_lp { pending_lps.push(lp); }
+                }
                 gen_count += 1;
                 let raw_piece = dec.push(&st.tok, t);
                 let (piece, matched) = stop_matcher.push(&raw_piece);
-                text.push_str(&piece);
+                if !piece.is_empty() {
+                    text.push_str(&piece);
+                    if want_lp { all_lps.append(&mut pending_lps); }
+                }
                 if matched.is_some() {
                     hit_stop = true;
                     finish_reason = "stop";
@@ -2988,28 +3537,43 @@ async fn completions(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -
     if !hit_stop {
         let raw_tail = dec.flush(&st.tok);
         let (p1, matched) = stop_matcher.push(&raw_tail);
-        text.push_str(&p1);
+        if !p1.is_empty() {
+            text.push_str(&p1);
+            if want_lp { all_lps.append(&mut pending_lps); }
+        }
         if matched.is_some() {
             finish_reason = "stop";
         } else {
-            text.push_str(&stop_matcher.flush());
+            let fl = stop_matcher.flush();
+            if !fl.is_empty() {
+                text.push_str(&fl);
+                if want_lp { all_lps.append(&mut pending_lps); }
+            }
         }
     }
+    let lp_field = if want_lp {
+        crate::request_opts::completion_logprobs_json_ex(&all_lps, start_char_off, |tid| st.tok.token_bytes(tid, false), as_token_ids)
+    } else {
+        Value::Null
+    };
     let mut choice = serde_json::Map::new();
     choice.insert("index".into(), json!(0));
     choice.insert("text".into(), json!(text));
+    choice.insert("logprobs".into(), lp_field);
     choice.insert("finish_reason".into(), json!(finish_reason));
     if let Some(sr) = stop_reason {
         choice.insert("stop_reason".into(), json!(sr));
     }
-    Json(json!({
+    let mut resp = Json(json!({
         "id": cid,
         "object": "text_completion",
         "created": created,
         "model": st.settings.model_name,
         "choices": [Value::Object(choice)],
-        "usage": build_usage_json(prompt_tokens, completion_tokens.max(gen_count), 0, spec_drafted, spec_accepted),
-    })).into_response()
+        "usage": build_usage_json(prompt_tokens, cached_tokens, completion_tokens.max(gen_count), 0, spec_drafted, spec_accepted),
+    })).into_response();
+    crate::json_schema::attach_schema_header(&mut resp, schema_enforced, schema_unenforced);
+    resp
 }
 
 fn scrub_g4_events(sc: Option<&mut crate::tool_scrub::Scrubber>, evs: Vec<ParseEvent>) -> Vec<ParseEvent> {
@@ -3053,42 +3617,98 @@ fn scrub_g4_tail(sc: Option<&mut crate::tool_scrub::Scrubber>) -> Vec<ParseEvent
 async fn chat_completions(
     State(st): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
-    Json(body): Json<Value>,
+    body_str: String,
 ) -> Response {
     let req_id = REQUESTS_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
-    let prep = match prepare_request(&body, st.settings.default_thinking) {
+    let body: Value = match serde_json::from_str(&body_str) {
+        Ok(v) => v,
+        Err(e) => return bad_req(format!("invalid JSON: {e}")),
+    };
+    if let Err(msg) = crate::request_opts::validate_n(&body) {
+        return bad_req(msg);
+    }
+    let trunc_limit = match crate::request_opts::parse_truncate_prompt_tokens(&body) {
+        Ok(t) => t,
+        Err(msg) => return bad_req(msg),
+    };
+    let min_tokens = match crate::request_opts::parse_min_tokens(&body) {
+        Ok(m) => m,
+        Err(msg) => return bad_req(msg),
+    };
+    let ignore_eos = match crate::request_opts::parse_ignore_eos(&body) {
+        Ok(b) => b,
+        Err(msg) => return bad_req(msg),
+    };
+    let prep = match prepare_request_with_defaults(&body, st.settings.default_thinking, &st.settings.reasoning_defaults) {
         Ok(p) => p,
-        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": format!("{e:#}"), "type": "invalid_request_error"}}))).into_response(),
+        Err(e) => return bad_req(format!("{e:#}")),
     };
     let rendered = match render_template(&st.template, &prep, true) {
         Ok(r) => r,
-        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": format!("{e:#}"), "type": "invalid_request_error"}}))).into_response(),
+        Err(e) => return bad_req(format!("{e:#}")),
     };
     let starts_in_thought = prompt_opens_thought(&rendered);
-    let prompt_ids = match st.tok.encode(&rendered, false) {
+    let mut prompt_ids = match st.tok.encode(&rendered, false) {
         Ok(ids) if !ids.is_empty() => ids,
-        Ok(_) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": "empty prompt", "type": "invalid_request_error"}}))).into_response(),
+        Ok(_) => return bad_req("empty prompt"),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"message": format!("tokenize: {e:#}"), "type": "server_error"}}))).into_response(),
     };
+    let image_urls: Vec<String> = prep.images.iter().map(|i| i.url.clone()).collect();
+    let (spans, pre_images, image_splices) = if !image_urls.is_empty() {
+        let Some(vc) = st.cfg.vision.clone() else {
+            return bad_req("image input provided but this Gemma-4 pack has no vision_config");
+        };
+        let urls_c = image_urls.clone();
+        let pids_c = prompt_ids.clone();
+        let budget = st.settings.image_max_tokens;
+        match tokio::task::spawn_blocking(move || -> Result<(Vec<u32>, Vec<u32>, Vec<PreparedImage>, Vec<(usize, usize)>)> {
+            let mut preps = Vec::with_capacity(urls_c.len());
+            for u in &urls_c {
+                preps.push(decode_and_prepare_image(u, &vc, budget)?);
+            }
+            let counts: Vec<usize> = preps.iter().map(|p| p.grid.num_soft_tokens()).collect();
+            let (exp_ids, exp_spans, splices) = splice_image_tokens(&pids_c, &counts, BOI_ID, IMAGE_ID, EOI_ID)?;
+            Ok((exp_ids, exp_spans, preps, splices))
+        }).await {
+            Ok(Ok((exp_ids, exp_spans, preps, splices))) => {
+                prompt_ids = exp_ids;
+                (exp_spans, preps, splices)
+            }
+            Ok(Err(e)) => return bad_req(format!("vision preprocess: {e:#}")),
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"message": format!("vision task panicked: {e}"), "type": "server_error"}}))).into_response(),
+        }
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
+    if let Err(msg) = crate::request_opts::apply_truncate_prompt_tokens(&mut prompt_ids, trunc_limit, !pre_images.is_empty()) {
+        return bad_req(msg);
+    }
     if prompt_ids.len() >= st.settings.max_seq_len {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": {"message": format!("prompt length {} exceeds max_seq_len {}", prompt_ids.len(), st.settings.max_seq_len), "type": "invalid_request_error", "code": "context_length_exceeded"}})),
         ).into_response();
     }
-    let max_tokens = body.get("max_tokens").or_else(|| body.get("max_completion_tokens"))
-        .and_then(Value::as_u64).map(|x| x as usize)
-        .or(st.settings.default_max_tokens)
-        .unwrap_or(4096);
-    let temperature = body.get("temperature").and_then(Value::as_f64).map(|x| x as f32).unwrap_or(st.settings.temperature);
-    let top_p = body.get("top_p").and_then(Value::as_f64).map(|x| (x as f32).clamp(0.0, 1.0)).unwrap_or(st.settings.top_p);
-    let top_k = body.get("top_k").and_then(Value::as_u64).map(|x| x as usize).unwrap_or(st.settings.top_k);
-    let (min_p, repetition_penalty, frequency_penalty, presence_penalty) = match crate::sampler::parse_min_p_and_penalties(&body) {
-        Ok(v) => v,
-        Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": msg, "type": "invalid_request_error"}}))).into_response(),
+    let max_tokens = match crate::request_opts::parse_max_tokens(&body, st.settings.default_max_tokens.or(Some(4096)), false) {
+        Ok(Some(m)) => m,
+        Ok(None) => st.settings.max_seq_len.saturating_sub(prompt_ids.len()).max(1),
+        Err(msg) => return bad_req(msg),
     };
-    let think_budget = match crate::think_budget::parse_value(body.get("thinking_token_budget")) {
-        Ok(Some(b)) => match st.think_markers.clone() {
+    let samp = match crate::request_opts::parse_sampling(&body, st.settings.temperature, st.settings.top_p, st.settings.top_k) {
+        Ok(s) => s,
+        Err(msg) => return bad_req(msg),
+    };
+    let (temperature, top_p, top_k, min_p, repetition_penalty, frequency_penalty, presence_penalty) = (
+        samp.temperature, samp.top_p, samp.top_k, samp.min_p,
+        samp.repetition_penalty, samp.frequency_penalty, samp.presence_penalty,
+    );
+    crate::request_opts::note_top_k_shortlist(top_k, 64, "Gemma-4");
+    let think_budget = match crate::think_budget::resolve_request_budget(
+        max_tokens,
+        prep.think_budget_choice.resolve(None),
+        starts_in_thought,
+    ) {
+        Some(b) => match st.think_markers.clone() {
             Some(m) => {
                 crate::metrics::think_budget_applied();
                 Some(crate::think_budget::ThinkBudget::new(b, m, &prompt_ids))
@@ -3098,23 +3718,26 @@ async fn chat_completions(
                 None
             }
         },
-        Ok(None) => None,
-        Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": msg, "type": "invalid_request_error"}}))).into_response(),
+        None => None,
     };
+    let schema_in = crate::request_opts::resolve_schema_input(&body);
     let req_schema = crate::json_schema::compile_request_schema(
-        body.get("response_format"),
+        schema_in.as_ref(),
         &st.tok,
         starts_in_thought,
         st.think_markers.as_ref().and_then(|m| (m.end.len() == 1).then(|| m.end[0])),
     );
     let schema_enforced = req_schema.enforced();
     let schema_unenforced = req_schema.is_unenforced();
-    let seed = resolve_req_seed(&body, req_id, temperature);
-    let stops = parse_stop_seqs(&body);
+    let seed = samp.seed.unwrap_or_else(|| if temperature <= 0.0 { 0 } else { crate::request_opts::random_seed() });
+    let stops = match parse_stop_seqs(&body) {
+        Ok(s) => s,
+        Err(msg) => return bad_req(msg),
+    };
+    let max_calls = prep.max_calls;
     let loop_cfg = st.settings.loop_detect;
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let include_usage = body.pointer("/stream_options/include_usage").and_then(Value::as_bool).unwrap_or(false);
-    let image_urls: Vec<String> = prep.images.iter().map(|i| i.url.clone()).collect();
     let prompt_len_init = prompt_ids.len();
 
     let created = unix_now();
@@ -3142,6 +3765,13 @@ async fn chat_completions(
         None
     };
 
+    let lp_req = match crate::request_opts::parse_chat_logprobs(&body) {
+        Ok(l) => l,
+        Err(msg) => return bad_req(msg),
+    };
+    let logprobs = crate::request_opts::gate_logprobs_with_scrub(lp_req);
+    let want_lp = logprobs.is_some();
+
     let cancel = Arc::new(AtomicBool::new(false));
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<TokenMsg>();
     let req = WorkReq {
@@ -3149,9 +3779,13 @@ async fn chat_completions(
         kind: "chat",
         stream,
         prompt_ids,
-        spans: vec![],
+        spans,
         image_urls,
+        pre_images,
+        image_splices,
         max_tokens,
+        min_tokens,
+        ignore_eos,
         temperature,
         top_p,
         min_p,
@@ -3162,6 +3796,7 @@ async fn chat_completions(
         seed,
         think_budget,
         schema: req_schema.mask,
+        logprobs,
         arrived: std::time::Instant::now(),
         cancel: cancel.clone(),
         out_tx,
@@ -3190,12 +3825,15 @@ async fn chat_completions(
             let mut role_sent = false;
             let mut reasoning_tokens = 0usize;
             let mut prompt_tokens = prompt_len_init;
+            let mut cached_tokens = 0usize;
             let mut completion_tokens = 0usize;
             let mut spec_drafted = 0usize;
             let mut spec_accepted = 0usize;
             let mut finish_reason = "stop";
             let mut stop_reason: Option<&'static str> = None;
             let mut hit_stop = false;
+            let mut next_tok_lp: Option<crate::request_opts::TokenLogprob> = None;
+            let mut pending_lps: Vec<crate::request_opts::TokenLogprob> = Vec::new();
 
             let role_chunk_str = json!({
                 "id": cid,
@@ -3208,13 +3846,24 @@ async fn chat_completions(
                 ot.start(&role_chunk_str);
             }
 
-            let emit_events = |evs: Vec<ParseEvent>, tc_idx: &mut usize, saw_tool: &mut bool, cid: &str, created: i64, model_name: &str| -> Vec<String> {
+            let emit_events = |evs: Vec<ParseEvent>, pending_lps: &mut Vec<crate::request_opts::TokenLogprob>, want_lp: bool, tok_ref: &crate::tokenizer::QwenTokenizer, tc_idx: &mut usize, saw_tool: &mut bool, cid: &str, created: i64, model_name: &str| -> Vec<String> {
                 let mut chunks = Vec::new();
                 for ev in evs {
+                    let mut lp_chunk: Option<Value> = None;
                     let delta = match ev {
-                        ParseEvent::Reasoning(r) => json!({ "reasoning_content": r }),
-                        ParseEvent::Content(c) => json!({ "content": c }),
+                        ParseEvent::Reasoning(r) => {
+                            pending_lps.clear();
+                            json!({ "reasoning_content": r })
+                        }
+                        ParseEvent::Content(c) => {
+                            if want_lp && !pending_lps.is_empty() {
+                                let items = std::mem::take(pending_lps);
+                                lp_chunk = Some(crate::request_opts::chat_logprobs_json(&items, |tid| tok_ref.token_bytes(tid, false)));
+                            }
+                            json!({ "content": c })
+                        }
                         ParseEvent::ToolCall(tc) => {
+                            pending_lps.clear();
                             *saw_tool = true;
                             let idx = *tc_idx;
                             *tc_idx += 1;
@@ -3228,12 +3877,16 @@ async fn chat_completions(
                             })
                         }
                     };
+                    let mut choice = json!({ "index": 0, "delta": delta, "finish_reason": Value::Null });
+                    if let Some(lpv) = lp_chunk {
+                        choice["logprobs"] = lpv;
+                    }
                     chunks.push(json!({
                         "id": cid,
                         "object": "chat.completion.chunk",
                         "created": created,
                         "model": model_name,
-                        "choices": [{ "index": 0, "delta": delta, "finish_reason": Value::Null }]
+                        "choices": [choice]
                     }).to_string());
                 }
                 chunks
@@ -3254,7 +3907,14 @@ async fn chat_completions(
                 };
                 let Some(msg) = next else { break };
                 match msg {
+                    TokenMsg::Admitted(c) => {
+                        cached_tokens = c;
+                    }
+                    TokenMsg::Logprob(lp) => {
+                        next_tok_lp = Some(lp);
+                    }
                     TokenMsg::Token(t) => {
+                        let tok_lp = next_tok_lp.take();
                         if eos_ids.contains(&t) { continue; }
                         completion_tokens += 1;
                         if !role_sent {
@@ -3263,12 +3923,39 @@ async fn chat_completions(
                         }
                         let raw_piece = dec.push(&tok, t);
                         if trace_turn.is_some() { raw_trace.push_str(&raw_piece); }
-                        let (piece, matched) = stop_matcher.push(&raw_piece);
                         let was_in_thought = parser.is_in_thought();
-                        if !piece.is_empty() {
-                            let evs = parser.push(&piece);
+                        if want_lp && !was_in_thought {
+                            if let Some(lp) = tok_lp { pending_lps.push(lp); }
+                        }
+                        let mut matched_stop = false;
+                        if !raw_piece.is_empty() {
+                            let raw_evs = parser.push(&raw_piece);
+                            if was_in_thought || parser.is_in_thought() {
+                                pending_lps.clear();
+                            }
+                            let mut filtered_evs = Vec::with_capacity(raw_evs.len());
+                            for ev in raw_evs {
+                                match ev {
+                                    ParseEvent::Content(c) => {
+                                        let (p, m) = stop_matcher.push(&c);
+                                        if !p.is_empty() {
+                                            filtered_evs.push(ParseEvent::Content(p));
+                                        }
+                                        if m.is_some() {
+                                            matched_stop = true;
+                                            break;
+                                        }
+                                    }
+                                    ParseEvent::ToolCall(tc) => {
+                                        if max_calls.map_or(true, |mc| tc_idx < mc) {
+                                            filtered_evs.push(ParseEvent::ToolCall(tc));
+                                        }
+                                    }
+                                    ParseEvent::Reasoning(r) => filtered_evs.push(ParseEvent::Reasoning(r)),
+                                }
+                            }
                             if trace_turn.is_some() {
-                                for e in &evs {
+                                for e in &filtered_evs {
                                     match e {
                                         ParseEvent::Content(c) => trace_content.push_str(c),
                                         ParseEvent::ToolCall(tc) => trace_calls.push(crate::tokenizer::ToolCall {
@@ -3280,19 +3967,19 @@ async fn chat_completions(
                                     }
                                 }
                             }
-                            let emitted_reasoning = evs.iter().any(|e| matches!(e, ParseEvent::Reasoning(_)));
+                            let emitted_reasoning = filtered_evs.iter().any(|e| matches!(e, ParseEvent::Reasoning(_)));
                             if was_in_thought || emitted_reasoning || parser.is_in_thought() {
                                 reasoning_tokens += 1;
                             }
-                            let served = scrub_g4_events(scrubber.as_mut(), evs);
-                            for s in emit_events(served, &mut tc_idx, &mut saw_tool, &cid, created, &model_name) {
+                            let served = scrub_g4_events(scrubber.as_mut(), filtered_evs);
+                            for s in emit_events(served, &mut pending_lps, want_lp, &tok, &mut tc_idx, &mut saw_tool, &cid, created, &model_name) {
                                 if let Some(ot) = otel_req.as_ref() { ot.delta(&s); }
                                 if btx.send(Ok(sse_bytes(&s))).await.is_err() { return; }
                             }
                         } else if was_in_thought {
                             reasoning_tokens += 1;
                         }
-                        if matched.is_some() {
+                        if matched_stop {
                             hit_stop = true;
                             finish_reason = "stop";
                             cancel.store(true, Ordering::SeqCst);
@@ -3331,41 +4018,38 @@ async fn chat_completions(
             if !role_sent {
                 let _ = btx.send(Ok(sse_bytes(&role_chunk_str))).await;
             }
+            let mut raw_tail = Vec::new();
             if !hit_stop {
                 let rem_raw = dec.flush(&tok);
                 if trace_turn.is_some() { raw_trace.push_str(&rem_raw); }
-                let (p1, matched) = stop_matcher.push(&rem_raw);
-                if matched.is_some() {
-                    hit_stop = true;
-                    finish_reason = "stop";
-                }
-                let mut rem = p1;
-                if !hit_stop {
-                    rem.push_str(&stop_matcher.flush());
-                }
-                if !rem.is_empty() {
-                    let evs = parser.push(&rem);
-                    if trace_turn.is_some() {
-                        for e in &evs {
-                            match e {
-                                ParseEvent::Content(c) => trace_content.push_str(c),
-                                ParseEvent::ToolCall(tc) => trace_calls.push(crate::tokenizer::ToolCall {
-                                    id: format!("call_g4_{}", trace_calls.len()),
-                                    kind: "function".into(),
-                                    function: crate::tokenizer::FunctionCall { name: tc.name.clone(), arguments: tc.arguments_json.clone() },
-                                }),
-                                ParseEvent::Reasoning(_) => {}
+                let mut flush_evs = if !rem_raw.is_empty() { parser.push(&rem_raw) } else { Vec::new() };
+                flush_evs.extend(parser.finish());
+                for ev in flush_evs {
+                    match ev {
+                        ParseEvent::Content(c) => {
+                            let (p, m) = stop_matcher.push(&c);
+                            if !p.is_empty() { raw_tail.push(ParseEvent::Content(p)); }
+                            if m.is_some() {
+                                hit_stop = true;
+                                finish_reason = "stop";
+                                break;
                             }
                         }
+                        ParseEvent::ToolCall(tc) => {
+                            if max_calls.map_or(true, |mc| tc_idx < mc) {
+                                raw_tail.push(ParseEvent::ToolCall(tc));
+                            }
+                        }
+                        ParseEvent::Reasoning(r) => raw_tail.push(ParseEvent::Reasoning(r)),
                     }
-                    let served = scrub_g4_events(scrubber.as_mut(), evs);
-                    for s in emit_events(served, &mut tc_idx, &mut saw_tool, &cid, created, &model_name) {
-                        if let Some(ot) = otel_req.as_ref() { ot.delta(&s); }
-                        let _ = btx.send(Ok(sse_bytes(&s))).await;
+                }
+                if !hit_stop {
+                    let st_rem = stop_matcher.flush();
+                    if !st_rem.is_empty() {
+                        raw_tail.push(ParseEvent::Content(st_rem));
                     }
                 }
             }
-            let raw_tail = parser.finish();
             if trace_turn.is_some() {
                 for e in &raw_tail {
                     match e {
@@ -3381,7 +4065,7 @@ async fn chat_completions(
             }
             let mut tail = scrub_g4_events(scrubber.as_mut(), raw_tail);
             tail.extend(scrub_g4_tail(scrubber.as_mut()));
-            for s in emit_events(tail, &mut tc_idx, &mut saw_tool, &cid, created, &model_name) {
+            for s in emit_events(tail, &mut pending_lps, want_lp, &tok, &mut tc_idx, &mut saw_tool, &cid, created, &model_name) {
                 if let Some(ot) = otel_req.as_ref() { ot.delta(&s); }
                 let _ = btx.send(Ok(sse_bytes(&s))).await;
             }
@@ -3414,6 +4098,7 @@ async fn chat_completions(
                     "choices": [],
                     "usage": build_usage_json(
                         prompt_tokens,
+                        cached_tokens,
                         completion_tokens,
                         reasoning_tokens.min(completion_tokens),
                         spec_drafted,
@@ -3430,32 +4115,80 @@ async fn chat_completions(
         return resp;
     }
 
-    // Non-streaming completion
+    // Non-streaming completion (parses incrementally so StopMatcher applies ONLY to Content!)
     let mut guard = CancelGuard(cancel.clone(), true);
     let mut dec = IncDecoder::new();
+    let mut parser = StreamParser::new(starts_in_thought);
     let mut stop_matcher = StopMatcher::new(stops);
     let mut loop_det = loop_cfg.map(|(w, r)| crate::loop_detect::LoopDetector::for_stop_on_loop(w, r));
     let mut raw_text = String::new();
+    let mut reasoning = String::new();
+    let mut content = String::new();
+    let mut tool_calls = Vec::new();
     let mut gen_count = 0usize;
     let mut finish_reason = "stop";
     let mut stop_reason: Option<&'static str> = None;
     let mut hit_stop = false;
     let mut prompt_tokens = prompt_len_init;
+    let mut cached_tokens = 0usize;
     let mut completion_tokens = 0usize;
     let mut spec_drafted = 0usize;
     let mut spec_accepted = 0usize;
+    let mut next_tok_lp: Option<crate::request_opts::TokenLogprob> = None;
+    let mut pending_lps: Vec<crate::request_opts::TokenLogprob> = Vec::new();
+    let mut content_lps: Vec<crate::request_opts::TokenLogprob> = Vec::new();
     while let Some(msg) = out_rx.recv().await {
         match msg {
+            TokenMsg::Admitted(c) => {
+                cached_tokens = c;
+            }
+            TokenMsg::Logprob(lp) => {
+                next_tok_lp = Some(lp);
+            }
             TokenMsg::Token(t) => {
+                let tok_lp = next_tok_lp.take();
                 if st.cfg.text.eos_token_ids.contains(&t) { continue; }
                 gen_count += 1;
+                let was_in_thought = parser.is_in_thought();
+                if want_lp && !was_in_thought {
+                    if let Some(lp) = tok_lp { pending_lps.push(lp); }
+                }
                 let raw_piece = dec.push(&st.tok, t);
-                let (piece, matched) = stop_matcher.push(&raw_piece);
-                raw_text.push_str(&piece);
-                if matched.is_some() {
-                    hit_stop = true;
-                    finish_reason = "stop";
-                    cancel.store(true, Ordering::SeqCst);
+                raw_text.push_str(&raw_piece);
+                let evs = parser.push(&raw_piece);
+                if was_in_thought || parser.is_in_thought() {
+                    pending_lps.clear();
+                }
+                for ev in evs {
+                    match ev {
+                        ParseEvent::Reasoning(r) => {
+                            pending_lps.clear();
+                            reasoning.push_str(&r);
+                        }
+                        ParseEvent::Content(c) => {
+                            let (p, m) = stop_matcher.push(&c);
+                            if !p.is_empty() {
+                                content.push_str(&p);
+                                if want_lp && !pending_lps.is_empty() {
+                                    content_lps.append(&mut pending_lps);
+                                }
+                            }
+                            if m.is_some() {
+                                hit_stop = true;
+                                finish_reason = "stop";
+                                cancel.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                        }
+                        ParseEvent::ToolCall(tc) => {
+                            pending_lps.clear();
+                            if max_calls.map_or(true, |mc| tool_calls.len() < mc) {
+                                tool_calls.push(tc);
+                            }
+                        }
+                    }
+                }
+                if hit_stop {
                     break;
                 }
                 if let Some(d) = loop_det.as_mut() {
@@ -3489,16 +4222,47 @@ async fn chat_completions(
     guard.1 = false;
     if !hit_stop {
         let raw_tail = dec.flush(&st.tok);
-        let (p1, matched) = stop_matcher.push(&raw_tail);
-        raw_text.push_str(&p1);
-        if matched.is_some() {
-            finish_reason = "stop";
-        } else {
-            raw_text.push_str(&stop_matcher.flush());
+        raw_text.push_str(&raw_tail);
+        let mut evs = if !raw_tail.is_empty() { parser.push(&raw_tail) } else { Vec::new() };
+        evs.extend(parser.finish());
+        for ev in evs {
+            match ev {
+                ParseEvent::Reasoning(r) => {
+                    pending_lps.clear();
+                    reasoning.push_str(&r);
+                }
+                ParseEvent::Content(c) => {
+                    let (p, m) = stop_matcher.push(&c);
+                    if !p.is_empty() {
+                        content.push_str(&p);
+                        if want_lp && !pending_lps.is_empty() {
+                            content_lps.append(&mut pending_lps);
+                        }
+                    }
+                    if m.is_some() {
+                        hit_stop = true;
+                        finish_reason = "stop";
+                        break;
+                    }
+                }
+                ParseEvent::ToolCall(tc) => {
+                    pending_lps.clear();
+                    if max_calls.map_or(true, |mc| tool_calls.len() < mc) {
+                        tool_calls.push(tc);
+                    }
+                }
+            }
+        }
+        if !hit_stop {
+            let fl = stop_matcher.flush();
+            if !fl.is_empty() {
+                content.push_str(&fl);
+                if want_lp && !pending_lps.is_empty() {
+                    content_lps.append(&mut pending_lps);
+                }
+            }
         }
     }
-
-    let (mut reasoning, mut content, mut tool_calls) = parse_full(&raw_text, starts_in_thought);
     if !tool_calls.is_empty() && stop_reason.is_none() { finish_reason = "tool_calls"; }
     if let Some(turn) = trace_turn.as_ref() {
         let calls: Vec<crate::tokenizer::ToolCall> = tool_calls.iter().enumerate().map(|(i, tc)| crate::tokenizer::ToolCall {
@@ -3540,9 +4304,15 @@ async fn chat_completions(
         msg.insert("tool_calls".into(), Value::Array(tcs));
     }
 
+    let lp_field = if want_lp {
+        crate::request_opts::chat_logprobs_json(&content_lps, |tid| st.tok.token_bytes(tid, false))
+    } else {
+        Value::Null
+    };
     let mut choice = serde_json::Map::new();
     choice.insert("index".into(), json!(0));
     choice.insert("message".into(), Value::Object(msg));
+    choice.insert("logprobs".into(), lp_field);
     choice.insert("finish_reason".into(), json!(finish_reason));
     if let Some(sr) = stop_reason {
         choice.insert("stop_reason".into(), json!(sr));
@@ -3556,6 +4326,7 @@ async fn chat_completions(
         "choices": [Value::Object(choice)],
         "usage": build_usage_json(
             prompt_tokens,
+            cached_tokens,
             final_ct,
             reasoning_tokens.min(final_ct),
             spec_drafted,
@@ -3572,11 +4343,11 @@ mod tests {
 
     #[test]
     fn parse_stop_seqs_and_utf8_stop_matcher() {
-        assert!(parse_stop_seqs(&json!({})).is_empty());
-        assert!(parse_stop_seqs(&json!({"stop": ""})).is_empty());
-        assert_eq!(parse_stop_seqs(&json!({"stop": "END"})), vec!["END"]);
+        assert!(parse_stop_seqs(&json!({})).unwrap().is_empty());
+        assert!(parse_stop_seqs(&json!({"stop": ""})).unwrap().is_empty());
+        assert_eq!(parse_stop_seqs(&json!({"stop": "END"})).unwrap(), vec!["END"]);
         assert_eq!(
-            parse_stop_seqs(&json!({"stop": ["", "END", "END", "STOP"]})),
+            parse_stop_seqs(&json!({"stop": ["", "END", "END", "STOP"]})).unwrap(),
             vec!["END", "STOP"]
         );
 
@@ -3716,5 +4487,33 @@ mod tests {
         assert_eq!(ids_explicit, ids, "explicit <bos> must not be duplicated");
         let empty = encode_completion_prompt(&tok, "", bos).unwrap();
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn max_lanes_32_and_batched_tap_sync_ops_roundtrip() {
+        assert_eq!(MAX_LANES, 32);
+        let segs: Vec<(usize, Vec<u32>, usize)> = (0..32).map(|l| (l, vec![100 + l as u32], 64 + l)).collect();
+        let params: Vec<SampleParams> = (0..32)
+            .map(|l| SampleParams { temperature: 1.0, top_p: 0.95, min_p: 0.0, top_k: 64, seed: l as u64 })
+            .collect();
+        let op = Op::VerifyAndSample {
+            segs,
+            graph: true,
+            taps: true,
+            params,
+            ingest_copy: None,
+            ingest_lanes: (0..32).collect(),
+            check: vec![42; 32],
+        };
+        let wire = serde_json::to_string(&op).unwrap();
+        let back: Op = serde_json::from_str(&wire).unwrap();
+        assert_eq!(back, op);
+
+        let batch_op = Op::DFlashIngestBatch {
+            spans: (0..32).map(|l| (l, l, 1, 64 + l)).collect(),
+        };
+        let bwire = serde_json::to_string(&batch_op).unwrap();
+        let bback: Op = serde_json::from_str(&bwire).unwrap();
+        assert_eq!(bback, batch_op);
     }
 }

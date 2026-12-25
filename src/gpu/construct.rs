@@ -5,7 +5,7 @@ use super::*;
 
 impl GpuModel {
     pub fn new(host: &crate::qwen::Model) -> anyhow::Result<Self> {
-        let dev = CudaDevice::new(0)?;
+        let dev = CudaDevice::new(crate::tp::cuda_device_ordinal())?;
         let stream = fork_blocking_stream(&dev);
         let blas = CudaBlas::new(dev.clone())?;
         unsafe { blas.set_stream(Some(&stream))?; }
@@ -45,11 +45,11 @@ impl GpuModel {
         let fp8e_scratch: std::sync::Mutex<Option<(cudarc::driver::CudaSlice<u8>, cudarc::driver::CudaSlice<f32>)>> = std::sync::Mutex::new(None);
         let fp8e_map: std::sync::Mutex<std::collections::HashMap<u64, cudarc::driver::CudaSlice<u8>>> = std::sync::Mutex::new(std::collections::HashMap::new());
         let fp8e_scratch: std::sync::Mutex<Option<(cudarc::driver::CudaSlice<u8>, cudarc::driver::CudaSlice<f32>)>> = std::sync::Mutex::new(None);
-        let splitk_partials = dev.alloc_zeros::<f32>(SPLITK_MAX_TILES * SPLITK_MAX_S * 256).unwrap();
+        let splitk_partials = dev.alloc_zeros::<f32>(splitk_partials_slots() * 512).unwrap();
         // R9 (world>2): fp32 upcast scratch for the no-rounding all-reduce. Sized for the widest
         // single-slot reduction (TP_SLOT_BYTES/4 fp32 elems = the whole ring slot in fp32).
         let tp_f32_scratch = dev.alloc_zeros::<f32>(crate::tp::TP_SLOT_BYTES / 2).unwrap();
-        let tp_topk_stage = dev.alloc_zeros::<u64>(8 * 32 * 64).unwrap();
+        let tp_topk_stage = dev.alloc_zeros::<u64>(8 * MAX_VERIFY * 64).unwrap();
         dev.synchronize().unwrap();
         let cfg = host.config.clone();
         let moe_g = new_moe_grouped_scratch(&dev, &cfg, MAX_VERIFY * cfg.num_experts_per_tok);
@@ -59,6 +59,28 @@ impl GpuModel {
         let verify_graphs = std::sync::Mutex::new(crate::cuda_graph::BoundedGraphMap::default());
         let verify_sample_graphs = std::sync::Mutex::new(crate::cuda_graph::BoundedGraphMap::default());
         let gdn_slot_tables = std::sync::Mutex::new(std::collections::HashMap::new());
+        let gdn_fp32_mask: Vec<bool> = {
+            let mut profiles = Vec::new();
+            for (li, l) in host.layers.iter().enumerate() {
+                if let Some(ref la) = l.linear_attn {
+                    profiles.push(crate::state_mem_weight::LayerMemProfile::from_weights(
+                        li,
+                        &la.a_log,
+                        &la.dt_bias,
+                        crate::state_mem_weight::DEFAULT_CALIB_W,
+                        crate::state_mem_weight::DEFAULT_TARGET_L,
+                        crate::state_mem_weight::DEFAULT_LONG_MEM_TAU,
+                    ));
+                }
+            }
+            crate::state_mem_weight::select_fp32_protected_layers(
+                cfg.num_layers,
+                &profiles,
+                true,
+                crate::state_mem_weight::DEFAULT_FP32_PROTECT_FRAC,
+                crate::state_mem_weight::DEFAULT_LONG_MEM_TAU,
+            )
+        };
         let _h = cfg.hidden_size;
         let _pref = "model.language_model";
 
@@ -95,7 +117,14 @@ impl GpuModel {
 
         // Load MTP head if present
         let mtp = Self::load_mtp_gpu(&host, &dev)?;
-        let (kv_quant, kv_tq, kv_tq_b3, kv_k8v4, kv_k8v8, kv_sealkv, kv_sealkv_k2v2) = Self::kv_modes_from_opts();
+        let (kv_quant, kv_tq, kv_tq_b3, kv_k8v4, kv_k8v8, kv_nvfp4, kv_sealkv, kv_sealkv_k2v2) = Self::kv_modes_from_opts();
+        if kv_nvfp4 {
+            anyhow::ensure!(
+                matches!(cfg.head_dim, 128 | 256 | 512),
+                "--kv-cache nvfp4 requires head_dim in {{128, 256, 512}} (got {}); use --kv-cache bf16",
+                cfg.head_dim
+            );
+        }
         let sealkv_lut_f16 = if kv_sealkv {
             assert!(cfg.head_dim % 128 == 0 && cfg.head_dim <= 512,
                     "SealKV requires head_dim % 128 == 0 and <= 512 (got {})", cfg.head_dim);
@@ -105,7 +134,7 @@ impl GpuModel {
         dev.synchronize()?;
         let vmask_words = dev.htod_sync_copy(&vec![0u32; mask_words_for(cfg.vocab_size) * MAX_VERIFY]).unwrap();
         let vmask_flags = dev.htod_sync_copy(&vec![0i32; MAX_VERIFY]).unwrap();
-        Ok(Self { dev, blas, stream, cfg, embed, lm_head, final_norm, layers, mtp, k, bk, cos_table, sin_table, sc_pos, sc_rope, sc_slot, sc_winsrc, sc_parent, sc_path, sc_tok, sc_pstart, moe_ids, moe_wts, moe_g, moe_g_pf, sc_i1a, sc_i1b, sv_pf, sv_ki, sv_sd, sv_cand, sv_p, sv_r, mr_tok, mr_pos, verify_params, verify_resid, verify_graphs, verify_sample_graphs, gdn_slot_tables, sv_t20: std::sync::OnceLock::new(), sv_t20_scratch: std::sync::OnceLock::new(), sv_blk: std::sync::OnceLock::new(), moe_budget_dev: std::sync::OnceLock::new(), in_verify: std::sync::atomic::AtomicBool::new(false), vmask_words, vmask_flags, vmask_words_ptr: std::sync::atomic::AtomicU64::new(0), vmask_flags_ptr: std::sync::atomic::AtomicU64::new(0), deq_scratch, fp8e_map, fp8e_scratch, splitk_partials, tp_f32_scratch, tp_topk_stage, mtp_sids, draft_head: None, draft_ids: Vec::new(), lm_head_sharded: false, tp_sharded_at_load: false, gdn_chunk_raw_fn: gdn_chunk_load_raw_fn(), gdn_chunk_tc_raw_fn: gdn_chunk_tc_load_raw_fn(), kv_quant, kv_tq, kv_tq_b3, kv_k8v4, kv_k8v8, kv_sealkv, kv_sealkv_k2v2, sealkv_lut_f16, tq_tables, mxfp4: None, hc_mixer: None, tp_rank: 0, tp_world: 1, tp_ctx_dptr: 0, tp_fabric: None, sp_hc_rs_elems: std::sync::atomic::AtomicUsize::new(0), head_visits: None, dflash_tap: None, df2_capture: None, df2_capture_tree: None, df2_prime: None, dspark_capture: None, dspark_capture_tree: None, dspark_prime: None, dflash_lm_head: None, df2_full_head: None, df2_q_head: std::sync::OnceLock::new(), tfq5_lut: None, tfq5_lut_e4m3: None, tfq5_scratch: None, tfq5_global_bpw: None, tfq5_pf_scratch: std::sync::Mutex::new(None), dense_moe_scratch: None, dense_moe_pf_scratch: std::sync::Mutex::new(None), moe_pf_router: std::sync::Mutex::new(None), df2_pack_ev: std::sync::OnceLock::new(), seed_emitters: None, gptq_tap: std::sync::Mutex::new(None), rotated: Default::default(), rot_small: parking_lot::Mutex::new(None), w4a4: None, igs_by_name: Default::default(), igs_tap: std::sync::Mutex::new(None) })
+        Ok(Self { dev, blas, stream, cfg, embed, lm_head, final_norm, layers, mtp, k, bk, cos_table, sin_table, sc_pos, sc_rope, sc_slot, sc_winsrc, sc_parent, sc_path, sc_tok, sc_pstart, moe_ids, moe_wts, moe_g, moe_g_pf, sc_i1a, sc_i1b, sv_pf, sv_ki, sv_sd, sv_cand, sv_p, sv_r, mr_tok, mr_pos, verify_params, verify_resid, verify_graphs, verify_sample_graphs, mtp_draft_cur: std::sync::OnceLock::new(), mtp_draft_graphs: std::sync::OnceLock::new(), mtp_reprime_graphs: std::sync::OnceLock::new(), gdn_slot_tables, gdn_fp32_mask, gdn_forest_replay: std::sync::OnceLock::new(), sv_t20: std::sync::OnceLock::new(), sv_t20_scratch: std::sync::OnceLock::new(), sv_blk: std::sync::OnceLock::new(), dma_ring: std::sync::OnceLock::new(), host_kv_stager: std::sync::OnceLock::new(), moe_budget_dev: std::sync::OnceLock::new(), in_verify: std::sync::atomic::AtomicBool::new(false), in_concurrent_decode: std::sync::atomic::AtomicBool::new(false), vmask_words, vmask_flags, vmask_words_ptr: std::sync::atomic::AtomicU64::new(0), vmask_flags_ptr: std::sync::atomic::AtomicU64::new(0), deq_scratch, fp8e_map, fp8e_scratch, splitk_partials, tp_f32_scratch, tp_topk_stage, mtp_sids, draft_head: None, draft_ids: Vec::new(), lm_head_2bit: std::sync::OnceLock::new(), use_2bit_draft_head: false, lm_head_sharded: false, tp_sharded_at_load: false, gdn_chunk_raw_fn: gdn_chunk_load_raw_fn(), gdn_chunk_tc_raw_fn: gdn_chunk_tc_load_raw_fn(), kv_quant, kv_tq, kv_tq_b3, kv_k8v4, kv_k8v8, kv_nvfp4, kv_sealkv, kv_sealkv_k2v2, sealkv_lut_f16, sealkv_trans_kv: None, tq_tables, mxfp4: None, hc_mixer: None, tp_rank: 0, tp_world: 1, tp_ctx_dptr: 0, tp_fabric: None, sp_hc_rs_elems: std::sync::atomic::AtomicUsize::new(0), head_visits: None, dflash_tap: None, df2_capture: None, df2_capture_tree: None, df2_prime: None, dspark_capture: None, dspark_capture_tree: None, dspark_prime: None, dflash_lm_head: None, df2_full_head: None, df2_q_head: std::sync::OnceLock::new(), tfq5_lut: None, tfq5_lut_e4m3: None, tfq5_lut_e2m1: None, tfq5_lut_e2m1_inv_gain: 1.0, tfq5_scratch: None, tfq5_global_bpw: None, tfq5_pf_scratch: std::sync::Mutex::new(None), dense_moe_scratch: None, dense_moe_pf_scratch: std::sync::Mutex::new(None), moe_pf_router: std::sync::Mutex::new(None), df2_pack_ev: std::sync::OnceLock::new(), seed_emitters: None, vmm_arena: None, moe_tier: None, hidraft_trunk: std::sync::OnceLock::new(), gptq_tap: std::sync::Mutex::new(None), rotated: Default::default(), rotated_h1024: Default::default(), rot_small: parking_lot::Mutex::new(None), w4a4: None, igs_by_name: Default::default(), igs_tap: std::sync::Mutex::new(None) })
     }
 
     /// Stream-load from safetensors directly as bf16 — no f32 intermediate.
@@ -138,6 +167,7 @@ impl GpuModel {
             "f32tobf16","bf16tof32","fused_residual_rmsnorm","argmax_pass1","argmax_pass2",
             // FLASHNEXT-DF2-B: the hc-mean DFlash2 tap for hyper-connection trunks (every
             // gpu_kernels loader lists it — the last load wins cudarc's module slot).
+            "df2_pack_local_topk_b",
             "df2_tap_hcmean_b"];
         dev.load_ptx(ptx, "gpu_kernels", &fnames)?;
         Ok(())
@@ -190,15 +220,16 @@ impl GpuModel {
             "write_kv_b","compact_kv_b","sigmoid_gate_b","split_qgate_b",
             "gather_rope_b","embed_gather_b","argmax_b","gemm_binv_argmax_b","argmax_part_b",
             "prompt_logprobs_fp64_b","prompt_lse_local_fp64_b",
-            "conv1d_prefill","conv1d_prefill_k4_tile","conv1d_prefill_state","delta_step_prefill","delta_step_prefill_c16","delta_step_prefill_c8","delta_step_prefill_ruiz","delta_step_prefill_q8ef","gdn_q8_unpack_slot_b","gdn_q8_pack_slot_b","gdn_chunk_prefill_b","gdn_chunk_tc_v2_b","gdn_chunk_tc_v2_vc64_b","gdn_prep_b","attn_softmax_tile","attn_finalize","attn_tile_init","attn_prefill_fa_b","attn_prefill_fa_sc_b","write_kv_prefill","gqa_attn_prefill",
+            "conv1d_prefill","conv1d_prefill_k4_tile","conv1d_prefill_state","conv1d_prefill_state_forest","delta_step_prefill","delta_step_prefill_simt16_b","delta_step_prefill_ro","delta_step_tree_dfs_ro","gdn_journal_append_b","gdn_journal_append_path_b","gdn_conv_restore_batch_b","delta_step_commit_forest_b","delta_step_prefill_c16","delta_step_prefill_c8","delta_step_prefill_ruiz","delta_step_prefill_q8ef","gdn_q8_unpack_slot_b","gdn_q8_pack_slot_b","gdn_chunk_prefill_b","gdn_chunk_tc_v2_b","gdn_chunk_tc_v2_vc64_b","gdn_prep_b","attn_softmax_tile","attn_finalize","attn_tile_init","attn_prefill_fa_b","attn_prefill_fa_sc_b","write_kv_prefill","gqa_attn_prefill",
             "rep_penalty_b","rep_penalty_f32_b","pen_apply_b","pen_apply_f32_b","pen_apply_local_b","pen_count_add_b","pen_slot_reset_b","pen_prompt_set_b","logit_mask_b","logit_mask_f32_b","gqa_attn_splitk","gqa_attn_reduce","sample_b","sample_f32_b","sample_merge_b","concat_b",
-            "gemm_binv_b","gemm_binv_f32_b","gemm_bf16_mma_det_b","gemm_bf16_vec_b","sample_prob_b","spec_verify_b","spec_verify_f32_b","spec_verify_realq_b","spec_verify_dist_b","spec_verify_dist_merge_b","spec_block_verify_b","spec_verify_merge_b","spec_verify_realq_merge_b","pack_df2_cand_b","topk64_local_pack_b","argmax_local_pack_b","argmax_merge_b","df2_topk20_dump_b","nll_b","argmax_f32_b","verify_chain_params_b","verify_tree2_params_b",
-            "gemm_mma_fp4_b","gemm_mma_fp8_b","gemm_mma_fp8_k32_b","hc_down_sk_fp8_b","hc_down_sk_fp8_k32_b","hc_up_mix_fp8_b","hc_up_mix_fp8_k32_b","hc_up_mix_prefill_fp8_b","hc_down_silu_prefill_fp8_b","hc_up_mix_mx8_b","hc_down_silu_mx8_b","hc_down_silu_mx8_out_b","gemm_mma_fp8_blk_b","fp8_repack_e_b","fp8_blk_scales_b","fp8_pack_b","fp8_quant_pack_b","fp8_quant_pack_mx8_b","gemm_fp8_prefill_e_b","gemm_fp8_row_prefill_e_b","gemm_fp8_row_mx8_b","gemm_mma_fp4_splitk_b","gemm_mma_splitk_reduce_b","gemm_dsv4_fp8_bsb","dequant_fp4_tiled_b","dequant_fp8_tiled_b","dequant_fp8_k32_b","dequant_fp8_blk_tiled_b",
+            "gemm_binv_b","gemm_binv_f32_b","gemm_bf16_mma_det_b","gemm_bf16_vec_b","gemm_bf16_vec_hi_b","sample_prob_b","spec_verify_b","spec_verify_f32_b","spec_verify_realq_b","spec_verify_dist_b","spec_verify_dist_merge_b","spec_block_verify_b","spec_verify_merge_b","spec_verify_realq_merge_b","pack_df2_cand_b","topk64_local_pack_b","topk64_chunk_pack_b","argmax_local_pack_b","argmax_merge_b","df2_topk20_dump_b","nll_b","argmax_f32_b","verify_chain_params_b","verify_tree2_params_b","dma_bypass_scatter_b","dma_bypass_gather_b","stage_gather_tiles_b","stage_scatter_tiles_b",
+            "gemm_mma_fp4_b","gemm_mma_fp4_n32_b","gemm_mma_fp4_n64_b","gemm_mma_fp4_n128_b","gemm_mma_fp4_tile128_b","gemm_mma_fp4_tile128x64_b","gemm_mma_fp4_tile64x128_b","gemm_mma_fp4_tile64_b","gemm_mma_fp4_tile32_b","gemm_mma_fp4_tile32_splitk_b","gemm_mma_fp4_tile32_splitk_reduce_b","gemm_mma_fp8_b","gemm_mma_fp8_t2_b","gemm_mma_fp8_n32_b","gemm_mma_fp8_n64_b","gemm_mma_fp8_k32_b","gemm_mma_fp8_k32_t2_b","gemm_mma_fp8_k32_n32_b","gemm_mma_fp8_k32_n64_b","gemm_mma_fp8_k32_n128_b","gemm_mma_fp8_k32_tile128_b","gemm_mma_fp8_k32_tile128x64_b","gemm_mma_fp8_k32_tile64x128_b","gemm_mma_fp8_k32_tile64_b","gemm_mma_fp8_k32_tile32_b","gemm_mma_fp8_k32_tile32_splitk_b","gemm_mma_fp8_tile32_splitk_reduce_b","gemm_mma_fp8_k32_splitk_b","gemm_mma_fp8_k32_splitk_n32_b","gemm_mma_fp8_k32_splitk_n64_b","gemm_mma_fp8_k32_splitk_n128_b","gemm_mma_splitk_reduce_row_b","gemm_mma_splitk_reduce_row_n32_b","gemm_mma_splitk_reduce_row_n64_b","gemm_mma_splitk_reduce_row_n128_b","hc_down_sk_fp8_b","hc_down_sk_fp8_k32_b","hc_up_mix_fp8_b","hc_up_mix_fp8_k32_b","hc_up_mix_prefill_fp8_b","hc_down_silu_prefill_fp8_b","hc_up_mix_mx8_b","hc_down_silu_mx8_b","hc_down_silu_mx8_out_b","gemm_mma_fp8_blk_b","gemm_mma_i8g128_k32_b","gemm_mma_i8g128_k32_t2_b","gemm_mma_i8g128_k32_n32_b","gemm_mma_i8g128_k32_n64_b","gemm_mma_i8g128_k32_tile64x128_b","gemm_mma_i8g128_k32_tile64_b","gemm_mma_i8g128_k32_tile32_b","gemm_mma_i8g128_k32_tile32_splitk_b","gemm_mma_i8g128_k32_splitk_b","gemm_mma_i8g128_k32_splitk_n32_b","gemm_mma_i8g128_k32_splitk_n64_b","hc_down_sk_i8g128_k32_b","hc_up_mix_i8g128_k32_b","dequant_i8g128_k32_b","dequant_i8g128_tiled_b","i8g128_quant_pack_b","gemm_i8g128_prefill_b","hc_down_silu_i8g128_b","hc_up_mix_prefill_i8g128_b","gemm_mma_mx8_k32_b","gemm_mma_mx8_k32_t2_b","gemm_mma_mx8_k32_n32_b","gemm_mma_mx8_k32_n64_b","gemm_mma_mx8_k32_n128_b","gemm_mma_mx8_k32_splitk_b","gemm_mma_mx8_k32_splitk_n32_b","gemm_mma_mx8_k32_splitk_n64_b","gemm_mma_mx8_k32_splitk_n128_b","gemm_mma_mx8_k32_tile128_b","gemm_mma_mx8_k32_tile128x64_b","gemm_mma_mx8_k32_tile64x128_b","gemm_mma_mx8_k32_tile64_b","gemm_mma_mx8_k32_tile32_b","gemm_mma_mx8_k32_tile32_splitk_b","gemm_mma_mx8_tile32_splitk_reduce_b","hc_down_sk_mx8_k32_b","hc_up_mix_mx8_k32_b","dequant_mx8_k32_b","gemm_mx8_prefill_b","hc_down_silu_mx8_w_b","hc_down_silu_mx8_w_out_b","hc_up_mix_mx8_w_b","fp8_repack_e_b","fp8_blk_scales_b","fp8_pack_b","fp8_quant_pack_b","fp8_quant_pack_mx8_b","gemm_fp8_prefill_e_b","gemm_fp8_row_prefill_e_b","gemm_fp8_row_mx8_b","gemm_mma_fp4_splitk_b","gemm_mma_splitk_reduce_b","gemm_mma_fp4_splitk_n32_b","gemm_mma_fp4_splitk_n64_b","gemm_mma_fp4_splitk_n128_b","gemm_mma_splitk_reduce_n32_b","gemm_mma_splitk_reduce_n64_b","gemm_mma_splitk_reduce_n128_b","gemm_dsv4_fp8_bsb","dequant_fp4_tiled_b","dequant_fp8_tiled_b","dequant_fp8_k32_b","dequant_fp8_blk_tiled_b",
             "embed_gather_fp4_tiled_b","embed_gather_fp8_tiled_b","embed_gather_fp8_k32_b","bw_read_b",
             "split_gdn_b","split_qkv_b","split_qkv_qgate_vec8_b",
-            "moe_router_topk_b","moe_router_topk_budget_b","moe_router_topk_sigmoid_b","moe_router_topk_sigmoid_f32_b","moe_experts_b","moe_experts_fp4_b","moe_shared_combine_b",
-            "moe_dense_build_tiles_b","moe_bf16_gu_silu_b","moe_bf16_down_b","moe_bf16_vec_gu_silu_b","moe_bf16_vec_down_b","moe_fp8blk_gu_silu_b","moe_fp8blk_down_b","moe_fp8blk_gu_silu_pf_e4m3_b","moe_fp8blk_down_pf_e4m3_b","moe_dense_reduce_pairs_b",
-            "gemm_bf12_b","gemm_bf12_f32_b","dequant_bf12_tiled_b","moe_bf12_gu_silu_b","moe_bf12_down_b","ple_gather_bf12_b",
+            "moe_router_topk_b","moe_router_topk_budget_b","moe_router_topk_sigmoid_b","moe_router_topk_sigmoid_f32_b","moe_experts_b","moe_experts_fp4_b","moe_shared_combine_b","moe_shared_gate_combine_b",
+            "moe_dense_build_tiles_b","moe_bf16_gu_silu_b","moe_bf16_down_b","moe_bf16_vec_gu_silu_b","moe_bf16_vec_down_b","moe_fp8blk_gu_silu_b","moe_fp8blk_down_b","moe_fp8blk_gu_silu_pf_e4m3_b","moe_fp8blk_down_pf_e4m3_b","moe_nvfp4_gu_silu_b","moe_nvfp4_down_b","moe_dense_reduce_pairs_b",
+            "gemm_bf12_b","gemm_bf12_n32_b","gemm_bf12_n64_b","gemm_bf12_n128_b","gemm_bf12_f32_b","gemm_bf12_f32_n32_b","gemm_bf12_f32_n64_b","gemm_bf12_f32_n128_b","gemm_bf12_splitk_b","gemm_bf12_splitk_reduce_b","gemm_bf12_splitk_reduce_f32_b","gemm_bf12_splitk_n32_b","gemm_bf12_splitk_reduce_n32_b","gemm_bf12_splitk_reduce_f32_n32_b","hc_up_mix_bf12_b","dequant_bf12_tiled_b","moe_bf12_gu_silu_b","moe_bf12_down_b","ple_gather_bf12_b",
+            "pack_2bit_from_nvfp4_b","pack_2bit_from_bf12_b","pack_2bit_from_fp8_b","pack_2bit_from_bf16_b","pack_2bit_from_mx8_b","draft_lm_head_2bit_screen_b","draft_lm_head_2bit_screen_n32_b","draft_lm_head_2bit_screen_n64_b","draft_shortlist_512_b","draft_rescore_nvfp4_b","draft_rescore_bf12_b","draft_rescore_fp8_b","draft_rescore_bf16_b","draft_rescore_mx8_b","draft_shortlist_argmax_b","draft_shortlist_topk_b",
             "moe_gate_up_fp4_warp","moe_silu_b","moe_down_fp4_warp",
             "gemm_moe_mma_fp4","gemm_moe_mma_fp4_x2","gemm_moe_mma_fp4_u4","moe_combine_experts_b","moe_silu_bf16_b","moe_silu_fold_b","add_f32_bf16_b",
             "gemm_moe_mma_fp4_fold","moe_combine_experts_fold_b","moe_shared_slot_combine_b",
@@ -214,17 +245,18 @@ impl GpuModel {
             "write_kv_b_k8v4","write_kv_prefill_k8v4","compact_kv_k8v4","dequant_kv_k8v4",
             "gqa_attn_splitk_k8v4","gqa_attn_splitk_k8v4_gq",
             "write_kv_b_k8v8","write_kv_prefill_k8v8","compact_kv_k8v8","gqa_attn_verify_e_k8v8",
-            "gqa_attn_splitk_k8v8","gqa_attn_splitk_k8v8_gq",
+            "write_kv_b_nvfp4","write_kv_prefill_nvfp4","compact_kv_nvfp4","dequant_kv_nvfp4",
+            "gqa_attn_splitk_k8v8","gqa_attn_splitk_k8v8_gq","gqa_attn_splitk_nvfp4","gqa_attn_splitk_nvfp4_gq",
             "write_kv_b_tq","write_kv_prefill_tq","rotate_q_tq","compact_kv_tq","dequant_kv_tq",
             "dequant_kv_tq_full","gqa_attn_splitk_tq","gqa_attn_splitk_tq_gq","gqa_attn_splitk_tq_dbg_scores",
             "write_kv_sealkv_b","write_kv_prefill_sealkv_b","rotate_q_sealkv_b","compact_kv_sealkv_b",
-            "sealkv_seal_blocks_k4v2_b","sealkv_seal_blocks_k2v2_b",
-            "sealkv_restore_tail_k4v2_b","sealkv_restore_tail_k2v2_b",
-            "dequant_kv_sealkv_k4v2_b","dequant_kv_sealkv_k2v2_b",
-            "gqa_attn_splitk_sealkv_k4v2","gqa_attn_splitk_sealkv_k2v2",
-            "gqa_attn_splitk_sealkv_k4v2_gq","gqa_attn_splitk_sealkv_k2v2_gq",
-            "gqa_attn_sel_splitk_sealkv_k4v2","gqa_attn_sel_splitk_sealkv_k2v2",
-            "gqa_attn_sel_splitk_sealkv_k4v2_gq","gqa_attn_sel_splitk_sealkv_k2v2_gq",
+            "sealkv_seal_blocks_k4v2_b","sealkv_seal_blocks_k2v2_b","sealkv_seal_blocks_mixed_b",
+            "sealkv_restore_tail_k4v2_b","sealkv_restore_tail_k2v2_b","sealkv_restore_tail_mixed_b",
+            "dequant_kv_sealkv_k4v2_b","dequant_kv_sealkv_k2v2_b","dequant_kv_sealkv_mixed_b",
+            "gqa_attn_splitk_sealkv_k4v2","gqa_attn_splitk_sealkv_k2v2","gqa_attn_splitk_sealkv_mixed",
+            "gqa_attn_splitk_sealkv_k4v2_gq","gqa_attn_splitk_sealkv_k2v2_gq","gqa_attn_splitk_sealkv_mixed_gq",
+            "gqa_attn_sel_splitk_sealkv_k4v2","gqa_attn_sel_splitk_sealkv_k2v2","gqa_attn_sel_splitk_sealkv_mixed",
+            "gqa_attn_sel_splitk_sealkv_k4v2_gq","gqa_attn_sel_splitk_sealkv_k2v2_gq","gqa_attn_sel_splitk_sealkv_mixed_gq",
             "gqa_attn_reduce_sealkv_b",
             "tp_mask_rows","tp_gate_copy_signal","tp_wait_add","tp_wait_add_g","tp_wait_add_4way","tp_reduce_resnorm_b",
             "tp_wait_maxloc_b","tp_wait_maxloc_g",
@@ -239,6 +271,7 @@ impl GpuModel {
             "hc_inj_norm_b",
             "hc_inj_norm_winj_b",
             "hc_inj_norm_winj_mx8_b",
+            "hc_inj_norm_winj_i8g128_b",
             "hc_winj_b",
             "rmsnorm_gated_sig_b",
             "ple_hash_b",
@@ -247,9 +280,16 @@ impl GpuModel {
             "ple_gather_fp8_b",
             "ple_dequant_rows_b",
             "tfq5_moe_build_tiles_b",
+            "tfq5_tier_doorbell_b",
+            "tfq5_tier_down_wait_b",
+            "tfq5_tier_doorbell_cpu_b",
+            "tfq5_tier_cpu_add_bf16_b",
+            "tfq5_tier_prefetch_b",
             "tfq5_moe_gu_part_b",
             "tfq5_moe_gu_epilogue_b",
             "tfq5_moe_down_b",
+            "tfq5_moe_down_part_b",
+            "tfq5_moe_down_epilogue_b",
             "tfq5_moe_combine_bf16_b",
             "tfq5_moe_build_tiles_bm64_b",
             "tfq5_moe_build_tiles_bm64_wt_b",
@@ -259,10 +299,20 @@ impl GpuModel {
             "tfq5_moe_gu_swiglu_wide_fp8_bm128_b",
             "tfq5_moe_down_wide_fp8_bf16_b",
             "tfq5_moe_down_wide_fp8_bf16_m_b",
+            "tfq5_moe_down_wide_fp8_f32_m_b",
+            "tfq5_moe_down_wide_fp8_det_m_b",
+            "tfq5_f32_to_bf16_b",
             "tfq5_moe_down_wide_fp8_bm128_bf16_b",
             "tfq5_moe_gu_wide_fp8_b",
             "tfq5_moe_gu_epilogue_fp8_b",
             "tfq5_moe_down_wide_fp8_b",
+            "tfq5_moe_prep_gu_fp4_b",
+            "tfq5_moe_gu_swiglu_wide_fp4_b",
+            "tfq5_moe_down_wide_fp4_b",
+            "tfq5_moe_down_wide_fp4_bf16_b",
+            "tfq5_moe_down_wide_fp4_bf16_m_b",
+            "tfq5_moe_gu_swiglu_wide128_fp4_b",
+            "tfq5_moe_down_wide128_fp4_bf16_b",
             "ple_gate_b",
             "ple_dconv_decode_b",
             "ple_dconv_prefill_b",
@@ -270,6 +320,9 @@ impl GpuModel {
             "ple_slot_copy_b",
             "hc_add_bcast_b",
             "qsa_key_write_b",
+            "qsa_key_write_fp8_b",
+            "qsa_score_fp8_b",
+            "qsa_block_keys_fp8_b",
             "qsa_score_b",
             "qsa_block_keys_b",
             "qsa_score_prefill_b",
@@ -279,16 +332,37 @@ impl GpuModel {
             "gqa_attn_sel_splitk_k8v4",
             "gqa_attn_sel_splitk_gq",
             "gqa_attn_sel_splitk_k8v4_gq",
+            "gqa_attn_sel_splitk_nvfp4",
+            "gqa_attn_sel_splitk_nvfp4_gq",
             "gqa_attn_sel_prefill",
             "gqa_attn_sel_prefill2",
             "gqa_attn_sel_prefill_tc",
             "gqa_attn_sel_prefill_tc_k8v4",
             "gqa_attn_sel_prefill_tc_g8",
             "gqa_attn_sel_prefill_tc_k8v4_g8",
+            "gqa_attn_sel_prefill_tc_nvfp4",
+            "gqa_attn_sel_prefill_tc_nvfp4_g8",
             "gqa_attn_sel_prefill_tc_sealkv_k4v2",
             "gqa_attn_sel_prefill_tc_sealkv_k2v2",
+            "gqa_attn_sel_prefill_tc_sealkv_mixed",
             "qsa_compact_b",
-            "qsa_score_combine_b",
+            "qsa_score_combine_b","qsa_score_tc_fused_b","qsa_pool_update_b","qsa_pool_range_b","qsa_score_pooled_mr",
+            "qsa_key_write_ring_b","qsa_compact_ring_b",
+            "qsa_pool_update_ring_bf16_b","qsa_pool_update_ring_q8_b",
+            "qsa_pool_range_ring_bf16_b","qsa_pool_range_ring_q8_b",
+            "qsa_pool_range_prefill_bf16_b","qsa_pool_range_prefill_q8_b",
+            "qsa_dequant_q8_b","qsa_score_tc_fused_q8_b",
+            "qsa_score_pooled_mr_ext_bf16","qsa_score_pooled_mr_ext_q8",
+            "qsa_score_pooled_mr_hist_bf16","qsa_score_pooled_mr_hist_q8",
+            "qsa_topk_hist_b",
+            "hidraft_record_qsa_pages_b",
+            "hidraft_k_page_mean_prefill_b",
+            "hidraft_k_page_mean_update_b",
+            "hidraft_score_pages_from_mean_b",
+            "hidraft_commit_page_scores_b",
+            "df2_archive_kv_fp8_b",
+            "df2_hidraft_select_pages_b",
+            "df2_hidraft_pack_ring_b",
             "gptq_bf16_to_f32_b",
             "calib_profile_b",
             "gptq_absmax_b",
@@ -306,6 +380,16 @@ impl GpuModel {
             "gptq_permute_w_b",
             "gptq_permute_h_b",
             "gptq_sweep_static_b",
+            "fwht1024_b",
+            "gemm_mma_q2_n8_b",
+            "gemm_mma_q2_b",
+            "gemm_mma_q2_n32_b",
+            "gemm_mma_q2_n64_b",
+            "gemm_mma_q2_splitk_n8_b",
+            "gemm_mma_q2_splitk_b",
+            "gemm_mma_q2_splitk_reduce_b",
+            "dequant_q2_tiled_b",
+            "embed_gather_q2_tiled_b",
             "kernel_build_id",
         ];
         dev.load_ptx(bptx, module, &bfnames)?;
@@ -337,7 +421,7 @@ impl GpuModel {
     /// (b=3 K, the quality fix) enable the TQ path, and only `[kv-k8v4]=1` enables the k8v4
     /// path; `=0` (or unset) restores the current path byte-for-byte (the task's escape-hatch
     /// acceptance).
-    pub(super) fn kv_modes_from_opts() -> (bool, bool, bool, bool, bool, bool, bool) {
+    pub(super) fn kv_modes_from_opts() -> (bool, bool, bool, bool, bool, bool, bool, bool) {
         let q4 = crate::opts::var(crate::opt!("kv-quant")).is_ok();
         let (tq, b3) = match crate::opts::var(crate::opt!("kv-tq")).ok().as_deref() {
             Some("3") => (true, true),
@@ -346,15 +430,16 @@ impl GpuModel {
         };
         let k8v4 = crate::opts::var(crate::opt!("kv-k8v4")).ok().as_deref() == Some("1");
         let k8v8 = crate::opts::var(crate::opt!("kv-k8v8")).ok().as_deref() == Some("1");
+        let nvfp4 = crate::opts::var(crate::opt!("kv-nvfp4")).ok().as_deref() == Some("1");
         let (sealkv, sealkv_k2v2) = match crate::opts::var(crate::opt!("kv-sealkv")).ok().as_deref() {
             Some("k4v2") | Some("1") => (true, false),
             Some("k2v2") | Some("2") => (true, true),
             _ => (false, false),
         };
-        let n_active = (q4 as u8) + (tq as u8) + (k8v4 as u8) + (k8v8 as u8) + (sealkv as u8);
+        let n_active = (q4 as u8) + (tq as u8) + (k8v4 as u8) + (k8v8 as u8) + (nvfp4 as u8) + (sealkv as u8);
         assert!(n_active <= 1,
-                "KV cache modes (q4, tq, k8v4, k8v8, sealkv) are mutually exclusive — pick one");
-        (q4, tq, b3, k8v4, k8v8, sealkv, sealkv_k2v2)
+                "KV cache modes (q4, tq, k8v4, k8v8, nvfp4, sealkv) are mutually exclusive — pick one");
+        (q4, tq, b3, k8v4, k8v8, nvfp4, sealkv, sealkv_k2v2)
     }
 
     pub(super) fn build_rope_tables(dev: &Arc<CudaDevice>, cfg: &crate::qwen::Config,

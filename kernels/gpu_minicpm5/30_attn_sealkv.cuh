@@ -84,6 +84,59 @@ __device__ __forceinline__ void mc5_sealkv_unrot128_warp(
     a3 = __fmul_rn(__fmul_rn(a3, INV_SQRT128), mc5_sealkv_sign(base_d + 3));
 }
 
+// ---- Inline Block-16 NVFP4 (E2M1 + UE4M3) KV Helpers (`--kv-cache nvfp4`, 72 B/head @ HD=128) ----
+__device__ __forceinline__ float mc5_kv_e4m3_to_f32(uint8_t b) {
+    return __half2float(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t)b, __NV_E4M3));
+}
+__device__ __forceinline__ float mc5_kv_e2m1_f(uint32_t c) {
+    uint32_t h2;
+    const uint16_t packed = (uint16_t)(c & 0xFu);
+    asm("{ .reg .b8 b0, b1; mov.b16 {b0, b1}, %1; cvt.rn.f16x2.e2m1x2 %0, b0; }"
+        : "=r"(h2) : "h"(packed));
+    return __half2float(*reinterpret_cast<const __half*>(&h2));
+}
+__device__ __forceinline__ uint8_t mc5_kv_cvt_e2m1x2_canon(float lo, float hi) {
+    uint32_t b;
+    asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; cvt.u32.u8 %0, q; }"
+        : "=r"(b) : "f"(lo), "f"(hi));
+    b &= 0x77u | (((b & 0x77u) + 0x77u) & 0x88u);
+    return (uint8_t)b;
+}
+__device__ __forceinline__ void mc5_kv_unpack_nvfp4_blk16_bf16(
+    uint16_t* __restrict__ dst16,
+    const uint8_t* __restrict__ row72,
+    int blk
+) {
+    const uint32_t sc_b = (uint32_t)__ldg(row72 + 64 + blk);
+    uint32_t sc_r;
+    const uint16_t sc_pk = (uint16_t)(sc_b | (sc_b << 8));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(sc_r) : "h"(sc_pk));
+    const __half2 sc_h2 = *reinterpret_cast<const __half2*>(&sc_r);
+    const uint2 w = __ldg(reinterpret_cast<const uint2*>(row72 + blk * 8));
+    uint32_t* d32 = reinterpret_cast<uint32_t*>(dst16);
+    uint32_t h[4];
+    asm("{ .reg .b8 b0, b1, b2, b3; mov.b32 {b0, b1, b2, b3}, %4; "
+        "cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1; "
+        "cvt.rn.f16x2.e2m1x2 %2, b2; cvt.rn.f16x2.e2m1x2 %3, b3; }"
+        : "=r"(h[0]), "=r"(h[1]), "=r"(h[2]), "=r"(h[3]) : "r"(w.x));
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 fv = __half22float2(__hmul2(*reinterpret_cast<const __half2*>(&h[i]), sc_h2));
+        const __nv_bfloat162 b0 = __floats2bfloat162_rn(fv.x, fv.y);
+        d32[i] = *reinterpret_cast<const uint32_t*>(&b0);
+    }
+    asm("{ .reg .b8 b0, b1, b2, b3; mov.b32 {b0, b1, b2, b3}, %4; "
+        "cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1; "
+        "cvt.rn.f16x2.e2m1x2 %2, b2; cvt.rn.f16x2.e2m1x2 %3, b3; }"
+        : "=r"(h[0]), "=r"(h[1]), "=r"(h[2]), "=r"(h[3]) : "r"(w.y));
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 fv = __half22float2(__hmul2(*reinterpret_cast<const __half2*>(&h[i]), sc_h2));
+        const __nv_bfloat162 b1 = __floats2bfloat162_rn(fv.x, fv.y);
+        d32[4 + i] = *reinterpret_cast<const uint32_t*>(&b1);
+    }
+}
+
 // =============================================================================
 // 1. Fused [Q_128 | Gate_128] Split + NeoX RoPE (NO qk_norm) + KV Write
 //    `qkv_f32` per row: `[Q0, Gate0, Q1, Gate1, ..., Q_{nq-1}, Gate_{nq-1}, K0..K_{nkv-1}, V0..V_{nkv-1}]`
@@ -146,6 +199,85 @@ extern "C" __global__ void __launch_bounds__(64) mc5_qkv_split_rope_kv_bf16(
             dst[tid]      = __float2bfloat16_rn(v0);
             dst[tid + 64] = __float2bfloat16_rn(v1);
         }
+    }
+}
+
+// Inline block-16 NVFP4 variant (`--kv-cache nvfp4`, 72 B/head = 64 B nibbles + 8 B UE4M3 scales).
+// Grid: (2 * nq + 2 * nkv, rows, 1), Block: 64.
+extern "C" __global__ void __launch_bounds__(64) mc5_qkv_split_rope_kv_nvfp4(
+    const float* __restrict__ qkv_f32,
+    const float* __restrict__ inv_freq,    // [64] F32 (5e6^(-2i/128))
+    const int* __restrict__ row_pos,       // [rows] RoPE logical position
+    const int* __restrict__ row_lane,      // [rows]
+    const int* __restrict__ row_kv_pos,    // nullable [rows] physical KV write slot
+    float* __restrict__ q_out,             // [rows][nq * 128] F32 (rounded BF16)
+    __nv_bfloat16* __restrict__ gate_bf16, // [rows][nq * 128] BF16
+    uint8_t* __restrict__ kv_k,            // [lanes][kv_cap][nkv * 72] NVFP4
+    uint8_t* __restrict__ kv_v,            // [lanes][kv_cap][nkv * 72] NVFP4
+    int rows, int nq, int nkv, int kv_cap
+) {
+    MC5_PDL_ENTRY();
+    __shared__ float s_reord[128];
+    const int blk = blockIdx.x;
+    const int row = blockIdx.y;
+    const int tid = threadIdx.x; // 0..63
+    const int total_b = 2 * nq + 2 * nkv;
+    if (blk >= total_b || row >= rows) return;
+
+    const float* src = qkv_f32 + ((size_t)row * total_b + blk) * 128;
+    float v0 = mc5_bf16_round(src[tid]);
+    float v1 = mc5_bf16_round(src[tid + 64]);
+
+    if (blk < 2 * nq) {
+        const int h = blk >> 1;
+        if ((blk & 1) == 0) {
+            const float theta = __fmul_rn((float)row_pos[row], inv_freq[tid]);
+            float s, c;
+            mc5_sincos(theta, s, c);
+            mc5_neox_rope(v0, v1, c, s);
+            float* dst = q_out + ((size_t)row * nq + h) * 128;
+            dst[tid]      = mc5_bf16_round(v0);
+            dst[tid + 64] = mc5_bf16_round(v1);
+        } else {
+            __nv_bfloat16* dst = gate_bf16 + ((size_t)row * nq + h) * 128;
+            dst[tid]      = __float2bfloat16_rn(v0);
+            dst[tid + 64] = __float2bfloat16_rn(v1);
+        }
+        return;
+    }
+
+    const bool is_k = (blk < 2 * nq + nkv);
+    const int kvh = is_k ? (blk - 2 * nq) : (blk - 2 * nq - nkv);
+    if (is_k) {
+        const float theta = __fmul_rn((float)row_pos[row], inv_freq[tid]);
+        float s, c;
+        mc5_sincos(theta, s, c);
+        mc5_neox_rope(v0, v1, c, s);
+    }
+    s_reord[tid]      = v0;
+    s_reord[tid + 64] = v1;
+    __syncthreads();
+
+    // Thread `tid` owns contiguous pair `(2*tid, 2*tid + 1)`; every 8 threads (`tid >> 3`) = 1 block of 16.
+    const float r0 = s_reord[2 * tid];
+    const float r1 = s_reord[2 * tid + 1];
+    float amax = fmaxf(fabsf(r0), fabsf(r1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+    const uint8_t sc_b = (amax > 0.0f)
+        ? (uint8_t)__nv_cvt_float_to_fp8(amax * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3)
+        : (uint8_t)0u;
+    const float s = mc5_kv_e4m3_to_f32(sc_b);
+    const float inv = (s > 0.0f) ? (1.0f / s) : 0.0f;
+    const uint8_t packed_q = mc5_kv_cvt_e2m1x2_canon(r0 * inv, r1 * inv);
+
+    const int pos = (row_kv_pos != nullptr) ? row_kv_pos[row] : row_pos[row];
+    const int lid = row_lane[row];
+    if (pos >= 0 && pos < kv_cap) {
+        uint8_t* dst = (is_k ? kv_k : kv_v) + (((size_t)lid * kv_cap + pos) * nkv + kvh) * 72u;
+        dst[tid] = packed_q;
+        if ((tid & 7) == 0) dst[64 + (tid >> 3)] = sc_b;
     }
 }
 
@@ -584,11 +716,13 @@ extern "C" __global__ void __launch_bounds__(32) mc5_attn_combine_gated(
 //    Supports `gqa in {4, 8, 16}` (`gqa_shift in {2, 3, 4}`), `IS_PREFILL` (FA2),
 //    Split-KV, Subgroup CP-KV (`cp_p_lo/cp_p_hi`), Tree-Mask, and fused `sigmoid(Gate)`!
 // =============================================================================
-template <bool IS_PREFILL>
+template <bool IS_PREFILL, bool IS_NVFP4>
 __device__ __forceinline__ void mc5_attn_tc16_bf16_body(
     const float* __restrict__ q,
     const __nv_bfloat16* __restrict__ kv_k,
     const __nv_bfloat16* __restrict__ kv_v,
+    const uint8_t* __restrict__ kv_k_nv4,
+    const uint8_t* __restrict__ kv_v_nv4,
     const __nv_bfloat16* __restrict__ gate_bf16,
     const int* __restrict__ row_pos,
     const int* __restrict__ row_lane,
@@ -685,16 +819,34 @@ __device__ __forceinline__ void mc5_attn_tc16_bf16_body(
         for (int i = 0; i < 4; ++i) o_acc[c][i] = 0.0f;
 
     for (int p0 = p_lo; p0 < p_hi; p0 += 32) {
-        for (int qidx = tid; qidx < 32 * 32; qidx += 128) {
-            const int tk = qidx >> 5, d4 = (qidx & 31) * 4;
-            const int p = p0 + tk;
-            if (p >= p_hi) {
-                *reinterpret_cast<uint2*>(&sK[tk][d4]) = make_uint2(0u, 0u);
-                *reinterpret_cast<uint2*>(&sV[tk][d4]) = make_uint2(0u, 0u);
-            } else {
-                const size_t off = (((size_t)l_id * kv_cap + (size_t)p) * nkv + kvh) * 128 + d4;
-                *reinterpret_cast<uint2*>(&sK[tk][d4]) = *reinterpret_cast<const uint2*>(reinterpret_cast<const uint16_t*>(kv_k) + off);
-                *reinterpret_cast<uint2*>(&sV[tk][d4]) = *reinterpret_cast<const uint2*>(reinterpret_cast<const uint16_t*>(kv_v) + off);
+        if constexpr (IS_NVFP4) {
+            for (int bidx = tid; bidx < 32 * 8; bidx += 128) {
+                const int tk = bidx >> 3, blk = bidx & 7;
+                const int p = p0 + tk;
+                if (p >= p_hi) {
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        *reinterpret_cast<uint2*>(&sK[tk][blk * 16 + i * 4]) = make_uint2(0u, 0u);
+                        *reinterpret_cast<uint2*>(&sV[tk][blk * 16 + i * 4]) = make_uint2(0u, 0u);
+                    }
+                } else {
+                    const size_t row_off = (((size_t)l_id * kv_cap + (size_t)p) * nkv + kvh) * 72u;
+                    mc5_kv_unpack_nvfp4_blk16_bf16(&sK[tk][blk * 16], kv_k_nv4 + row_off, blk);
+                    mc5_kv_unpack_nvfp4_blk16_bf16(&sV[tk][blk * 16], kv_v_nv4 + row_off, blk);
+                }
+            }
+        } else {
+            for (int qidx = tid; qidx < 32 * 32; qidx += 128) {
+                const int tk = qidx >> 5, d4 = (qidx & 31) * 4;
+                const int p = p0 + tk;
+                if (p >= p_hi) {
+                    *reinterpret_cast<uint2*>(&sK[tk][d4]) = make_uint2(0u, 0u);
+                    *reinterpret_cast<uint2*>(&sV[tk][d4]) = make_uint2(0u, 0u);
+                } else {
+                    const size_t off = (((size_t)l_id * kv_cap + (size_t)p) * nkv + kvh) * 128 + d4;
+                    *reinterpret_cast<uint2*>(&sK[tk][d4]) = *reinterpret_cast<const uint2*>(reinterpret_cast<const uint16_t*>(kv_k) + off);
+                    *reinterpret_cast<uint2*>(&sV[tk][d4]) = *reinterpret_cast<const uint2*>(reinterpret_cast<const uint16_t*>(kv_v) + off);
+                }
             }
         }
         __syncthreads();
@@ -814,7 +966,7 @@ extern "C" __global__ void __launch_bounds__(128) mc5_attn_gqa_tc_bf16(
     float scale, const uint16_t* __restrict__ tree_mask, int cp_p_lo, int cp_p_hi
 ) {
     MC5_PDL_ENTRY();
-    mc5_attn_tc16_bf16_body<false>(q, kv_k, kv_v, gate_bf16, row_pos, row_lane, nullptr,
+    mc5_attn_tc16_bf16_body<false, false>(q, kv_k, kv_v, nullptr, nullptr, gate_bf16, row_pos, row_lane, nullptr,
         part_o, part_lse, out_bf16, rows, nq, nkv, kv_cap, n_splits, rows_per_cta, gqa_shift,
         scale, tree_mask, cp_p_lo, cp_p_hi);
 }
@@ -829,7 +981,37 @@ extern "C" __global__ void __launch_bounds__(128) mc5_attn_fa2_tc_bf16(
     const uint16_t* __restrict__ tree_mask, int cp_p_lo, int cp_p_hi
 ) {
     MC5_PDL_ENTRY();
-    mc5_attn_tc16_bf16_body<true>(q, kv_k, kv_v, gate_bf16, row_pos, row_lane, q_to_kvh,
+    mc5_attn_tc16_bf16_body<true, false>(q, kv_k, kv_v, nullptr, nullptr, gate_bf16, row_pos, row_lane, q_to_kvh,
+        part_o, part_lse, out_bf16, rows, nq, nkv, kv_cap, n_splits, rows_per_cta, 4, scale,
+        tree_mask, cp_p_lo, cp_p_hi);
+}
+
+extern "C" __global__ void __launch_bounds__(128) mc5_attn_gqa_tc_nvfp4(
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ kv_k, const uint8_t* __restrict__ kv_v,
+    const __nv_bfloat16* __restrict__ gate_bf16,
+    const int* __restrict__ row_pos, const int* __restrict__ row_lane,
+    float* __restrict__ part_o, float* __restrict__ part_lse, __nv_bfloat16* __restrict__ out_bf16,
+    int rows, int nq, int nkv, int kv_cap, int n_splits, int rows_per_cta, int gqa_shift,
+    float scale, const uint16_t* __restrict__ tree_mask, int cp_p_lo, int cp_p_hi
+) {
+    MC5_PDL_ENTRY();
+    mc5_attn_tc16_bf16_body<false, true>(q, nullptr, nullptr, kv_k, kv_v, gate_bf16, row_pos, row_lane, nullptr,
+        part_o, part_lse, out_bf16, rows, nq, nkv, kv_cap, n_splits, rows_per_cta, gqa_shift,
+        scale, tree_mask, cp_p_lo, cp_p_hi);
+}
+
+extern "C" __global__ void __launch_bounds__(128) mc5_attn_fa2_tc_nvfp4(
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ kv_k, const uint8_t* __restrict__ kv_v,
+    const __nv_bfloat16* __restrict__ gate_bf16,
+    const int* __restrict__ row_pos, const int* __restrict__ row_lane, const int* __restrict__ q_to_kvh,
+    float* __restrict__ part_o, float* __restrict__ part_lse, __nv_bfloat16* __restrict__ out_bf16,
+    int rows, int nq, int nkv, int kv_cap, int n_splits, int rows_per_cta, float scale,
+    const uint16_t* __restrict__ tree_mask, int cp_p_lo, int cp_p_hi
+) {
+    MC5_PDL_ENTRY();
+    mc5_attn_tc16_bf16_body<true, true>(q, nullptr, nullptr, kv_k, kv_v, gate_bf16, row_pos, row_lane, q_to_kvh,
         part_o, part_lse, out_bf16, rows, nq, nkv, kv_cap, n_splits, rows_per_cta, 4, scale,
         tree_mask, cp_p_lo, cp_p_hi);
 }
@@ -1707,6 +1889,42 @@ extern "C" __global__ void __launch_bounds__(256) mc5_attn_prefill_gqa_tc_bf16(
         rows, nq, nkv, kv_cap, pos0, lane_id, scale);
 }
 
+// Dequantize inline NVFP4 KV `[lane_id][0..len][kvh]` (72 B/head) into head-major BF16 scratch
+// `[kvh][0..len][128]` for full-speed Blackwell `cp.async` GQA FA2 prefill (`mc5_attn_prefill_gqa_tc_headmajor`).
+// Grid: (ceil(len / 16), nkv, 1), Block: 128 (16 tokens x 8 blocks/token = 1 block/thread!).
+extern "C" __global__ void __launch_bounds__(128) mc5_nvfp4_dequant_to_bf16(
+    __nv_bfloat16* __restrict__ out_k,
+    __nv_bfloat16* __restrict__ out_v,
+    const uint8_t* __restrict__ kv_k,
+    const uint8_t* __restrict__ kv_v,
+    int lane_id, int nkv, int kv_cap, int len, int out_stride
+) {
+    MC5_PDL_ENTRY();
+    const int tid = threadIdx.x;
+    const int pos = (int)blockIdx.x * 16 + (tid >> 3);
+    const int kvh = (int)blockIdx.y;
+    const int blk = tid & 7;
+    if (pos >= len || kvh >= nkv) return;
+    const size_t src_off = (((size_t)lane_id * kv_cap + (size_t)pos) * nkv + kvh) * 72u;
+    const size_t dst_off = ((size_t)kvh * (size_t)out_stride + (size_t)pos) * 128u + (size_t)(blk * 16);
+    mc5_kv_unpack_nvfp4_blk16_bf16(reinterpret_cast<uint16_t*>(out_k) + dst_off, kv_k + src_off, blk);
+    mc5_kv_unpack_nvfp4_blk16_bf16(reinterpret_cast<uint16_t*>(out_v) + dst_off, kv_v + src_off, blk);
+}
+
+extern "C" __global__ void __launch_bounds__(256) mc5_attn_prefill_gqa_tc_headmajor(
+    const float* __restrict__ Q,
+    const __nv_bfloat16* __restrict__ K,
+    const __nv_bfloat16* __restrict__ V,
+    const __nv_bfloat16* __restrict__ gate_bf16,
+    const int* __restrict__ q_to_kvh,
+    __nv_bfloat16* __restrict__ Out,
+    int rows, int nq, int nkv, int pf_stride, int pos0, int lane_id, float scale
+) {
+    MC5_PDL_ENTRY();
+    mc5_attn_prefill_gqa_tc_body<true, false>(Q, K, V, gate_bf16, q_to_kvh, Out,
+        rows, nq, nkv, pf_stride, pos0, lane_id, scale);
+}
+
 extern "C" __global__ void __launch_bounds__(256) mc5_attn_prefill_gqa_tc_sealkv_rot(
     const float* __restrict__ Q,
     const __nv_bfloat16* __restrict__ K_rot,
@@ -1809,7 +2027,7 @@ extern "C" __global__ void __launch_bounds__(128) mc5_kv_relocate_slots(
     if (kvh >= nkv || count <= 0 || dst_pos0 == src_pos0) return;
     for (int j = 0; j < count; ++j) {
         const int dp = dst_pos0 + j, sp = src_pos0 + j;
-        if (is_sealkv) {
+        if (is_sealkv == 1) {
             uint16_t* ks = reinterpret_cast<uint16_t*>(k0);
             uint16_t* kt = reinterpret_cast<uint16_t*>(k1);
             uint16_t* vs = reinterpret_cast<uint16_t*>(v0);
@@ -1827,6 +2045,20 @@ extern "C" __global__ void __launch_bounds__(128) mc5_kv_relocate_slots(
             } else {
                 kt[(((size_t)lane_id * 4096 + (size_t)(dp & 4095)) * nkv + kvh) * 128 + tid] = kv;
                 vt[(((size_t)lane_id * 4096 + (size_t)(dp & 4095)) * nkv + kvh) * 128 + tid] = vv;
+            }
+            __syncthreads();
+        } else if (is_sealkv == 2) {
+            uint8_t* kb = reinterpret_cast<uint8_t*>(k0);
+            uint8_t* vb = reinterpret_cast<uint8_t*>(v0);
+            uint8_t kv = 0u, vv = 0u;
+            if (tid < 72) {
+                kv = kb[(((size_t)lane_id * kv_cap + (size_t)sp) * nkv + kvh) * 72u + tid];
+                vv = vb[(((size_t)lane_id * kv_cap + (size_t)sp) * nkv + kvh) * 72u + tid];
+            }
+            __syncthreads();
+            if (tid < 72) {
+                kb[(((size_t)lane_id * kv_cap + (size_t)dp) * nkv + kvh) * 72u + tid] = kv;
+                vb[(((size_t)lane_id * kv_cap + (size_t)dp) * nkv + kvh) * 72u + tid] = vv;
             }
             __syncthreads();
         } else {

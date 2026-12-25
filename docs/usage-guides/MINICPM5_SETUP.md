@@ -1,6 +1,6 @@
-# MiniCPM5-15B-A2.5B (`Asym-TFQ5-3.00bpw` & Raw `BF16` + `SealKV 512K` + `DotH-DWarp-v1`) — step-by-step setup
+# MiniCPM5-15B-A2.5B (`VeloQ1-4.00bpw`, `Asym-TFQ5-3.00bpw` & Raw `BF16` + `SealKV 512K` + `DotH-DWarp-v1`) — step-by-step setup
 
-This guide walks through bringing up **[openbmb/MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B)** (`15B` total / `2.5B` active MoE, `28` layers: `L00` dense SwiGLU + `27` routed MoE layers with `160` experts top-16 + ungated shared expert, `32Q / 2KV` `hd=128` per-head sigmoid Gated Attention, `130,560` vocab) on **VeloEngine** (`velo_inference`) across **all 6 single-cluster Velo-Fabric topologies (`TP=1, 2, 3, 4, 6, 8`) AND 8-box Elastic Pools (`DP2×TP4`, `DP4×TP2`, `DP8×TP1`)**.
+This guide walks through bringing up **[openbmb/MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B)** (`15B` total / `2.5B` active MoE, `28` layers: `L00` dense SwiGLU + `27` routed MoE layers with `160` experts top-16 + ungated shared expert, `32Q / 2KV` `hd=128` per-head sigmoid Gated Attention, `130,560` vocab) on **VeloEngine** (`velo_inference v0.9.0`) across **all 6 single-cluster Velo-Fabric topologies (`TP=1, 2, 3, 4, 6, 8`) AND 8-box Elastic Pools (`DP2×TP4`, `DP4×TP2`, `DP8×TP1`)**.
 
 > **Peak Speed & Long-Context Density on GB10 (`sm_121a`):**
 > - **Fastest Single-Lane (`TP=8` `Dyn-EP` + `DotH-DWarp-v1`):** **`682.0 tok/s`** (`math T=0.7`, `AL=10.11`, `TTFT 25.6 ms`), **`621.1 tok/s`** (`math T=1.0`), **`472.9 tok/s`** (`think T=0.7`), **`368.7 tok/s`** (`code T=0.7`) — **`4.27×`** over `TP=8` AR!
@@ -13,7 +13,8 @@ This guide walks through bringing up **[openbmb/MiniCPM5-15B-A2.5B](https://hugg
 
 | Repo / Pack | Format | Disk Size | `KL(T=1.0)` ↓ | Top-1 ↑ | Notes |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| **[`doth4580/MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw`](https://huggingface.co/doth4580/MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw)** *(Recommended)* | `Asym-TFQ5` (`2.5/3.0/3.5 bpw`) MoE + exact `BF16`/`FP32` non-MoE trunk (`FP8` dense at load) | **`8.01 GB`** (`3.75×`) | **`0.05976`** *(canonical)* / `0.08048` *(FP8+SealKV)* | **`91.82%`** | `~0.83 GB` active/step; `0.993` `DWarp-v1` tap cosine; bundled hot-expert routing profile |
+| **[`doth4580/MiniCPM5-15B-A2.5B-VeloQ1-4.00bpw`](https://huggingface.co/doth4580/MiniCPM5-15B-A2.5B-VeloQ1-4.00bpw)** *(Recommended — Max Quality)* | `VeloQ1` (`4.00 bpw` uniform `L=16` Trellis + `CMPQ` + `JointQ` + `GHA`) + exact `BF16`/`FP32` non-MoE spine (`bf12` or `fp8` dense at load) | **`9.04 GiB`** (`9.70 GB`) | **`0.02374`** *(canonical `bf12`)* / `0.03093` *(+SealKV)* | **`95.11%`** | **`-60.3%` lower KL** than `3.00bpw`; `0.99756` `DWarp-v1` tap cosine (`+4.3–5.5 dB` cleaner) |
+| **[`doth4580/MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw`](https://huggingface.co/doth4580/MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw)** *(Fastest & Smallest)* | `Asym-TFQ5` (`2.5/3.0/3.5 bpw`) MoE + exact `BF16`/`FP32` non-MoE trunk (`FP8` dense at load) | **`8.01 GB`** (`3.75×`) | `0.05976` *(canonical)* / `0.08048` *(FP8+SealKV)* | `91.82%` | `~0.83 GB` active/step; `0.993` `DWarp-v1` tap cosine; bundled hot-expert routing profile |
 | **[`openbmb/MiniCPM5-15B-A2.5B`](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B)** *(Gold BF16)* | Raw `BF16` reference | `30.01 GB` | `0` | `100.00%` | Full reference parity |
 | **[`doth4580/MiniCPM5-15B-A2.5B-DotH-DWarp-v1`](https://huggingface.co/doth4580/MiniCPM5-15B-A2.5B-DotH-DWarp-v1)** *(Recommended Drafter)* | Block-16 `DWarp-v1` (auto load-time `4/6-MSE NVFP4` layers & head) | — | **100% lossless** | — | Adaptive `B ∈ {8, 15}` (single `m16n8k16` GEMM tile), Carry-Over Edit, `conf_head` `tau=0.08`, optional Pass-2 Pivot-Tree |
 
@@ -25,8 +26,11 @@ This guide walks through bringing up **[openbmb/MiniCPM5-15B-A2.5B](https://hugg
 
 ```bash
 # Target checkpoint (head only):
-# Option A (Recommended — 8.01 GB Asym-TFQ5 3.00 bpw; 3.75x smaller, ~0.83 GB active/step)
-hf download doth4580/MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw --local-dir ./MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw
+# Option A0 (Recommended Max Quality — 9.04 GiB VeloQ1 4.00 bpw: KL = 0.02374 nats, 95.11% Top-1)
+hf download doth4580/MiniCPM5-15B-A2.5B-VeloQ1-4.00bpw --local-dir ./MiniCPM5-15B-A2.5B-VeloQ1-4.00bpw
+
+# Option A (Fastest Compact — 8.01 GB Asym-TFQ5 3.00 bpw; 3.75x smaller, ~0.83 GB active/step)
+# hf download doth4580/MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw --local-dir ./MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw
 
 # Option B (Official Gold BF16 — 30.01 GB)
 # hf download openbmb/MiniCPM5-15B-A2.5B --local-dir ./MiniCPM5-15B-A2.5B
@@ -53,14 +57,24 @@ Replace `192.0.2.x` below with your own peer IPs.
 
 ## 3. Bring up the server on the head
 
-### Single machine (TP=1) — Peak Single-Box (`357.2 tok/s` math `T=1.0`, `775.4` `c=32`, up to `512K` SealKV)
+### Single machine (TP=1) — Maximum Quality (`VeloQ1-4.00bpw` + `bf12` Dense) or Peak Speed (`Asym-TFQ5-3.00bpw` + `fp8` Dense)
 
 ```bash
-./velo_inference --server --port 9000 \
+# Maximum quality on TP=1 (KL = 0.02374 nats w/ bf16 KV, or 0.03093 nats w/ sealkv-k4v2 up to 512K ctx, 32 lanes)
+./velo_inference --server --host 0.0.0.0 --port 9000 \
+  --model-dir ./MiniCPM5-15B-A2.5B-VeloQ1-4.00bpw \
+  --draft-dir ./MiniCPM5-15B-A2.5B-DotH-DWarp-v1 \
+  --minicpm5-dense-dtype bf12 --minicpm5-kv-dtype sealkv-k4v2 \
+  --kv-pool lazy --kv-pool-gb 32 \
+  --max-batch 32 --max-seq-len 327680 --max-tokens 65536 \
+  --prefix-cache on --thermal-guard off
+
+# Peak raw speed on TP=1 (357.2 tok/s math T=1.0, 775.4 c=32)
+./velo_inference --server --host 0.0.0.0 --port 9000 \
   --model-dir ./MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw \
   --draft-dir ./MiniCPM5-15B-A2.5B-DotH-DWarp-v1 \
   --minicpm5-dense-dtype fp8 --minicpm5-kv-dtype sealkv-k4v2 \
-  --max-batch 32 --max-seq-len 131072 --max-tokens 16384 \
+  --max-batch 32 --max-seq-len 262144 --max-tokens 65536 \
   --thermal-guard off
 ```
 
@@ -144,5 +158,5 @@ Replace `192.0.2.x` below with your own peer IPs.
 ## 6. Credits & References
 
 - **Base Model:** OpenBMB — [`openbmb/MiniCPM5-15B-A2.5B`](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B).
-- **`DotH-DWarp-v1` Drafter & `Asym-TFQ5` Pack:** DotH — [`doth4580/MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw`](https://huggingface.co/doth4580/MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw) and [`doth4580/MiniCPM5-15B-A2.5B-DotH-DWarp-v1`](https://huggingface.co/doth4580/MiniCPM5-15B-A2.5B-DotH-DWarp-v1).
+- **`DotH-DWarp-v1` Drafter & `VeloQ1` / `Asym-TFQ5` Packs:** DotH — [`doth4580/MiniCPM5-15B-A2.5B-VeloQ1-4.00bpw`](https://huggingface.co/doth4580/MiniCPM5-15B-A2.5B-VeloQ1-4.00bpw), [`doth4580/MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw`](https://huggingface.co/doth4580/MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw), and [`doth4580/MiniCPM5-15B-A2.5B-DotH-DWarp-v1`](https://huggingface.co/doth4580/MiniCPM5-15B-A2.5B-DotH-DWarp-v1).
 - **Companion Guides:** [BEST_WAYS_TO_RUN.md](BEST_WAYS_TO_RUN.md), [QWEN4_35B_SETUP.md](QWEN4_35B_SETUP.md), [FLINT_V11_SETUP.md](FLINT_V11_SETUP.md), [KIMI_K31_PRO_SETUP.md](KIMI_K31_PRO_SETUP.md).

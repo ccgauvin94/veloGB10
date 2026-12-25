@@ -771,6 +771,15 @@ __device__ __forceinline__ void xq_q4k_deq8(float* o, const XqQ8Raw& r) {
     #pragma unroll
     for (int i = 0; i < 8; i++) o[i] = __fmaf_rn((float)((int)((r.u.x >> (4 * i)) & 0xF) - 8), sm, hs);
 }
+// nvfp4 dims d0..d0+7 as raw bytes in the SAME register pair (u.x = 4 code bytes, h = 16-dim block's E4M3 scale byte).
+__device__ __forceinline__ void xq_nvfp4_raw(XqQ8Raw& r, const char* row, int hd, int d0) {
+    r.u.x = *reinterpret_cast<const unsigned*>(row + (d0 >> 1));
+    r.h = (unsigned short)reinterpret_cast<const unsigned char*>(row + hd / 2)[d0 >> 4];
+}
+__device__ __forceinline__ void xq_nvfp4_deq8(float* o, const XqQ8Raw& r) {
+    const __half2 sc_h2 = xq_e4m3_bcast_h2((unsigned char)(r.h & 0xFFu));
+    xq_e2m1x8_scaled_f32(r.u.x, sc_h2, o);
+}
 extern "C" __global__ void __launch_bounds__(XQ_PQ8_NW * 32, 4)
 xq_attn_sel_pq8(float* __restrict__ pm, float* __restrict__ pl, float* __restrict__ pacc,
                 const float* __restrict__ qstage, const float* __restrict__ kcvc, const int* __restrict__ sel,
@@ -797,7 +806,7 @@ xq_attn_sel_pq8(float* __restrict__ pm, float* __restrict__ pl, float* __restric
     const int begin = sp * split_len;
     const int end = min((sp + 1) * split_len, nsel);
     const float rsq = rsqrtf((float)hd);
-    const bool is4 = kc.fmt == XQ_KV_Q4K;      // block-uniform: the packed 4-bit row (raw twin loaders)
+    const int kfmt = kc.fmt;                   // block-uniform: q8 / q4k / nvfp4
     float qv[XQ_PQ8_HPW][8], acc[XQ_PQ8_HPW][8], mx[XQ_PQ8_HPW], lx[XQ_PQ8_HPW];
     #pragma unroll
     for (int g = 0; g < XQ_PQ8_HPW; g++) {
@@ -824,8 +833,9 @@ xq_attn_sel_pq8(float* __restrict__ pm, float* __restrict__ pl, float* __restric
             const int t = e < n ? s_t[e] : -1;
             if (t >= 0) {
                 const char* row = ((rs & 1) ? kc.v : kc.k) + (long long)t * kc.rb;
-                if (is4) xq_q4k_raw(raw[k], row, hd, lane * 8);
-                else     xq_q8_raw(raw[k], row, hd, lane * 8);
+                if (kfmt == XQ_KV_NVFP4)    xq_nvfp4_raw(raw[k], row, hd, lane * 8);
+                else if (kfmt == XQ_KV_Q4K) xq_q4k_raw(raw[k], row, hd, lane * 8);
+                else                        xq_q8_raw(raw[k], row, hd, lane * 8);
             }
         }
         for (int e0 = 0; e0 < n; e0 += XQ_PQ8_TE) {
@@ -836,8 +846,9 @@ xq_attn_sel_pq8(float* __restrict__ pm, float* __restrict__ pl, float* __restric
                 const int rs = warp + XQ_PQ8_NW * k, e = rs >> 1;
                 if (e < ne && s_t[e0 + e] >= 0) {
                     float o[8];
-                    if (is4) xq_q4k_deq8(o, raw[k]);
-                    else     xq_q8_deq8(o, raw[k]);
+                    if (kfmt == XQ_KV_NVFP4)    xq_nvfp4_deq8(o, raw[k]);
+                    else if (kfmt == XQ_KV_Q4K) xq_q4k_deq8(o, raw[k]);
+                    else                        xq_q8_deq8(o, raw[k]);
                     tile[e][rs & 1][lane] = make_float4(o[0], o[1], o[2], o[3]);
                     tile[e][rs & 1][32 + lane] = make_float4(o[4], o[5], o[6], o[7]);
                 }
@@ -850,8 +861,9 @@ xq_attn_sel_pq8(float* __restrict__ pm, float* __restrict__ pl, float* __restric
                     const int t = e < n ? s_t[e] : -1;
                     if (t >= 0) {
                         const char* row = ((rs & 1) ? kc.v : kc.k) + (long long)t * kc.rb;
-                        if (is4) xq_q4k_raw(raw[k], row, hd, lane * 8);
-                        else     xq_q8_raw(raw[k], row, hd, lane * 8);
+                        if (kfmt == XQ_KV_NVFP4)    xq_nvfp4_raw(raw[k], row, hd, lane * 8);
+                        else if (kfmt == XQ_KV_Q4K) xq_q4k_raw(raw[k], row, hd, lane * 8);
+                        else                        xq_q8_raw(raw[k], row, hd, lane * 8);
                     }
                 }
             }
@@ -905,6 +917,133 @@ xq_attn_sel_pq8(float* __restrict__ pm, float* __restrict__ pl, float* __restric
         }
         #pragma unroll
         for (int i = 0; i < 8; i++) pacc[(hg * nsplits + sp) * hd + lane * 8 + i] = acc[g][i];
+    }
+}
+
+// ============================================================================================================
+// UMA-HiDraft (ST-SPEC-050) Dense Full-Attention Page-Mean Key & Score Kernels for EXL3 / FP4L
+// Works across ALL 6 KV formats (f32, f16, fp8, q8, q4k, nvfp4) by reading K in the exact cache basis via
+// xq_kv_k, matching sc.qstage (already normed + roped + rotated into the same basis). 100% PDL & graph-safe.
+// ============================================================================================================
+
+// 1. Prefill chunk page-mean update from k_cache[slot, kvh, pos0..pos0+c) -> k_page_mean[slot, kvh, pg, hd] f16.
+// grid: (n_pages_touched * nkv, 1, 1), block: 256 (hd <= 256)
+extern "C" __global__ void __launch_bounds__(256)
+xq_hidraft_k_page_mean_prefill(
+    const void* __restrict__ kcvc,
+    __half* __restrict__ k_page_mean,
+    int slot, int pos0, int c, int nkv, int hd, int mpf, int page_stride)
+{
+    XQ_PDL_ENTRY();
+    const int d = (int)threadIdx.x;
+    if (d >= hd) return;
+    const int p0 = pos0 >> 6;
+    const int n_pg = ((pos0 + c - 1) >> 6) - p0 + 1;
+    const int blk = (int)blockIdx.x;
+    const int kvh = blk % nkv;
+    const int pg_rel = blk / nkv;
+    if (pg_rel >= n_pg) return;
+    const int pg = p0 + pg_rel;
+    if (pg < 0 || pg >= page_stride) return;
+
+    const int pg_start = pg << 6;
+    const int pg_end = pg_start + 64;
+    const int lo = max(pos0, pg_start);
+    const int hi = min(pos0 + c, pg_end);
+    if (lo >= hi) return;
+
+    const XqKv kc = xq_kv_make(kcvc, mpf, hd, nkv, slot, kvh);
+    const size_t out_idx = (((size_t)slot * (size_t)nkv + (size_t)kvh) * (size_t)page_stride + (size_t)pg) * (size_t)hd + (size_t)d;
+    const int prev_cnt = lo - pg_start;
+    const int new_cnt = hi - pg_start;
+    float acc = (prev_cnt > 0) ? (__half2float(k_page_mean[out_idx]) * (float)prev_cnt) : 0.0f;
+    for (int t = lo; t < hi; ++t) {
+        acc += xq_kv_k(kc, (long long)t, d);
+    }
+    k_page_mean[out_idx] = __float2half_rn(acc / (float)new_cnt);
+}
+
+// 2. Decode / verify sequential page-mean update from k_cache for m rows (slots[2*col] = slot, slots[2*col+1] = pos).
+// grid: (nkv, 1, 1), block: 256 (sequential across col=0..m so same-page verify tokens never race!).
+extern "C" __global__ void __launch_bounds__(256)
+xq_hidraft_k_page_mean_update(
+    const void* __restrict__ kcvc,
+    __half* __restrict__ k_page_mean,
+    const int* __restrict__ slots,
+    int m, int nkv, int hd, int mpf, int page_stride)
+{
+    XQ_PDL_ENTRY();
+    const int kvh = (int)blockIdx.x;
+    const int d = (int)threadIdx.x;
+    if (kvh >= nkv || d >= hd) return;
+    for (int col = 0; col < m; ++col) {
+        const int slot = slots[col * 2 + 0];
+        const int pos  = slots[col * 2 + 1];
+        if (pos < 0) continue;
+        const int pg = pos >> 6;
+        if (pg >= page_stride) continue;
+        const int off_in_pg = pos & 63;
+        const XqKv kc = xq_kv_make(kcvc, mpf, hd, nkv, slot, kvh);
+        const float kv = xq_kv_k(kc, (long long)pos, d);
+        const size_t idx = (((size_t)slot * (size_t)nkv + (size_t)kvh) * (size_t)page_stride + (size_t)pg) * (size_t)hd + (size_t)d;
+        const float mean = (off_in_pg == 0)
+            ? kv
+            : ((__half2float(k_page_mean[idx]) * (float)off_in_pg + kv) / (float)(off_in_pg + 1));
+        k_page_mean[idx] = __float2half_rn(mean);
+    }
+}
+
+// 3. Score all 64-tok pages via sc.qstage [m, nh, hd] f32 against k_page_mean [width, nkv, page_stride, hd] f16.
+// Writes additive sum_{local qh} ReLU(q_h . k_mean * scale) into stage_scores[col, pg] (exact TP sum under all-reduce!).
+// grid: (m, (page_stride + 7) / 8, 1), block: 256 (8 warps = 8 pages/CTA).
+extern "C" __global__ void __launch_bounds__(256)
+xq_hidraft_score_pages_from_mean(
+    const float* __restrict__ qstage,
+    const __half* __restrict__ k_page_mean,
+    const int* __restrict__ slots,
+    float* __restrict__ stage_scores,
+    int m, int nh_nkv, int hd, int page_stride, float scale)
+{
+    XQ_PDL_ENTRY();
+    const int col = (int)blockIdx.x;
+    const int warp = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31);
+    const int pg = (int)blockIdx.y * 8 + warp;
+    if (col >= m || pg >= page_stride) return;
+
+    const int nh  = nh_nkv & 0xFFFF;
+    const int nkv = (nh_nkv >> 16) & 0xFFFF;
+    const int gqa = (nkv > 0) ? (nh / nkv) : 1;
+    const int slot = slots[col * 2 + 0];
+    const int pos  = slots[col * 2 + 1];
+    const int cur_pg = (pos >= 0) ? (pos >> 6) : -1;
+    if (pg > cur_pg) {
+        if (lane == 0) stage_scores[(size_t)col * (size_t)page_stride + (size_t)pg] = 0.0f;
+        return;
+    }
+
+    const float* q_col = qstage + (size_t)col * (size_t)nh * (size_t)hd;
+    float total_score = 0.0f;
+    for (int kvh = 0; kvh < nkv; ++kvh) {
+        const __half* km = k_page_mean
+            + ((((size_t)slot * (size_t)nkv + (size_t)kvh) * (size_t)page_stride + (size_t)pg) * (size_t)hd);
+        const int q0 = kvh * gqa;
+        for (int g = 0; g < gqa; ++g) {
+            const float* qh = q_col + (size_t)(q0 + g) * (size_t)hd;
+            float dot = 0.0f;
+            for (int d = lane; d < hd; d += 32) {
+                dot = fmaf(__ldg(&qh[d]), __half2float(__ldg(&km[d])), dot);
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                dot += __shfl_xor_sync(0xffffffffu, dot, off);
+            }
+            const float s = dot * scale;
+            if (s > 0.0f) total_score += s;
+        }
+    }
+    if (lane == 0) {
+        stage_scores[(size_t)col * (size_t)page_stride + (size_t)pg] = total_score;
     }
 }
 

@@ -207,7 +207,7 @@ pub(crate) fn posture_fallbacks(p: &Posture) -> Vec<String> {
     // xq_attn_decode_group (per-row slot, issue #35). Evidence: the pack2/packstate/binv receipts in
     // docs/KV_CACHE_Q4K.md §6 were genuine packed verifies on q4k — the gate only ever applied to the
     // serving boot, never the probe paths.
-    if !matches!(p.kv, "q8" | "q4k") && !p.kv_any {
+    if !matches!(p.kv, "q8" | "q4k" | "nvfp4") && !p.kv_any {
         v.push(format!("--kv-cache {}: the packed verify's per-segment attention and commit were never run on this KV format (gated: q8, q4k; \
                         --lane-pack-kv any runs them anyway, ungated)", p.kv));
     }

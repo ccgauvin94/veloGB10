@@ -332,6 +332,21 @@ __device__ __forceinline__ void xq_dv3_ldv_q4k(float* v, const char* vbt, const 
         v[e] = __fmaf_rn((float)((int)((u >> (4 * e)) & 0xF) - 8), sm, hs);
 }
 
+// nvfp4 V elements d0..d0+DPT-1 at smem row tr (codes packed RS = SD/2 bytes per row, 16-B E4M3 scale chunk at vsct + tr*4).
+template <int DPT, int RS>
+__device__ __forceinline__ void xq_dv3_ldv_nvfp4(float* v, const char* vbt, const float* vsct, int tr, int dgl, int d0) {
+    static_assert(DPT == 2 || DPT == 4, "nvfp4 dense v3 slices hold 2 or 4 dims");
+    const char* r = vbt + tr * RS;
+    const __half2 sc_h2 = xq_e4m3_bcast_h2(reinterpret_cast<const unsigned char*>(vsct + tr * 4)[d0 >> 4]);
+    if constexpr (DPT == 4) {
+        xq_e2m1x4_scaled_f32(*reinterpret_cast<const unsigned short*>(r + dgl * 2), sc_h2, v);
+    } else {
+        const float2 f01 = xq_e2m1x2_scaled_f2(*reinterpret_cast<const unsigned char*>(r + dgl), sc_h2);
+        v[0] = f01.x;
+        v[1] = f01.y;
+    }
+}
+
 // ---- 3. accumulate: grid (hd/SD, nkv, m), block 192 = 12 heads x 16 dim-groups of DPT dims.
 // Thread (h = tid>>4, dgl = tid&15) owns dims d0..d0+DPT-1 of head kvh*12+h.
 template <int G, int FMT, int DPT>
@@ -340,17 +355,18 @@ __device__ __forceinline__ void xq_dv3_acc_body(__half* __restrict__ attn, const
                                                 const __half* __restrict__ qg, int nh, int hd,
                                                 int kvh, int row, int npos, char* vb, float* vsc, float* wb) {
     constexpr int T = XQ_DV3_T, SD = 16 * DPT, WST = XQ_DV3_T + 4;
-    constexpr bool P4 = FMT == XQ_KV_Q4K;
+    constexpr bool P4 = (FMT == XQ_KV_Q4K || FMT == XQ_KV_NVFP4);
     constexpr int EB = P4 ? 1 : (FMT == XQ_KV_F32 ? 4 : (FMT == XQ_KV_F16 ? 2 : 1));
-    // q4k: SD/2 code bytes per row (2 dims per byte); q8: SD; f32/f16/fp8: SD*4.
+    // q4k/nvfp4: SD/2 code bytes per row (2 dims per byte); q8: SD; f32/f16/fp8: SD*4.
     constexpr int N16 = P4 ? SD / 32 : SD * EB / 16;
     // q8 (WP25): codes packed SD bytes per smem row (so the DPT=2 body fits acc1's buffer);
     // f32/f16/fp8 keep the SD*4-byte stride (their code is unchanged). SCH = the row carries a
-    // 16-B scale chunk (fp8 row scale | q8/q4k group scales, hd == 256).
-    constexpr bool Q8 = FMT >= XQ_KV_Q8;
-    constexpr int RS = P4 ? SD / 2 : (Q8 ? SD : SD * 4);
-    constexpr bool SCH = FMT == XQ_KV_FP8 || Q8;
-    static_assert(!Q8 || DPT >= 2, "q8: a thread's 16-dgl slice must hold whole 32-groups");
+    // 16-B scale chunk (fp8 row scale | q8/q4k/nvfp4 group scales, hd == 256).
+    constexpr bool Q8_PACK = FMT >= XQ_KV_Q8;
+    constexpr bool Q8_ROT = (FMT >= XQ_KV_Q8 && FMT <= XQ_KV_Q4K);
+    constexpr int RS = P4 ? SD / 2 : (Q8_PACK ? SD : SD * 4);
+    constexpr bool SCH = FMT == XQ_KV_FP8 || Q8_PACK;
+    static_assert(!Q8_PACK || DPT >= 2, "q8/q4k/nvfp4: a thread's 16-dgl slice must hold >= 32 dims");
     const int tid = threadIdx.x;
     const int h = tid >> 4;
     const int dgl = tid & 15;
@@ -408,9 +424,10 @@ __device__ __forceinline__ void xq_dv3_acc_body(__half* __restrict__ attn, const
             #pragma unroll
             for (int u = 0; u < 4; u++) {
                 float v[DPT];
-                if constexpr (P4)      xq_dv3_ldv_q4k<DPT, RS>(v, vcur, scur, t + u, dgl, d0);
-                else if constexpr (Q8) xq_dv3_ldv_q8<DPT, RS>(v, vcur, scur, t + u, dgl, d0 >> 5);
-                else                   xq_dv3_ldv<FMT, DPT, SD>(v, vcur, scur, t + u, dgl);
+                if constexpr (FMT == XQ_KV_NVFP4)    xq_dv3_ldv_nvfp4<DPT, RS>(v, vcur, scur, t + u, dgl, d0);
+                else if constexpr (FMT == XQ_KV_Q4K) xq_dv3_ldv_q4k<DPT, RS>(v, vcur, scur, t + u, dgl, d0);
+                else if constexpr (Q8_ROT)           xq_dv3_ldv_q8<DPT, RS>(v, vcur, scur, t + u, dgl, d0 >> 5);
+                else                                 xq_dv3_ldv<FMT, DPT, SD>(v, vcur, scur, t + u, dgl);
                 denom = __fadd_rn(denom, ws[u]);
                 #pragma unroll
                 for (int e = 0; e < DPT; e++) acc[e] = __fmaf_rn(ws[u], v[e], acc[e]);
@@ -419,9 +436,10 @@ __device__ __forceinline__ void xq_dv3_acc_body(__half* __restrict__ attn, const
         for (; t < tn; t++) {
             const float w = wh[t];
             float v[DPT];
-            if constexpr (P4)      xq_dv3_ldv_q4k<DPT, RS>(v, vcur, scur, t, dgl, d0);
-            else if constexpr (Q8) xq_dv3_ldv_q8<DPT, RS>(v, vcur, scur, t, dgl, d0 >> 5);
-            else                   xq_dv3_ldv<FMT, DPT, SD>(v, vcur, scur, t, dgl);
+            if constexpr (FMT == XQ_KV_NVFP4)    xq_dv3_ldv_nvfp4<DPT, RS>(v, vcur, scur, t, dgl, d0);
+            else if constexpr (FMT == XQ_KV_Q4K) xq_dv3_ldv_q4k<DPT, RS>(v, vcur, scur, t, dgl, d0);
+            else if constexpr (Q8_ROT)           xq_dv3_ldv_q8<DPT, RS>(v, vcur, scur, t, dgl, d0 >> 5);
+            else                                 xq_dv3_ldv<FMT, DPT, SD>(v, vcur, scur, t, dgl);
             denom = __fadd_rn(denom, w);
             #pragma unroll
             for (int e = 0; e < DPT; e++) acc[e] = __fmaf_rn(w, v[e], acc[e]);
@@ -429,7 +447,7 @@ __device__ __forceinline__ void xq_dv3_acc_body(__half* __restrict__ attn, const
         __syncthreads();                                              // vcur / wb reuse
     }
     const int head = kvh * G + h;
-    if constexpr (Q8) {
+    if constexpr (Q8_ROT) {
         // q8: the output leaves the rotated basis exactly as v2's xq_kv_rot(acc / denom) does:
         // xq_h32's butterfly on the 32-group (element j = (d0 & 31) + e), stage s pairs j, j^s
         // (low a+b, high partner-minus-self; __fadd_rn/__fsub_rn), then one __fmul_rn by
@@ -509,6 +527,14 @@ __device__ __forceinline__ void xq_dv3_acc_entry(__half* __restrict__ attn, cons
             } else {
                 if ((int)blockIdx.x < hd / 32)   // block-uniform
                     xq_dv3_acc_body<G, XQ_KV_Q4K, 2>(attn, sc, pmx, kc, qg, nh, hd, kvh, row, npos, vb, vsc, wb);
+            }
+            break;
+        case XQ_KV_NVFP4:
+            if constexpr (DPT >= 2) {
+                xq_dv3_acc_body<G, XQ_KV_NVFP4, DPT>(attn, sc, pmx, kc, qg, nh, hd, kvh, row, npos, vb, vsc, wb);
+            } else {
+                if ((int)blockIdx.x < hd / 32)   // block-uniform
+                    xq_dv3_acc_body<G, XQ_KV_NVFP4, 2>(attn, sc, pmx, kc, qg, nh, hd, kvh, row, npos, vb, vsc, wb);
             }
             break;
         default:

@@ -239,7 +239,7 @@ pub(crate) fn run_probe_dspark_round(args: &[String], draft_dir: &str) {
             let mut pool = gb10_inference::gpu::Pool::new(gpu.dev().clone());
             let kv_stride = max_seq_len;
             let mut prime_cols = |ptoks: &[u32]| -> Vec<f32> {
-                let mut state = gpu.new_batch_state(1, 1, max_seq_len);
+                let mut state = gpu.new_batch_state(1, 1, max_seq_len).expect("alloc batch state");
                 let (_t, _h) = gpu.prefill_batch(&mut pool, ptoks, &mut state, 0, kv_stride, 0);
                 gpu.sync_stream();
                 let cols: Vec<half::bf16> = gpu.dev().dtoh_sync_copy(&prime2.taps).unwrap();

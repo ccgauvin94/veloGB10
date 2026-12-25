@@ -26,7 +26,7 @@ impl<'a> Tuner<'a> {
             if !a.is_empty() { bail!("a tenant appeared on the GPU mid-run: {a:?} — aborting (receipts kept)"); }
         }
         let o = other_engines();
-        if !o.is_empty() { bail!("another gb10_inference appeared mid-run (pids {o:?}) — aborting (receipts kept)"); }
+        if !o.is_empty() { bail!("another velo_inference appeared mid-run (pids {o:?}) — aborting (receipts kept)"); }
         Ok(())
     }
 

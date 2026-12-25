@@ -6,6 +6,7 @@
 pub mod prefix;
 pub mod serve;
 
+use crate::kv_vmm::planes::{KvBuf, PlanePool};
 use crate::ling32::config::Ling32Config;
 use crate::ling32::gpu::weights::{AttnWeights, MlaWeights, MlpWeights, ModelWeights, RoutedExpertsWeight};
 use crate::ling32::gpu::{dp, KArgs, Ling32Kernels};
@@ -487,25 +488,28 @@ pub struct Lane {
     /// `[n_kda, 3, nh * 128 * 3]` f32 conv1d(k=4) ring states for Q, K, V
     pub kda_conv: CudaSlice<f32>,
     /// `[n_mla, mla_kv_cap, 576]` BF16 compressed latent KV cache (when `KvMode::Bf16`)
-    pub mla_kv: Option<CudaSlice<u16>>,
+    pub mla_kv: Option<KvBuf<u16>>,
     /// `[max_seq_len, 576]` BF16 MTP Layer-42 compressed latent KV cache (when `KvMode::Bf16`)
-    pub mtp_kv: Option<CudaSlice<u16>>,
+    pub mtp_kv: Option<KvBuf<u16>>,
     /// `[n_mla, mla_kv_cap, 576|864|384]` compressed latent KV cache (FP8 / BF12 / NVFP4)
-    pub mla_kv_u8: Option<CudaSlice<u8>>,
+    pub mla_kv_u8: Option<KvBuf<u8>>,
     /// `[n_mla, mla_kv_cap]` FP32 per-slot scale (when `KvMode::Fp8`)
-    pub mla_kv_scale: Option<CudaSlice<f32>>,
+    pub mla_kv_scale: Option<KvBuf<f32>>,
     /// `[n_mla, mla_kv_cap]` u16 `(base_c | (base_k << 8))` per-slot exponent base (when `KvMode::Bf12`)
-    pub mla_kv_base: Option<CudaSlice<u16>>,
+    pub mla_kv_base: Option<KvBuf<u16>>,
     /// `[n_mla, mla_kv_cap]` u64 (`uint2`: `{c_outer_f32, bk_u32}`) per-slot metadata (when `KvMode::Nvfp4`)
-    pub mla_kv_nv4_meta: Option<CudaSlice<u64>>,
+    pub mla_kv_nv4_meta: Option<KvBuf<u64>>,
     /// `[max_seq_len, 576|864|384]` MTP latent KV cache (FP8 / BF12 / NVFP4)
-    pub mtp_kv_u8: Option<CudaSlice<u8>>,
+    pub mtp_kv_u8: Option<KvBuf<u8>>,
     /// `[max_seq_len]` FP32 per-slot MTP scale (when `KvMode::Fp8`)
-    pub mtp_kv_scale: Option<CudaSlice<f32>>,
+    pub mtp_kv_scale: Option<KvBuf<f32>>,
     /// `[max_seq_len]` u16 MTP per-slot exponent base (when `KvMode::Bf12`)
-    pub mtp_kv_base: Option<CudaSlice<u16>>,
+    pub mtp_kv_base: Option<KvBuf<u16>>,
     /// `[max_seq_len]` u64 MTP per-slot metadata (when `KvMode::Nvfp4`)
-    pub mtp_kv_nv4_meta: Option<CudaSlice<u64>>,
+    pub mtp_kv_nv4_meta: Option<KvBuf<u64>>,
+    /// Number of MLA layers (`7` on Ling-3.2-air) & Helix world (`1` in Heads mode).
+    pub n_mla: usize,
+    pub helix_world: usize,
     /// Last post-`model.norm` hidden state `[2560]` BF16 (matches `BailingMoeV3Model.forward` -> `BailingMoeV3MTPLayer.hnorm`)
     pub last_hidden: CudaSlice<u16>,
     /// 3D M-RoPE position of `last_hidden` (at `pos - 1`), used for exact Layer-42 MTP KV & RoPE alignment.
@@ -778,6 +782,12 @@ impl GpuModel {
     }
 
     pub fn new_lane(&self, max_seq_len: usize) -> Result<Lane> {
+        self.new_lane_inner(max_seq_len, None, 0)
+    }
+
+    /// Estimated UMA boot footprint in bytes for `n_lanes` serving slots at `max_seq_len`.
+    pub fn boot_serve_lanes_bytes(&self, n_lanes: usize, max_seq_len: usize, allow_vmm: bool) -> u64 {
+        let slots_n = n_lanes.max(1);
         let n_kda = self.cfg.num_kda_layers();
         let n_mla = self.cfg.num_mla_layers();
         let nh = self.rank.nh;
@@ -786,44 +796,228 @@ impl GpuModel {
         } else {
             max_seq_len
         };
+        let kda_per_lane = (n_kda * nh * HEAD_DIM * HEAD_DIM * 4
+            + n_kda * 3 * nh * HEAD_DIM * 3 * 4
+            + self.cfg.hidden_size * 2) as u64;
+        let mla_row_b: u64 = match self.kv_mode {
+            KvMode::Bf16 => 576 * 2,
+            KvMode::Fp8 => 576 + 4,
+            KvMode::Bf12 => 864 + 2,
+            KvMode::Nvfp4 => 384 + 8,
+        };
+        let mla_per_lane = ((n_mla * mla_kv_cap + max_seq_len) as u64).saturating_mul(mla_row_b);
+        if allow_vmm {
+            if let Some(crate::kv_vmm::Mode::Lazy) = crate::kv_vmm::mode_from_opts() {
+                if let Some(pb) = crate::kv_vmm::pool_bytes_from_opts() {
+                    return (slots_n as u64)
+                        .saturating_mul(kda_per_lane)
+                        .saturating_add(pb as u64);
+                }
+            }
+        }
+        (slots_n as u64).saturating_mul(kda_per_lane.saturating_add(mla_per_lane))
+    }
+
+    /// Allocate `n_lanes` serving lanes with optional shared `--kv-pool lazy|full` backing all
+    /// MLA + MTP positional latent KV planes (supports all 4 KV modes AND both Heads & Helix TP!).
+    pub fn new_serve_lanes(
+        &self,
+        n_lanes: usize,
+        max_seq_len: usize,
+        allow_vmm: bool,
+    ) -> Result<(Vec<Lane>, Option<PlanePool>)> {
+        let slots_n = n_lanes.max(1);
+        let est_bytes = self.boot_serve_lanes_bytes(slots_n, max_seq_len, allow_vmm);
+        crate::memwatch::check_boot_kv_fit(
+            "ling32",
+            slots_n,
+            max_seq_len,
+            est_bytes,
+            crate::memwatch::default_boot_headroom_bytes(self.rank.world <= 1),
+        )?;
+        if allow_vmm {
+            if let Some(mode) = crate::kv_vmm::mode_from_opts() {
+                let floor = 4096usize.min(max_seq_len);
+                match PlanePool::new(
+                    self.dev.clone(),
+                    mode,
+                    crate::kv_vmm::pool_bytes_from_opts(),
+                    slots_n,
+                    max_seq_len,
+                    floor,
+                ) {
+                    Ok(mut pool) => {
+                        let build: Result<Vec<Lane>> = (|| {
+                            let mut out = Vec::with_capacity(slots_n);
+                            for s in 0..slots_n {
+                                out.push(self.new_lane_inner(max_seq_len, Some(&mut pool), s)?);
+                            }
+                            pool.seal_and_map_floor()?;
+                            Ok(out)
+                        })();
+                        match build {
+                            Ok(v) => return Ok((v, Some(pool))),
+                            Err(e) => {
+                                if crate::kv_vmm::requested_mode().is_some()
+                                    && crate::kv_vmm::is_oom_or_budget_err(&e)
+                                {
+                                    return Err(e);
+                                }
+                                crate::kv_vmm::note_fallback_once(
+                                    2,
+                                    &format!("ling32 --kv-pool fell back to standard KV allocation: {e:#}"),
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if crate::kv_vmm::requested_mode().is_some()
+                            && crate::kv_vmm::is_oom_or_budget_err(&e)
+                        {
+                            return Err(e);
+                        }
+                        crate::kv_vmm::note_fallback_once(
+                            2,
+                            &format!("ling32 --kv-pool fell back to standard KV allocation: {e:#}"),
+                        );
+                    }
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(slots_n);
+        for _ in 0..slots_n {
+            out.push(self.new_lane(max_seq_len)?);
+        }
+        Ok((out, None))
+    }
+
+    fn new_lane_inner(
+        &self,
+        max_seq_len: usize,
+        mut pool: Option<&mut PlanePool>,
+        slot: usize,
+    ) -> Result<Lane> {
+        let n_kda = self.cfg.num_kda_layers();
+        let n_mla = self.cfg.num_mla_layers();
+        let nh = self.rank.nh;
+        let helix = self.helix_on();
+        let helix_world = if helix { self.rank.world } else { 1 };
+        let mla_kv_cap = if helix {
+            helix_local_cap(max_seq_len, self.rank.world)
+        } else {
+            max_seq_len
+        };
         let kda_state = self.dev.alloc_zeros::<f32>(n_kda * nh * HEAD_DIM * HEAD_DIM)?;
         let kda_conv = self.dev.alloc_zeros::<f32>(n_kda * 3 * nh * HEAD_DIM * 3)?;
+
+        // Reserve one `[n_mla, mla_kv_cap, row_b]` slab on `PlanePool`:
+        //   - Heads mode: `cap_units = mla_kv_cap`, `unit_bytes = row_b`, `div = 1`
+        //   - Helix 16-striped mode: `cap_units = mla_kv_cap / 16`, `unit_bytes = 16 * row_b`, `div = 16 * W`
+        let res_mla = |p: &mut PlanePool, row_b: usize| -> Result<u64> {
+            if helix {
+                p.reserve_slot_linear(slot, n_mla, mla_kv_cap / 16, 16 * row_b, 16 * helix_world, true)
+            } else {
+                p.reserve_slot_linear(slot, n_mla, mla_kv_cap, row_b, 1, true)
+            }
+        };
+
         let (mla_kv, mtp_kv, mla_kv_u8, mla_kv_scale, mla_kv_base, mla_kv_nv4_meta, mtp_kv_u8, mtp_kv_scale, mtp_kv_base, mtp_kv_nv4_meta) =
-            match self.kv_mode {
-                KvMode::Bf16 => (
-                    Some(self.dev.alloc_zeros::<u16>(n_mla * mla_kv_cap * 576)?),
-                    Some(self.dev.alloc_zeros::<u16>(max_seq_len * 576)?),
-                    None, None, None, None, None, None, None, None,
-                ),
-                KvMode::Fp8 => (
-                    None, None,
-                    Some(self.dev.alloc_zeros::<u8>(n_mla * mla_kv_cap * 576)?),
-                    Some(self.dev.alloc_zeros::<f32>(n_mla * mla_kv_cap)?),
-                    None, None,
-                    Some(self.dev.alloc_zeros::<u8>(max_seq_len * 576)?),
-                    Some(self.dev.alloc_zeros::<f32>(max_seq_len)?),
-                    None, None,
-                ),
-                KvMode::Bf12 => (
-                    None, None,
-                    Some(self.dev.alloc_zeros::<u8>(n_mla * mla_kv_cap * 864)?),
-                    None,
-                    Some(self.dev.alloc_zeros::<u16>(n_mla * mla_kv_cap)?),
-                    None,
-                    Some(self.dev.alloc_zeros::<u8>(max_seq_len * 864)?),
-                    None,
-                    Some(self.dev.alloc_zeros::<u16>(max_seq_len)?),
-                    None,
-                ),
-                KvMode::Nvfp4 => (
-                    None, None,
-                    Some(self.dev.alloc_zeros::<u8>(n_mla * mla_kv_cap * 384)?),
-                    None, None,
-                    Some(self.dev.alloc_zeros::<u64>(n_mla * mla_kv_cap)?),
-                    Some(self.dev.alloc_zeros::<u8>(max_seq_len * 384)?),
-                    None, None,
-                    Some(self.dev.alloc_zeros::<u64>(max_seq_len)?),
-                ),
+            if let Some(p) = pool.as_deref_mut() {
+                match self.kv_mode {
+                    KvMode::Bf16 => {
+                        let ma = res_mla(p, 576 * 2)?;
+                        let ta = p.reserve_slot_linear(slot, 1, max_seq_len, 576 * 2, 1, true)?;
+                        (
+                            Some(unsafe { KvBuf::from_vmm(&self.dev, ma, n_mla * mla_kv_cap * 576) }),
+                            Some(unsafe { KvBuf::from_vmm(&self.dev, ta, max_seq_len * 576) }),
+                            None, None, None, None, None, None, None, None,
+                        )
+                    }
+                    KvMode::Fp8 => {
+                        let mq = res_mla(p, 576)?;
+                        let ms = res_mla(p, 4)?;
+                        let tq = p.reserve_slot_linear(slot, 1, max_seq_len, 576, 1, true)?;
+                        let ts = p.reserve_slot_linear(slot, 1, max_seq_len, 4, 1, true)?;
+                        (
+                            None, None,
+                            Some(unsafe { KvBuf::from_vmm(&self.dev, mq, n_mla * mla_kv_cap * 576) }),
+                            Some(unsafe { KvBuf::from_vmm(&self.dev, ms, n_mla * mla_kv_cap) }),
+                            None, None,
+                            Some(unsafe { KvBuf::from_vmm(&self.dev, tq, max_seq_len * 576) }),
+                            Some(unsafe { KvBuf::from_vmm(&self.dev, ts, max_seq_len) }),
+                            None, None,
+                        )
+                    }
+                    KvMode::Bf12 => {
+                        let mq = res_mla(p, 864)?;
+                        let mb = res_mla(p, 2)?;
+                        let tq = p.reserve_slot_linear(slot, 1, max_seq_len, 864, 1, true)?;
+                        let tb = p.reserve_slot_linear(slot, 1, max_seq_len, 2, 1, true)?;
+                        (
+                            None, None,
+                            Some(unsafe { KvBuf::from_vmm(&self.dev, mq, n_mla * mla_kv_cap * 864) }),
+                            None,
+                            Some(unsafe { KvBuf::from_vmm(&self.dev, mb, n_mla * mla_kv_cap) }),
+                            None,
+                            Some(unsafe { KvBuf::from_vmm(&self.dev, tq, max_seq_len * 864) }),
+                            None,
+                            Some(unsafe { KvBuf::from_vmm(&self.dev, tb, max_seq_len) }),
+                            None,
+                        )
+                    }
+                    KvMode::Nvfp4 => {
+                        let mq = res_mla(p, 384)?;
+                        let mm = res_mla(p, 8)?;
+                        let tq = p.reserve_slot_linear(slot, 1, max_seq_len, 384, 1, true)?;
+                        let tm = p.reserve_slot_linear(slot, 1, max_seq_len, 8, 1, true)?;
+                        (
+                            None, None,
+                            Some(unsafe { KvBuf::from_vmm(&self.dev, mq, n_mla * mla_kv_cap * 384) }),
+                            None, None,
+                            Some(unsafe { KvBuf::from_vmm(&self.dev, mm, n_mla * mla_kv_cap) }),
+                            Some(unsafe { KvBuf::from_vmm(&self.dev, tq, max_seq_len * 384) }),
+                            None, None,
+                            Some(unsafe { KvBuf::from_vmm(&self.dev, tm, max_seq_len) }),
+                        )
+                    }
+                }
+            } else {
+                match self.kv_mode {
+                    KvMode::Bf16 => (
+                        Some(KvBuf::owned(self.dev.alloc_zeros::<u16>(n_mla * mla_kv_cap * 576)?)),
+                        Some(KvBuf::owned(self.dev.alloc_zeros::<u16>(max_seq_len * 576)?)),
+                        None, None, None, None, None, None, None, None,
+                    ),
+                    KvMode::Fp8 => (
+                        None, None,
+                        Some(KvBuf::owned(self.dev.alloc_zeros::<u8>(n_mla * mla_kv_cap * 576)?)),
+                        Some(KvBuf::owned(self.dev.alloc_zeros::<f32>(n_mla * mla_kv_cap)?)),
+                        None, None,
+                        Some(KvBuf::owned(self.dev.alloc_zeros::<u8>(max_seq_len * 576)?)),
+                        Some(KvBuf::owned(self.dev.alloc_zeros::<f32>(max_seq_len)?)),
+                        None, None,
+                    ),
+                    KvMode::Bf12 => (
+                        None, None,
+                        Some(KvBuf::owned(self.dev.alloc_zeros::<u8>(n_mla * mla_kv_cap * 864)?)),
+                        None,
+                        Some(KvBuf::owned(self.dev.alloc_zeros::<u16>(n_mla * mla_kv_cap)?)),
+                        None,
+                        Some(KvBuf::owned(self.dev.alloc_zeros::<u8>(max_seq_len * 864)?)),
+                        None,
+                        Some(KvBuf::owned(self.dev.alloc_zeros::<u16>(max_seq_len)?)),
+                        None,
+                    ),
+                    KvMode::Nvfp4 => (
+                        None, None,
+                        Some(KvBuf::owned(self.dev.alloc_zeros::<u8>(n_mla * mla_kv_cap * 384)?)),
+                        None, None,
+                        Some(KvBuf::owned(self.dev.alloc_zeros::<u64>(n_mla * mla_kv_cap)?)),
+                        Some(KvBuf::owned(self.dev.alloc_zeros::<u8>(max_seq_len * 384)?)),
+                        None, None,
+                        Some(KvBuf::owned(self.dev.alloc_zeros::<u64>(max_seq_len)?)),
+                    ),
+                }
             };
         let last_hidden = self.dev.alloc_zeros::<u16>(self.cfg.hidden_size)?;
         let lane = Lane {
@@ -844,6 +1038,8 @@ impl GpuModel {
             mtp_kv_scale,
             mtp_kv_base,
             mtp_kv_nv4_meta,
+            n_mla,
+            helix_world,
             last_hidden,
             last_pos_3d: [0, 0, 0],
             dds_cal: Ling32DdsCal::default(),
@@ -1180,7 +1376,8 @@ impl GpuModel {
                 mla_prefill_splits(n_qtiles, n_splits, max_sp)
             } else {
                 // Wave-aligned split count targeting 48 or 96 CTAs on 48 SMs
-                let target_ctas = if n_splits >= 48 { 96usize } else { 48usize };
+                let sms = crate::gpu::device_sm_count();
+                let target_ctas = if n_splits >= sms { sms * 2 } else { sms };
                 (target_ctas / n_qtiles).clamp(1, n_splits.min(max_sp))
             };
             let mut atc = KArgs::new();
@@ -1326,20 +1523,34 @@ impl GpuModel {
                     let emax = (m * top_k).min(e_cnt) as u32;
                     let mz = m.div_ceil(16) as u32;
                     match routed {
-                        RoutedExpertsWeight::Nv4 { w13, s13, gs13, w2, s2, gs2, ni, k } => {
+                        RoutedExpertsWeight::Nv4 { w13, s13, gs13, w2, s2, gs2, ni, k, tier_layer, exp_byte_offs, slot_off_s13, slot_off_w2, slot_off_s2 } => {
+                            let (w13_p, s13_p, w2_p, s2_p, offs_p) =
+                                if let (Some(mgr), Some(tp)) = (self.w.blob_tier.as_deref(), *tier_layer) {
+                                    let e_offs = dp(exp_byte_offs.as_ref().unwrap());
+                                    let mut adb = KArgs::new();
+                                    adb.v(mgr.doorbell_dev_ptr()).v(tp as u32)
+                                        .v(dp(&ws.idxmap)).v(dp(&ws.esel))
+                                        .v(e_offs).v(e_cnt as i32);
+                                    self.k.launch("ling32_nv4_tier_doorbell", (1, 1, 1), (256, 1, 1), 0, &mut adb)?;
+                                    mgr.drain_if_eager(self.k.stream.get())?;
+                                    let base = mgr.l1_base_ptr();
+                                    (base, base + *slot_off_s13, base + *slot_off_w2, base + *slot_off_s2, e_offs)
+                                } else {
+                                    (dp(w13), dp(s13), dp(w2), dp(s2), 0u64)
+                                };
                             let mut ag = KArgs::new();
-                            ag.v(dp(w13)).v(dp(s13)).v(dp(gs13)).v(dp(&ws.norm_f16)).v(dp(&ws.moe_din))
+                            ag.v(w13_p).v(s13_p).v(dp(gs13)).v(dp(&ws.norm_f16)).v(dp(&ws.moe_din))
                                 .v(dp(&ws.idxmap)).v(dp(&ws.esel))
-                                .v(m as i32).v(*k as i32).v((2 * *ni) as i32).v(*expert_limit);
+                                .v(m as i32).v(*k as i32).v((2 * *ni) as i32).v(*expert_limit).v(offs_p);
                             if 2 * *ni <= 512 {
                                 self.k.launch("ling32_nv4_moe_gu_dec_w1", ((2 * *ni).div_ceil(16) as u32, emax, mz), (32, 1, 1), 0, &mut ag)?;
                             } else {
                                 self.k.launch("ling32_nv4_moe_gu_dec", ((2 * *ni).div_ceil(64) as u32, emax, mz), (128, 1, 1), 0, &mut ag)?;
                             }
                             let mut ad = KArgs::new();
-                            ad.v(dp(w2)).v(dp(s2)).v(dp(gs2)).v(dp(&ws.moe_din)).v(dp(&ws.moe_yf))
+                            ad.v(w2_p).v(s2_p).v(dp(gs2)).v(dp(&ws.moe_din)).v(dp(&ws.moe_yf))
                                 .v(dp(&ws.idxmap)).v(dp(&ws.esel))
-                                .v(m as i32).v(*ni as i32).v(d as i32);
+                                .v(m as i32).v(*ni as i32).v(d as i32).v(offs_p);
                             self.k.launch("ling32_nv4_moe_dn_dec", (d.div_ceil(64) as u32, emax, mz), (128, 1, 1), 0, &mut ad)?;
                         }
                         RoutedExpertsWeight::Fp8B128Ep { w13, sg, su, w2, s2, e0, e1, ni, k } => {
@@ -1389,40 +1600,51 @@ impl GpuModel {
                     self.k.launch("ling32_moe_pf_scatter", (n_pairs.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, &mut asc)?;
 
                     match routed {
-                        RoutedExpertsWeight::Nv4 { w13, s13, gs13, w2, s2, gs2, ni, k } => {
+                        RoutedExpertsWeight::Nv4 { w13, s13, gs13, w2, s2, gs2, ni, k, tier_layer, slot_off_s13, slot_off_w2, slot_off_s2, .. } => {
+                            let (w13_p, s13_p, w2_p, s2_p, offs_p, pf_slot) =
+                                if let (Some(mgr), Some(tp)) = (self.w.blob_tier.as_deref(), *tier_layer) {
+                                    let g = mgr.acquire_prefill_layer(tp, self.k.stream.get())?;
+                                    let base = g.weights_base_ptr;
+                                    (base, base + *slot_off_s13, base + *slot_off_w2, base + *slot_off_s2, g.gt_offs_ptr, Some(g.vram_buf_slot))
+                                } else {
+                                    (dp(w13), dp(s13), dp(w2), dp(s2), 0u64, None)
+                                };
                             // Native SM121a W4A4 NVFP4 gate|up prefill (k = 2560, always % 64 == 0!)
                             if *k % 64 == 0 {
                                 self.quant_nv4(ws, dp(&ws.norm_f16), m, *k)?;
                                 let mut ag = KArgs::new();
-                                ag.v(dp(w13)).v(dp(s13)).v(dp(gs13))
+                                ag.v(w13_p).v(s13_p).v(dp(gs13))
                                     .v(dp(&ws.act_nv4_c)).v(dp(&ws.act_nv4_s)).v(dp(&ws.act_nv4_gs))
                                     .v(dp(&ws.moe_din))
                                     .v(dp(&ws.pf_sorted_tok)).v(dp(&ws.pf_tile_e)).v(dp(&ws.pf_tile_off)).v(dp(&ws.pf_tile_cnt))
-                                    .v(dp(&ws.pf_total_tiles)).v(*k as i32).v((2 * *ni) as i32).v(*expert_limit);
+                                    .v(dp(&ws.pf_total_tiles)).v(*k as i32).v((2 * *ni) as i32).v(*expert_limit).v(offs_p);
                                 self.k.launch("ling32_nv4_w4a4_moe_gu_pf", ((2 * *ni).div_ceil(64) as u32, max_tiles as u32, 1), (128, 1, 1), 0, &mut ag)?;
                             } else {
                                 let mut ag = KArgs::new();
-                                ag.v(dp(w13)).v(dp(s13)).v(dp(gs13)).v(dp(&ws.norm_f16)).v(dp(&ws.moe_din))
+                                ag.v(w13_p).v(s13_p).v(dp(gs13)).v(dp(&ws.norm_f16)).v(dp(&ws.moe_din))
                                     .v(dp(&ws.pf_sorted_tok)).v(dp(&ws.pf_tile_e)).v(dp(&ws.pf_tile_off)).v(dp(&ws.pf_tile_cnt))
-                                    .v(dp(&ws.pf_total_tiles)).v(*k as i32).v((2 * *ni) as i32).v(*expert_limit);
+                                    .v(dp(&ws.pf_total_tiles)).v(*k as i32).v((2 * *ni) as i32).v(*expert_limit).v(offs_p);
                                 self.k.launch("ling32_nv4_moe_gu_pf", ((2 * *ni).div_ceil(64) as u32, max_tiles as u32, 1), (128, 1, 1), 0, &mut ag)?;
                             }
                             // Native SM121a W4A4 NVFP4 down_proj prefill when ni % 64 == 0 (TP1/2/3/4/6); W4A16 fallback for NI=96 (TP8)
                             if *ni % 64 == 0 {
                                 self.quant_nv4(ws, dp(&ws.moe_din), n_pairs, *ni)?;
                                 let mut ad = KArgs::new();
-                                ad.v(dp(w2)).v(dp(s2)).v(dp(gs2))
+                                ad.v(w2_p).v(s2_p).v(dp(gs2))
                                     .v(dp(&ws.act_nv4_c)).v(dp(&ws.act_nv4_s)).v(dp(&ws.act_nv4_gs))
                                     .v(dp(&ws.moe_yf))
                                     .v(dp(&ws.pf_sorted_tok)).v(dp(&ws.pf_tile_e)).v(dp(&ws.pf_tile_off)).v(dp(&ws.pf_tile_cnt))
-                                    .v(dp(&ws.pf_total_tiles)).v(*ni as i32).v(d as i32);
+                                    .v(dp(&ws.pf_total_tiles)).v(*ni as i32).v(d as i32).v(offs_p);
                                 self.k.launch("ling32_nv4_w4a4_moe_dn_pf", (d.div_ceil(64) as u32, max_tiles as u32, 1), (128, 1, 1), 0, &mut ad)?;
                             } else {
                                 let mut ad = KArgs::new();
-                                ad.v(dp(w2)).v(dp(s2)).v(dp(gs2)).v(dp(&ws.moe_din)).v(dp(&ws.moe_yf))
+                                ad.v(w2_p).v(s2_p).v(dp(gs2)).v(dp(&ws.moe_din)).v(dp(&ws.moe_yf))
                                     .v(dp(&ws.pf_sorted_tok)).v(dp(&ws.pf_tile_e)).v(dp(&ws.pf_tile_off)).v(dp(&ws.pf_tile_cnt))
-                                    .v(dp(&ws.pf_total_tiles)).v(*ni as i32).v(d as i32);
+                                    .v(dp(&ws.pf_total_tiles)).v(*ni as i32).v(d as i32).v(offs_p);
                                 self.k.launch("ling32_nv4_moe_dn_pf", (d.div_ceil(64) as u32, max_tiles as u32, 1), (128, 1, 1), 0, &mut ad)?;
+                            }
+                            if let (Some(mgr), Some(slot)) = (self.w.blob_tier.as_deref(), pf_slot) {
+                                mgr.release_prefill_layer(slot, self.k.stream.get())?;
                             }
                         }
                         RoutedExpertsWeight::Fp8B128Ep { w13, sg, su, w2, s2, e0, e1, ni, k } => {
@@ -2312,7 +2534,7 @@ impl GpuModel {
         seeds: &[u64],
     ) -> Result<Vec<u32>> {
         let min_ps = vec![0.0f32; lane_ids.len()];
-        self.forward_lanes_batched_hydragen(ws, lanes, lane_ids, tok_ids, pos_3d, temps, top_ps, &min_ps, top_ks, seeds, 0, None)
+        self.forward_lanes_batched_hydragen(ws, lanes, lane_ids, tok_ids, pos_3d, temps, top_ps, &min_ps, top_ks, seeds, 0, None, false)
     }
 
     /// Wave 6 (C3): Continuous multi-lane batched decode with automatic Hydragen Shared-Prefix MLA
@@ -2333,6 +2555,7 @@ impl GpuModel {
         seeds: &[u64],
         shared_prefix: usize,
         pen: Option<&crate::sampler::SparsePenalties>,
+        no_lazy: bool,
     ) -> Result<Vec<u32>> {
         let b = lane_ids.len();
         ensure!(b >= 1 && b <= MAX_VERIFY && tok_ids.len() == b && pos_3d.len() == b, "batched decode invalid b={b}");
@@ -2624,8 +2847,8 @@ impl GpuModel {
             }
         }
 
-        // Final RMSNorm + vocab-parallel LM head for all B rows in one launch (Certified Lazy LM Head if all greedy & no penalties!)
-        let all_greedy = temps.iter().all(|&t| t <= 1e-5) && pen.is_none();
+        // Final RMSNorm + vocab-parallel LM head for all B rows in one launch (Certified Lazy LM Head if all greedy, no penalties & no logprobs!)
+        let all_greedy = !no_lazy && temps.iter().all(|&t| t <= 1e-5) && pen.is_none();
         ws.last_lazy = self.run_lm_head(ws, dp(&ws.h), b, all_greedy)?;
         ws.last_m = b;
 
@@ -3448,6 +3671,90 @@ impl GpuModel {
         self.sample_rows_filtered(ws, n_rows, temperature, 1.0, 0.0, 0, seed, pos0)
     }
 
+    /// Exact full-vocab `T = 1.0` log-softmax partition function `(lse, probe_logit)` + global top-64
+    /// candidates for `rows` rows of `ws.logits` (`1..=MAX_VERIFY`) across TP1..TP8.
+    /// Zero overhead when `logprobs == None` (never invoked on the normal serving path).
+    pub fn gather_log_softmax_and_top64(
+        &self,
+        ws: &Work,
+        rows: usize,
+        probe_ids: &[i32],
+    ) -> Result<Vec<(f64, Option<f32>, Vec<(f32, u32)>)>> {
+        ensure!(
+            rows >= 1 && rows <= MAX_VERIFY && probe_ids.len() == rows,
+            "gather_log_softmax_and_top64 bad rows={rows}"
+        );
+        let vn = self.rank.vn;
+        let v0 = self.rank.v0;
+        let world = self.tp.as_ref().map_or(1, |tp| tp.x.world);
+        let rank = self.tp.as_ref().map_or(0, |tp| tp.x.rank);
+
+        // 1. Gather per-rank top-64 into `ws.vp_tk_ag` (512 B/row/rank, 16-B aligned).
+        let mut atk = KArgs::new();
+        atk.v(dp(&ws.logits))
+            .v(dp(&ws.vp_tk_ag))
+            .v(rows as i32)
+            .v(vn as i32)
+            .v(v0 as i32)
+            .v(rank as i32);
+        self.k.launch("ling32_vp_topk64_packed", (rows as u32, 1, 1), (256, 1, 1), 0, &mut atk)?;
+        if world > 1 {
+            let span_b = rows * 512;
+            let spans: Vec<(usize, usize)> = (0..world).map(|r| (r * span_b, span_b)).collect();
+            self.tp.as_ref().unwrap().x.all_gather_bytes(&self.dev, dp(&ws.vp_tk_ag), &spans)?;
+        }
+        let n_u32 = world * rows * 128;
+        let mut h_tk = vec![0u32; n_u32];
+        self.k.dtoh_async_raw(dp(&ws.vp_tk_ag), h_tk.as_mut_ptr() as *mut std::ffi::c_void, n_u32 * 4)?;
+        self.k.sync()?;
+
+        // 2. Compute exact per-rank `(lmax, sum_exp, probe_logit, probe_own)` into `ws.vp_tk_ag` (16 B/row/rank).
+        let d_probes = self.dev.htod_sync_copy(probe_ids)?;
+        let mut ast = KArgs::new();
+        ast.v(dp(&ws.logits))
+            .v(dp(&d_probes))
+            .v(dp(&ws.vp_tk_ag))
+            .v(rows as i32)
+            .v(vn as i32)
+            .v(v0 as i32)
+            .v(rank as i32);
+        self.k.launch("ling32_log_softmax_stats_f32", (rows as u32, 1, 1), (256, 1, 1), 0, &mut ast)?;
+        if world > 1 {
+            let span_b = rows * 16;
+            let spans: Vec<(usize, usize)> = (0..world).map(|r| (r * span_b, span_b)).collect();
+            self.tp.as_ref().unwrap().x.all_gather_bytes(&self.dev, dp(&ws.vp_tk_ag), &spans)?;
+        }
+        let n_f32 = world * rows * 4;
+        let mut h_st = vec![0.0f32; n_f32];
+        self.k.dtoh_async_raw(dp(&ws.vp_tk_ag), h_st.as_mut_ptr() as *mut std::ffi::c_void, n_f32 * 4)?;
+        self.k.sync()?;
+
+        let mut out = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let mut shards = Vec::with_capacity(world);
+            let mut probe_logit = None;
+            let mut cands = Vec::with_capacity(world * 64);
+            for r in 0..world {
+                let sbase = (r * rows + row) * 4;
+                shards.push((h_st[sbase], h_st[sbase + 1]));
+                if h_st[sbase + 3] > 0.5 {
+                    probe_logit = Some(h_st[sbase + 2]);
+                }
+                let tbase = (r * rows + row) * 128;
+                for j in 0..64 {
+                    let v = f32::from_bits(h_tk[tbase + j]);
+                    let id = h_tk[tbase + 64 + j];
+                    if id != u32::MAX && v.is_finite() && v > -1.0e29 {
+                        cands.push((v, id));
+                    }
+                }
+            }
+            let lse = crate::request_opts::merge_lse_shards(&shards);
+            out.push((lse, probe_logit, cands));
+        }
+        Ok(out)
+    }
+
     pub fn sample_rows_greedy(&self, ws: &Work, n_rows: usize) -> Result<Vec<u32>> {
         self.sample_rows_filtered(ws, n_rows, 0.0, 1.0, 0.0, 0, 0, 0)
     }
@@ -3458,9 +3765,36 @@ impl GpuModel {
     pub fn snap_save(&self, lane: &Lane, snap: &mut prefix::Snap) -> Result<()> {
         snap.save(self.k, lane)
     }
+    pub fn snap_save_from(
+        &self,
+        lane: &Lane,
+        snap: &mut prefix::Snap,
+        row_start: usize,
+        parent_slot: Option<usize>,
+        depth: usize,
+    ) -> Result<()> {
+        snap.save_from(self.k, lane, row_start, parent_slot, depth)
+    }
     pub fn snap_restore(&self, lane: &mut Lane, snap: &prefix::Snap, pos: usize) -> Result<()> {
         lane.dds_cal.reset();
         snap.restore(self.k, lane, pos)
+    }
+    pub fn snap_restore_chain(
+        &self,
+        lane: &mut Lane,
+        parts: &[(&prefix::Snap, usize, usize)],
+        leaf: &prefix::Snap,
+        pos: usize,
+    ) -> Result<()> {
+        lane.dds_cal.reset();
+        for &(ps, lo, hi) in parts {
+            ps.restore_mla_mtp_rows(self.k, lane, lo, hi)?;
+        }
+        leaf.restore_kda_only(self.k, lane, pos)
+    }
+    pub fn snap_restore_kda_only(&self, lane: &mut Lane, snap: &prefix::Snap, pos: usize) -> Result<()> {
+        lane.dds_cal.reset();
+        snap.restore_kda_only(self.k, lane, pos)
     }
 
     /// Compute vocab-parallel LM head directly from post-`model.norm` `lane.last_hidden` (exact-prompt prefix cache hit).
@@ -3769,7 +4103,7 @@ mod sp_tests {
             let d_ny = dev.alloc_zeros::<f32>(m * n)?;
             let mut ad = KArgs::new();
             ad.v(dp(&d_nw)).v(dp(&d_ns)).v(dp(&d_gs)).v(dp(&d_x)).v(dp(&d_ny))
-                .v(dp(&d_idxmap)).v(dp(&d_esel)).v(m as i32).v(kk as i32).v(n as i32);
+                .v(dp(&d_idxmap)).v(dp(&d_esel)).v(m as i32).v(kk as i32).v(n as i32).v(0u64);
             k.launch("ling32_nv4_moe_dn_dec", (n.div_ceil(64) as u32, 1, m.div_ceil(16) as u32), (128, 1, 1), 0, &mut ad)?;
             k.sync()?;
             let ny_gpu = dev.dtoh_sync_copy(&d_ny)?;
@@ -3887,12 +4221,12 @@ mod sp_tests {
             k.launch("ling32_act_quant_nv4", (m as u32, 1, 1), (256, 1, 1), 0, &mut aq4)?;
             let mut a416 = KArgs::new();
             a416.v(dp(&d_nw)).v(dp(&d_ns)).v(dp(&d_gs)).v(dp(&d_x)).v(dp(&d_y4_16))
-                .v(dp(&d_st)).v(dp(&d_te)).v(dp(&d_to)).v(dp(&d_tc)).v(dp(&d_tot)).v(kk as i32).v(n as i32);
+                .v(dp(&d_st)).v(dp(&d_te)).v(dp(&d_to)).v(dp(&d_tc)).v(dp(&d_tot)).v(kk as i32).v(n as i32).v(0u64);
             k.launch("ling32_nv4_moe_dn_pf", (n.div_ceil(64) as u32, (m / 16) as u32, 1), (128, 1, 1), 0, &mut a416)?;
             let mut a44 = KArgs::new();
             a44.v(dp(&d_nw)).v(dp(&d_ns)).v(dp(&d_gs))
                 .v(dp(&d_nxc)).v(dp(&d_nxs)).v(dp(&d_nxgs)).v(dp(&d_y4_4))
-                .v(dp(&d_st)).v(dp(&d_te)).v(dp(&d_to)).v(dp(&d_tc)).v(dp(&d_tot)).v(kk as i32).v(n as i32);
+                .v(dp(&d_st)).v(dp(&d_te)).v(dp(&d_to)).v(dp(&d_tc)).v(dp(&d_tot)).v(kk as i32).v(n as i32).v(0u64);
             k.launch("ling32_nv4_w4a4_moe_dn_pf", (n.div_ceil(64) as u32, (m / 16) as u32, 1), (128, 1, 1), 0, &mut a44)?;
             k.sync()?;
             let e4 = rel_l2(&dev.dtoh_sync_copy(&d_y4_4)?, &dev.dtoh_sync_copy(&d_y4_16)?);

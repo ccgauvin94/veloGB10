@@ -39,7 +39,8 @@ fn default_true() -> bool { true }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct TpConfig {
-    pub config_version: u32,          // = 25 (v25: + ship_shards / sync_only, B32 per-rank shard shipping;
+    pub config_version: u32,          // = 26 (v26: + kv_nvfp4, NVFP4 KV + FP8 QSA;
+                                      //      v25: + ship_shards / sync_only, B32 per-rank shard shipping;
                                       //      v24: + exl3_pack_files, PACK-FIX's per-file pack manifest;
                                       //      v23: exl3_env -> opts, the CLI-1 option registry;
                                       //      v22: + exl3_seq_parallel, TP-SP1's --tp-seq-parallel;
@@ -118,6 +119,9 @@ pub struct TpConfig {
     /// int8 K+V per-16-block cache (20 B/16 both channels) — the direct-read substrate for the
     /// p8b verify kernel. VALUE-based like kv_k8v4: only [kv-k8v8]=1 enables it.
     pub kv_k8v8: bool,                // head's [kv-k8v8] (k8v8 KV cache; node installs as env)
+    /// NVFP4 KV + FP8 QSA (--kv-cache nvfp4); VALUE-based like kv_k8v4.
+    #[serde(default)]
+    pub kv_nvfp4: bool,
     /// SealKV trellis-compressed KV cache: 0 = off, 1 = sealkv-k4v2 (3.69 bpw), 2 = sealkv-k2v2 (2.69 bpw).
     #[serde(default)]
     pub kv_sealkv: u8,
@@ -360,6 +364,23 @@ pub struct TpConfig {
     /// head) = off.
     #[serde(default)]
     pub exl3_seq_parallel: Option<u32>,
+    /// Wave D2: head's resolved `kelly_sched::ChunkedPrefillMode` discriminant (`0 = Auto, 1 = Sarathi`),
+    /// shipped so TP mirrors compute identical `pf_advance` chunk boundaries in SPMD lockstep.
+    #[serde(default)]
+    pub kelly_chunk_mode: u8,
+    /// Wave D2: head's resolved thinking-budget markers (`<think>` / `</think>` / forced end sequence),
+    /// shipped so TP mirrors enforce per-request `thinking_token_budget` in SPMD lockstep.
+    #[serde(default)]
+    pub think_markers: Option<crate::think_budget::Markers>,
+    /// Wave D2: head's resolved `--loop-*` detector `(window, min_reps)`, shipped so TP mirrors
+    /// terminate looping lanes on the exact same step in SPMD lockstep.
+    #[serde(default)]
+    pub loop_detect: Option<(usize, usize)>,
+    /// Phase 0 (RTX discrete): head's explicit `--prefill-chunk N` override (`None` = auto/default).
+    /// Shipped so TP workers (`--node --once` / supervisor respawns) always run the exact same
+    /// prefill chunk geometry in SPMD lockstep.
+    #[serde(default)]
+    pub prefill_chunk: Option<usize>,
 }
 
 impl TpConfig {
@@ -368,7 +389,7 @@ impl TpConfig {
     pub fn from_opts() -> Self {
         crate::deprintln!("[from_opts] [kv-k8v8]={:?}", crate::opts::var(crate::opt!("kv-k8v8")).ok());
         TpConfig {
-            config_version: 25,
+            config_version: 26,
             // TP rank count. The --tp CLI flag is the single authority for a TP run (bare --tp = 2,
             // --tp N = N); `from_opts` only snapshots the bench `--head` path, which is always TP=2.
             // GB10_TP_WORLD is deliberately NOT read here — one source of truth, zero ambiguity.
@@ -415,6 +436,7 @@ impl TpConfig {
             // VALUE-based like kv_tq: only [kv-k8v4]=1 enables the k8v4 mode.
             kv_k8v4: crate::opts::var(crate::opt!("kv-k8v4")).ok().as_deref() == Some("1"),
             kv_k8v8: crate::opts::var(crate::opt!("kv-k8v8")).ok().as_deref() == Some("1"),
+            kv_nvfp4: crate::opts::var(crate::opt!("kv-nvfp4")).ok().as_deref() == Some("1"),
             kv_sealkv: match crate::opts::var(crate::opt!("kv-sealkv")).ok().as_deref() {
                 Some("k4v2") | Some("1") => 1,
                 Some("k2v2") | Some("2") => 2,
@@ -487,6 +509,10 @@ impl TpConfig {
             exl3_mode: String::new(),
             ship_shards: false, // set by the head per node when it ships shards (cluster::head_ship)
             sync_only: crate::opts::var(crate::opt!("tp-sync-only")).is_ok(),
+            kelly_chunk_mode: crate::kelly_sched::chunked_prefill_mode() as u8,
+            think_markers: None,
+            loop_detect: None,
+            prefill_chunk: None,
         }
     }
 }
@@ -574,6 +600,82 @@ pub fn resolve_topology(world: i32) -> Result<Vec<IpAddr>> {
         ips.push(ip);
     }
     Ok(ips)
+}
+
+/// TP data-plane transport selector (`--tp-transport auto|rdma|ipc-shm|ipc-p2p`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TpTransportMode { Auto, Rdma, IpcShm, IpcP2p }
+
+pub fn tp_transport_mode() -> TpTransportMode {
+    match crate::opts::var(crate::opt!("tp-transport")).ok().as_deref().map(str::trim) {
+        Some("ipc-shm") | Some("ipc") => TpTransportMode::IpcShm,
+        Some("ipc-p2p") | Some("p2p") => TpTransportMode::IpcP2p,
+        Some("rdma") => TpTransportMode::Rdma,
+        _ => TpTransportMode::Auto,
+    }
+}
+
+pub fn ipc_namespace() -> String {
+    crate::opts::var(crate::opt!("tp-ipc-id"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "default".into())
+}
+
+pub fn ipc_cuda_device() -> i32 {
+    crate::opts::var(crate::opt!("cuda-device"))
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .filter(|&d| d >= 0)
+        .unwrap_or(0)
+}
+
+/// Process CUDA GPU ordinal selected by `--cuda-device <N>` (default `0`).
+pub fn cuda_device_ordinal() -> usize {
+    ipc_cuda_device().max(0) as usize
+}
+
+/// True when the CLI explicitly selected `ipc-shm`/`ipc-p2p`, `set_transport_ipc(true)` was
+/// already latched, or `auto` mode is running a `--no-default-features` / non-zero `--cuda-device`
+/// single-host process.
+pub fn is_ipc_transport() -> bool {
+    matches!(tp_transport_mode(), TpTransportMode::IpcShm | TpTransportMode::IpcP2p)
+        || crate::net::is_ipc_transport()
+        || (tp_transport_mode() == TpTransportMode::Auto && (!cfg!(feature = "rdma") || ipc_cuda_device() > 0))
+}
+
+/// Resolve and latch the process transport mode before `TpLink::connect*` / `rdma_devs()`.
+/// In `auto` mode, loopback peer addresses (or a `--no-default-features` build without `rdma`)
+/// automatically select IPC (auto-promoting to direct BAR1 `ipc-p2p` when peer GPUs are visible
+/// and P2P-accessible via `--cuda-device`, else `ipc-shm`).
+pub fn configure_transport_for_peers(topology: Option<&[IpAddr]>, head_ip: Option<IpAddr>) -> bool {
+    let mode = tp_transport_mode();
+    let use_ipc = match mode {
+        TpTransportMode::IpcShm | TpTransportMode::IpcP2p => true,
+        TpTransportMode::Rdma => false,
+        TpTransportMode::Auto => {
+            let topo_loopback = topology
+                .filter(|t| !t.is_empty())
+                .map(|t| t.iter().all(|ip| ip.is_loopback()))
+                .unwrap_or(false);
+            let head_loopback = head_ip.map(|ip| ip.is_loopback()).unwrap_or(false);
+            topo_loopback || head_loopback || !cfg!(feature = "rdma")
+        }
+    };
+    crate::net::set_transport_ipc(use_ipc);
+    if use_ipc {
+        let p2p_mode = match mode {
+            TpTransportMode::IpcShm => 0,
+            TpTransportMode::Auto => 1,
+            TpTransportMode::IpcP2p => 2,
+            TpTransportMode::Rdma => 0,
+        };
+        crate::net::set_ipc_p2p(p2p_mode);
+        crate::net::set_ipc_cuda_device(ipc_cuda_device());
+        crate::net::set_ipc_ns(&ipc_namespace());
+    }
+    use_ipc
 }
 
 /// Rail 1's RoCE device (see `rdma_devs`).
@@ -731,8 +833,23 @@ impl TpContext {
     /// The partner rank for round `k` (recursive doubling).
     pub fn partner(&self, round: u32) -> i32 { self.rank ^ (1i32 << round) }
 
-    /// Head side (rank 0): listen for the node's QP handshake on the RoCE device.
+    /// Head side (rank 0): bring up the TP data-plane link (IPC-SHM on single-host/loopback, else RDMA).
     pub fn bring_up_head(world: i32) -> Result<Self> {
+        let ips_opt = resolve_topology(world).ok();
+        let ipc = configure_transport_for_peers(ips_opt.as_deref(), None);
+        if ipc {
+            let ns = ipc_namespace();
+            let dev_ord = ipc_cuda_device();
+            crate::deprintln!("[tp] rank 0/{} — bringing up IPC-SHM data-plane link (ns={ns}, cuda_dev={dev_ord}, port={TP_PORT}) ...", world);
+            let link = if world == 2 {
+                TpLink::connect(0, "127.0.0.1", TP_PORT, "ipc-shm", 0, TP_SLOT_BYTES)?
+            } else {
+                let ips = ips_opt.unwrap_or_else(|| vec![IpAddr::V4(std::net::Ipv4Addr::LOCALHOST); world as usize]);
+                TpLink::connect_nway(0, world, &ips, TP_PORT, "ipc-shm", 0, TP_SLOT_BYTES)?
+            };
+            crate::deprintln!("[tp] rank 0/{} — IPC-SHM link UP", world);
+            return Ok(TpContext { rank: 0, world, link });
+        }
         let dev = rdma_dev();
         let gid = resolve_gid_idx(&dev);
         crate::deprintln!("[tp] rank 0/{} — bringing up RDMA data-plane link on {} gid_idx={} (listening) ...", world, dev, gid);
@@ -746,8 +863,23 @@ impl TpContext {
         Ok(TpContext { rank: 0, world, link })
     }
 
-    /// Node side: connect the QP to the head's RoCE IP (seen during the cluster sync).
+    /// Node side: connect to the head's TP data-plane link (IPC-SHM on single-host/loopback, else RDMA).
     pub fn bring_up_node(head_ip: IpAddr, rank: i32, world: i32) -> Result<Self> {
+        let ips_opt = resolve_topology(world).ok();
+        let ipc = configure_transport_for_peers(ips_opt.as_deref(), Some(head_ip));
+        if ipc {
+            let ns = ipc_namespace();
+            let dev_ord = ipc_cuda_device();
+            crate::deprintln!("[tp] rank {}/{} — joining IPC-SHM data-plane link (ns={ns}, cuda_dev={dev_ord}, port={TP_PORT}) ...", rank, world);
+            let link = if world == 2 {
+                TpLink::connect(rank, "127.0.0.1", TP_PORT, "ipc-shm", 0, TP_SLOT_BYTES)?
+            } else {
+                let ips = ips_opt.unwrap_or_else(|| vec![IpAddr::V4(std::net::Ipv4Addr::LOCALHOST); world as usize]);
+                TpLink::connect_nway(rank, world, &ips, TP_PORT, "ipc-shm", 0, TP_SLOT_BYTES)?
+            };
+            crate::deprintln!("[tp] rank {}/{} — IPC-SHM link UP", rank, world);
+            return Ok(TpContext { rank, world, link });
+        }
         let dev = rdma_dev();
         let gid = resolve_gid_idx(&dev);
         crate::deprintln!("[tp] rank {}/{} — connecting RDMA data-plane link to head {head_ip} on {} gid_idx={} ...", rank, world, dev, gid);
@@ -970,6 +1102,8 @@ pub enum TpBranch {
     Gemma4,
     /// Ling-3.2-air: the BailingMoE-V3-VL TP serve program (`ling32::tp`).
     Ling32,
+    /// GLM-5.3 & GLM-5.3-Flash: the Velo-Fabric TP serve program (`glm53::tp`).
+    Glm53,
     /// Amazon-FMR/Ergo: the Ergo 1.1T MXFP4 MoE + Ergo-dspark Velo-Fabric TP serve program (`ergo::tp`).
     Ergo,
     /// openbmb/MiniCPM5-15B-A2.5B + DotH-DWarp-v1 Velo-Fabric TP serve program (`minicpm5::tp`).
@@ -978,6 +1112,12 @@ pub enum TpBranch {
     Flint,
     /// Kimi-K3.1-Pro: the Kimi-K3.1 Velo-Fabric TP serve program (`kimi31::tp`).
     Kimi31,
+    /// Mistral 5 NemoChonk (Nano-95B & Flash-422B): Velo-Fabric TP serve program (`nemochonk::tp`).
+    NemoChonk,
+    /// Hy4-flash (`hy_v4_flash`, VeloQ1-TFP5 + CHALICE-NVFP4 + Engram + 5L DFly2 + 27L ViT): `hy4::tp`.
+    Hy4,
+    /// Meta Muse-Glimmer-1.5-30B: Velo-Fabric TP serve program (`muse_glimmer::tp`).
+    MuseGlimmer,
 }
 
 impl TpBranch {
@@ -1000,10 +1140,14 @@ impl TpBranch {
             TpBranch::Inkling2 => 0xB0,
             TpBranch::Gemma4 => 0xC0,
             TpBranch::Ling32 => 0xD0,
+            TpBranch::Glm53 => 0xD2,
             TpBranch::Ergo => 0xE0,
             TpBranch::MiniCpm5 => 0xC5,
             TpBranch::Flint => 0xF0,
             TpBranch::Kimi31 => 0xD1,
+            TpBranch::NemoChonk => 0xD3,
+            TpBranch::Hy4 => 0xD4,
+            TpBranch::MuseGlimmer => 0xF1,
         }
     }
 }

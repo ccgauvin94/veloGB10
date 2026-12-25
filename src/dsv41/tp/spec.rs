@@ -182,6 +182,11 @@ pub struct TpSpec<'a> {
     pub pending_obs: Option<PendingRoundObs>,
     /// leg P7COPY: lazy per-lane `WideCopyGuard` + `COPYPF1` `FrontierCkpt` state
     pub cpv: super::cpv::CpvState,
+    /// Exact full-vocab `T = 1.0` logprobs per lane (`None` = zero overhead on normal serving path).
+    pub lp_top_n: Vec<Option<u8>>,
+    pub last_lp: Vec<Option<crate::request_opts::TokenLogprob>>,
+    lp_send: Buf,
+    lp_recv: Buf,
 }
 
 impl TpModel<'_> {
@@ -426,13 +431,14 @@ impl<'a> TpSpec<'a> {
             copy: super::copy::from_flags()?.map(|c| super::copy::CopyDraft::new_world(cap, c, comm.world())), copy_ok: true,
             held: vec![BLOCK; cap], tlog_c: g.buf(if pit.is_some() { (cap * WIDE_RPL).max(super::fwd::HEAD_MAX) * sh.vlocal * 4 } else { 16 })?, pit,
             early_t: g.buf(6 * 8)?, early_t_host: [0.0; 6], lockstep_cs: false, pending_obs: None, cpv: super::cpv::CpvState::default(),
+            lp_top_n: vec![None; cap], last_lp: vec![None; cap], lp_send: g.buf(192)?, lp_recv: g.buf(comm.world() * 192)?,
         })
     }
 
     /// Device bytes of the round's buffers, the exchange frame and the penalty counts (leg MEM1's ledger).
     pub fn dev_bytes(&self) -> u64 {
         let own: u64 = [&self.ring_q, &self.ring_s, &self.blk_q, &self.blk_s, &self.eids, &self.bpos, &self.bwend, &self.blane, &self.pre, &self.dlog, &self.cin, &self.xn,
-                        &self.conf, &self.tlog, &self.taps, &self.mrow, &self.mpos, &self.mlane, &self.freq, &self.tlog_c, &self.early_t].iter().map(|b| b.bytes as u64).sum();
+                        &self.conf, &self.tlog, &self.taps, &self.mrow, &self.mpos, &self.mlane, &self.freq, &self.tlog_c, &self.early_t, &self.lp_send, &self.lp_recv].iter().map(|b| b.bytes as u64).sum();
         let cut: u64 = [&self.cut_send, &self.cut_recv, &self.cut_a, &self.cut_id].iter().map(|b| b.bytes as u64).sum();
         own + cut + self.round.dev_bytes() + self.x.frame.bytes as u64 + self.pen.as_ref().map_or(0, |p| p.dev_bytes())
             + self.vmask.dev_bytes() + self.mc.as_ref().map_or(0, |c| c.dev_bytes()) + self.cpv.dev_bytes()
@@ -479,7 +485,64 @@ impl<'a> TpSpec<'a> {
         self.held[lane] = BLOCK;
         if let Some(c) = self.copy.as_mut() { c.reset_lane(lane); }
         self.cpv.reset_lane(lane);
+        self.lp_top_n[lane] = None;
+        self.last_lp[lane] = None;
         Ok(())
+    }
+
+    /// Exact full-vocab `T = 1.0` log-softmax + top-K over one post-penalty, post-schema-mask row of `tlog`
+    /// across all TP ranks via byte-exact `TpXchg::all_gather`. Zero overhead when `lp_top_n[lane].is_none()`.
+    pub fn compute_row_logprob(
+        &self,
+        m: &TpModel,
+        row_ptr: u64,
+        chosen_id: u32,
+        top_n: u8,
+        suppress_eos: bool,
+    ) -> Result<crate::request_opts::TokenLogprob> {
+        let g = m.f.g;
+        let k_req = (top_n as i32).clamp(0, crate::request_opts::MAX_TOP_LOGPROBS as i32);
+        let a = crate::dsv41::gpu::dspark::LogprobArgs {
+            row: row_ptr,
+            out: self.lp_send.ptr(),
+            vlocal: self.sh.vlocal as i32,
+            v0: self.sh.v0 as i32,
+            probe_id: chosen_id as i32,
+            top_n: k_req,
+            suppress_eos: i32::from(suppress_eos),
+            pad: 0,
+            stop_ids: self.round.stop_ids,
+        };
+        g.launch1("d41_log_softmax_top21", (1, 1, 1), (256, 1, 1), 0, &a)?;
+        self.x.all_gather(g, self.lp_send.ptr(), 192, self.lp_recv.ptr())?;
+        let world = self.x.ranks();
+        let host = g.down::<f32>(self.lp_recv.ptr(), world * 48)?;
+        let mut shards = Vec::with_capacity(world);
+        let mut probe_logit = f32::NEG_INFINITY;
+        let mut cands = Vec::with_capacity(world * (k_req as usize));
+        for r in 0..world {
+            let b = r * 48;
+            shards.push((host[b], host[b + 1]));
+            if host[b + 3] > 0.5 {
+                probe_logit = host[b + 2];
+            }
+            let kf = (host[b + 4].to_bits() as i32).clamp(0, 21) as usize;
+            for j in 0..kf {
+                let v = host[b + 6 + 2 * j];
+                let id = host[b + 7 + 2 * j].to_bits();
+                if v.is_finite() && v > -1.0e29 {
+                    cands.push((v, id));
+                }
+            }
+        }
+        let lse = crate::request_opts::merge_lse_shards(&shards);
+        Ok(crate::request_opts::build_token_logprob_from_lse(
+            chosen_id,
+            probe_logit,
+            &cands,
+            lse,
+            top_n as usize,
+        ))
     }
 
     /// Each stage's window keys of `rows` main rows from the REDUCED `main_proj` sums `sums` (f32 [rows][dim]):
@@ -643,8 +706,13 @@ impl<'a> TpSpec<'a> {
         self.host[lane].trow0_p1 = 0;
         for (i, a) in saved.iter().enumerate() { if i != lane { self.host[i].active = *a; } }
         self.host[lane].active = 1;
+        let tok_out = out[lane][0] as u32;
+        if let Some(top_n) = self.lp_top_n[lane] {
+            let lp = self.compute_row_logprob(m, self.tlog.ptr() + (lane * vl * 4) as u64, tok_out, top_n, suppress_eos)?;
+            self.last_lp[lane] = Some(lp);
+        }
         m.comm.check("the first token")?;
-        Ok(out[lane][0] as u32)
+        Ok(tok_out)
     }
 
     /// Leg P7.3: batched first-token draw and drafter ring seeding across `items` (`(lane, prompt_len, h_ptr, pre_ptr, temp, seed, suppress_eos)`).
@@ -737,12 +805,17 @@ impl<'a> TpSpec<'a> {
         let (lanes, out) = self.round.get_lanes_and_out(g, nl)?;
         for (i, a) in saved.iter().enumerate() { self.host[i].active = *a; }
         let mut toks = Vec::with_capacity(b_n);
-        for &(lane, ..) in items {
+        for (i, &(lane, _, _, _, _, _, sup)) in items.iter().enumerate() {
             self.host[lane] = lanes[lane];
             self.host[lane].active = 1;
             self.host[lane].suppress_eos = 0;
             self.host[lane].trow0_p1 = 0;
-            toks.push(out[lane][0] as u32);
+            let t = out[lane][0] as u32;
+            if let Some(top_n) = self.lp_top_n[lane] {
+                let lp = self.compute_row_logprob(m, self.tlog.ptr() + (i * vl * 4) as u64, t, top_n, sup)?;
+                self.last_lp[lane] = Some(lp);
+            }
+            toks.push(t);
         }
         m.comm.check("batched first tokens")?;
         Ok(toks)
@@ -887,7 +960,9 @@ impl<'a> TpSpec<'a> {
         ensure!(k == 0 || !self.drafter_off, "round: {k} drafts asked, but this process runs without the drafter (speculation off at boot)");
         let active: Vec<usize> = (0..nl).filter(|&l| self.host[l].active != 0).collect();
         ensure!(!active.is_empty(), "a round without an active lane");
-        if self.copy.as_ref().map_or(false, |c| c.cfg.prefill) && !self.drafter_off && self.copy_ok && self.pit.is_none() {
+        if self.copy.as_ref().map_or(false, |c| c.cfg.prefill) && !self.drafter_off && self.copy_ok && self.pit.is_none()
+            && active.iter().all(|&l| self.lp_top_n[l].is_none())
+        {
             if let Some((rem, mut stretch_em)) = super::cpv::try_stretches(self, m, nl, &active)? {
                 if rem.is_empty() { return Ok(stretch_em); }
                 for &l in &active { if !rem.contains(&l) { self.host[l].active = 0; } }
@@ -907,7 +982,7 @@ impl<'a> TpSpec<'a> {
         let t0 = std::time::Instant::now();
         let mut copies: Vec<Vec<u32>> = if self.copy.is_some() && !self.drafter_off && self.copy_ok { self.copy_propose(m, nl, &active) } else { vec![Vec::new(); nl] };
         for &l in &active {
-            if self.vmask.nospec(l) {
+            if self.vmask.nospec(l) || self.lp_top_n[l].is_some() {
                 copies[l].clear();
             }
         }
@@ -924,7 +999,7 @@ impl<'a> TpSpec<'a> {
         let dact: Vec<usize> = active.iter().copied().filter(|&l| copies[l].is_empty()).collect();
         let ncopy = active.len() - dact.len();
         let k_all = k;
-        let k = if dact.is_empty() || dact.iter().all(|&l| self.vmask.nospec(l)) {
+        let k = if dact.is_empty() || dact.iter().all(|&l| self.vmask.nospec(l) || self.lp_top_n[l].is_some()) {
             0
         } else if dact.len() == 1 && ncopy == 0 && self.policy.decides_after_draft() && self.policy.alloc == policy::Alloc::Lanes {
             k.min(self.held[dact[0]].max(1))
@@ -1052,7 +1127,7 @@ impl<'a> TpSpec<'a> {
         let (active, na) = (act_all, na_all);
         let mut cs: Vec<usize> = active.iter().map(|&l| if copies[l].is_empty() { cs_d[dact.iter().position(|&x| x == l).unwrap()] } else { copies[l].len() }).collect();
         for (i, &l) in active.iter().enumerate() {
-            if self.vmask.nospec(l) && cs[i] > 0 {
+            if (self.vmask.nospec(l) || self.lp_top_n[l].is_some()) && cs[i] > 0 {
                 cs[i] = 0;
                 self.host[l].k = 0;
                 need_lanes_upload = true;
@@ -1193,6 +1268,16 @@ impl<'a> TpSpec<'a> {
             let n = ln.n_emit.max(0) as usize;
             ensure!(n >= 1 && n <= c + 1 && n <= OUT_TOK, "lane {l}: {n} tokens emitted by a round verifying {c} drafts");
             em[l] = out[l][..n].iter().map(|&t| t as u32).collect();
+            if let Some(top_n) = self.lp_top_n[l] {
+                let row_ptr = if packed_tlog {
+                    self.tlog.ptr() + ((self.host[l].trow0_p1 as usize - 1) * vl * 4) as u64
+                } else {
+                    self.tlog.ptr() + (l * lane_stride * 4) as u64
+                };
+                let sup0 = self.host[l].suppress_eos > 0;
+                let lp = self.compute_row_logprob(m, row_ptr, em[l][0], top_n, sup0)?;
+                self.last_lp[l] = Some(lp);
+            }
             emitted += n as u64;
             if wide_lanes.contains(&l) {
                 self.cpv.rollback_wide_verify(m, self.ring_q.ptr(), self.ring_s.ptr(), self.cap, l, ln.wend as usize + 1)?;
@@ -1632,6 +1717,8 @@ impl<'a> TpSpec<'a> {
     /// The draft length of the next round: rank 0's policy decides, every rank takes its value. The conf rule drafts
     /// `MAX_K` on every rank (its verify count is decided after the draft, in `round`): no broadcast needed here.
     pub fn choose_k(&mut self, m: &mut TpModel, nl: usize) -> Result<usize> {
+        let active_lanes = (0..nl.min(self.host.len())).filter(|&l| self.host[l].active != 0).count();
+        if active_lanes >= super::fwd::HEAD_MAX { return Ok(0); }
         if self.policy.decides_after_draft() { return Ok(self.policy.choose(nl)); }
         // leg PH1: a pinned length (or speculation off) is the same on every rank from the flags: no broadcast
         if matches!(self.policy.mode, policy::Mode::Off | policy::Mode::Fixed(_)) { return Ok(self.policy.choose(nl)); }

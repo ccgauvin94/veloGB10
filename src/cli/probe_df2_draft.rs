@@ -639,6 +639,7 @@ pub(super) fn load_df2_round_dir(gpu: &mut gb10_inference::gpu::GpuModel, max_c:
                    ({} = the model's max_position_embeddings; the round's RoPE tables end there) — \
                    serving via MTP (auto-fallback)",
                   gb10_inference::dflash2::max_ctx_safe());
+        gpu.release_unused_df2_full_head();
         return None;
     }
     // S10' §4 — the trunk-compatibility guard: the round is dimension-fixed to the 3.8-27B shapes
@@ -653,6 +654,7 @@ pub(super) fn load_df2_round_dir(gpu: &mut gb10_inference::gpu::GpuModel, max_c:
                    gb10_inference::dflash2::hidden(), gb10_inference::dflash2::vocab(),
                    gb10_inference::dflash2::geom().tap_layers.last().copied().unwrap_or(0),
                    gb10_inference::dflash2::num_target_layers());
+        gpu.release_unused_df2_full_head();
         return None;
     }
     // S9F (the TP-DF2 leg): the round now loads on EVERY rank under TP — the trunk's full
@@ -665,9 +667,11 @@ pub(super) fn load_df2_round_dir(gpu: &mut gb10_inference::gpu::GpuModel, max_c:
         None => {
             eprintln!("[df2] WARN: trunk lm_head/embed are not NVFP4/BF16 (or absent) — the DFlash2 \
                        borrowed-head path is unavailable; serving via MTP");
+            gpu.release_unused_df2_full_head();
             return None;
         }
     };
+    let used_vocab_tp = vocab_tp.is_some();
     let ar = {
         let want = gb10_inference::tp::tp_config().map(|c| c.df2_round_shard).unwrap_or(false);
         let ctx = gpu.df2_ar_ctx();
@@ -690,13 +694,27 @@ pub(super) fn load_df2_round_dir(gpu: &mut gb10_inference::gpu::GpuModel, max_c:
         Err(e) => {
             eprintln!("[df2] WARN: DFlash2 round load FAILED ({e:#}) — absent/failed artifact is \
                        never a hard failure; serving via MTP (standing directive)");
+            gpu.release_unused_df2_full_head();
             return None;
         }
     };
+    // Phase 0: when vocab-parallel head engaged, the round borrowed ONLY the rank-local sharded
+    // `lm_head`; drop the unused full-vocab `df2_full_head` copy immediately before KV sizing.
+    if used_vocab_tp {
+        gpu.release_unused_df2_full_head();
+    }
     let sink = std::sync::Arc::new(Df2TapSink::new(gpu.dev()));
     round.attach_sink(&sink);
-    let prime = std::sync::Arc::new(Df2PrimeSink::new(
-        gpu.dev(), gb10_inference::batch::PREFILL_CHUNK));
+    let prime_cols = gb10_inference::tp::tp_config()
+        .and_then(|c| c.prefill_chunk)
+        .or_else(|| {
+            let cli_args: Vec<String> = std::env::args().collect();
+            gb10_inference::arg_value(&cli_args, "--prefill-chunk")
+                .and_then(|s| s.parse::<usize>().ok())
+        })
+        .map(|v| v.clamp(512, gb10_inference::batch::PREFILL_CHUNK))
+        .unwrap_or(gb10_inference::batch::PREFILL_CHUNK);
+    let prime = std::sync::Arc::new(Df2PrimeSink::new(gpu.dev(), prime_cols));
     gpu.set_df2_capture(sink.clone());
     Some((round, sink, prime))
 }
@@ -797,6 +815,7 @@ pub(super) fn build_spec_scheduler(gpu: gb10_inference::gpu::GpuModel, kv_stride
     std::mem::drop(stx);   // the bench drives admit directly
     BatchScheduler::with_df2(gpu, 1, kv_stride, eos, srx, policy, false, 0, false, false,
                              df2, sink, prime, dspark, dspark_sink, dspark_prime, step_dump)
+        .expect("probe df2 scheduler init")
 }
 
 /// `--probe-dflash <ctx-file> [tokens.json]`: E29-B1 DFlash drafter probe. Loads the

@@ -223,12 +223,10 @@ fn pread_exact_chunked(file: &File, mut off: u64, dst: &mut [u8], what: &str) ->
 }
 
 fn read_u16_vec(file: &File, byte_off: u64, count: usize, what: &str) -> Result<Vec<u16>> {
-    let mut raw = vec![0u8; count * 2];
-    pread_exact_chunked(file, byte_off, &mut raw, what)?;
-    Ok(raw
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect())
+    let mut out = vec![0u16; count];
+    crate::load_pf::pread_u16_into(file, byte_off, &mut out, PREAD_CHUNK_BYTES)
+        .with_context(|| format!("pread {what} off={byte_off} elems={count}"))?;
+    Ok(out)
 }
 
 pub struct Tfq5SwigluLayerHost {
@@ -346,17 +344,9 @@ impl Tfq5SwigluLayerHost {
         let up_words_per_e = n_sc * 64 * 4 * (up_rx2 as usize);
         let dn_words_per_e = n_sc * 64 * 4 * (dn_rx2 as usize);
 
-        // Contiguous `pread` of the entire `[e0..e1)` weight region (`word_off` is strictly monotonic!)
-        let first_word = m_gt0.word_off;
-        let m_last = &metas[3 * (e1 - 1) + 2];
-        let end_word = m_last.word_off + (m_last.word_count as u64);
-        let slice_words = (end_word - first_word) as usize;
-        let mut raw_w = vec![0u8; slice_words * 4];
-        pread_exact_chunked(file, off_weights + first_word * 4, &mut raw_w, "tfp5_weights")?;
-
-        let mut gt_w = Vec::with_capacity(e_local * gt_words_per_e);
-        let mut up_w = Vec::with_capacity(e_local * up_words_per_e);
-        let mut dn_w = Vec::with_capacity(e_local * dn_words_per_e);
+        let mut gt_w = vec![0u32; e_local * gt_words_per_e];
+        let mut up_w = vec![0u32; e_local * up_words_per_e];
+        let mut dn_w = vec![0u32; e_local * dn_words_per_e];
         let mut gt_sc = Vec::with_capacity(e_local * n_sc);
         let mut up_sc = Vec::with_capacity(e_local * n_sc);
         let mut dn_sc = Vec::with_capacity(e_local * n_sc);
@@ -391,21 +381,6 @@ impl Tfq5SwigluLayerHost {
                 md.name
             );
 
-            for (m, dst_w) in [(mg, &mut gt_w), (mu, &mut up_w), (md, &mut dn_w)] {
-                let rel_b0 = ((m.word_off - first_word) as usize) * 4;
-                let rel_b1 = rel_b0 + m.word_count * 4;
-                let slice_b = &raw_w[rel_b0..rel_b1];
-                let got_h = xxh64(slice_b, 0);
-                ensure!(
-                    got_h == m.weight_xxh64,
-                    "{}: XXH64 mismatch on {} ({got_h:#018x} != {:#018x})",
-                    path.display(),
-                    m.name,
-                    m.weight_xxh64
-                );
-                dst_w.extend(slice_b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
-            }
-
             gt_sc.extend_from_slice(&all_scales[mg.sc_off..mg.sc_off + n_sc]);
             up_sc.extend_from_slice(&all_scales[mu.sc_off..mu.sc_off + n_sc]);
             dn_sc.extend_from_slice(&all_scales[md.sc_off..md.sc_off + n_sc]);
@@ -417,6 +392,53 @@ impl Tfq5SwigluLayerHost {
             dn_su.extend_from_slice(&all_susv[md.su_off..md.su_off + moe_ni]);
             dn_sv.extend_from_slice(&all_susv[md.sv_off..md.sv_off + hidden]);
         }
+
+        // Parallel direct `pread` straight into `gt_w` / `up_w` / `dn_w` with in-place XXH64
+        // verification (eliminates the full-layer `raw_w` staging buffer and LE byte-swap copy).
+        let n_workers = crate::load_pf::tfq5_io_workers(e_local);
+        let band_e = e_local.div_ceil(n_workers);
+        std::thread::scope(|sc| -> Result<()> {
+            let mut handles = Vec::with_capacity(n_workers);
+            let gt_bands = gt_w.chunks_mut(band_e * gt_words_per_e);
+            let up_bands = up_w.chunks_mut(band_e * up_words_per_e);
+            let dn_bands = dn_w.chunks_mut(band_e * dn_words_per_e);
+            for (b_idx, ((gt_b, up_b), dn_b)) in gt_bands.zip(up_bands).zip(dn_bands).enumerate() {
+                let le0 = b_idx * band_e;
+                let le1 = (le0 + band_e).min(e_local);
+                let metas_ref = &metas;
+                handles.push(sc.spawn(move || -> Result<()> {
+                    for local_i in 0..(le1 - le0) {
+                        let e = e0 + le0 + local_i;
+                        let mg = &metas_ref[3 * e];
+                        let mu = &metas_ref[3 * e + 1];
+                        let md = &metas_ref[3 * e + 2];
+                        let gs = &mut gt_b[local_i * gt_words_per_e..(local_i + 1) * gt_words_per_e];
+                        let us = &mut up_b[local_i * up_words_per_e..(local_i + 1) * up_words_per_e];
+                        let ds = &mut dn_b[local_i * dn_words_per_e..(local_i + 1) * dn_words_per_e];
+                        for (m, dst) in [(mg, gs), (mu, us), (md, ds)] {
+                            let byte_off = m.word_off.checked_mul(4)
+                                .and_then(|b| off_weights.checked_add(b))
+                                .ok_or_else(|| anyhow::anyhow!("{}: weight byte offset overflow on {}", path.display(), m.name))?;
+                            crate::load_pf::pread_u32_into(file, byte_off, dst, PREAD_CHUNK_BYTES)
+                                .with_context(|| format!("pread tfp5_weights {} off={byte_off}", m.name))?;
+                            let got_h = xxh64(bytemuck::cast_slice(dst), 0);
+                            ensure!(
+                                got_h == m.weight_xxh64,
+                                "{}: XXH64 mismatch on {} ({got_h:#018x} != {:#018x})",
+                                path.display(),
+                                m.name,
+                                m.weight_xxh64
+                            );
+                        }
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                h.join().map_err(|_| anyhow::anyhow!("flint tfq5 reader thread panicked"))??;
+            }
+            Ok(())
+        })?;
 
         Ok(Self {
             e_local,

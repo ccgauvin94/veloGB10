@@ -291,6 +291,8 @@ pub use self::sampling::*;
 mod scratch;
 pub use self::scratch::*;
 mod slot_state;
+pub use self::slot_state::{Exl3AliasPlan, Exl3AliasRange};
+pub(crate) use self::slot_state::lazy_vmm_aligned_max_pos;
 mod stage;
 mod spec_pass;
 pub(crate) use self::spec_pass::*;
@@ -633,6 +635,13 @@ pub struct FwdModel {
     /// KVPOOL: per slot, the rows of the POOLED-key planes mapped (>= vmm_rows: a multi-lane scorer reads a short
     /// lane's pooled blocks out to the longest lane of its group — `vmm_ensure_pooled`).
     vmm_pool_rows: Vec<std::sync::atomic::AtomicUsize>,
+    /// KVPOOL (Tier 2C): monotonic high-water rows per slot (never zeroed by privatization or alias
+    /// rollback; reduced only by `vmm_truncate` so idle eviction & truncation can never leak pages).
+    vmm_hw_rows: Vec<std::sync::atomic::AtomicUsize>,
+    vmm_hw_pool_rows: Vec<std::sync::atomic::AtomicUsize>,
+    /// Pre-allocated 2 MiB staging buffer for straddling-page COW privatization (lazy mode only;
+    /// zero runtime `cuMemAlloc` under UMA pressure).
+    vmm_cow_buf: Option<CudaSlice<u8>>,
     kv_fmt: u32,
     max_pos: usize,
     pub bytes_per_round: u64,
@@ -738,6 +747,55 @@ pub struct FwdModel {
     /// two-stage df2 head (gpu.rs `build_df2_q_head` recipe, ported 2026-10-18). Plain bf16
     /// borrow costs ~126 ms/round through `gemm_binv_b`; coarse-NVFP4 + exact bf16 re-rank ~3 ms.
     df2_q_head: std::sync::OnceLock<Option<(cudarc::driver::CudaSlice<u8>, cudarc::driver::CudaSlice<u8>, cudarc::driver::CudaSlice<f32>)>>,
+    /// UMA-HiDraft trunk middle full-attention layer buffers (`--hidraft auto|on`).
+    hidraft: std::sync::OnceLock<Option<Exl3Hidraft>>,
+}
+
+/// UMA-HiDraft trunk-side middle full-attention buffers for EXL3 / FP4L (`ST-SPEC-050`).
+pub(super) struct Exl3Hidraft {
+    pub mid_att_i: usize,
+    pub stage_scores: CudaSlice<f32>,          // [MTP_MAX_K + 1, page_stride]
+    pub page_stride: usize,
+    pub k_page_mean: Option<CudaSlice<u16>>,   // Dense-GQA only: [width, nkv_local, page_stride, hd] f16
+}
+
+impl FwdModel {
+    /// Ensure UMA-HiDraft trunk staging + optional dense-GQA `k_page_mean` are allocated once
+    /// (called before graph capture so pointers stay fixed inside CUDA graphs).
+    pub(super) fn ensure_hidraft(&self) -> Option<&Exl3Hidraft> {
+        if self.df2_sink.is_none() || !crate::hidraft::enabled() {
+            return None;
+        }
+        self.hidraft.get_or_init(|| {
+            let arch_cap = crate::hidraft::archive_cap_for(self.max_pos);
+            if arch_cap == 0 || self.k_cache.is_empty() {
+                return None;
+            }
+            let mid_att_i = self.k_cache.len() / 2;
+            let page_stride = crate::hidraft::pages_for(arch_cap);
+            let max_cols = MTP_MAX_K + 1;
+            let stage_scores = self.dev.alloc_zeros::<f32>(max_cols * page_stride).ok()?;
+            let k_page_mean = if self.cfg.has_indexer() {
+                None
+            } else {
+                let nkv = self.tc.num_kv_heads;
+                let hd = self.tc.head_dim;
+                let elems = self.width.max(1) * nkv * page_stride * hd;
+                Some(self.dev.alloc_zeros::<u16>(elems).ok()?)
+            };
+            let _ = self.dev.synchronize();
+            Some(Exl3Hidraft { mid_att_i, stage_scores, page_stride, k_page_mean })
+        }).as_ref()
+    }
+
+    /// Device pointer + page stride of `stage_scores` if UMA-HiDraft trunk scoring is active.
+    #[inline]
+    pub fn hidraft_stage_ptr(&self) -> Option<(u64, usize)> {
+        self.hidraft
+            .get()
+            .and_then(|o| o.as_ref())
+            .map(|h| (*h.stage_scores.device_ptr() as u64, h.page_stride))
+    }
 }
 // CUstream is an opaque handle; the stream is created by this model, used only from
 // the owning scheduler thread, and destroyed with the device. Same contract as

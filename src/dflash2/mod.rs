@@ -248,7 +248,18 @@ pub const QWEN4_35B_DWARP_V1_SHA256: &str =
 /// Header-verified 2026-12-05.
 pub const QWEN4_35B_DWARP_V2_SHA256: &str =
     "10fcdc13743424d216e887d6ed11a2cea6712ccddac36023b98ff452d3e8459d";
-pub const KNOWN_SHA256: [&str; 7] = [
+/// `doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-VeloQ2` — target-matched P2 Direct-Leviathan fine-tune
+/// of `DWarp-v2` against real `VeloQ2` trunk taps & full-vocab logits (400,706,865 params BF16,
+/// exact 97-tensor `qwen4-dwarp-v1` contract, `max|W| = 3.453`, 0 NaN/Inf). Verified 2026-12-21.
+pub const QWEN4_35B_DWARP_V2_VELOQ2_SHA256: &str =
+    "5b5b5fb1feabafab7a389131c343a5f66fa97d4bd5900ddd2d5d885693fd1f25";
+/// `incoai/Qwen3.6-35B-A3B-DFlash2` — the Qwen3.6-35B-A3B non-causal block-8 DFlash2 drafter
+/// (6 layers, hidden 2048, heads 32/8x128, inter 6144, taps [1,6,11,16,22,27,32,37], mask 248077,
+/// conv_group 16, conv_kernel 2, selector_rank 256, selector_top_k 16, is_causal=false).
+/// Header-verified 2026-12-16.
+pub const QWEN36_35B_DFLASH2_SHA256: &str =
+    "d1f16c0ff85afbe6166fabfae998af3ec16fa11da87da4391b5e0e0a7c796a4d";
+pub const KNOWN_SHA256: [&str; 9] = [
     REAL_SHA256,
     RTNCAL_SHA256,
     ORNITH_SHA256,
@@ -256,6 +267,8 @@ pub const KNOWN_SHA256: [&str; 7] = [
     QWEN4_35B_SHA256,
     QWEN4_35B_DWARP_V1_SHA256,
     QWEN4_35B_DWARP_V2_SHA256,
+    QWEN4_35B_DWARP_V2_VELOQ2_SHA256,
+    QWEN36_35B_DFLASH2_SHA256,
 ];
 
 /// DWarp-v1 Carry-Over Draft Edit mode:

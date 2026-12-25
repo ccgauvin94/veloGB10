@@ -55,7 +55,7 @@ pub fn dflash2(source: &Path, target: &Path, out: &Path, calib: &Path,
     let prime = std::sync::Arc::new(Df2PrimeSink::new(gpu.gptq_dev(), opts.seqlen));
     gpu.set_df2_prime_sink(prime.clone());
     let mut pool = Pool::new(gpu.gptq_dev().clone());
-    let mut state = gpu.new_batch_state(1, 1, opts.seqlen);
+    let mut state = gpu.new_batch_state(1, 1, opts.seqlen)?;
     println!("[gptq-df2] cache: {} samples × {} W4A4-prefill tokens → {}",
              samples.len(), opts.seqlen, cache.display());
     for (si, toks) in samples.iter().enumerate() {

@@ -176,6 +176,215 @@ impl PleTableMeta {
     }
 }
 
+/// ModelOpt sharded NVFP4 PLE metadata discovered directly from `model.safetensors.index.json`
+/// (`model.language_model.layers.{ple_layer}.ple.ple_embedding.ngram_embedding.shard_{0..N-1}.{weight,weight_scale}`
+/// + `weight_scale_2`), enabling zero-conversion boot of ModelOpt FP4-Local checkpoints (e.g.
+/// `nvidia/Qwen4-35B-A3B-FP4-Local`).
+#[derive(Clone, Debug)]
+pub struct PleNvfp4ShardLoc {
+    pub w_file: std::path::PathBuf,
+    pub w_offset: u64,
+    pub s_file: std::path::PathBuf,
+    pub s_offset: u64,
+    pub rows: usize,
+    /// Reciprocal global scale for `ple_dequant_rows_b` (`w = e2m1 * e4m3 / inv_gs`, so `inv_gs = 1 / weight_scale_2`).
+    pub inv_gs: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct PleNvfp4ShardedMeta {
+    pub dim: usize,
+    pub record_bytes: usize,
+    pub rows_per_shard: usize,
+    pub total_rows: usize,
+    pub shards: Vec<PleNvfp4ShardLoc>,
+    pub shard_global_scales: Vec<f32>,
+}
+
+impl PleNvfp4ShardedMeta {
+    pub fn discover(model_dir: &Path, ple_layer: usize) -> anyhow::Result<Option<Self>> {
+        use std::io::Read;
+        use std::os::unix::fs::FileExt;
+        let idx_path = model_dir.join("model.safetensors.index.json");
+        if !idx_path.is_file() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(&idx_path)?;
+        let v: serde_json::Value = serde_json::from_str(&raw)?;
+        let Some(wm) = v.get("weight_map").and_then(|x| x.as_object()) else { return Ok(None); };
+        let prefix_ng = format!("model.language_model.layers.{ple_layer}.ple.ple_embedding.ngram_embedding.shard_");
+        let prefix_direct = format!("model.language_model.layers.{ple_layer}.ple.ple_embedding.shard_");
+        let mut by_idx: Vec<(usize, String, String, String)> = Vec::new();
+        for (k, fv) in wm {
+            let matched = k.strip_prefix(&prefix_ng).map(|r| (r, &prefix_ng))
+                .or_else(|| k.strip_prefix(&prefix_direct).map(|r| (r, &prefix_direct)));
+            if let Some((rest, pref)) = matched {
+                if let Some(num_s) = rest.strip_suffix(".weight") {
+                    if let (Ok(idx), Some(fname)) = (num_s.parse::<usize>(), fv.as_str()) {
+                        let stem = format!("{pref}{num_s}");
+                        by_idx.push((idx, k.clone(), stem, fname.to_string()));
+                    }
+                }
+            }
+        }
+        if by_idx.is_empty() {
+            return Ok(None);
+        }
+        by_idx.sort_by_key(|x| x.0);
+        let mut hdr_cache: HashMap<String, (u64, serde_json::Value)> = HashMap::new();
+        fn ensure_hdr(hdr_cache: &mut HashMap<String, (u64, serde_json::Value)>, model_dir: &Path, fname: &str) -> anyhow::Result<()> {
+            use std::io::Read;
+            if !hdr_cache.contains_key(fname) {
+                let p = model_dir.join(fname);
+                let mut f = std::fs::File::open(&p)?;
+                let mut lenb = [0u8; 8];
+                f.read_exact(&mut lenb)?;
+                let hlen = u64::from_le_bytes(lenb);
+                anyhow::ensure!(hlen > 0 && hlen <= (1 << 28), "{}: bad safetensors header length {hlen}", p.display());
+                let mut hbuf = vec![0u8; hlen as usize];
+                f.read_exact(&mut hbuf)?;
+                let hj: serde_json::Value = serde_json::from_slice(&hbuf)?;
+                hdr_cache.insert(fname.to_string(), (8 + hlen, hj));
+            }
+            Ok(())
+        }
+        // Peek shard 0: only claim U8 NVFP4 shards (BF16/FP8 fall through to PleBf16Meta).
+        ensure_hdr(&mut hdr_cache, model_dir, &by_idx[0].3)?;
+        let dt0 = hdr_cache[&by_idx[0].3].1.get(&by_idx[0].1)
+            .and_then(|m| m.get("dtype")).and_then(|d| d.as_str()).unwrap_or("");
+        if dt0 != "U8" {
+            return Ok(None);
+        }
+
+        let read_scalar_f32 = |hdr_cache: &mut HashMap<String, (u64, serde_json::Value)>, key: &str, fname: &str| -> anyhow::Result<f32> {
+            ensure_hdr(hdr_cache, model_dir, fname)?;
+            let (base, hj) = &hdr_cache[fname];
+            let smeta = hj.get(key).ok_or_else(|| anyhow::anyhow!("{fname}: missing {key}"))?;
+            let sdt = smeta["dtype"].as_str().unwrap_or("");
+            let soffs = smeta["data_offsets"].as_array().ok_or_else(|| anyhow::anyhow!("{key}: missing data_offsets"))?;
+            let so0 = soffs[0].as_u64().unwrap();
+            let so1 = soffs[1].as_u64().unwrap();
+            let blen = (so1 - so0) as usize;
+            let mut sb = vec![0u8; blen];
+            std::fs::File::open(model_dir.join(fname))?.read_exact_at(&mut sb, base + so0)?;
+            let val = match sdt {
+                "F32" if blen >= 4 => f32::from_le_bytes(sb[..4].try_into().unwrap()),
+                "BF16" if blen >= 2 => half::bf16::from_bits(u16::from_le_bytes([sb[0], sb[1]])).to_f32(),
+                "F16" if blen >= 2 => half::f16::from_bits(u16::from_le_bytes([sb[0], sb[1]])).to_f32(),
+                other => anyhow::bail!("{key}: unsupported scale_2 dtype {other} ({blen} bytes)"),
+            };
+            anyhow::ensure!(val.is_finite() && val > 0.0, "{key}: invalid NVFP4 weight_scale_2 {val}");
+            Ok(val)
+        };
+
+        let shared_s2_key_ng = format!("model.language_model.layers.{ple_layer}.ple.ple_embedding.ngram_embedding.weight_scale_2");
+        let shared_s2_key_dir = format!("model.language_model.layers.{ple_layer}.ple.ple_embedding.weight_scale_2");
+        let shared_s2: Option<f32> = if let Some(sf) = wm.get(&shared_s2_key_ng).and_then(|x| x.as_str()) {
+            Some(read_scalar_f32(&mut hdr_cache, &shared_s2_key_ng, sf)?)
+        } else if let Some(sf) = wm.get(&shared_s2_key_dir).and_then(|x| x.as_str()) {
+            Some(read_scalar_f32(&mut hdr_cache, &shared_s2_key_dir, sf)?)
+        } else {
+            None
+        };
+
+        let mut shards = Vec::with_capacity(by_idx.len());
+        let mut shard_global_scales = Vec::with_capacity(by_idx.len());
+        let mut dim = 0usize;
+        let mut rows_per_shard = 0usize;
+        let mut total_rows = 0usize;
+        for (expected, (idx, wname, stem, wfname)) in by_idx.into_iter().enumerate() {
+            anyhow::ensure!(idx == expected, "NVFP4 PLE shards non-contiguous: expected {expected}, got {idx}");
+            ensure_hdr(&mut hdr_cache, model_dir, &wfname)?;
+            let (w_base, whj) = &hdr_cache[&wfname];
+            let wmeta = whj.get(&wname).ok_or_else(|| anyhow::anyhow!("{wfname}: missing {wname}"))?;
+            let wdt = wmeta["dtype"].as_str().unwrap_or("");
+            anyhow::ensure!(wdt == "U8", "{wname}: expected U8 NVFP4 PLE shard, got {wdt}");
+            let wshape = wmeta["shape"].as_array().ok_or_else(|| anyhow::anyhow!("{wname}: missing shape"))?;
+            anyhow::ensure!(wshape.len() == 2, "{wname}: expected 2D shape");
+            let r = wshape[0].as_u64().unwrap() as usize;
+            let k2 = wshape[1].as_u64().unwrap() as usize;
+            let d = k2 * 2;
+            anyhow::ensure!(d > 0 && d % crate::quant::BLOCK == 0, "{wname}: dim {d} not a multiple of 16");
+            let woffs = wmeta["data_offsets"].as_array().ok_or_else(|| anyhow::anyhow!("{wname}: missing data_offsets"))?;
+            let (wo0, wo1) = (woffs[0].as_u64().unwrap(), woffs[1].as_u64().unwrap());
+            anyhow::ensure!((wo1 - wo0) as usize == r * k2, "{wname}: weight byte len mismatch");
+            let w_offset = w_base + wo0;
+
+            let sname = format!("{stem}.weight_scale");
+            let sfname = wm.get(&sname).and_then(|x| x.as_str())
+                .ok_or_else(|| anyhow::anyhow!("NVFP4 PLE shard {wname} missing sibling {sname}"))?
+                .to_string();
+            ensure_hdr(&mut hdr_cache, model_dir, &sfname)?;
+            let (s_base, shj) = &hdr_cache[&sfname];
+            let smeta = shj.get(&sname).ok_or_else(|| anyhow::anyhow!("{sfname}: missing {sname}"))?;
+            let sdt = smeta["dtype"].as_str().unwrap_or("");
+            anyhow::ensure!(sdt == "F8_E4M3" || sdt == "U8", "{sname}: expected F8_E4M3/U8 scale, got {sdt}");
+            let sshape = smeta["shape"].as_array().ok_or_else(|| anyhow::anyhow!("{sname}: missing shape"))?;
+            anyhow::ensure!(sshape.len() == 2 && sshape[0].as_u64().unwrap() as usize == r
+                && sshape[1].as_u64().unwrap() as usize == d / crate::quant::BLOCK,
+                "{sname}: scale shape {sshape:?} != [{r}, {}]", d / crate::quant::BLOCK);
+            let soffs = smeta["data_offsets"].as_array().ok_or_else(|| anyhow::anyhow!("{sname}: missing data_offsets"))?;
+            let (so0, so1) = (soffs[0].as_u64().unwrap(), soffs[1].as_u64().unwrap());
+            anyhow::ensure!((so1 - so0) as usize == r * (d / crate::quant::BLOCK), "{sname}: scale byte len mismatch");
+            let s_offset = s_base + so0;
+
+            let s2_key = format!("{stem}.weight_scale_2");
+            let s2 = if let Some(s2f) = wm.get(&s2_key).and_then(|x| x.as_str()) {
+                read_scalar_f32(&mut hdr_cache, &s2_key, s2f)?
+            } else {
+                shared_s2.ok_or_else(|| anyhow::anyhow!("NVFP4 PLE shard {wname} missing {s2_key} and shared weight_scale_2"))?
+            };
+            let inv_gs = 1.0f32 / s2;
+
+            if dim == 0 {
+                dim = d;
+                rows_per_shard = r;
+            } else {
+                anyhow::ensure!(d == dim && r == rows_per_shard,
+                    "{wname}: inconsistent shard shape [{r}, {d}] vs [{rows_per_shard}, {dim}]");
+            }
+            total_rows += r;
+            shard_global_scales.push(inv_gs);
+            shards.push(PleNvfp4ShardLoc {
+                w_file: model_dir.join(&wfname),
+                w_offset,
+                s_file: model_dir.join(&sfname),
+                s_offset,
+                rows: r,
+                inv_gs,
+            });
+        }
+        let record_bytes = crate::quant::ple_nvfp4_rec_bytes(dim);
+        Ok(Some(Self { dim, record_bytes, rows_per_shard, total_rows, shards, shard_global_scales }))
+    }
+
+    /// Read one ModelOpt NVFP4 shard's `weight` + `weight_scale` tensors and interleave them into
+    /// `[rows * rec_bytes]` row records (`[dim/2 nibbles | dim/16 E4M3 scales | zero pad]`).
+    pub fn interleave_shard_into(sh: &PleNvfp4ShardLoc, dim: usize, rec_bytes: usize, dst: &mut [u8]) -> anyhow::Result<()> {
+        use std::os::unix::fs::FileExt;
+        let qw_b = dim / 2;
+        let sc_b = dim / crate::quant::BLOCK;
+        anyhow::ensure!(dst.len() == sh.rows * rec_bytes, "interleave_shard_into dst len mismatch");
+        let mut w_raw = vec![0u8; sh.rows * qw_b];
+        let mut s_raw = vec![0u8; sh.rows * sc_b];
+        let wf = std::fs::File::open(&sh.w_file)?;
+        wf.read_exact_at(&mut w_raw, sh.w_offset)?;
+        crate::cluster::evict_file_cache(&wf, sh.w_offset as i64, w_raw.len() as i64);
+        let sf = std::fs::File::open(&sh.s_file)?;
+        sf.read_exact_at(&mut s_raw, sh.s_offset)?;
+        crate::cluster::evict_file_cache(&sf, sh.s_offset as i64, s_raw.len() as i64);
+        for r in 0..sh.rows {
+            let rec = &mut dst[r * rec_bytes..(r + 1) * rec_bytes];
+            rec[..qw_b].copy_from_slice(&w_raw[r * qw_b..(r + 1) * qw_b]);
+            rec[qw_b..qw_b + sc_b].copy_from_slice(&s_raw[r * sc_b..(r + 1) * sc_b]);
+            if qw_b + sc_b < rec_bytes {
+                rec[qw_b + sc_b..].fill(0);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Raw BF16 sharded PLE metadata discovered directly from `model.safetensors.index.json`
 /// (`model.language_model.layers.{ple_layer}.ple.ple_embedding.shard_{0..N-1}.weight`), enabling
 /// zero-conversion boot of raw Hugging Face BF16 `qwen4_moe` / `qwen4_exp` checkpoints.
@@ -439,15 +648,128 @@ impl PleBf16Ssd {
     }
 }
 
-/// SSD-resident PLE table: records are read on demand with `pread`. The file stays on disk; the
-/// OS page cache is the only caching layer (the hot n-grams of a conversation are a few MB).
+/// `O_DIRECT` + `io_uring` `READ_FIXED` batch reader for [`PleSsd`] (zero OS page-cache growth,
+/// single-syscall batch submission for 16–64 PLE misses/token; transparent fallback to `pread`).
+struct PleUringReader {
+    _o_direct_file: std::fs::File,
+    fd: i32,
+    ring: crate::tier_io::uring::Ring,
+    stage: crate::tier_io::uring::AlignedBuf,
+    depth: usize,
+    fixed_file: bool,
+    fixed_bufs: bool,
+}
+
+impl PleUringReader {
+    const SLOT_BYTES: usize = 8192;
+
+    fn try_open(path: &Path, depth: usize) -> Option<Self> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(path)
+            .ok()?;
+        let fd = f.as_raw_fd();
+        let mut ring = crate::tier_io::uring::Ring::new(depth.next_power_of_two().max(64) as u32).ok()?;
+        let stage = crate::tier_io::uring::AlignedBuf::new(depth * Self::SLOT_BYTES);
+        let fixed_file = ring.register_files(&[fd]).is_ok();
+        let iov = [stage.as_iovec()];
+        let fixed_bufs = unsafe { ring.register_buffers(&iov) }.is_ok();
+        Some(Self {
+            _o_direct_file: f,
+            fd,
+            ring,
+            stage,
+            depth,
+            fixed_file,
+            fixed_bufs,
+        })
+    }
+
+    fn read_misses(
+        &mut self,
+        fallback_file: &std::fs::File,
+        misses: &[(usize, i64)],
+        rb: usize,
+        out: &mut [u8],
+    ) -> anyhow::Result<()> {
+        let stage_ptr = self.stage.as_mut_ptr();
+        let fd_arg = if self.fixed_file { 0i32 } else { self.fd };
+        let mut pos = 0usize;
+        while pos < misses.len() {
+            let take = (misses.len() - pos).min(self.depth);
+            let mut metas: Vec<(usize, usize, u64)> = Vec::with_capacity(take);
+            for j in 0..take {
+                let (out_i, row_id) = misses[pos + j];
+                let abs_off = (row_id as u64) * (rb as u64);
+                let aligned_off = abs_off & !4095u64;
+                let intra = (abs_off - aligned_off) as usize;
+                let aligned_len = ((intra + rb + 4095) & !4095) as u32;
+                metas.push((out_i, intra, abs_off));
+                let slot_ptr = unsafe { stage_ptr.add(j * Self::SLOT_BYTES) };
+                let ok = if self.fixed_bufs {
+                    self.ring.push_read_fixed(
+                        fd_arg,
+                        slot_ptr,
+                        aligned_len,
+                        aligned_off,
+                        0,
+                        j as u64,
+                        self.fixed_file,
+                        0,
+                    )
+                } else {
+                    self.ring.push_read_ex(
+                        fd_arg,
+                        slot_ptr,
+                        aligned_len,
+                        aligned_off,
+                        j as u64,
+                        self.fixed_file,
+                        0,
+                    )
+                };
+                anyhow::ensure!(ok, "ple io_uring SQ full at {j}/{take}");
+            }
+            self.ring.submit_and_wait(take as u32)?;
+            let mut got = 0usize;
+            while got < take {
+                if let Some((ud, res)) = self.ring.pop() {
+                    let j = ud as usize;
+                    let (out_i, intra, abs_off) = metas[j];
+                    let dst = &mut out[out_i * rb..(out_i + 1) * rb];
+                    if res >= (intra + rb) as i32 {
+                        let src = unsafe {
+                            std::slice::from_raw_parts(stage_ptr.add(j * Self::SLOT_BYTES + intra), rb)
+                        };
+                        dst.copy_from_slice(src);
+                    } else {
+                        fallback_file.read_exact_at(dst, abs_off)?;
+                    }
+                    got += 1;
+                } else {
+                    self.ring.submit_and_wait((take - got) as u32)?;
+                }
+            }
+            pos += take;
+        }
+        Ok(())
+    }
+}
+
+/// SSD-resident PLE table: reads misses via `tier_io` `O_DIRECT` + `io_uring` `READ_FIXED` when
+/// supported on the backing NVMe, falling back seamlessly to multi-threaded `pread`.
 pub struct PleSsd {
     file: std::fs::File,
     /// Actual backing file path (local NVMe staged cache path when auto-staged from NAS/HDD, else `meta.file`).
     pub backing_path: std::path::PathBuf,
     pub meta: PleTableMeta,
-    /// Reads in flight per gather: one thread per `rows_per_thread` records.
+    /// Reads in flight per gather: one thread per `rows_per_thread` records (fallback path).
     threads: usize,
+    /// Optional `O_DIRECT` + `io_uring` `READ_FIXED` batch reader (local NVMe fast path).
+    uring: Option<parking_lot::Mutex<PleUringReader>>,
     /// Optional application-level cache of the last records (row -> record, first `record_bytes` valid).
     cache: parking_lot::Mutex<HashMap<i64, [u8; 128]>>,
     cache_cap: usize,
@@ -472,7 +794,12 @@ impl PleSsd {
         };
         let threads = crate::opts::var(crate::opt!("ple-ssd-threads")).ok().and_then(|v| v.parse().ok()).unwrap_or(32usize).max(1);
         let cache_cap = crate::opts::var(crate::opt!("ple-ssd-cache-rows")).ok().and_then(|v| v.parse().ok()).unwrap_or(1usize << 18);
-        Ok(Self { file, backing_path, meta, threads, cache: parking_lot::Mutex::new(HashMap::new()), cache_cap,
+        let uring = if meta.record_bytes <= 4096 {
+            PleUringReader::try_open(&backing_path, 64).map(parking_lot::Mutex::new)
+        } else {
+            None
+        };
+        Ok(Self { file, backing_path, meta, threads, uring, cache: parking_lot::Mutex::new(HashMap::new()), cache_cap,
                   stats: parking_lot::Mutex::new(PleSsdStats::default()) })
     }
 
@@ -491,31 +818,35 @@ impl PleSsd {
                 else { misses.push((i, r)); }
             }
         }
-        // 2. pread the misses, fanned out over threads (each thread owns disjoint output rows).
+        // 2. Read misses via tier_io O_DIRECT + io_uring READ_FIXED when active, else pread fan-out.
         if !misses.is_empty() {
             let total = self.meta.total_rows as i64;
             for &(_, r) in &misses { anyhow::ensure!(r >= 0 && r < total, "PLE row {r} out of range [0,{total})"); }
-            let nthr = self.threads.min(misses.len());
-            let per = misses.len().div_ceil(nthr);
-            let file = &self.file;
-            let out_ptr = out.as_mut_ptr() as usize;
-            let res: Vec<std::io::Result<()>> = std::thread::scope(|sc| {
-                let hs: Vec<_> = misses.chunks(per).map(|chunk| {
-                    sc.spawn(move || -> std::io::Result<()> {
-                        use std::os::unix::io::AsRawFd;
-                        for &(_, r) in chunk {
-                            unsafe { libc::posix_fadvise(file.as_raw_fd(), r * rb as i64, rb as i64, libc::POSIX_FADV_WILLNEED); }
-                        }
-                        for &(i, r) in chunk {
-                            let dst = unsafe { std::slice::from_raw_parts_mut((out_ptr + i * rb) as *mut u8, rb) };
-                            file.read_exact_at(dst, r as u64 * rb as u64)?;
-                        }
-                        Ok(())
-                    })
-                }).collect();
-                hs.into_iter().map(|h| h.join().expect("ple ssd thread")).collect()
-            });
-            for r in res { r?; }
+            if let Some(ref u) = self.uring {
+                u.lock().read_misses(&self.file, &misses, rb, out)?;
+            } else {
+                let nthr = self.threads.min(misses.len());
+                let per = misses.len().div_ceil(nthr);
+                let file = &self.file;
+                let out_ptr = out.as_mut_ptr() as usize;
+                let res: Vec<std::io::Result<()>> = std::thread::scope(|sc| {
+                    let hs: Vec<_> = misses.chunks(per).map(|chunk| {
+                        sc.spawn(move || -> std::io::Result<()> {
+                            use std::os::unix::io::AsRawFd;
+                            for &(_, r) in chunk {
+                                unsafe { libc::posix_fadvise(file.as_raw_fd(), r * rb as i64, rb as i64, libc::POSIX_FADV_WILLNEED); }
+                            }
+                            for &(i, r) in chunk {
+                                let dst = unsafe { std::slice::from_raw_parts_mut((out_ptr + i * rb) as *mut u8, rb) };
+                                file.read_exact_at(dst, r as u64 * rb as u64)?;
+                            }
+                            Ok(())
+                        })
+                    }).collect();
+                    hs.into_iter().map(|h| h.join().expect("ple ssd thread")).collect()
+                });
+                for r in res { r?; }
+            }
             let mut c = self.cache.lock();
             if c.len() + misses.len() > self.cache_cap { c.clear(); }
             for &(i, r) in &misses {
@@ -527,6 +858,339 @@ impl PleSsd {
         let mut s = self.stats.lock();
         s.gathers += 1; s.rows += rows.len() as u64; s.cache_hits += hits;
         s.read_ns += t0.elapsed().as_nanos() as u64;
+        Ok(())
+    }
+}
+
+/// Host-RAM-resident PLE table (`--ple-offload ram` / discrete `--ple-offload auto`):
+/// - On discrete GPUs (`!is_integrated_uma()`), tries `cuMemHostAlloc(DEVICEMAP | PORTABLE)` first
+///   so GPU kernels (`ple_gather_rows_b` / `ple_gather_fp8_b`) read rows directly over PCIe with
+///   **0 bytes VRAM** and **100% full CUDA-graph capture**.
+/// - If pinned host allocation fails (e.g., restricted container `RLIMIT_MEMLOCK`) or when pinning
+///   is disabled (UMA), falls back transparently to anonymous `mmap` + `MADV_HUGEPAGE` Host RAM
+///   with zero-syscall, zero-disk-I/O `gather()` (`0-ULP` bit-identical to resident/SSD PLE).
+pub struct PleHostBuf {
+    host_ptr: *mut u8,
+    len: usize,
+    /// Non-zero GPU device pointer iff allocated via `cuMemHostAlloc(DEVICEMAP | PORTABLE)`.
+    dev_ptr: u64,
+    cuda_pinned: bool,
+    pub total_rows: usize,
+    pub record_bytes: usize,
+}
+
+unsafe impl Send for PleHostBuf {}
+unsafe impl Sync for PleHostBuf {}
+
+impl Drop for PleHostBuf {
+    fn drop(&mut self) {
+        if self.host_ptr.is_null() || self.len == 0 {
+            return;
+        }
+        if self.cuda_pinned {
+            unsafe {
+                let _ = cudarc::driver::sys::cuMemFreeHost(self.host_ptr as *mut std::ffi::c_void);
+            }
+        } else {
+            unsafe {
+                let _ = libc::munmap(self.host_ptr as *mut libc::c_void, self.len);
+            }
+        }
+        self.host_ptr = std::ptr::null_mut();
+        self.len = 0;
+        self.dev_ptr = 0;
+    }
+}
+
+impl PleHostBuf {
+    fn alloc_backing(
+        dev: Option<&cudarc::driver::CudaDevice>,
+        total_rows: usize,
+        record_bytes: usize,
+        try_pin_devicemap: bool,
+    ) -> anyhow::Result<Self> {
+        let len = total_rows.checked_mul(record_bytes)
+            .ok_or_else(|| anyhow::anyhow!("PLE host RAM size overflow ({total_rows} * {record_bytes})"))?;
+        anyhow::ensure!(len > 0, "PLE host RAM allocation must be non-empty");
+        if try_pin_devicemap {
+            if let Some(d) = dev {
+                if d.bind_to_thread().is_ok() {
+                    use cudarc::driver::sys;
+                    let mut host: *mut std::ffi::c_void = std::ptr::null_mut();
+                    let flags = (sys::CU_MEMHOSTALLOC_DEVICEMAP | sys::CU_MEMHOSTALLOC_PORTABLE) as u32;
+                    let r0 = unsafe { sys::cuMemHostAlloc(&mut host, len, flags) };
+                    if r0 == sys::CUresult::CUDA_SUCCESS && !host.is_null() {
+                        let mut dptr: sys::CUdeviceptr = 0;
+                        let r1 = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dptr, host, 0) };
+                        if r1 == sys::CUresult::CUDA_SUCCESS && dptr != 0 {
+                            return Ok(Self {
+                                host_ptr: host as *mut u8,
+                                len,
+                                dev_ptr: dptr as u64,
+                                cuda_pinned: true,
+                                total_rows,
+                                record_bytes,
+                            });
+                        }
+                        unsafe { let _ = sys::cuMemFreeHost(host); }
+                    }
+                }
+            }
+        }
+        // Pageable anonymous mmap with THP hint (no RLIMIT_MEMLOCK requirement; clean munmap on Drop).
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        anyhow::ensure!(
+            ptr != libc::MAP_FAILED && !ptr.is_null(),
+            "mmap({len} B) for Host-RAM PLE failed: {}",
+            std::io::Error::last_os_error()
+        );
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let _ = libc::madvise(ptr, len, libc::MADV_HUGEPAGE);
+        }
+        Ok(Self {
+            host_ptr: ptr as *mut u8,
+            len,
+            dev_ptr: 0,
+            cuda_pinned: false,
+            total_rows,
+            record_bytes,
+        })
+    }
+
+    #[inline]
+    pub fn dev_ptr(&self) -> Option<u64> {
+        (self.cuda_pinned && self.dev_ptr != 0).then_some(self.dev_ptr)
+    }
+
+    #[inline]
+    pub fn len_bytes(&self) -> usize { self.len }
+
+    #[inline]
+    pub fn is_pinned_devicemap(&self) -> bool { self.cuda_pinned && self.dev_ptr != 0 }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.host_ptr, self.len) }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.host_ptr, self.len) }
+    }
+
+    /// Load an NVFP4 flat PLE file (`ple_ngram_nvfp4.bin`) into Host RAM in parallel,
+    /// evicting OS file page cache per chunk so host memory is never double-counted.
+    pub fn load_nvfp4(
+        dev: Option<&cudarc::driver::CudaDevice>,
+        meta: &PleTableMeta,
+        try_pin_devicemap: bool,
+    ) -> anyhow::Result<Self> {
+        use std::os::unix::fs::FileExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut buf = Self::alloc_backing(dev, meta.total_rows, meta.record_bytes, try_pin_devicemap)?;
+        let total = buf.len;
+        let workers = crate::opts::var(crate::opt!("load-workers"))
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|n| n.clamp(1, 16))
+            .unwrap_or(8);
+        let chunk = (total / workers).max(1);
+        let base_addr = buf.as_mut_slice().as_mut_ptr() as usize;
+        let abort = AtomicBool::new(false);
+        let mut first_err: Option<anyhow::Error> = None;
+        std::thread::scope(|s| {
+            let mut hs = Vec::new();
+            for w in 0..workers {
+                let lo = w * chunk;
+                if lo >= total { break; }
+                let hi = if w + 1 == workers { total } else { (lo + chunk).min(total) };
+                let path = meta.file.clone();
+                let abort = &abort;
+                hs.push(s.spawn(move || -> anyhow::Result<()> {
+                    let f = std::fs::File::open(&path)?;
+                    let step = 32usize << 20;
+                    let mut off = lo;
+                    while off < hi {
+                        if abort.load(Ordering::Relaxed) { return Ok(()); }
+                        let n = (hi - off).min(step);
+                        let dst = unsafe { std::slice::from_raw_parts_mut((base_addr + off) as *mut u8, n) };
+                        if let Err(e) = f.read_exact_at(dst, off as u64) {
+                            abort.store(true, Ordering::Relaxed);
+                            return Err(e.into());
+                        }
+                        crate::cluster::evict_file_cache(&f, off as i64, n as i64);
+                        off += n;
+                    }
+                    Ok(())
+                }));
+            }
+            for h in hs {
+                match h.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => { first_err.get_or_insert(e); }
+                    Err(_) => {
+                        abort.store(true, Ordering::Relaxed);
+                        first_err.get_or_insert(anyhow::anyhow!("PLE host-RAM NVFP4 reader panicked"));
+                    }
+                }
+            }
+        });
+        if let Some(e) = first_err { return Err(e); }
+        if let Ok(f) = std::fs::File::open(&meta.file) { crate::cluster::evict_file_cache(&f, 0, 0); }
+        Ok(buf)
+    }
+
+    /// Load ModelOpt sharded NVFP4 PLE tensors (`shard_{0..N-1}.{weight,weight_scale}`) directly
+    /// into contiguous interleaved `[total_rows * rec_bytes]` Host RAM in parallel.
+    pub fn load_nvfp4_sharded(
+        dev: Option<&cudarc::driver::CudaDevice>,
+        meta: &PleNvfp4ShardedMeta,
+        try_pin_devicemap: bool,
+    ) -> anyhow::Result<Self> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut buf = Self::alloc_backing(dev, meta.total_rows, meta.record_bytes, try_pin_devicemap)?;
+        let base_addr = buf.as_mut_slice().as_mut_ptr() as usize;
+        let dim = meta.dim;
+        let rb = meta.record_bytes;
+        let mut tasks: Vec<(usize, usize, &PleNvfp4ShardLoc)> = Vec::with_capacity(meta.shards.len());
+        let mut off = 0usize;
+        for sh in &meta.shards {
+            let nbytes = sh.rows * rb;
+            tasks.push((off, nbytes, sh));
+            off += nbytes;
+        }
+        let workers = crate::opts::var(crate::opt!("load-workers"))
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|n| n.clamp(1, 16))
+            .unwrap_or(8)
+            .min(tasks.len().max(1));
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let abort = AtomicBool::new(false);
+        let mut first_err: Option<anyhow::Error> = None;
+        std::thread::scope(|s| {
+            let mut hs = Vec::new();
+            for _ in 0..workers {
+                let tasks = &tasks;
+                let next = &next;
+                let abort = &abort;
+                hs.push(s.spawn(move || -> anyhow::Result<()> {
+                    loop {
+                        if abort.load(Ordering::Relaxed) { return Ok(()); }
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= tasks.len() { break; }
+                        let (dst_off, nbytes, sh) = tasks[i];
+                        let dst = unsafe { std::slice::from_raw_parts_mut((base_addr + dst_off) as *mut u8, nbytes) };
+                        if let Err(e) = PleNvfp4ShardedMeta::interleave_shard_into(sh, dim, rb, dst) {
+                            abort.store(true, Ordering::Relaxed);
+                            return Err(e);
+                        }
+                    }
+                    Ok(())
+                }));
+            }
+            for h in hs {
+                match h.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => { first_err.get_or_insert(e); }
+                    Err(_) => {
+                        abort.store(true, Ordering::Relaxed);
+                        first_err.get_or_insert(anyhow::anyhow!("PLE host-RAM NVFP4 sharded reader panicked"));
+                    }
+                }
+            }
+        });
+        if let Some(e) = first_err { return Err(e); }
+        Ok(buf)
+    }
+
+    /// Load sharded raw BF16 or FP8 PLE tensors directly into contiguous Host RAM,
+    /// evicting OS file page cache per shard.
+    pub fn load_bf16_or_fp8(
+        dev: Option<&cudarc::driver::CudaDevice>,
+        meta: &PleBf16Meta,
+        try_pin_devicemap: bool,
+    ) -> anyhow::Result<Self> {
+        use std::os::unix::fs::FileExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut buf = Self::alloc_backing(dev, meta.total_rows, meta.record_bytes, try_pin_devicemap)?;
+        let base_addr = buf.as_mut_slice().as_mut_ptr() as usize;
+        let rb = meta.record_bytes;
+        let mut tasks: Vec<(usize, usize, &PleBf16ShardLoc)> = Vec::with_capacity(meta.shards.len());
+        let mut off = 0usize;
+        for sh in &meta.shards {
+            let nbytes = sh.rows * rb;
+            tasks.push((off, nbytes, sh));
+            off += nbytes;
+        }
+        let workers = crate::opts::var(crate::opt!("load-workers"))
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|n| n.clamp(1, 16))
+            .unwrap_or(8)
+            .min(tasks.len().max(1));
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let abort = AtomicBool::new(false);
+        let mut first_err: Option<anyhow::Error> = None;
+        std::thread::scope(|s| {
+            let mut hs = Vec::new();
+            for _ in 0..workers {
+                let tasks = &tasks;
+                let next = &next;
+                let abort = &abort;
+                hs.push(s.spawn(move || -> anyhow::Result<()> {
+                    loop {
+                        if abort.load(Ordering::Relaxed) { return Ok(()); }
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= tasks.len() { break; }
+                        let (dst_off, nbytes, sh) = tasks[i];
+                        let f = std::fs::File::open(&sh.file)?;
+                        let dst = unsafe { std::slice::from_raw_parts_mut((base_addr + dst_off) as *mut u8, nbytes) };
+                        if let Err(e) = f.read_exact_at(dst, sh.byte_offset) {
+                            abort.store(true, Ordering::Relaxed);
+                            return Err(e.into());
+                        }
+                        crate::cluster::evict_file_cache(&f, sh.byte_offset as i64, nbytes as i64);
+                    }
+                    Ok(())
+                }));
+            }
+            for h in hs {
+                match h.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => { first_err.get_or_insert(e); }
+                    Err(_) => {
+                        abort.store(true, Ordering::Relaxed);
+                        first_err.get_or_insert(anyhow::anyhow!("PLE host-RAM shard reader panicked"));
+                    }
+                }
+            }
+        });
+        if let Some(e) = first_err { return Err(e); }
+        Ok(buf)
+    }
+
+    /// Zero-syscall, zero-disk-I/O gather from Host RAM into `out`.
+    pub fn gather(&self, rows: &[i64], out: &mut [u8]) -> anyhow::Result<()> {
+        let rb = self.record_bytes;
+        assert_eq!(out.len(), rows.len() * rb);
+        let total = self.total_rows as i64;
+        let src = self.as_slice();
+        for (i, &r) in rows.iter().enumerate() {
+            anyhow::ensure!(r >= 0 && r < total, "PLE Host-RAM row {r} out of range [0,{total})");
+            let s0 = (r as usize) * rb;
+            out[i * rb..(i + 1) * rb].copy_from_slice(&src[s0..s0 + rb]);
+        }
         Ok(())
     }
 }
@@ -640,6 +1304,120 @@ mod tests {
         let mut bo_staged = vec![0u8; bq.len() * bf_rb];
         b_staged.gather(&bq, &mut bo_staged).unwrap();
         assert_eq!(bo_direct, bo_staged, "PleBf16Ssd direct vs local-NVMe staged gather mismatch");
+
+        crate::opts::set(crate::opt!("ple-local-cache"), "auto");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ple_host_ram_gather_is_bit_identical_to_ssd() {
+        let root = std::env::temp_dir().join(format!("gb10_ple_host_ram_parity_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. NVFP4 flat table: PleHostBuf vs PleSsd (0-ULP exact).
+        let nv_file = root.join("ple_ngram_nvfp4.bin");
+        let n_rows = 128usize;
+        let rb = 72usize;
+        let payload: Vec<u8> = (0..(n_rows * rb)).map(|i| ((i * 53 + 7) & 0xff) as u8).collect();
+        std::fs::write(&nv_file, &payload).unwrap();
+        let meta = PleTableMeta {
+            file: nv_file,
+            dim: 128,
+            record_bytes: rb,
+            num_shards: 2,
+            rows_per_shard: 64,
+            total_rows: n_rows,
+            shard_global_scales: vec![1.0; 2],
+        };
+        let query = vec![0i64, 11, 63, 64, 99, 127, 11];
+        crate::opts::set(crate::opt!("ple-local-cache"), "off");
+        let ssd = PleSsd::open(meta.clone()).unwrap();
+        let ram = PleHostBuf::load_nvfp4(None, &meta, false).unwrap();
+        let mut out_ssd = vec![0u8; query.len() * rb];
+        let mut out_ram = vec![0u8; query.len() * rb];
+        ssd.gather(&query, &mut out_ssd).unwrap();
+        ram.gather(&query, &mut out_ram).unwrap();
+        assert_eq!(out_ssd, out_ram, "NVFP4 PleHostBuf gather must be bit-identical to PleSsd");
+
+        // 2. Sharded raw BF16 table: PleHostBuf vs PleBf16Ssd (0-ULP exact).
+        let s0 = root.join("sh0.safetensors");
+        let s1 = root.join("sh1.safetensors");
+        let bf_rb = 64usize;
+        let rps = 32usize;
+        let mut f0 = vec![0x11u8; 32];
+        f0.extend((0..(rps * bf_rb)).map(|i| ((i * 29 + 3) & 0xff) as u8));
+        std::fs::write(&s0, &f0).unwrap();
+        let mut f1 = vec![0x22u8; 16];
+        f1.extend((0..(rps * bf_rb)).map(|i| ((i * 41 + 19) & 0xff) as u8));
+        std::fs::write(&s1, &f1).unwrap();
+        let bmeta = PleBf16Meta {
+            dim: 32,
+            record_bytes: bf_rb,
+            rows_per_shard: rps,
+            total_rows: rps * 2,
+            shards: vec![
+                PleBf16ShardLoc { file: s0, byte_offset: 32, rows: rps },
+                PleBf16ShardLoc { file: s1, byte_offset: 16, rows: rps },
+            ],
+            is_fp8: false,
+            fp8_scale: 1.0,
+        };
+        let bq = vec![0i64, 7, 31, 32, 49, 63, 7];
+        let bssd = PleBf16Ssd::open(bmeta.clone()).unwrap();
+        let bram = PleHostBuf::load_bf16_or_fp8(None, &bmeta, false).unwrap();
+        let mut bo_ssd = vec![0u8; bq.len() * bf_rb];
+        let mut bo_ram = vec![0u8; bq.len() * bf_rb];
+        bssd.gather(&bq, &mut bo_ssd).unwrap();
+        bram.gather(&bq, &mut bo_ram).unwrap();
+        assert_eq!(bo_ssd, bo_ram, "BF16 PleHostBuf gather must be bit-identical to PleBf16Ssd");
+
+        // 3. ModelOpt sharded NVFP4 PLE (`shard_{0..1}.{weight,weight_scale}` + shared `weight_scale_2`):
+        let mo_dir = root.join("modelopt_nvfp4_ple");
+        std::fs::create_dir_all(&mo_dir).unwrap();
+        let dim = 128usize;
+        let qw_b = dim / 2;
+        let sc_b = dim / crate::quant::BLOCK;
+        let rps_m = 4usize;
+        let s2_val = 0.0008544921875f32;
+        let w0: Vec<u8> = (0..(rps_m * qw_b)).map(|i| ((i * 37 + 11) & 0xff) as u8).collect();
+        let sc0: Vec<u8> = (0..(rps_m * sc_b)).map(|i| 0x38u8.wrapping_add((i % 5) as u8)).collect();
+        let w1: Vec<u8> = (0..(rps_m * qw_b)).map(|i| ((i * 59 + 3) & 0xff) as u8).collect();
+        let sc1: Vec<u8> = (0..(rps_m * sc_b)).map(|i| 0x30u8.wrapping_add((i % 7) as u8)).collect();
+        let s2_bytes = s2_val.to_le_bytes().to_vec();
+        let pref = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding";
+        let shard_bytes = safetensors::serialize(
+            vec![
+                (format!("{pref}.shard_0.weight"), safetensors::tensor::TensorView::new(safetensors::Dtype::U8, vec![rps_m, qw_b], &w0).unwrap()),
+                (format!("{pref}.shard_0.weight_scale"), safetensors::tensor::TensorView::new(safetensors::Dtype::F8_E4M3, vec![rps_m, sc_b], &sc0).unwrap()),
+                (format!("{pref}.shard_1.weight"), safetensors::tensor::TensorView::new(safetensors::Dtype::U8, vec![rps_m, qw_b], &w1).unwrap()),
+                (format!("{pref}.shard_1.weight_scale"), safetensors::tensor::TensorView::new(safetensors::Dtype::F8_E4M3, vec![rps_m, sc_b], &sc1).unwrap()),
+                (format!("{pref}.weight_scale_2"), safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![], &s2_bytes).unwrap()),
+            ],
+            None,
+        ).unwrap();
+        std::fs::write(mo_dir.join("model.safetensors"), &shard_bytes).unwrap();
+        let idx = serde_json::json!({
+            "weight_map": {
+                format!("{pref}.shard_0.weight"): "model.safetensors",
+                format!("{pref}.shard_0.weight_scale"): "model.safetensors",
+                format!("{pref}.shard_1.weight"): "model.safetensors",
+                format!("{pref}.shard_1.weight_scale"): "model.safetensors",
+                format!("{pref}.weight_scale_2"): "model.safetensors",
+            }
+        });
+        std::fs::write(mo_dir.join("model.safetensors.index.json"), serde_json::to_vec(&idx).unwrap()).unwrap();
+        let nv_meta = PleNvfp4ShardedMeta::discover(&mo_dir, 1).unwrap().expect("discover NVFP4 sharded PLE");
+        assert_eq!(nv_meta.dim, dim);
+        assert_eq!(nv_meta.record_bytes, 72);
+        assert_eq!(nv_meta.total_rows, rps_m * 2);
+        assert!((nv_meta.shard_global_scales[0] - 1.0f32 / s2_val).abs() < 1e-3);
+        let nv_ram = PleHostBuf::load_nvfp4_sharded(None, &nv_meta, false).unwrap();
+        let mut rec_row = vec![0u8; 72];
+        nv_ram.gather(&[5i64], &mut rec_row).unwrap();
+        // row 5 == shard 1, local row 1
+        assert_eq!(&rec_row[..qw_b], &w1[qw_b..2 * qw_b]);
+        assert_eq!(&rec_row[qw_b..qw_b + sc_b], &sc1[sc_b..2 * sc_b]);
 
         crate::opts::set(crate::opt!("ple-local-cache"), "auto");
         let _ = std::fs::remove_dir_all(&root);

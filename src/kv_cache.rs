@@ -16,22 +16,22 @@ impl KVCache {
     pub fn new(
         config: &ModelConfig,
         _pool: &crate::memory::UnifiedMemoryPool,
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
         let ptrs = _pool.allocate_kv_cache(
             config.num_layers,
             config.num_kv_heads,
             config.head_dim,
             config.max_seq_len,
-        ).expect("Failed to allocate KV cache");
+        )?;
 
-        Self {
+        Ok(Self {
             max_seq_len: config.max_seq_len,
             current_len: 0,
             num_layers: config.num_layers,
             num_kv_heads: config.num_kv_heads,
             head_dim: config.head_dim,
             ptrs,
-        }
+        })
     }
 
     /// Write K and V for a single layer and token position
@@ -114,7 +114,7 @@ mod kv_lane_tests {
     #[test]
     fn kv_lane_table() {
         for tp in [1usize, 2, 4, 8] {
-            for kv in ["bf16", "q4", "tq", "tq3", "k8v4", "k8v8", "sealkv", "sealkv-k4v2", "sealkv-k2v2"] {
+            for kv in ["bf16", "q4", "tq", "tq3", "k8v4", "k8v8", "nvfp4", "sealkv", "sealkv-k4v2", "sealkv-k2v2"] {
                 for mb in [1usize, 2, 4, 8, 16] {
                     assert!(verdict_of(kv, mb, tp), "{kv} mb{mb} tp{tp}");
                 }

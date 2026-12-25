@@ -115,6 +115,30 @@ pub(super) fn attn_span_for(cfg: &Config, rank: usize, world: usize, mixers: boo
     ((0, nh), (0, nkv))
 }
 
+/// True iff every TP rank in `0..world` holds the exact same local KV-head count under
+/// `attn_span_for` (required for SPMD-lockstep `--kv-pool lazy` page tables across ranks).
+pub fn kv_heads_uniform_for(cfg: &Config, world: usize, mixers: bool) -> bool {
+    if world <= 1 {
+        return true;
+    }
+    let k0 = attn_span_for(cfg, 0, world, mixers).1.1;
+    (1..world).all(|r| attn_span_for(cfg, r, world, mixers).1.1 == k0)
+}
+
+/// Local KV-head count for rank 0 (also the per-rank count whenever `kv_heads_uniform_for`).
+pub fn tp_local_kv_heads_for(cfg: &Config, world: usize, mixers: bool) -> usize {
+    attn_span_for(cfg, 0, world.max(1), mixers).1.1
+}
+
+/// True iff every TP rank in `0..world` holds the exact same local GDN key/value head count.
+pub fn gdn_heads_uniform_for(cfg: &Config, world: usize, mixers: bool) -> bool {
+    if world <= 1 {
+        return true;
+    }
+    let k0 = gdn_k_span_for(cfg, 0, world, mixers).1;
+    (1..world).all(|r| gdn_k_span_for(cfg, r, world, mixers).1 == k0)
+}
+
 /// Attention factor (> 1 whenever `attn_span_for` shards Q/O across ranks).
 pub(super) fn attn_shard_factor_for(cfg: &Config, world: usize, mixers: bool) -> usize {
     let (nh, nkv) = (cfg.num_heads, cfg.num_kv_heads);
@@ -746,6 +770,134 @@ pub(super) fn shard_raw_fp8_blk(qw: &[u8], sc: &[f32], m: usize, k: usize, nb_k:
     }
 }
 
+/// Shard-at-load slicer for group-128 per-row symmetric INT8 (`W::Int8Grp`, scales `[M, K/128]` f32).
+pub(super) fn shard_raw_i8g128(qw: &[u8], sc: &[f32], m: usize, k: usize, nb_k_tagged: usize,
+                               op: &LoadShardOp, rank: usize, world: usize)
+                               -> (Vec<u8>, Vec<f32>, usize, usize, usize) {
+    let ng = nb_k_tagged & !crate::quant::I8G_NBK_TAG;
+    let seg_pick = |rows: &[(usize, usize)]| -> (Vec<u8>, Vec<f32>, usize) {
+        let mut q = Vec::new(); let mut s = Vec::new(); let mut mo = 0usize;
+        for &(r0, take) in rows {
+            q.extend_from_slice(&qw[r0 * k..(r0 + take) * k]);
+            s.extend_from_slice(&sc[r0 * ng..(r0 + take) * ng]);
+            mo += take;
+        }
+        (q, s, mo)
+    };
+    match op {
+        LoadShardOp::None => (qw.to_vec(), sc.to_vec(), m, k, nb_k_tagged),
+        LoadShardOp::Col => {
+            let take = m / world;
+            let (q, s, mo) = seg_pick(&[(rank * take, take)]);
+            (q, s, mo, k, nb_k_tagged)
+        }
+        LoadShardOp::ColSegs(segs) => {
+            let mut rows = Vec::new();
+            for &(off, cnt, split) in segs {
+                let take = if split { cnt / world } else { cnt };
+                let r0 = off + if split { rank * take } else { 0 };
+                rows.push((r0, take));
+            }
+            let (q, s, mo) = seg_pick(&rows);
+            (q, s, mo, k, nb_k_tagged)
+        }
+        LoadShardOp::ColSlices(slices) => {
+            let (q, s, mo) = seg_pick(slices);
+            (q, s, mo, k, nb_k_tagged)
+        }
+        LoadShardOp::Row => {
+            assert!(ng % world == 0, "int8-g128 row shard: ng={ng} won't split across world {world}");
+            let k_local = k / world;
+            let k0 = rank * k_local;
+            let ng_local = ng / world;
+            let g0 = rank * ng_local;
+            let mut q = Vec::with_capacity(m * k_local);
+            let mut s = Vec::with_capacity(m * ng_local);
+            for r in 0..m {
+                q.extend_from_slice(&qw[r * k + k0..r * k + k0 + k_local]);
+                s.extend_from_slice(&sc[r * ng + g0..r * ng + g0 + ng_local]);
+            }
+            (q, s, m, k_local, crate::quant::I8G_NBK_TAG | ng_local)
+        }
+        &LoadShardOp::RowSlice(k0, k_local) => {
+            assert!(k0 % 128 == 0 && k_local % 128 == 0, "int8-g128 RowSlice ({k0}, {k_local}) not 128-aligned");
+            let g0 = k0 / 128;
+            let ng_local = k_local / 128;
+            let mut q = Vec::with_capacity(m * k_local);
+            let mut s = Vec::with_capacity(m * ng_local);
+            for r in 0..m {
+                q.extend_from_slice(&qw[r * k + k0..r * k + k0 + k_local]);
+                s.extend_from_slice(&sc[r * ng + g0..r * ng + g0 + ng_local]);
+            }
+            (q, s, m, k_local, crate::quant::I8G_NBK_TAG | ng_local)
+        }
+    }
+}
+
+/// Shard-at-load slicer for native OCP MXFP8 (`W::Mx8`, raw codes `[M, K]` u8 + scales `[M, K/32]` u8).
+pub(super) fn shard_raw_mx8(qw: &[u8], sc: &[u8], m: usize, k: usize,
+                            op: &LoadShardOp, rank: usize, world: usize)
+                            -> (Vec<u8>, Vec<u8>, usize, usize) {
+    let nk32 = k / 32;
+    let seg_pick = |rows: &[(usize, usize)]| -> (Vec<u8>, Vec<u8>, usize) {
+        let mut q = Vec::new(); let mut s = Vec::new(); let mut mo = 0usize;
+        for &(r0, take) in rows {
+            q.extend_from_slice(&qw[r0 * k..(r0 + take) * k]);
+            s.extend_from_slice(&sc[r0 * nk32..(r0 + take) * nk32]);
+            mo += take;
+        }
+        (q, s, mo)
+    };
+    match op {
+        LoadShardOp::None => (qw.to_vec(), sc.to_vec(), m, k),
+        LoadShardOp::Col => {
+            let take = m / world;
+            let (q, s, mo) = seg_pick(&[(rank * take, take)]);
+            (q, s, mo, k)
+        }
+        LoadShardOp::ColSegs(segs) => {
+            let mut rows = Vec::new();
+            for &(off, cnt, split) in segs {
+                let take = if split { cnt / world } else { cnt };
+                let r0 = off + if split { rank * take } else { 0 };
+                rows.push((r0, take));
+            }
+            let (q, s, mo) = seg_pick(&rows);
+            (q, s, mo, k)
+        }
+        LoadShardOp::ColSlices(slices) => {
+            let (q, s, mo) = seg_pick(slices);
+            (q, s, mo, k)
+        }
+        LoadShardOp::Row => {
+            assert!(nk32 % world == 0, "mxfp8 row shard: nk32={nk32} won't split across world {world}");
+            let k_local = k / world;
+            let k0 = rank * k_local;
+            let nk_local = nk32 / world;
+            let g0 = rank * nk_local;
+            let mut q = Vec::with_capacity(m * k_local);
+            let mut s = Vec::with_capacity(m * nk_local);
+            for r in 0..m {
+                q.extend_from_slice(&qw[r * k + k0..r * k + k0 + k_local]);
+                s.extend_from_slice(&sc[r * nk32 + g0..r * nk32 + g0 + nk_local]);
+            }
+            (q, s, m, k_local)
+        }
+        &LoadShardOp::RowSlice(k0, k_local) => {
+            assert!(k0 % 32 == 0 && k_local % 32 == 0, "mxfp8 RowSlice ({k0}, {k_local}) not 32-aligned");
+            let g0 = k0 / 32;
+            let nk_local = k_local / 32;
+            let mut q = Vec::with_capacity(m * k_local);
+            let mut s = Vec::with_capacity(m * nk_local);
+            for r in 0..m {
+                q.extend_from_slice(&qw[r * k + k0..r * k + k0 + k_local]);
+                s.extend_from_slice(&sc[r * nk32 + g0..r * nk32 + g0 + nk_local]);
+            }
+            (q, s, m, k_local)
+        }
+    }
+}
+
 /// Host-side twin of `shard_nvfp4_col_segs`: slice 16-row tile bands out of the MMA-repacked
 /// (wt, st, gsv) triple. Returns the sharded triple + local M.
 pub(crate) fn host_shard_nvfp4_col_segs(wt: &[u8], st: &[u8], gsv: &[f32], k: usize,
@@ -854,6 +1006,16 @@ pub(super) fn qwen_bf16_shard_op_rank(name: &str, cfg: &Config, rank: usize, wor
         if shared_expert_shard_factor_for(cfg, world, true) <= 1 { return LoadShardOp::None; }
         let (s0, scnt) = shared_expert_span_for(cfg, rank, world, true);
         return LoadShardOp::RowSlice(s0, scnt);
+    }
+    if name.ends_with(".mlp.gate_proj.weight") || name.ends_with(".mlp.up_proj.weight") {
+        if ffn_shard_factor_for(cfg, world, false) <= 1 { return LoadShardOp::None; }
+        let (f0, fcnt) = ffn_span_for(cfg, rank, world);
+        return LoadShardOp::ColSlices(vec![(f0, fcnt)]);
+    }
+    if name.ends_with(".mlp.down_proj.weight") {
+        if ffn_shard_factor_for(cfg, world, false) <= 1 { return LoadShardOp::None; }
+        let (f0, fcnt) = ffn_span_for(cfg, rank, world);
+        return LoadShardOp::RowSlice(f0, fcnt);
     }
     LoadShardOp::None
 }

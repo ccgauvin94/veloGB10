@@ -121,7 +121,65 @@ pub(super) fn prompt_hash(p: &[u32]) -> u64 {
     h
 }
 
+/// Minimum shared prefix length for an active-lane zero-copy page-aliased fork (below one
+/// QSA page of tokens there is nothing completely filled to alias, and re-prefilling is cheaper).
+pub(super) const FORK_MIN_REUSE: usize = 8192;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Exl3ForkKind {
+    PromptCkpt,
+    Wp16(usize),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Exl3ActiveFork {
+    pub src: usize,
+    pub reuse: usize,
+    pub kind: Exl3ForkKind,
+}
+
 impl Exl3Scheduler {
+    /// Deepest immutable checkpoint on a STILL-DECODING lane that beats `free_best` (the best
+    /// reuse a free lane offers). Checks both prompt-end snapshots (`self.cache[src]` + immutable
+    /// `model.snap[src]`) and WP16/C1 checkpoints on `src`. Read-only & SPMD-deterministic.
+    pub(super) fn active_fork_candidate(
+        &self, key: &[u32], end: usize, free_best: usize, pending_free: &[usize],
+    ) -> Option<Exl3ActiveFork> {
+        if !self.model.vmm_lazy() || !self.prefix_on || !self.model.prefix_snapshots()
+            || end < FORK_MIN_REUSE
+        {
+            return None;
+        }
+        let bw = crate::numerics::numerics_bitwise();
+        let c = self.chunk.max(1);
+        let mut best: Option<(usize, usize, Exl3ActiveFork)> = None; // (reuse, rank, cand)
+        for src in 0..self.lanes.len() {
+            if self.lanes[src].is_none() || pending_free.contains(&src) {
+                continue;
+            }
+            if let Some(t) = self.cache[src].as_ref() {
+                if t.len() >= FORK_MIN_REUSE && t.len() <= end && key[..t.len()] == t[..]
+                    && (!bw || t.len() % c == 0)
+                {
+                    let cand = (t.len(), 2usize, Exl3ActiveFork { src, reuse: t.len(), kind: Exl3ForkKind::PromptCkpt });
+                    if best.map_or(true, |(br, bk, _)| (cand.0, cand.1) > (br, bk)) {
+                        best = Some(cand);
+                    }
+                }
+            }
+            if let Some(st) = self.wp16.as_ref() {
+                let (q, _) = st.resume_point(src, key, end, c);
+                if q >= FORK_MIN_REUSE && q <= end && (!bw || q % c == 0) {
+                    let cand = (q, 1usize, Exl3ActiveFork { src, reuse: q, kind: Exl3ForkKind::Wp16(q) });
+                    if best.map_or(true, |(br, bk, _)| (cand.0, cand.1) > (br, bk)) {
+                        best = Some(cand);
+                    }
+                }
+            }
+        }
+        best.and_then(|(reuse, _, cand)| (reuse > free_best).then_some(cand))
+    }
+
     /// KVPOOL: free the position pages of ONE idle lane (no request on it): the SMALLEST first, the longest last. Its cached
     /// conversation goes to the SSD spill tier first (when on) — the same capture an admission takeover does — and its
     /// prefix bookkeeping is dropped, so a later prompt of that conversation restores from disk or prefills again.
@@ -144,7 +202,7 @@ impl Exl3Scheduler {
         if let Some(a) = self.turn.as_mut() { a.toks[v] = None; a.pending[v] = None; } // TURNRESUME: ditto for the kept next-turn state
         self.model.vmm_truncate(v, 0)?;
         crate::kv_vmm::EVICTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        crate::drprintln!("[kv-vmm] pool full: evicted idle slot {v} ({rows} rows mapped, {} cached tokens{}) in {:.2} s",
+        crate::drprintln!("[kv-vmm] pool full: evicted idle slot {v} ({rows} rows high-water, {} cached tokens{}) in {:.2} s",
                           cached.as_ref().map_or(0, |c| c.len()),
                           if cached.is_some() && self.spill.is_some() { ", offered to the SSD spill tier" } else { "" },
                           t0.elapsed().as_secs_f64());
@@ -152,37 +210,66 @@ impl Exl3Scheduler {
         Ok(true)
     }
 
-    /// KVPOOL: the idle lanes `vmm_evict_idle` may take, in the order it takes them: (rows mapped, slot). Read-only,
-    /// so TPPOOL's capacity gate (design v3 step 4) credits victims in exactly the eviction's order.
-    /// PRIORITY (owner 2026-11-17): the longest idle session goes LAST. One long main conversation and short
-    /// agent / sub-agent sessions share the pool; evicting the long one costs a multi-GB SSD round trip when its
-    /// user comes back. So: smallest idle lane first, and the largest idle lane is kept while anything else
-    /// idle can be freed. When it is the only idle lane left, it goes too (the alternative is failing a request).
-    pub(super) fn vmm_idle_victims(&self, keep: &[usize]) -> Vec<(usize, usize)> {
+    /// KVPOOL: ALL idle lanes above the slot floor in ascending `(high_water, slot)` order —
+    /// the exact sequence that repeated `vmm_evict_idle` calls will evict (does NOT drop the
+    /// largest idle lane, used for read-only dry-run admission accounting).
+    pub(super) fn vmm_all_idle_victims(&self, keep: &[usize]) -> Vec<(usize, usize)> {
         let base = crate::kv_vmm::rows_grid(crate::exl3_forward::VMM_FLOOR_ROWS + crate::exl3_forward::VMM_MARGIN_ROWS,
                                             self.model.max_pos());
         let pf = self.kv_pf.map(|p| p.0);
         let mut idle: Vec<(usize, usize)> = (0..self.lanes.len())
             .filter(|s| self.lanes[*s].is_none() && !keep.contains(s) && pf != Some(*s) && !self.pf_busy(*s))
-            .map(|s| (self.model.vmm_rows_mapped(s), s))
+            .map(|s| (self.model.vmm_high_water_rows(s), s))
             .filter(|x| x.0 > base)
             .collect();
         idle.sort();
+        idle
+    }
+
+    /// KVPOOL: the idle lanes `vmm_evict_idle` may take on its next step: (high_water, slot).
+    /// Keeps the largest idle lane while anything smaller can be freed; takes it when it is the
+    /// last idle lane left.
+    pub(super) fn vmm_idle_victims(&self, keep: &[usize]) -> Vec<(usize, usize)> {
+        let mut idle = self.vmm_all_idle_victims(keep);
         if idle.len() > 1 { idle.pop(); }
         idle
+    }
+
+    /// KVPOOL: make sure lane `slot` has its position rows `< rows` mapped, evicting idle lanes
+    /// (never any slot in `keep`) while the pool is full.
+    pub(super) fn vmm_room_keep(&mut self, slot: usize, rows: usize, keep: &[usize]) -> Result<()> {
+        if !self.model.vmm_lazy() { return Ok(()); }
+        loop {
+            match self.model.vmm_ensure(slot, rows) {
+                Ok(()) => return Ok(()),
+                Err(e) if crate::kv_vmm::is_exhausted(&e) => { if !self.vmm_evict_idle(keep)? { return Err(e); } }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// KVPOOL: make sure lane `slot` has its position rows `< rows` mapped, evicting idle lanes while the pool is full.
     /// Err = the pool is exhausted and nothing idle is left (the request fails; the engine and the other lanes go on).
     fn vmm_room(&mut self, slot: usize, rows: usize) -> Result<()> {
-        if !self.model.vmm_lazy() { return Ok(()); }
+        self.vmm_room_keep(slot, rows, &[slot])
+    }
+
+    /// KVPOOL write barrier: privatize aliased pages past `keep_rows` on `slot`, pre-evicting
+    /// idle lanes (never any slot in `keep`) whenever COW straddling-page refills need headroom.
+    pub(super) fn vmm_privatize_with_room(&mut self, slot: usize, keep_rows: usize, keep: &[usize]) -> Result<usize> {
+        if !self.model.vmm_lazy() { return Ok(0); }
         loop {
-            match self.model.vmm_ensure(slot, rows) {
-                Ok(()) => return Ok(()),
-                Err(e) if crate::kv_vmm::is_exhausted(&e) => { if !self.vmm_evict_idle(&[slot])? { return Err(e); } }
-                Err(e) => return Err(e),
+            let cow_need = self.model.vmm_cow_pages_needed(slot, keep_rows)?;
+            let free = self.model.vmm_free_pages().unwrap_or(usize::MAX);
+            if cow_need <= free {
+                break;
+            }
+            if !self.vmm_evict_idle(keep)? {
+                anyhow::bail!(
+                    "kv-vmm: pool exhausted (COW privatize needs {cow_need} pages, {free} free)");
             }
         }
+        self.model.vmm_privatize_past(slot, keep_rows)
     }
 
     /// Prefill one lane's prompt into its slot, chunked (S-A3-f-b): C tokens per
@@ -216,13 +303,19 @@ impl Exl3Scheduler {
                      tail: Option<usize>, realign: bool, sys_split: Option<usize>) -> Result<bool> {
         let tp = std::time::Instant::now();
         let base_c = self.chunk.max(1);
+        let bw = crate::numerics::numerics_bitwise();
         let n_dec = self.lanes.iter().filter(|l| l.is_some()).count();
-        let c = crate::kelly_sched::prefill_chunk_size(
-            crate::kelly_sched::chunked_prefill_mode(),
-            base_c,
-            base_c,
-            n_dec,
-        );
+        // NUMERICS-BITWISE: keep the fixed chunk width `base_c` (no load-dependent shrink).
+        let c = if bw {
+            base_c
+        } else {
+            crate::kelly_sched::prefill_chunk_size(
+                crate::kelly_sched::chunked_prefill_mode(),
+                base_c,
+                base_c,
+                n_dec,
+            )
+        };
         let aligned = aligned && c == base_c;
         if self.psc.is_none() {
             self.psc = Some(self.model.prefill_scratch(psc_alloc_rows(base_c, self.tp.is_some()))?);
@@ -239,8 +332,8 @@ impl Exl3Scheduler {
         let mut taken: Vec<usize> = Vec::new();
         let (mut il_points, mut il_steps, mut il_ms) = (0usize, 0usize, 0.0f64);
         // C1 v2 (knob on == realign): merge away the chunk the split / realign would add (psc holds
-        // 2C - 1 rows then, see run())
-        let absorb = crate::exl3_forward::absorb_rmin();
+        // 2C - 1 rows then, see run()). Disabled under `--numerics bitwise` so chunk width never varies.
+        let absorb = if bw { None } else { crate::exl3_forward::absorb_rmin() };
         let cap = psc_rows(c, self.tp.is_some());
         let sys_split = sys_split.filter(|&se| se > from && se < n);
         let grid = if let Some(se) = sys_split {
@@ -531,21 +624,122 @@ impl Exl3Scheduler {
         self.last_resume = (0, 0);
         if !self.prefix_on || !self.model.prefix_snapshots() {
             // PFX1 (b): the chunked prefill below head-fills rows 0..plen-2 (no head-KV memset)
+            self.vmm_privatize_with_room(slot, 0, &[slot])?;
+            self.vmm_room(slot, plen)?;
             self.model.reset_slot_for_prefill(slot)?;
             self.cache[slot] = None;
             return Ok(PfPlan { from: 0, end, tracked: false, tail: None, realign: false, q: 0, snapshot: false, sys_split: None });
         }
-        let tail_on = self.wp16.is_some() && crate::exl3_forward::tail_ckpt_on();
-        // LANERES2: this slot is being taken over by a different conversation when its cache
-        // does not prefix the incoming prompt — capture the victim's snapshot to the SSD spill
-        // tier BEFORE anything below resets/overwrites it. The D2H is the only in-round cost
-        // (~0.1 s per 0.5-GiB snapshot); the disk write is the async part.
-        // PFXPOOL: the prefix pool takes it first (a device copy into memory); the SSD tier only gets what the pool
-        // did not keep.
+        let bw = crate::numerics::numerics_bitwise();
+        let c_grid = self.chunk.max(1);
+        let tail_on = !bw && self.wp16.is_some() && crate::exl3_forward::tail_ckpt_on();
         // PFXPOOL2: agree the pool back into one state (entries a rank freed under memory pressure) and give memory
-        // back while any rank is under the floor — before the capture and the lookup below
+        // back while any rank is under the floor — before the capture and the lookup below.
         self.pool_upkeep()?;
-        self.vmm_room(slot, plen)?; // KVPOOL: before any restore writes this lane's rows
+        // Tier 2C: check whether a still-decoding active lane holds a deeper immutable prefix
+        // (`>= FORK_MIN_REUSE`) than `slot`'s own cache/WP16 AND deeper than any `self.pool` entry.
+        let own_cache_reuse = match &self.cache[slot] {
+            Some(t) if t.len() <= end && key[..t.len()] == t[..] && (!bw || t.len() % c_grid == 0) => t.len(),
+            _ => 0,
+        };
+        let own_q_pre = self.wp16.as_ref().map_or(0, |st| st.resume_point(slot, key, end, c_grid).0);
+        let pool_best_pre = if !bw && self.pool.on() && !self.pool.is_empty() {
+            self.pool.best(key, end)
+                .filter(|r| r.full || (self.wp16.is_some()
+                    && self.pool.get(r.i).map_or(false, |e| e.buf.ckpt_c == c_grid)))
+                .map_or(0, |r| r.at)
+        } else {
+            0
+        };
+        let fork_cand = self.active_fork_candidate(key, end, own_cache_reuse.max(own_q_pre).max(pool_best_pre), &[]);
+        if let Some(fork) = fork_cand {
+            // Dry-run pool capacity BEFORE mutating `slot` so a single-box `vmm_wait` retries
+            // cleanly without archiving or clobbering `slot`'s warm prefix!
+            if let Some(free) = self.model.vmm_free_pages() {
+                let need = self.model.vmm_fork_pages_needed(fork.src, slot, fork.reuse, plen)?;
+                if need > free {
+                    let vslots: Vec<usize> = self.vmm_all_idle_victims(&[slot, fork.src])
+                        .into_iter().map(|(_, s)| s).collect();
+                    let reclaim = self.model.vmm_victims_pages_freed(&vslots)?;
+                    if free.saturating_add(reclaim) < need {
+                        anyhow::bail!(
+                            "kv-vmm: pool exhausted (active-lane fork needs {need} pages, {} available)",
+                            free.saturating_add(reclaim));
+                    }
+                }
+            }
+            // Archive `slot`'s previous conversation before taking it over.
+            if self.pool.on() || self.spill.is_some() {
+                if let Some(old) = self.cache[slot].clone() {
+                    let held = self.pool_capture_slot(slot, &old)?;
+                    if !held && self.spill.is_some() {
+                        self.spill_capture_slot(slot, &old)?;
+                    }
+                }
+            }
+            if let Some(a) = self.turn.as_mut() { a.toks[slot] = None; a.pending[slot] = None; }
+            if let Some(st) = self.wp16.as_mut() { st.clear_slot(slot); }
+            self.segs_set(slot, None, 0);
+            if let Some(r) = self.df2.as_mut() { r.reset(); }
+            self.vmm_privatize_with_room(slot, 0, &[slot, fork.src])?;
+            let plan = self.model.vmm_alias_fork(fork.src, slot, fork.reuse)?;
+            if let Err(e) = self.vmm_room_keep(slot, plen, &[slot, fork.src]) {
+                self.model.vmm_alias_rollback(slot, &plan);
+                let _ = self.model.vmm_truncate(slot, 0);
+                return Err(e);
+            }
+            if let Err(e) = self.model.vmm_copy_fork_tail(&plan) {
+                self.model.vmm_alias_rollback(slot, &plan);
+                let _ = self.model.vmm_truncate(slot, 0);
+                return Err(e);
+            }
+            if self.psc.is_none() {
+                self.psc = Some(self.model.prefill_scratch(psc_alloc_rows(c_grid, self.tp.is_some()))?);
+            }
+            let kind_str = match fork.kind {
+                Exl3ForkKind::PromptCkpt => {
+                    self.model.restore_slot_from(fork.src, slot, self.psc.as_mut().unwrap())?;
+                    "fork-ckpt"
+                }
+                Exl3ForkKind::Wp16(q) => {
+                    let ck = self.wp16.as_ref().and_then(|st| st.get(fork.src, q))
+                        .context("WP16: active-lane fork checkpoint vanished")?;
+                    self.model.ckpt_restore(slot, self.psc.as_mut().unwrap(), ck)?;
+                    self.model.ckpt_poison_head_kv_from(slot, q)?;
+                    "fork-wp16"
+                }
+            };
+            self.cache[slot] = None;
+            self.last_resume = (fork.reuse, 0);
+            self.segs_prefill(slot, fork.reuse, end);
+            let _ = tx.send(TokEvent::Admitted { cached_tokens: fork.reuse as u32 });
+            crate::kv_vmm::FORKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::drprintln!(
+                "[kv-vmm] active-lane fork ({kind_str}): slot {} -> {slot}, reuse {} of {plen} tokens, \
+                 {} pages aliased, {:.1} MiB tail copied",
+                fork.src, fork.reuse, plan.shared_pages(), plan.copy_bytes() as f64 / (1024.0 * 1024.0));
+            return Ok(PfPlan {
+                from: fork.reuse, end, tracked: false, tail: None, realign: false, q: 0,
+                snapshot: true, sys_split: None,
+            });
+        }
+        // Non-fork admission: check net pool pages (incl. COW privatization of any aliased pages
+        // on `slot`) BEFORE archiving or mutating `slot` so single-box `vmm_wait` stays lossless.
+        if let Some(free) = self.model.vmm_free_pages() {
+            let keep_est = if own_cache_reuse > 0 { own_cache_reuse } else if pool_best_pre > own_q_pre { 0 } else { own_q_pre };
+            let need = self.model.vmm_slot_net_pages_needed(slot, plen, keep_est)?;
+            if need > free {
+                let vslots: Vec<usize> = self.vmm_all_idle_victims(&[slot])
+                    .into_iter().map(|(_, s)| s).collect();
+                let reclaim = self.model.vmm_victims_pages_freed(&vslots)?;
+                if free.saturating_add(reclaim) < need {
+                    anyhow::bail!(
+                        "kv-vmm: pool exhausted (need {need} pages, {} available)",
+                        free.saturating_add(reclaim));
+                }
+            }
+        }
+        // Archive victim's snapshot BEFORE any write barrier / overwrite touches `slot`.
         if self.pool.on() || self.spill.is_some() {
             if let Some(old) = self.cache[slot].clone() {
                 let own = old.len() <= end && key[..old.len()] == old[..];
@@ -557,12 +751,10 @@ impl Exl3Scheduler {
                 }
             }
         }
-        let mut reuse = match &self.cache[slot] {
-            Some(t) if t.len() <= end && key[..t.len()] == t[..] => t.len(),
-            _ => 0,
-        };
-        // TURNRESUME: the lane's kept next-turn state, when this prompt starts with it deeper than the snapshot
-        let turn_hit = self.turn_admit(slot, key, end, reuse)?;
+        let mut reuse = own_cache_reuse;
+        // TURNRESUME: the lane's kept next-turn state, when this prompt starts with it deeper than the snapshot.
+        // NUMERICS-BITWISE: only grid-aligned states preserve exact chunk boundaries.
+        let turn_hit = if bw { 0 } else { self.turn_admit(slot, key, end, reuse)? };
         if turn_hit > 0 { reuse = turn_hit; }
         // PFXPOOL / LANERES2: set when `reuse` came from OUTSIDE this lane (a pool entry or an SSD snapshot): the
         // lane's WP16 bookkeeping then describes the conversation that was here before and is cleared below.
@@ -570,19 +762,25 @@ impl Exl3Scheduler {
         // PFXPOOL: a full pool restore whose lane's aligned prefix was adopted keeps the C1 / WP16 tracking of an own hit
         let mut adopted = false;
         // PFXPOOL: own-snapshot miss — restore the deepest pool entry, unless the lane's own WP16 checkpoint is as deep.
-        if reuse == 0 && self.pool.on() {
+        // NUMERICS-BITWISE: skip unaligned full-entry pool/spill restores; WP16 grid checkpoints below still apply.
+        if reuse == 0 && !bw && self.pool.on() {
             let own_q = self.wp16.as_ref().map_or(0, |st| st.resume_point(slot, key, end, self.chunk.max(1)).0);
+            if pool_best_pre > own_q {
+                self.vmm_privatize_with_room(slot, 0, &[slot])?;
+                self.vmm_room(slot, plen.max(self.model.pool_rows_for(plen)))?;
+            }
             match self.pool_restore_slot(slot, key, end, own_q)? {
                 Some(PoolHit::Full(n, a)) => { reuse = n; external = true; adopted = a; }
                 Some(PoolHit::Ckpt(_)) => {} // installed as the lane's WP16 checkpoint: the WP16 resume below takes it
                 None => {}
             }
         }
-        // LANERES2 / SPILLTRUNC: own-snapshot miss — try the SSD spill tier. A Full hit restores
-        // rows 0..n + snapshot state (`reuse > 0` branch below); a Trunc hit restores rows 0..q and
-        // installs the carried WP16 checkpoint into `self.wp16` (leaving `reuse = 0` so the WP16
-        // resume branch runs `ckpt_restore`, identical to `PoolHit::Ckpt`).
-        if reuse == 0 && self.spill.is_some() {
+        // LANERES2 / SPILLTRUNC: own-snapshot miss — try the SSD spill tier.
+        if reuse == 0 && !bw && self.spill.is_some() {
+            if !self.spill_pol.is_empty() && end > 0 {
+                self.vmm_privatize_with_room(slot, 0, &[slot])?;
+                self.vmm_room(slot, plen.max(self.model.pool_rows_for(plen)))?;
+            }
             match self.spill_restore_slot(slot, key, end)? {
                 Some(SpillHit::Full(n)) => {
                     reuse = n;
@@ -603,6 +801,11 @@ impl Exl3Scheduler {
             (Some(st), 0) => st.resume_point(slot, key, end, c),
             _ => (0, 0),
         };
+        // Write barrier before any prefill/reset writes rows >= keep_rows on `slot`: keeps any
+        // aliased immutable pages wholly inside `[0..from)` shared RO and privatizes `[from..)`.
+        let keep_rows = reuse.max(q);
+        self.vmm_privatize_with_room(slot, keep_rows, &[slot])?;
+        self.vmm_room(slot, plen)?;
         let mut tracked = reuse == 0 && self.wp16.is_some();
         if turn_hit > 0 {
             // TURNRESUME: rows below turn_hit were written by the lane's own background pass over the rendered reply
@@ -661,7 +864,7 @@ impl Exl3Scheduler {
             let _ = tx.send(TokEvent::Admitted { cached_tokens: from as u32 });
         }
         let tail = if tail_on && tracked { crate::exl3_forward::tail_point(ckpt_at, from, end, c, crate::exl3_forward::tail_ckpt_extra_chunk()) } else { None };
-        let sys_split = if from == 0 && self.pool.on() && !self.wp16_xcheck && sys_pool_on() {
+        let sys_split = if !bw && from == 0 && self.pool.on() && !self.wp16_xcheck && sys_pool_on() {
             key[..end].iter().position(|t| self.eos.contains(t))
                 .map(|p| p + 1)
                 .filter(|&se| se >= POOL_MIN_TOKENS
@@ -738,6 +941,10 @@ impl Exl3Scheduler {
         if self.psc.is_none() {
             self.psc = Some(self.model.prefill_scratch(psc_alloc_rows(self.chunk.max(1), self.tp.is_some()))?);
         }
+        // KVPOOL write barrier: `turn_pass` writes rows `[base..to)` onto an idle lane whose
+        // prefix pages may still be aliased RO from an earlier active-lane fork.
+        self.vmm_privatize_with_room(slot, base, &[slot])?;
+        self.vmm_room(slot, to)?;
         let t0 = std::time::Instant::now();
         {
             let arm = self.turn.as_mut().unwrap();
@@ -826,6 +1033,7 @@ impl Exl3Scheduler {
         }
         crate::dprintln!("[wp16-xcheck] slot={slot} resumed at {q}: fresh reference prefill 0..{end} into {} slot {x}",
                  if x != slot { "scratch" } else { "the same (no free lane)" });
+        self.vmm_privatize_with_room(x, 0, &[x, slot])?;
         model.reset_slot_for_prefill(x)?;
         self.prefill_range(x, prompt, prompt, 0, end, None, false, None, false, None)?;
         self.segs_set(x, None, end); // PFXPOOL2: rewritten by a fresh prefill

@@ -66,7 +66,7 @@ impl ErgoChatMessage {
                 let mut acc = String::new();
                 for part in parts {
                     let ptype = part.get("type").and_then(|x| x.as_str()).unwrap_or("");
-                    if ptype != "text" {
+                    if !matches!(ptype, "text" | "input_text" | "output_text" | "") {
                         bail!(
                             "Amazon-FMR/Ergo is text-only: unsupported content part type '{ptype}'"
                         );
@@ -177,6 +177,11 @@ fn format_tools_preamble(tools: &[ErgoToolDef]) -> String {
             }
         }));
     }
+    let defs = if crate::prefix_audit::Mode::canon_enabled() {
+        crate::prefix_audit::canonicalize_tools(&defs)
+    } else {
+        defs
+    };
     let serialized = serde_json::to_string(&defs).unwrap_or_else(|_| "[]".to_string());
     format!("\nThe tool definition is:\n\n```json\n{serialized}\n```")
 }
@@ -232,9 +237,14 @@ pub fn render_chat_prompt(
             }
             for tc in &msg.tool_calls {
                 ids.push(c.ctrl3_tool_open);
+                let args = if crate::prefix_audit::Mode::canon_enabled() {
+                    crate::prefix_audit::canonicalize_json(&tc.arguments)
+                } else {
+                    tc.arguments.clone()
+                };
                 let payload = serde_json::json!({
                     "name": tc.name,
-                    "arguments": tc.arguments,
+                    "arguments": args,
                 });
                 ids.extend(tok.encode_sanitized(&payload.to_string())?);
                 ids.push(c.ctrl4_tool_close);

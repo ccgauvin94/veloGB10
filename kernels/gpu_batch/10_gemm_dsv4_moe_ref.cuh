@@ -692,6 +692,102 @@ extern "C" __global__ void dequant_fp8_k32_b(__nv_bfloat16* out, const uint8_t* 
     out[i] = f2b(fp8_k32_at(We, K >> 5, row, (int)(i % K)) * RowScale[row]);
 }
 
+// Group-128 per-row symmetric INT8 (`W::Int8Grp`) prefill dequant (k32 unified panel & k16 tiled).
+__device__ __forceinline__ float i8_k32_at(const uint8_t* We, int nk32, int row, int col) {
+    const int mt = row >> 4, r_in = row & 15, g = r_in & 7, hi_row = r_in >> 3;
+    const int kb32 = col >> 5, c_in = col & 31, hi_k = c_in >> 4;
+    const int t = (c_in & 15) >> 2, byte_in = c_in & 3;
+    const int lane = (g << 2) | t;
+    const int word = (hi_k << 1) | hi_row;
+    const long long pan = (long long)mt * nk32 + kb32;
+    return (float)((int)We[pan * 512 + lane * 16 + word * 4 + byte_in] - 128);
+}
+
+__device__ __forceinline__ float i8_tiled_at(const uint8_t* Wt, int nblk, int row, int col) {
+    const int mt = row >> 4, r = row & 15, g = r & 7, sub_r = r >> 3;
+    const int kb = col >> 4, c = col & 15, t = (c & 7) >> 1, sub_k = c >> 3, p = c & 1;
+    const int lane = (g << 2) | t;
+    const int bpos = ((sub_k * 2 + sub_r) << 1) + p;
+    const long long tile = (long long)mt * nblk + kb;
+    return (float)((int)Wt[(tile * 32 + lane) * 8 + bpos] - 128);
+}
+
+__device__ __forceinline__ void store4_i8_bf16(__nv_bfloat16* dst, unsigned u, float sc) {
+    const float f0 = (__uint_as_float(0x4B000000u | (u & 0xFFu)) - 8388736.0f) * sc;
+    const float f1 = (__uint_as_float(0x4B000000u | ((u >> 8) & 0xFFu)) - 8388736.0f) * sc;
+    const float f2 = (__uint_as_float(0x4B000000u | ((u >> 16) & 0xFFu)) - 8388736.0f) * sc;
+    const float f3 = (__uint_as_float(0x4B000000u | (u >> 24)) - 8388736.0f) * sc;
+    const __nv_bfloat162 b0 = __floats2bfloat162_rn(f0, f1);
+    const __nv_bfloat162 b1 = __floats2bfloat162_rn(f2, f3);
+    *reinterpret_cast<uint2*>(dst) = make_uint2(*reinterpret_cast<const unsigned*>(&b0),
+                                                *reinterpret_cast<const unsigned*>(&b1));
+}
+
+// Vectorized panel-major W::Int8Grp k32 dequant: 1 warp per 16x32 panel, 16B coalesced loads,
+// 8B coalesced BF16 stores, 2 scale loads per 16 weights, zero integer division/modulo.
+// Grid: (M/16, ceil((K/32)/8), 1), Block: 256. 0-ULP identical to scalar i8_k32_at.
+extern "C" __global__ __launch_bounds__(256, 4) void dequant_i8g128_k32_b(
+    __nv_bfloat16* __restrict__ out, const uint8_t* __restrict__ We,
+    const float* __restrict__ GrpScale, int M, int K) {
+    const int mt = blockIdx.x;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nk32 = K >> 5, ng = K >> 7;
+    const int kb32 = blockIdx.y * 8 + warp;
+    if (kb32 >= nk32) return;
+    const int g = lane >> 2, t = lane & 3;
+    const long long pan = (long long)mt * nk32 + kb32;
+    const uint4 w = reinterpret_cast<const uint4*>(We)[pan * 32 + lane];
+    const int grp = kb32 >> 2;
+    const int r0 = mt * 16 + g, r1 = r0 + 8;
+    const float sl = __ldg(GrpScale + (long long)r0 * ng + grp);
+    const float sh = __ldg(GrpScale + (long long)r1 * ng + grp);
+    const int c0 = (kb32 << 5) + (t << 2);
+    store4_i8_bf16(out + (long long)r0 * K + c0,      w.x, sl);
+    store4_i8_bf16(out + (long long)r1 * K + c0,      w.y, sh);
+    store4_i8_bf16(out + (long long)r0 * K + c0 + 16, w.z, sl);
+    store4_i8_bf16(out + (long long)r1 * K + c0 + 16, w.w, sh);
+}
+
+// Vectorized panel-major W::Mx8 k32 dequant: 1 warp per 16x32 panel, 16B coalesced loads,
+// 8B coalesced BF16 stores, 2 UE8M0 scale loads per 16 weights, 0-ULP exact to host MXFP8 decode.
+// Grid: (M/16, ceil((K/32)/8), 1), Block: 256.
+__device__ __forceinline__ void store4_mx8_bf16(__nv_bfloat16* dst, uint32_t word, uint32_t sc_b2) {
+    const uint32_t p0 = fp8_u16_bf16_sc_b2((uint16_t)(word & 0xFFFFu), sc_b2);
+    const uint32_t p1 = fp8_u16_bf16_sc_b2((uint16_t)(word >> 16), sc_b2);
+    *reinterpret_cast<uint2*>(dst) = make_uint2(p0, p1);
+}
+
+extern "C" __global__ __launch_bounds__(256, 4) void dequant_mx8_k32_b(
+    __nv_bfloat16* __restrict__ out, const uint8_t* __restrict__ We,
+    const uint8_t* __restrict__ Sc, int M, int K) {
+    const int mt = blockIdx.x;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nk32 = K >> 5;
+    const int kb32 = blockIdx.y * 8 + warp;
+    if (kb32 >= nk32) return;
+    const int g = lane >> 2, t = lane & 3;
+    const long long pan = (long long)mt * nk32 + kb32;
+    const uint4 w = reinterpret_cast<const uint4*>(We)[pan * 32 + lane];
+    const uint8_t* sp = Sc + pan * 16;
+    const uint32_t sl = ue8m0_to_bf16x2_sh(__ldg(sp + g));
+    const uint32_t sh = ue8m0_to_bf16x2_sh(__ldg(sp + g + 8));
+    const int r0 = mt * 16 + g, r1 = r0 + 8;
+    const int c0 = (kb32 << 5) + (t << 2);
+    store4_mx8_bf16(out + (long long)r0 * K + c0,      w.x, sl);
+    store4_mx8_bf16(out + (long long)r1 * K + c0,      w.y, sh);
+    store4_mx8_bf16(out + (long long)r0 * K + c0 + 16, w.z, sl);
+    store4_mx8_bf16(out + (long long)r1 * K + c0 + 16, w.w, sh);
+}
+
+extern "C" __global__ void dequant_i8g128_tiled_b(__nv_bfloat16* out, const uint8_t* Wt,
+                                                  const float* GrpScale, int M, int K) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)M * K) return;
+    int row = (int)(i / K), col = (int)(i % K);
+    int ng = K >> 7;
+    out[i] = f2b(i8_tiled_at(Wt, K >> 4, row, col) * GrpScale[(long long)row * ng + (col >> 7)]);
+}
+
 extern "C" __global__ void embed_gather_fp8_k32_b(__nv_bfloat16* out, const uint8_t* We,
                                                   const float* RowScale, const int* tokens,
                                                   int h, int batch) {
@@ -1215,6 +1311,69 @@ extern "C" __global__ void moe_shared_combine_b(__nv_bfloat16* out, const __nv_b
     int b = idx / H;
     float g = __bfloat162float(gate[b]); float sig = 1.f / (1.f + __expf(-g));
     out[idx] = __float2bfloat16(__bfloat162float(out[idx]) + sig * __bfloat162float(shared[idx]));
+}
+
+// Fused shared-expert gate dot + sigmoid + residual combine (`moe_shared_gate_combine_b`):
+// Eliminates the 1-CTA `gemm_bf16_vec_b [1,1,1]` launch (`40` calls/step) for `shared_gate [1, H]`
+// while staying 0.000000e0 batch-invariant across all `B = 1..=64` (fixed thread/warp reduction
+// over `sgw[0..H] * x[b, 0..H]`, 1 single `uint4` load/thread at `H = 2048`).
+// Grid: (ceil(H/256), B, 1), Block: (256, 1, 1). Requires H % 8 == 0.
+extern "C" __global__ __launch_bounds__(256, 4) void moe_shared_gate_combine_b(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ shared,
+    const __nv_bfloat16* __restrict__ sgw,
+    const __nv_bfloat16* __restrict__ x,
+    int H, int B)
+{
+    const int b = blockIdx.y;
+    if (b >= B) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int k_u4 = H >> 3;
+    const uint4* W8 = reinterpret_cast<const uint4*>(sgw);
+    const uint4* X8 = reinterpret_cast<const uint4*>(x) + (long long)b * k_u4;
+    float acc = 0.0f;
+    for (int k = tid; k < k_u4; k += 256) {
+        const uint4 wv = __ldg(W8 + k);
+        const uint4 xv = __ldg(X8 + k);
+        const __nv_bfloat162 w0 = *reinterpret_cast<const __nv_bfloat162*>(&wv.x);
+        const __nv_bfloat162 w1 = *reinterpret_cast<const __nv_bfloat162*>(&wv.y);
+        const __nv_bfloat162 w2 = *reinterpret_cast<const __nv_bfloat162*>(&wv.z);
+        const __nv_bfloat162 w3 = *reinterpret_cast<const __nv_bfloat162*>(&wv.w);
+        const __nv_bfloat162 x0 = *reinterpret_cast<const __nv_bfloat162*>(&xv.x);
+        const __nv_bfloat162 x1 = *reinterpret_cast<const __nv_bfloat162*>(&xv.y);
+        const __nv_bfloat162 x2 = *reinterpret_cast<const __nv_bfloat162*>(&xv.z);
+        const __nv_bfloat162 x3 = *reinterpret_cast<const __nv_bfloat162*>(&xv.w);
+        acc += __bfloat162float(w0.x) * __bfloat162float(x0.x)
+             + __bfloat162float(w0.y) * __bfloat162float(x0.y)
+             + __bfloat162float(w1.x) * __bfloat162float(x1.x)
+             + __bfloat162float(w1.y) * __bfloat162float(x1.y)
+             + __bfloat162float(w2.x) * __bfloat162float(x2.x)
+             + __bfloat162float(w2.y) * __bfloat162float(x2.y)
+             + __bfloat162float(w3.x) * __bfloat162float(x3.x)
+             + __bfloat162float(w3.y) * __bfloat162float(x3.y);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    }
+    __shared__ float sh_w[8];
+    __shared__ float sh_sig;
+    if (lane == 0) sh_w[warp] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        float s = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) s += sh_w[w];
+        const float g = __bfloat162float(__float2bfloat16(s));
+        sh_sig = 1.f / (1.f + __expf(-g));
+    }
+    __syncthreads();
+    const int h_idx = blockIdx.x * 256 + tid;
+    if (h_idx < H) {
+        const long long off = (long long)b * H + h_idx;
+        out[off] = __float2bfloat16(__bfloat162float(out[off]) + sh_sig * __bfloat162float(shared[off]));
+    }
 }
 
 // NVFP4 fused-dequant grouped expert MLP — same structure as moe_experts_b, but the stacked expert

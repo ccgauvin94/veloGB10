@@ -54,6 +54,7 @@
 #define D41_FMT_NVFP4 21u              // E2M1 x2 packed, one E4M3 scale per 16 + an f32 tensor scale
 #define D41_FMT_EXL3_BASE 32u          // EXL3 trellis with K bits per weight: tag = 32 + K (K = 1..8)
 #define D41_FMT_EXL3(k) (D41_FMT_EXL3_BASE + (unsigned)(k))
+#define D41_FMT_TFQ5 45u               // Variable-rate Asymmetric TFQ5 (PWV5 + TFP5 v5, rates 3..=8)
 
 // ---- value codes -----------------------------------------------------------------------------
 // E2M1 (FP4): sign | 2-bit exponent (bias 1) | 1-bit mantissa. Packed two per byte, element 2i in
@@ -61,9 +62,11 @@
 // Decoded arithmetically (a runtime-indexed table would land in local memory, rule 6):
 // exponent 0 -> m * 0.5; else (1 + m/2) * 2^(e-1). Magnitudes 0, .5, 1, 1.5, 2, 3, 4, 6.
 __device__ __forceinline__ float d41_e2m1(unsigned code) {
-    unsigned e = (code >> 1) & 3u, m = code & 1u;
-    float v = e ? __int_as_float((int)(((e + 126u) << 23) | (m << 22))) : 0.5f * (float)m;
-    return (code & 8u) ? -v : v;
+    unsigned h2;
+    const unsigned short packed = (unsigned short)(code & 0xFu);
+    asm("{ .reg .b8 b0, b1; mov.b16 {b0, b1}, %1; cvt.rn.f16x2.e2m1x2 %0, b0; }"
+        : "=r"(h2) : "h"(packed));
+    return __half2float(*reinterpret_cast<const __half*>(&h2));
 }
 // E8M0: 2^(e - 127); e = 255 is NaN; e = 0 is 2^-127 (a float denormal).
 __device__ __forceinline__ float d41_e8m0(unsigned e) {

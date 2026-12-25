@@ -128,7 +128,7 @@ impl Forward for RStub {
 fn job(prompt: usize, max_new: usize, budget: Option<u64>) -> (Job, tokio::sync::mpsc::UnboundedReceiver<Out>) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     (Job { prompt: (0..prompt as u32).collect(), max_new, min_tokens: 0, sampling: Sampling::default(), seed: 1, ignore_eos: false, starts_in_think: true,
-           think_budget: budget, schema: None, cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)), tx, score: false,
+           think_budget: budget, schema: None, logprobs: None, cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)), tx, score: false,
            vl_types: Vec::new(), vl_images: Vec::new(), image_spans: Vec::new() }, rx)
 }
 
@@ -279,7 +279,7 @@ fn dsv41_p7_concurrent_burst_runs_batched_prefill_and_batched_start() {
         drop(dummy_rx);
         std::mem::replace(j, Job {
             prompt: Vec::new(), max_new: 1, min_tokens: 0, sampling: Sampling::default(), seed: 0,
-            ignore_eos: false, starts_in_think: false, think_budget: None, schema: None,
+            ignore_eos: false, starts_in_think: false, think_budget: None, schema: None, logprobs: None,
             cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)), tx, score: false,
             vl_types: Vec::new(), vl_images: Vec::new(), image_spans: Vec::new(),
         })

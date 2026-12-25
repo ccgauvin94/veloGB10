@@ -746,6 +746,7 @@ __device__ __forceinline__ void d41x_mc_dn_body(const D41xMcArgs& m) {
         if (last_sh) {
             d41x_mc_combine<3>(a, G, j);
             __syncthreads();
+            if (a.dpdl_rdy && threadIdx.x == 0) d41x_st_rel(a.dpdl_rdy + j, 1u);
             for (int q = threadIdx.x; q < npairs * 4; q += D41X_MC_THREADS) {
                 const int pair = q >> 2, l = q & 3;
                 d41x_mc_discard(a.h2 + (size_t)pair * a.dim + j * 128 + l * 32);

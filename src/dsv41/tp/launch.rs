@@ -69,7 +69,7 @@ fn shard_receipt(dir: &Path) -> Result<String> {
 }
 
 fn device() -> Result<std::sync::Arc<cudarc::driver::CudaDevice>> {
-    cudarc::driver::CudaDevice::new(0).context("CUDA device 0")
+    cudarc::driver::CudaDevice::new(crate::tp::cuda_device_ordinal()).context("CUDA device 0")
 }
 
 /// `--probe-dsv41-tp`: with `--tp N` the TP head; without it the world-1 smoke on this box (no link).
@@ -87,7 +87,7 @@ pub fn probe_cli(args: &[String]) -> Result<()> {
             super::metrics::attached(1);
             let o = super::prog::ModelOpts::from_registry()?;
             let src = super::wload::RankSrc::pack(&dir, 1, 0, &crate::dsv41::load::ship::deal())?;
-            let edir = crate::dsv41::load::engram::engram_dir(None);
+            let edir = crate::dsv41::load::engram::engram_dir(crate::dsv41::load::engram::find_source(&dir).ok().as_deref());
             let ok = super::prog::run(&dev, &comm, &src, &dir, &edir, &o, &mut |l| println!("{l}"))?;
             println!("{}", if ok { "DSV41_TP_MODEL_OK" } else { "DSV41_TP_MODEL_FAIL" });
             Ok(())
@@ -127,6 +127,14 @@ fn run_head(args: &[String], model_dir: &Path, world: usize, shape: Shape) -> Re
     let opts = SmokeOpts::from_registry()?;   // fail on a bad option before shipping anything
     if model { resolve_head_engram_cache(&dir_abs, world); }
     let mopts = if model { Some(super::prog::ModelOpts::from_registry_world(world)?) } else { None };
+    let edir = crate::dsv41::load::engram::engram_dir(crate::dsv41::load::engram::find_source(&dir_abs).ok().as_deref());
+    if mopts.is_some() {
+        let cfg_h = crate::dsv41::config::Dsv41Config::load(&dir_abs)?;
+        if !cfg_h.engram_layers.is_empty() {
+            let r0_heads: Vec<usize> = crate::dsv41::load::engram::heads_of_rank(cfg_h.engram_heads, world, 0).collect();
+            crate::dsv41::load::engram::ensure_heads(&cfg_h, &dir_abs, &edir, &r0_heads)?;
+        }
+    }
     let mut tpc = crate::tp::TpConfig::from_opts();
     tpc.world = world as u32;
     tpc.mode_serve = false;
@@ -149,7 +157,6 @@ fn run_head(args: &[String], model_dir: &Path, world: usize, shape: Shape) -> Re
     if let Some(o) = mopts {
         let deal = crate::dsv41::load::ship::deal();
         let src = match staged.flatten() { Some(d) => super::wload::RankSrc::shard_dir(&d)?, None => super::wload::RankSrc::pack(&dir_abs, world, 0, &deal)? };
-        let edir = crate::dsv41::load::engram::engram_dir(None);
         let r = super::prog::run(&dev, &comm, &src, &dir_abs, &edir, &o, &mut |l| println!("[head] {l}"));
         drop(streams);
         return match r {
@@ -188,13 +195,38 @@ fn stage_rank0(dir_abs: &Path, world: usize) -> Result<Option<std::path::PathBuf
 /// server and the lane loop on this thread. The nodes run `serve::TpServe::follow` (`run_node`).
 pub fn serve_head(args: &[String], model_dir: &Path, world: usize,
                   head_main: &mut dyn FnMut(&mut super::serve::TpServe, &mut dyn FnMut(String)) -> Result<()>) -> Result<()> {
-    ensure!(matches!(world, 2 | 3 | 4 | 6 | 8), "dsv41 TP: --tp 2, 3, 4, 6, or 8 (got {world})");
+    ensure!(matches!(world, 1 | 2 | 3 | 4 | 6 | 8), "dsv41 TP: --tp 1, 2, 3, 4, 6, or 8 (got {world})");
     let dir_abs = std::fs::canonicalize(model_dir).with_context(|| format!("--model-dir {}", model_dir.display()))?;
-    let shape = Shape::of(&crate::dsv41::config::Dsv41Config::load(&dir_abs)?);
-    let explicit = nodes_of(args)?;
-    let wait = std::time::Duration::from_secs(crate::arg_value(args, "--discover-wait").and_then(|s| s.parse().ok()).unwrap_or(3));
+    let cfg_h = crate::dsv41::config::Dsv41Config::load(&dir_abs)?;
+    let shape = Shape::of(&cfg_h);
+    let edir = crate::dsv41::load::engram::engram_dir(crate::dsv41::load::engram::find_source(&dir_abs).ok().as_deref());
+    if !cfg_h.engram_layers.is_empty() {
+        let r0_heads: Vec<usize> = crate::dsv41::load::engram::heads_of_rank(cfg_h.engram_heads, world, 0).collect();
+        crate::dsv41::load::engram::ensure_heads(&cfg_h, &dir_abs, &edir, &r0_heads)?;
+    }
     resolve_head_engram_cache(&dir_abs, world);
     let so = super::serve::ServeOpts::from_registry_world(world);
+    if world == 1 {
+        println!("[solo] dsv41 TP=1 serve: pack {} (local tiered MoE + Engram streaming)", dir_abs.display());
+        let dev = device()?;
+        let comm = TpComm::solo(&dev, shape)?;
+        super::metrics::attached(1);
+        let deal = crate::dsv41::load::ship::deal();
+        let src = super::wload::RankSrc::pack(&dir_abs, 1, 0, &deal)?;
+        return super::serve::run(
+            &dev,
+            &comm,
+            &src,
+            &dir_abs,
+            &edir,
+            &so,
+            &mut |l| println!("[solo] {l}"),
+            super::idle::Link::None,
+            Some(head_main),
+        );
+    }
+    let explicit = nodes_of(args)?;
+    let wait = std::time::Duration::from_secs(crate::arg_value(args, "--discover-wait").and_then(|s| s.parse().ok()).unwrap_or(3));
     let mut tpc = crate::tp::TpConfig::from_opts();
     tpc.world = world as u32;
     tpc.mode_serve = false;
@@ -214,7 +246,6 @@ pub fn serve_head(args: &[String], model_dir: &Path, world: usize,
     super::metrics::attached(world);
     let deal = crate::dsv41::load::ship::deal();
     let src = match staged { Some(d) => super::wload::RankSrc::shard_dir(&d)?, None => super::wload::RankSrc::pack(&dir_abs, world, 0, &deal)? };
-    let edir = crate::dsv41::load::engram::engram_dir(None);
     // leg HT1: the idle tier wakes parked nodes over the session's control streams (idle during serving)
     // (every node's stream, in order, or no serving: a node the head cannot wake would strand in its park)
     let link = super::idle::Link::Head(streams.iter().map(|s| s.try_clone()).collect::<std::io::Result<Vec<_>>>()

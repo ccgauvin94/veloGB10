@@ -174,14 +174,15 @@ extern "C" __global__ void __launch_bounds__(256) mc5_vp_top_s_extract_batch(
         if (lane_hist != nullptr && row_toks != nullptr && row_lanes != nullptr &&
             (sm_rep != 1.0f || sm_freq != 0.0f || sm_pres != 0.0f)) {
             const uint16_t tm = (tree_mask != nullptr && row < 16) ? tree_mask[row] : 0u;
-            for (int p = 1; p <= row && p < 64; ++p) {
+            bool seen_lane_first = false;
+            for (int p = 0; p <= row && p < 64; ++p) {
+                if (row_lanes[p] != ln) continue;
+                if (!seen_lane_first) { seen_lane_first = true; continue; }
                 if (tree_mask != nullptr && (p >= 16 || ((tm >> p) & 1u) == 0u)) continue;
-                if (row_lanes[p] == ln) {
-                    const int gt = row_toks[p];
-                    sm_pfx_toks[np++] = gt;
-                    const int lc = gt - v0;
-                    if (lc >= 0 && lc < vn) bloom |= 1u << ((lc >> 2) & 31);
-                }
+                const int gt = row_toks[p];
+                sm_pfx_toks[np++] = gt;
+                const int lc = gt - v0;
+                if (lc >= 0 && lc < vn) bloom |= 1u << ((lc >> 2) & 31);
             }
         }
         sm_n_pfx = np;
@@ -277,6 +278,18 @@ extern "C" __global__ void __launch_bounds__(256) mc5_vp_top_s_extract_batch(
 
     const float max_v = sm_v[0];
     const int best_id = sm_i[0];
+    if (!isfinite(max_v)) {
+        if (tid == 0) {
+            const double zero = 0.0;
+            dst[0] = -INFINITY;
+            dst[1] = __int_as_float(best_id);
+            dst[2] = __int_as_float(__double2loint(zero));
+            dst[3] = __int_as_float(__double2hiint(zero));
+            dst[4] = -INFINITY;
+            dst[5] = __int_as_float(0);
+        }
+        return;
+    }
     const float raw_it = (row_inv_temp != nullptr) ? row_inv_temp[row] : scalar_inv_temp;
     if (raw_it <= 0.0f) {
         if (tid == 0) {
@@ -463,5 +476,26 @@ extern "C" __global__ void __launch_bounds__(256) mc5_dwarp_top_s_extract(
     __syncthreads();
     if (tid == 0 && sm_cnt == 0 && s_loc > 0) {
         dst[0] = make_uint2((uint32_t)best_id, __float_as_uint(max_v));
+    }
+}
+
+// 7. Token-level JSON Schema FSM bitset masking over vocab-sharded FP32 logits.
+//    Grid: (ceil(vn / 256), rows, 1), Block: (256, 1, 1). Zero `.local` spills.
+extern "C" __global__ __launch_bounds__(256) void minicpm5_apply_schema_mask(
+    float* __restrict__ logits,          // [rows][ld] F32 (ld = vn_pad)
+    const uint32_t* __restrict__ words,  // [rows][nw] u32 bitsets
+    const int* __restrict__ flags,       // [rows] i32 (0 = unmasked, != 0 = masked)
+    int rows, int ld, int v0, int vn, int nw
+) {
+    MC5_PDL_ENTRY();
+    const int row = (int)blockIdx.y;
+    if (row >= rows || flags[row] == 0) return;
+    const int i = (int)blockIdx.x * 256 + (int)threadIdx.x;
+    if (i >= vn) return;
+    const int t = v0 + i;
+    const int w = t >> 5;
+    const uint32_t* W = words + (size_t)row * (size_t)nw;
+    if (w >= nw || ((W[w] >> (t & 31)) & 1u) == 0u) {
+        logits[(size_t)row * (size_t)ld + (size_t)i] = -INFINITY;
     }
 }

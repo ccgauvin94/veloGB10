@@ -102,6 +102,40 @@ impl ErgoPrefixCache {
     /// Find the longest cached prefix matching `prompt` (strictly `< prompt.len()` so at least
     /// 1 final token always executes to produce next-token logits).
     pub fn lookup(&mut self, prompt: &[u32]) -> Option<PrefixMatch> {
+        self.lookup_inner(None, prompt)
+    }
+
+    /// Lane-aware lookup: only treats Tier-1 residency as zero-copy hot when `entry.lane_id == Some(lane_id)`;
+    /// otherwise selects Tier-2 UMA snapshot restore when available on that block.
+    pub fn lookup_for_lane(&mut self, lane_id: usize, prompt: &[u32]) -> Option<PrefixMatch> {
+        self.lookup_inner(Some(lane_id), prompt)
+    }
+
+    /// Find an idle lane whose Tier-1 hot prefix already matches `prompt` cleanly.
+    pub fn best_live_lane(&self, prompt: &[u32], is_free: impl Fn(usize) -> bool) -> Option<usize> {
+        if prompt.len() <= PREFIX_BLOCK_TOKENS {
+            return None;
+        }
+        let n_blocks = (prompt.len() - 1) / PREFIX_BLOCK_TOKENS;
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut best: Option<usize> = None;
+        for b in 0..n_blocks {
+            let end = (b + 1) * PREFIX_BLOCK_TOKENS;
+            h = hash_prefix_block(h, &prompt[b * PREFIX_BLOCK_TOKENS..end]);
+            if let Some(entry) = self.entries.get(&h) {
+                if entry.prefix_tokens.len() == end && entry.prefix_tokens.as_slice() == &prompt[..end] {
+                    if let Some(lid) = entry.lane_id {
+                        if is_free(lid) {
+                            best = Some(lid);
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    fn lookup_inner(&mut self, want_lane: Option<usize>, prompt: &[u32]) -> Option<PrefixMatch> {
         if prompt.len() <= PREFIX_BLOCK_TOKENS {
             PREFIX_MISSES.fetch_add(1, Ordering::Relaxed);
             return None;
@@ -117,10 +151,15 @@ impl ErgoPrefixCache {
             h = hash_prefix_block(h, &prompt[b * PREFIX_BLOCK_TOKENS..end]);
             if let Some(entry) = self.entries.get(&h) {
                 if entry.prefix_tokens.len() == end && entry.prefix_tokens.as_slice() == &prompt[..end] {
-                    if let Some(lid) = entry.lane_id {
+                    let live_match = match (want_lane, entry.lane_id) {
+                        (Some(wl), Some(lid)) if wl == lid => Some(lid),
+                        (None, Some(lid)) => Some(lid),
+                        _ => None,
+                    };
+                    if let Some(lid) = live_match {
                         best = Some((h, lid, end, false));
                     } else if entry.has_snapshot {
-                        best = Some((h, 0, end, true));
+                        best = Some((h, want_lane.unwrap_or(0), end, true));
                     }
                 }
             }
@@ -274,11 +313,16 @@ impl ErgoPrefixCache {
 ///   - 16 global layers `[0..seq_len)` (`~6 KiB/tok` @ TP=8 `BF12`)
 ///   - Optional 5-layer DSpark context KV `[0..min(seq_len, kv_cap))` (`~2 KiB/tok` @ TP=8)
 struct ErgoKvSnapshot {
+    row_start: usize,
+    seal_blk_start: usize,
     seq_len: usize,
     seal_end: usize,
+    delta_tokens: usize,
+    parent: Option<u64>,
+    depth: usize,
     last_used: u64,
     swa_slab_bytes: Vec<u8>,
-    /// Per global layer: raw byte slices matching `LayerKvStorage::Global*` layout for `[0..seq_len)`.
+    /// Per global layer: raw delta byte slices matching `LayerKvStorage::Global*` layout for `[row_start..seq_len)` (or `[seal_blk_start..n_blks)` for SealKv).
     global_layers: Vec<Vec<Vec<u8>>>,
     /// Optional DSpark context KV: per layer `(k_bytes, v_bytes)` for `[0..min(seq_len, kv_cap))`.
     dspark_layers: Vec<(Vec<u8>, Vec<u8>)>,
@@ -315,9 +359,60 @@ impl ErgoKvSnapshotStore {
         self.snaps.contains_key(&block_hash)
     }
 
+    pub fn total_tokens(&self) -> usize {
+        self.total_tokens
+    }
+
     pub fn clear(&mut self) {
         self.snaps.clear();
         self.total_tokens = 0;
+    }
+
+    /// Ancestor chain `[hash, parent, ...]` (nearest first).
+    fn chain_hashes(&self, block_hash: u64) -> Vec<u64> {
+        let mut out = Vec::new();
+        let mut cur = Some(block_hash);
+        while let Some(h) = cur {
+            if out.len() > crate::prefix_pool::PFXPOOL2_MAX_DEPTH + 2 || out.contains(&h) {
+                break;
+            }
+            out.push(h);
+            cur = self.snaps.get(&h).and_then(|s| s.parent);
+        }
+        out
+    }
+
+    /// All descendants of `root` (keys whose ancestor chain passes through `root`, excluding `root`).
+    fn descendants_of(&self, root: u64) -> Vec<u64> {
+        let mut out: Vec<u64> = self
+            .snaps
+            .keys()
+            .copied()
+            .filter(|&k| k != root && self.chain_hashes(k).contains(&root))
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Find the deepest cached strict-prefix snapshot hash for `tokens` (block-aligned) that can
+    /// serve as a `PFXPOOL2` parent (`depth < PFXPOOL2_MAX_DEPTH`).
+    pub fn best_parent_for_tokens(&self, tokens: &[u32]) -> Option<u64> {
+        if self.snaps.is_empty() || tokens.len() < 2 * PREFIX_BLOCK_TOKENS {
+            return None;
+        }
+        let n_blocks = (tokens.len() - 1) / PREFIX_BLOCK_TOKENS;
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut best: Option<u64> = None;
+        for b in 0..n_blocks {
+            let end = (b + 1) * PREFIX_BLOCK_TOKENS;
+            h = hash_prefix_block(h, &tokens[b * PREFIX_BLOCK_TOKENS..end]);
+            if let Some(sn) = self.snaps.get(&h) {
+                if sn.seq_len == end && sn.depth + 1 <= crate::prefix_pool::PFXPOOL2_MAX_DEPTH {
+                    best = Some(h);
+                }
+            }
+        }
+        best
     }
 
     /// Snapshot `lane_id`'s current KV state at `seq_len` (target 48 SWA + 16 Global + optional 5L DSpark)
@@ -331,14 +426,45 @@ impl ErgoKvSnapshotStore {
         block_hash: u64,
         seq_len: usize,
     ) -> Result<Vec<u64>> {
+        self.save_lane_with_parent(k, kv, dspark_kv, lane_id, block_hash, seq_len, None)
+    }
+
+    /// `PFXPOOL2` snapshot save: shares leading global KV rows `[0..row_start)` (or sealed blocks
+    /// `[0..seal_blk_start)` for SealKv) from `parent_hash`, storing only delta global rows plus
+    /// leaf SWA slab and DSpark KV. Deterministic across all TP ranks!
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_lane_with_parent(
+        &mut self,
+        k: &ErgoKernels,
+        kv: &ErgoKvPool,
+        dspark_kv: Option<&ErgoDsparkKvPool>,
+        lane_id: usize,
+        block_hash: u64,
+        seq_len: usize,
+        parent_hash: Option<u64>,
+    ) -> Result<Vec<u64>> {
         if seq_len == 0 || seq_len > self.max_tokens {
             return Ok(Vec::new());
         }
         self.clock += 1;
-        if let Some(existing) = self.snaps.get_mut(&block_hash) {
-            existing.last_used = self.clock;
+        if self.snaps.contains_key(&block_hash) {
+            let t = self.clock;
+            for h in self.chain_hashes(block_hash) {
+                if let Some(e) = self.snaps.get_mut(&h) {
+                    e.last_used = t;
+                }
+            }
             return Ok(Vec::new());
         }
+
+        let (parent, row_start, seal_blk_start, depth) = match parent_hash.and_then(|ph| self.snaps.get(&ph).map(|p| (ph, p))) {
+            Some((ph, p)) if p.seq_len < seq_len && p.depth + 1 <= crate::prefix_pool::PFXPOOL2_MAX_DEPTH => {
+                let p_blks = p.seal_end.saturating_sub(SEALKV_SINK_CAP) / SEALKV_BLK_TOKENS;
+                (Some(ph), p.seq_len, p_blks, p.depth + 1)
+            }
+            _ => (None, 0usize, 0usize, 0usize),
+        };
+        let delta_tokens = seq_len - row_start;
 
         // 1. Copy all 48 SWA-512 layers for `lane_id` in ONE single contiguous transfer!
         let swa_slab_bytes = if let Some(ref slab) = kv.swa_slab {
@@ -352,10 +478,12 @@ impl ErgoKvSnapshotStore {
             Vec::new()
         };
 
-        // 2. Copy only `[0..seq_len)` from each of the 16 global layers!
+        // 2. Copy ONLY delta rows `[row_start..seq_len)` from each of the 16 global layers!
         let nkv = kv.nkv;
         let hd = kv.head_dim;
-        let hs_used = seq_len * nkv;
+        let hs_start = row_start * nkv;
+        let el_start = hs_start * hd;
+        let hs_used = delta_tokens * nkv;
         let el_used = hs_used * hd;
         let cur_seal = kv.lane_seal_end(lane_id);
         let snap_seal_end = if seq_len <= SEALKV_SINK_CAP {
@@ -369,8 +497,8 @@ impl ErgoKvSnapshotStore {
             if !lkv.is_global {
                 continue;
             }
-            let lane_hs = lane_id * lkv.kv_cap * nkv;
-            let lane_el = lane_hs * hd;
+            let lane_hs = lane_id * lkv.kv_cap * nkv + hs_start;
+            let lane_el = lane_id * lkv.kv_cap * nkv * hd + el_start;
             let parts = match &lkv.storage {
                 LayerKvStorage::GlobalBf16 { k: kk, v: kvv } => vec![
                     k.dtoh_sync::<u8>(dp(kk) + (lane_el * 2) as u64, el_used * 2)?,
@@ -390,6 +518,13 @@ impl ErgoKvSnapshotStore {
                     k.dtoh_sync::<u8>(dp(v_q) + lane_el as u64, el_used)?,
                     k.dtoh_sync::<u8>(dp(v_s) + (lane_hs * 4) as u64, hs_used * 4)?,
                 ],
+                LayerKvStorage::GlobalNvfp4 { k: kk, v: kvv } => {
+                    let nvfp4_hb = hd / 2 + hd / 16;
+                    vec![
+                        k.dtoh_sync::<u8>(dp(kk) + (lane_hs * nvfp4_hb) as u64, hs_used * nvfp4_hb)?,
+                        k.dtoh_sync::<u8>(dp(kvv) + (lane_hs * nvfp4_hb) as u64, hs_used * nvfp4_hb)?,
+                    ]
+                }
                 LayerKvStorage::GlobalSealKv {
                     k_sink,
                     v_sink,
@@ -414,9 +549,11 @@ impl ErgoKvSnapshotStore {
                         Vec::new()
                     };
                     let n_blks = snap_seal_end.saturating_sub(SEALKV_SINK_CAP) / SEALKV_BLK_TOKENS;
-                    let sb_lane_off = (lane_id * (*max_blocks) * nkv * (*blk_bytes)) as u64;
-                    let sb_bytes = if n_blks > 0 && nkv > 0 {
-                        k.dtoh_sync::<u8>(dp(sealed_buf) + sb_lane_off, n_blks * nkv * (*blk_bytes))?
+                    let blk0 = seal_blk_start.min(n_blks);
+                    let d_blks = n_blks - blk0;
+                    let sb_off = ((lane_id * (*max_blocks) + blk0) * nkv * (*blk_bytes)) as u64;
+                    let sb_bytes = if d_blks > 0 && nkv > 0 {
+                        k.dtoh_sync::<u8>(dp(sealed_buf) + sb_off, d_blks * nkv * (*blk_bytes))?
                     } else {
                         Vec::new()
                     };
@@ -467,41 +604,60 @@ impl ErgoKvSnapshotStore {
             }
         }
 
-        // Deterministic LRU eviction by (entry count, global token budget) — identical across all TP ranks!
+        // Ancestor-protected deterministic LRU eviction (cascades descendants) — identical across all TP ranks!
+        let protected: Vec<u64> = parent.map_or_else(Vec::new, |ph| self.chain_hashes(ph));
         let mut evicted = Vec::new();
         while !self.snaps.is_empty()
-            && (self.snaps.len() >= self.max_entries || self.total_tokens + seq_len > self.max_tokens)
+            && (self.snaps.len() >= self.max_entries || self.total_tokens + delta_tokens > self.max_tokens)
         {
-            if let Some((&oldest_h, oldest_len)) = self
+            let victim = self
                 .snaps
                 .iter()
+                .filter(|(&h, _)| !protected.contains(&h))
                 .min_by_key(|(&h, s)| (s.last_used, h))
-                .map(|(h, s)| (h, s.seq_len))
-            {
-                self.snaps.remove(&oldest_h);
-                self.total_tokens = self.total_tokens.saturating_sub(oldest_len);
-                evicted.push(oldest_h);
-            } else {
-                break;
+                .map(|(&h, _)| h);
+            let Some(oldest_h) = victim else {
+                // Only protected ancestor chain remains and budget cannot fit delta -> skip cleanly
+                return Ok(evicted);
+            };
+            let mut fam = self.descendants_of(oldest_h);
+            fam.push(oldest_h);
+            for fh in fam {
+                if let Some(rm) = self.snaps.remove(&fh) {
+                    self.total_tokens = self.total_tokens.saturating_sub(rm.delta_tokens);
+                    evicted.push(fh);
+                }
             }
         }
 
-        self.total_tokens += seq_len;
+        self.total_tokens += delta_tokens;
         self.snaps.insert(
             block_hash,
             ErgoKvSnapshot {
+                row_start,
+                seal_blk_start,
                 seq_len,
                 seal_end: snap_seal_end,
+                delta_tokens,
+                parent,
+                depth,
                 last_used: self.clock,
                 swa_slab_bytes,
                 global_layers,
                 dspark_layers,
             },
         );
+        // Touch parent chain so ancestors stay warmer than unrelated entries.
+        let t = self.clock;
+        for h in self.chain_hashes(block_hash) {
+            if let Some(e) = self.snaps.get_mut(&h) {
+                e.last_used = t;
+            }
+        }
         Ok(evicted)
     }
 
-    /// Restore a saved UMA snapshot into `lane_id` (target 48 SWA + 16 Global + 5L DSpark KV).
+    /// Restore a saved `PFXPOOL2` UMA snapshot chain into `lane_id` (target 48 SWA + 16 Global + 5L DSpark KV).
     pub fn restore_lane(
         &mut self,
         k: &ErgoKernels,
@@ -511,104 +667,125 @@ impl ErgoKvSnapshotStore {
         block_hash: u64,
     ) -> Result<usize> {
         self.clock += 1;
-        let snap = self
-            .snaps
-            .get_mut(&block_hash)
-            .ok_or_else(|| anyhow::anyhow!("ergo prefix snapshot 0x{block_hash:016x} missing"))?;
-        snap.last_used = self.clock;
-        let seq_len = snap.seq_len;
-        let snap_seal_end = snap.seal_end;
+        if !self.snaps.contains_key(&block_hash) {
+            anyhow::bail!("ergo prefix snapshot 0x{block_hash:016x} missing");
+        }
+        let mut chain = self.chain_hashes(block_hash);
+        let t = self.clock;
+        for &h in &chain {
+            if let Some(e) = self.snaps.get_mut(&h) {
+                e.last_used = t;
+            }
+        }
+        chain.reverse(); // root -> ... -> leaf
+        let leaf = self.snaps.get(&block_hash).unwrap();
+        let seq_len = leaf.seq_len;
+        let snap_seal_end = leaf.seal_end;
+        kv.vmm_ensure(lane_id, seq_len)?;
 
-        // 1. Restore all 48 SWA-512 layers in ONE contiguous transfer!
+        // 1. Restore all 48 SWA-512 layers from leaf in ONE contiguous transfer!
         if let Some(ref slab) = kv.swa_slab {
-            if !snap.swa_slab_bytes.is_empty() {
-                ensure!(snap.swa_slab_bytes.len() == kv.swa_lane_bytes, "SWA snapshot size mismatch");
+            if !leaf.swa_slab_bytes.is_empty() {
+                ensure!(leaf.swa_slab_bytes.len() == kv.swa_lane_bytes, "SWA snapshot size mismatch");
                 let dst = dp(slab) + (lane_id * kv.swa_lane_bytes) as u64;
-                k.htod_async(&snap.swa_slab_bytes, dst)?;
+                k.htod_async(&leaf.swa_slab_bytes, dst)?;
             }
         }
 
-        // 2. Restore all 16 global layers `[0..seq_len)`!
+        // 2. Restore all 16 global layers along ancestor chain `[root -> ... -> leaf]`!
         let nkv = kv.nkv;
         let hd = kv.head_dim;
-        let mut gi = 0usize;
-        for lkv in &kv.layers {
-            if !lkv.is_global {
-                continue;
-            }
-            let parts = &snap.global_layers[gi];
-            gi += 1;
-            let lane_hs = lane_id * lkv.kv_cap * nkv;
-            let lane_el = lane_hs * hd;
-            match &lkv.storage {
-                LayerKvStorage::GlobalBf16 { k: kk, v: kvv } => {
-                    k.htod_async(&parts[0], dp(kk) + (lane_el * 2) as u64)?;
-                    k.htod_async(&parts[1], dp(kvv) + (lane_el * 2) as u64)?;
+        for &ch in &chain {
+            let sn = self.snaps.get(&ch).unwrap();
+            let is_leaf = ch == block_hash;
+            let hs_start = sn.row_start * nkv;
+            let el_start = hs_start * hd;
+            let mut gi = 0usize;
+            for lkv in &kv.layers {
+                if !lkv.is_global {
+                    continue;
                 }
-                LayerKvStorage::GlobalBf12 { k_sm, k_en, k_eb, v_sm, v_en, v_eb } => {
-                    k.htod_async(&parts[0], dp(k_sm) + lane_el as u64)?;
-                    k.htod_async(&parts[1], dp(k_en) + (lane_el / 2) as u64)?;
-                    k.htod_async(&parts[2], dp(k_eb) + lane_hs as u64)?;
-                    k.htod_async(&parts[3], dp(v_sm) + lane_el as u64)?;
-                    k.htod_async(&parts[4], dp(v_en) + (lane_el / 2) as u64)?;
-                    k.htod_async(&parts[5], dp(v_eb) + lane_hs as u64)?;
+                let parts = &sn.global_layers[gi];
+                gi += 1;
+                let lane_hs = lane_id * lkv.kv_cap * nkv + hs_start;
+                let lane_el = lane_id * lkv.kv_cap * nkv * hd + el_start;
+                match &lkv.storage {
+                    LayerKvStorage::GlobalBf16 { k: kk, v: kvv } => {
+                        k.htod_async(&parts[0], dp(kk) + (lane_el * 2) as u64)?;
+                        k.htod_async(&parts[1], dp(kvv) + (lane_el * 2) as u64)?;
+                    }
+                    LayerKvStorage::GlobalBf12 { k_sm, k_en, k_eb, v_sm, v_en, v_eb } => {
+                        k.htod_async(&parts[0], dp(k_sm) + lane_el as u64)?;
+                        k.htod_async(&parts[1], dp(k_en) + (lane_el / 2) as u64)?;
+                        k.htod_async(&parts[2], dp(k_eb) + lane_hs as u64)?;
+                        k.htod_async(&parts[3], dp(v_sm) + lane_el as u64)?;
+                        k.htod_async(&parts[4], dp(v_en) + (lane_el / 2) as u64)?;
+                        k.htod_async(&parts[5], dp(v_eb) + lane_hs as u64)?;
+                    }
+                    LayerKvStorage::GlobalFp8 { k_q, k_s, v_q, v_s } => {
+                        k.htod_async(&parts[0], dp(k_q) + lane_el as u64)?;
+                        k.htod_async(&parts[1], dp(k_s) + (lane_hs * 4) as u64)?;
+                        k.htod_async(&parts[2], dp(v_q) + lane_el as u64)?;
+                        k.htod_async(&parts[3], dp(v_s) + (lane_hs * 4) as u64)?;
+                    }
+                    LayerKvStorage::GlobalNvfp4 { k: kk, v: kvv } => {
+                        let nvfp4_hb = hd / 2 + hd / 16;
+                        k.htod_async(&parts[0], dp(kk) + (lane_hs * nvfp4_hb) as u64)?;
+                        k.htod_async(&parts[1], dp(kvv) + (lane_hs * nvfp4_hb) as u64)?;
+                    }
+                    LayerKvStorage::GlobalSealKv {
+                        k_sink,
+                        v_sink,
+                        k_tail,
+                        v_tail,
+                        sealed_buf,
+                        max_blocks,
+                        blk_bytes,
+                        ..
+                    } => {
+                        if !parts[2].is_empty() {
+                            let sb_off = ((lane_id * (*max_blocks) + sn.seal_blk_start) * nkv * (*blk_bytes)) as u64;
+                            k.htod_async(&parts[2], dp(sealed_buf) + sb_off)?;
+                        }
+                        if is_leaf {
+                            let slot_b = nkv * hd * 2;
+                            let sink_lane_off = (lane_id * SEALKV_SINK_CAP * slot_b) as u64;
+                            if !parts[0].is_empty() {
+                                k.htod_async(&parts[0], dp(k_sink) + sink_lane_off)?;
+                            }
+                            if !parts[1].is_empty() {
+                                k.htod_async(&parts[1], dp(v_sink) + sink_lane_off)?;
+                            }
+                            let tail_start = if seq_len <= SEALKV_SINK_CAP { seq_len } else { snap_seal_end };
+                            let slot0 = tail_start & (SEALKV_TAIL_CAP - 1);
+                            let tail_lane_off = (lane_id * SEALKV_TAIL_CAP * slot_b) as u64;
+                            if !parts[3].is_empty() {
+                                k.htod_async(&parts[3], dp(k_tail) + tail_lane_off + (slot0 * slot_b) as u64)?;
+                            }
+                            if !parts[4].is_empty() {
+                                k.htod_async(&parts[4], dp(v_tail) + tail_lane_off + (slot0 * slot_b) as u64)?;
+                            }
+                            if !parts[5].is_empty() {
+                                k.htod_async(&parts[5], dp(k_tail) + tail_lane_off)?;
+                            }
+                            if !parts[6].is_empty() {
+                                k.htod_async(&parts[6], dp(v_tail) + tail_lane_off)?;
+                            }
+                        }
+                    }
+                    LayerKvStorage::SwaSlabView { .. } => {}
                 }
-                LayerKvStorage::GlobalFp8 { k_q, k_s, v_q, v_s } => {
-                    k.htod_async(&parts[0], dp(k_q) + lane_el as u64)?;
-                    k.htod_async(&parts[1], dp(k_s) + (lane_hs * 4) as u64)?;
-                    k.htod_async(&parts[2], dp(v_q) + lane_el as u64)?;
-                    k.htod_async(&parts[3], dp(v_s) + (lane_hs * 4) as u64)?;
-                }
-                LayerKvStorage::GlobalSealKv {
-                    k_sink,
-                    v_sink,
-                    k_tail,
-                    v_tail,
-                    sealed_buf,
-                    max_blocks,
-                    blk_bytes,
-                    ..
-                } => {
-                    let slot_b = nkv * hd * 2;
-                    let sink_lane_off = (lane_id * SEALKV_SINK_CAP * slot_b) as u64;
-                    if !parts[0].is_empty() {
-                        k.htod_async(&parts[0], dp(k_sink) + sink_lane_off)?;
-                    }
-                    if !parts[1].is_empty() {
-                        k.htod_async(&parts[1], dp(v_sink) + sink_lane_off)?;
-                    }
-                    if !parts[2].is_empty() {
-                        let sb_lane_off = (lane_id * (*max_blocks) * nkv * (*blk_bytes)) as u64;
-                        k.htod_async(&parts[2], dp(sealed_buf) + sb_lane_off)?;
-                    }
-                    let tail_start = if seq_len <= SEALKV_SINK_CAP { seq_len } else { snap_seal_end };
-                    let slot0 = tail_start & (SEALKV_TAIL_CAP - 1);
-                    let tail_lane_off = (lane_id * SEALKV_TAIL_CAP * slot_b) as u64;
-                    if !parts[3].is_empty() {
-                        k.htod_async(&parts[3], dp(k_tail) + tail_lane_off + (slot0 * slot_b) as u64)?;
-                    }
-                    if !parts[4].is_empty() {
-                        k.htod_async(&parts[4], dp(v_tail) + tail_lane_off + (slot0 * slot_b) as u64)?;
-                    }
-                    if !parts[5].is_empty() {
-                        k.htod_async(&parts[5], dp(k_tail) + tail_lane_off)?;
-                    }
-                    if !parts[6].is_empty() {
-                        k.htod_async(&parts[6], dp(v_tail) + tail_lane_off)?;
-                    }
-                }
-                LayerKvStorage::SwaSlabView { .. } => {}
             }
         }
         if kv.dtype.is_sealkv() {
             kv.set_lane_seal_end(k, lane_id, snap_seal_end)?;
         }
 
-        // 3. Restore 5L DSpark context KV!
+        // 3. Restore 5L DSpark context KV from leaf!
         if let Some(dkv) = dspark_kv {
-            if snap.dspark_layers.len() == dkv.num_layers {
+            if leaf.dspark_layers.len() == dkv.num_layers {
                 let lane_byte_off = (lane_id * dkv.kv_cap * dkv.nkv * dkv.head_dim * 2) as u64;
-                for (li, (kb, vb)) in snap.dspark_layers.iter().enumerate() {
+                for (li, (kb, vb)) in leaf.dspark_layers.iter().enumerate() {
                     k.htod_async(kb, dkv.k_layer_ptr(li) + lane_byte_off)?;
                     k.htod_async(vb, dkv.v_layer_ptr(li) + lane_byte_off)?;
                 }

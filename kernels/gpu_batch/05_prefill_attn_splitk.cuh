@@ -472,7 +472,19 @@ __device__ __forceinline__ void fa_tc_body(
     #pragma unroll
     for (int j = 0; j < HD/8; j++) o[j][0]=o[j][1]=o[j][2]=o[j][3]=0.f;
     float m0=-1e30f, m1=-1e30f, l0=0.f, l1=0.f;
-    const float rsqrt_hd = rsqrtf((float)HD);
+    // Certunda (2612.12468): base-2 score scaling with integer ceiling running max -> exact power-of-2
+    // rescaling (0-ULP mantissa shift) and tile-invariant BF16 rounding of P before P*V.
+    const float rsqrt_hd_log2 = rsqrtf((float)HD) * 1.4426950408889634074f;
+    auto pow2_nonpos = [](float d) -> float {
+        if (d <= -126.0f) return 0.0f;
+        const int k = __float2int_rn(d);
+        return __uint_as_float((unsigned)(127 + k) << 23);
+    };
+    auto exp2_fast = [](float x) -> float {
+        float y;
+        asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+        return y;
+    };
 
     auto load_tile = [&](int stage, int s0g) {
         #pragma unroll 4
@@ -528,14 +540,14 @@ __device__ __forceinline__ void fa_tc_body(
             }
         }
 
-        // ===== online softmax (attn_softmax_tile guards) =====
+        // ===== online softmax (Certunda integer ceiling base-2 running max) =====
         const bool masked_tile = (s0 + FA_BC > pos_start + t0);
         float mx0 = -1e30f, mx1 = -1e30f;
         #pragma unroll
         for (int j = 0; j < 4; j++) {
             #pragma unroll
             for (int e = 0; e < 4; e++) {
-                float v = s[j][e] * rsqrt_hd;
+                float v = s[j][e] * rsqrt_hd_log2;
                 if (masked_tile) {
                     const int key = s0 + 8*j + 2*(lane&3) + (e&1);
                     if (key > (e < 2 ? qpos0 : qpos1)) v = -1e30f;
@@ -549,15 +561,17 @@ __device__ __forceinline__ void fa_tc_body(
         mx1 = fmaxf(mx1, __shfl_xor_sync(~0u, mx1, 1));
         mx1 = fmaxf(mx1, __shfl_xor_sync(~0u, mx1, 2));
         const bool any0 = mx0 > -1e29f, any1 = mx1 > -1e29f;
-        const float mn0 = fmaxf(m0, mx0), mn1 = fmaxf(m1, mx1);
-        const float al0 = (any0 && m0 > -1e29f) ? __expf(m0 - mn0) : (any0 ? 0.f : 1.f);
-        const float al1 = (any1 && m1 > -1e29f) ? __expf(m1 - mn1) : (any1 ? 0.f : 1.f);
+        const float mn0 = any0 ? fmaxf(m0, ceilf(mx0)) : m0;
+        const float mn1 = any1 ? fmaxf(m1, ceilf(mx1)) : m1;
+        const float al0 = (any0 && m0 > -1e29f) ? pow2_nonpos(m0 - mn0) : (any0 ? 0.f : 1.f);
+        const float al1 = (any1 && m1 > -1e29f) ? pow2_nonpos(m1 - mn1) : (any1 ? 0.f : 1.f);
         float su0 = 0.f, su1 = 0.f;
         #pragma unroll
         for (int j = 0; j < 4; j++) {
             #pragma unroll
             for (int e = 0; e < 4; e++) {
-                const float p = (s[j][e] > -1e29f) ? __expf(s[j][e] - (e < 2 ? mn0 : mn1)) : 0.f;
+                const float p_raw = (s[j][e] > -1e29f) ? exp2_fast(s[j][e] - (e < 2 ? mn0 : mn1)) : 0.f;
+                const float p = __bfloat162float(__float2bfloat16_rn(p_raw));
                 s[j][e] = p;
                 if (e < 2) su0 += p; else su1 += p;
             }
@@ -783,27 +797,28 @@ extern "C" __global__ void conv1d_prefill_state(float* state, const __nv_bfloat1
                                                 const int* win_src) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= conv_dim) return;
-    // Carry ONE lane's final conv window into its committed slot. When `win_src` is non-null
-    // (verify/tree), reads the exact ancestor window `win_src[last_t * k + 0..k)` so tree leaves
-    // commit the true branch history instead of linear `last_t - 3..last_t`.
-    const long long lslot = slot_ids ? (long long)slot_ids[last_t] : 0;
+    // Carry ONE lane's final conv window into its committed slot (or `gridDim.y` uniform forest
+    // lanes in parallel via `blockIdx.y * lane_len`). When `win_src` is non-null (verify/tree),
+    // reads the exact ancestor window `win_src[lt * k + 0..k)` so tree leaves commit true branch history.
+    const int lt = last_t + (int)blockIdx.y * lane_len;
+    const long long lslot = slot_ids ? (long long)slot_ids[lt] : 0;
     float* st = state + lslot * ((long long)conv_dim * k) + (long long)c * k;
 
     if (k == 4) {
         // Scalar registers — same local-memory trap as conv1d_prefill (32 B stack frame via ptxas).
         float n0, n1, n2, n3;
         if (win_src) {
-            const int v0 = win_src[last_t * 4 + 0];
-            const int v1 = win_src[last_t * 4 + 1];
-            const int v2 = win_src[last_t * 4 + 2];
-            const int v3 = win_src[last_t * 4 + 3];
+            const int v0 = win_src[lt * 4 + 0];
+            const int v1 = win_src[lt * 4 + 1];
+            const int v2 = win_src[lt * 4 + 2];
+            const int v3 = win_src[lt * 4 + 3];
             n0 = (v0 < 0) ? st[v0 + 4] : b2f(in[(long long)v0 * in_stride + c]);
             n1 = (v1 < 0) ? st[v1 + 4] : b2f(in[(long long)v1 * in_stride + c]);
             n2 = (v2 < 0) ? st[v2 + 4] : b2f(in[(long long)v2 * in_stride + c]);
             n3 = (v3 < 0) ? st[v3 + 4] : b2f(in[(long long)v3 * in_stride + c]);
         } else {
             const int off0 = lane_len - 4;
-            const long long base = (long long)last_t - 3;
+            const long long base = (long long)lt - 3;
             n0 = (off0 + 0 < 0) ? st[off0 + 4] : b2f(in[(base + 0) * in_stride + c]);
             n1 = (off0 + 1 < 0) ? st[off0 + 5] : b2f(in[(base + 1) * in_stride + c]);
             n2 = (off0 + 2 < 0) ? st[off0 + 6] : b2f(in[(base + 2) * in_stride + c]);
@@ -827,12 +842,67 @@ extern "C" __global__ void conv1d_prefill_state(float* state, const __nv_bfloat1
     for (int j = 0; j < k; j++) st[j] = nx[j];   // read-all-then-write-all: no self-overlap hazard
 }
 
+// Ragged-forest CUDA-graph-safe conv1d state carry: launches ONCE with grid_y = n (one block-y per
+// column `lt`) and early-exits unless `lt` is a lane's last column (`lt == n - 1 || parent[lt+1] == -1`).
+// Commits EVERY lane's final window into `state[slot_ids[lt]]` for arbitrary ragged `(m_0..m_{p-1})`
+// splits without freezing lane boundaries into the captured CUDA graph (distinct lanes => disjoint slots).
+extern "C" __global__ void conv1d_prefill_state_forest(float* state, const __nv_bfloat16* in,
+                                                       int conv_dim, int k, int n,
+                                                       const int* slot_ids, int in_stride,
+                                                       const int* win_src, const int* parent) {
+    const int lt = (int)blockIdx.y;
+    if (lt >= n) return;
+    if (lt + 1 < n) {
+        const int next_p = (int)(short)((unsigned)parent[lt + 1] & 0xFFFFu);
+        if (next_p != -1) return;
+    }
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= conv_dim) return;
+    const long long lslot = slot_ids ? (long long)slot_ids[lt] : 0;
+    float* st = state + lslot * ((long long)conv_dim * k) + (long long)c * k;
+
+    if (k == 4) {
+        const int v0 = win_src[lt * 4 + 0];
+        const int v1 = win_src[lt * 4 + 1];
+        const int v2 = win_src[lt * 4 + 2];
+        const int v3 = win_src[lt * 4 + 3];
+        const float n0 = (v0 < 0) ? st[v0 + 4] : b2f(in[(long long)v0 * in_stride + c]);
+        const float n1 = (v1 < 0) ? st[v1 + 4] : b2f(in[(long long)v1 * in_stride + c]);
+        const float n2 = (v2 < 0) ? st[v2 + 4] : b2f(in[(long long)v2 * in_stride + c]);
+        const float n3 = (v3 < 0) ? st[v3 + 4] : b2f(in[(long long)v3 * in_stride + c]);
+        st[0] = n0; st[1] = n1; st[2] = n2; st[3] = n3;
+        return;
+    }
+
+    auto load_v = [&](int j) -> float {
+        const int v = win_src[lt * k + j];
+        return (v < 0) ? st[v + k] : b2f(in[(long long)v * in_stride + c]);
+    };
+    float n0 = 0.f, n1 = 0.f, n2 = 0.f, n3 = 0.f, n4 = 0.f, n5 = 0.f, n6 = 0.f, n7 = 0.f;
+    if (0 < k) n0 = load_v(0);
+    if (1 < k) n1 = load_v(1);
+    if (2 < k) n2 = load_v(2);
+    if (3 < k) n3 = load_v(3);
+    if (4 < k) n4 = load_v(4);
+    if (5 < k) n5 = load_v(5);
+    if (6 < k) n6 = load_v(6);
+    if (7 < k) n7 = load_v(7);
+    if (0 < k) st[0] = n0;
+    if (1 < k) st[1] = n1;
+    if (2 < k) st[2] = n2;
+    if (3 < k) st[3] = n3;
+    if (4 < k) st[4] = n4;
+    if (5 < k) st[5] = n5;
+    if (6 < k) st[6] = n6;
+    if (7 < k) st[7] = n7;
+}
+
 // ===================== SPLIT-K ATTENTION (Flash-Decoding) =====================
 // Parameterized for any head_dim that is a positive multiple of 32 and <= SK_HD_MAX
 // (qwen3.5: 256; hy_v3: 128; DeepSeek: 512). hd arrives inside nh_packed =
 // (nh << 20) | (hd << 10) | nkv  (nh < 2048, hd/nkv <= 1023).
 
-#define MAX_VERIFY 16   // MUST match gpu.rs MAX_VERIFY (verify width cap; path table row stride)
+#define MAX_VERIFY 128  // MUST match gpu.rs MAX_VERIFY (verify width cap; path table row stride)
 
 // One block per (batch, query_head, split); blockDim.x = 256 = 8 warps. Each block owns a contiguous
 // slice of the key range and emits a partial softmax (m, l, acc) that gqa_attn_reduce merges.
@@ -891,7 +961,7 @@ extern "C" __global__ void gqa_attn_splitk(
     const int gqa_ratio = nh / nkv;
     const int stride  = (int)(bs_packed & 0xFFFFF);
     const int ns_grid = (int)((bs_packed >> 20) & 0x3F);   // grid fan-out (an UPPER BOUND on every column's ns)
-    const int B       = (int)((bs_packed >> 26) & 0x3F);
+    const int B       = (int)((bs_packed >> 52) & 0xFF);
     // F0: the q row pitch (bits 32-51) — the fused qkv mtot for offset views, nh*hd for packed.
     const long long q_pitch = (bs_packed >> 32) & 0xFFFFF;
 
@@ -1006,7 +1076,7 @@ extern "C" __global__ void gqa_attn_splitk_q4(
     const int gqa_ratio = nh / nkv;
     const int stride  = (int)(bs_packed & 0xFFFFF);
     const int ns_grid = (int)((bs_packed >> 20) & 0x3F);
-    const int B       = (int)((bs_packed >> 26) & 0x3F);
+    const int B       = (int)((bs_packed >> 52) & 0xFF);
     // F0: the q row pitch (bits 32-51) — the fused qkv mtot for offset views, nh*hd for packed.
     const long long q_pitch = (bs_packed >> 32) & 0xFFFFF;
 

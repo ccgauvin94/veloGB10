@@ -312,7 +312,7 @@ struct StageCacheItem {
     bytes: u64,
     /// Human hint (e.g. source model dir read from `ple_v1/*.meta.json`).
     hint: Option<String>,
-    /// True if another live `gb10_inference` process currently holds a shared `flock` on this file.
+    /// True if another live `velo_inference` process currently holds a shared `flock` on this file.
     in_use: bool,
 }
 
@@ -914,7 +914,7 @@ pub fn remove_cached_stage<S: AsRef<str>>(patterns: &[S]) -> Result<()> {
         println!("removed hashcache.json, {}", fmt_gib(hashcache_removed));
     }
     for id in &skipped_in_use {
-        eprintln!("warning: skipped {id} — currently locked/in-use by a running gb10_inference process");
+        eprintln!("warning: skipped {id} — currently locked/in-use by a running velo_inference process");
     }
     println!("total reclaimed: {}", fmt_gib(grand));
     Ok(())
@@ -993,7 +993,7 @@ pub fn remove_all_cached_stage() -> Result<()> {
         .saturating_add(hc_bytes);
 
     for id in &skipped_in_use {
-        eprintln!("warning: skipped {id} — currently locked/in-use by a running gb10_inference process");
+        eprintln!("warning: skipped {id} — currently locked/in-use by a running velo_inference process");
     }
     println!(
         "cleared {n_items} stage/PLE/loader item(s) ({}), {n_orphans} orphan blob(s) ({}), {n_tmps} tmp.* partial(s) ({}) — total reclaimed: {} (assembled models/ preserved)",

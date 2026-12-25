@@ -50,7 +50,7 @@ pub(crate) fn dsv4_tp_dspark_serve(
         .unwrap_or((prompt_len + max_new + 256).max(2048));
     // DSpark warm/gates use forward_capture_main which is one-shot — keep the prompt ≤ chunk.
     let s_max = (prompt_len + 16).max(256).min(gb10_inference::dsv4_model::PREFILL_CHUNK);
-    let dev = CudaDevice::new(0)?;
+    let dev = CudaDevice::new(gb10_inference::tp::cuda_device_ordinal())?;
     let (mut m, load_secs) = dsv4_load_for_serve(&dev, std::path::Path::new(model_dir), &cfg,
                                                    max_seq_len, s_max, rank as usize, world as usize)?;
     println!("{role} — trunk shard load: {load_secs:.1}s");
@@ -349,7 +349,7 @@ pub(crate) fn dsv4_tp_serve_node_loop(
     // decode-only (no ~90 s load pause on the first curl).
     let cfg = dsv4_load::load_config(std::path::Path::new(model_dir))
         .map_err(|e| anyhow::anyhow!("load_config: {e:#}"))?;
-    let dev = CudaDevice::new(0)?;
+    let dev = CudaDevice::new(gb10_inference::tp::cuda_device_ordinal())?;
     // max_seq_len: env override (--max-seq-len) > shipped TpConfig (--max-seq-len from the head) > 4096.
     let max_seq_len = gb10_inference::opts::var(gb10_inference::opt!("max-seq-len")).ok()
         .and_then(|v| v.parse::<usize>().ok())

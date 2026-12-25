@@ -173,7 +173,7 @@ pub fn profile_calibration(
     );
     let samples = calib_tokens_mode(model_dir, calib, nsamples, max_seqlen, cfg.vocab_size, true)?;
     let mut pool = Pool::new(gpu.gptq_dev().clone());
-    let mut state = gpu.new_batch_state(1, 1, max_seqlen);
+    let mut state = gpu.new_batch_state(1, 1, max_seqlen)?;
     let incomplete = PathBuf::from(format!("{}.incomplete", out.display()));
     let mut writer = std::io::BufWriter::new(std::fs::File::create(&incomplete)?);
     for (index, tokens) in samples.iter().enumerate() {
@@ -346,7 +346,7 @@ pub fn profile_calibration_sequential(
     let mut experts: Vec<std::collections::BTreeMap<usize, Vec<u64>>> =
         (0..ns).map(|_| std::collections::BTreeMap::new()).collect();
     let mut pool = Pool::new(gpu.gptq_dev().clone());
-    let mut state = gpu.new_batch_state(1, 1, max_seqlen);
+    let mut state = gpu.new_batch_state(1, 1, max_seqlen)?;
 
     println!(
         "[calib-profile-sequential] {} candidates / {total_tokens} tokens; BF16 source layers, base skeleton {}; activation layers {:?}",

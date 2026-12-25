@@ -1,22 +1,26 @@
 #!/bin/sh
-# VeloEngine one-line installer — downloads the latest release of the VeloEngine
-# inference engine (formerly veloGB10) for NVIDIA GB10 (DGX Spark) and installs
-# the single binary into the user's bin directory (~/.local/bin).
+# VeloEngine cross-platform blank-slate one-line installer (v0.9.0+)
+#
+# Installs VeloEngine for:
+#   - Linux aarch64 (NVIDIA GB10 / DGX Spark, sm_121)
+#   - Linux x86_64  (NVIDIA RTX Blackwell / RTX PRO Blackwell, sm_120 — PREVIEW)
+#
+# Unified layout across all supported platforms:
+#   ~/.local/share/veloengine/releases/<tag>/{bin/velo_inference, [lib/], scripts/, THIRD_PARTY_NOTICES.txt}
+#   ~/.local/share/veloengine/current -> releases/<tag>   (atomic symlink flip)
+#   ~/.local/share/veloengine/prev    -> releases/<prev>  (rollback target; older releases auto-pruned)
+#   ~/.local/bin/velo_inference       -> ~/.local/share/veloengine/current/bin/velo_inference
 #
 # Install:
 #   curl -fsSL https://raw.githubusercontent.com/sf-stav/VeloEngine/main/install.sh | sh
-#
-# Requirements: an aarch64 (ARM) Linux box with an NVIDIA GB10 GPU (DGX Spark),
-# curl or wget, tar, sha256sum. Nothing is built; no root needed.
 
 set -eu
 
 REPO="sf-stav/VeloEngine"
 BIN="velo_inference"
-# Older releases (v0.8.6 and earlier) shipped the binary as gb10_inference; keep
-# reading those tarballs so the installer still works on a release that predates the rename.
 LEGACY_BIN="gb10_inference"
 DEST="${HOME}/.local/bin"
+SHARE="${XDG_DATA_HOME:-${HOME}/.local/share}/veloengine"
 
 # ---------- ANSI colors (disabled when not a TTY) ----------
 if [ -t 1 ]; then
@@ -29,24 +33,80 @@ say()  { printf "%b\n" "$*"; }
 err()  { printf "%b\n" "${C_R}error:${C_0} $*" >&2; exit 1; }
 step() { printf "%b\n" "${C_C}::${C_0} $*"; }
 
-say ""
-say "${C_B}VeloEngine installer${C_0} ${C_D}(NVIDIA GB10 / DGX Spark inference engine)${C_0}"
-say ""
-
-# ---------- platform guard ----------
-case "$(uname -m)" in
-  aarch64|arm64) ;;
-  *) err "this is an aarch64 (ARM) build. $(uname -m) detected. VeloEngine runs on NVIDIA GB10 (DGX Spark) boxes only." ;;
+# ---------- OS & architecture guard ----------
+RAW_OS="$(uname -s)"
+case "$RAW_OS" in
+  Linux) OS="linux" ;;
+  *)
+    err "unsupported operating system '${RAW_OS}'. VeloEngine requires Linux (aarch64 NVIDIA GB10 / DGX Spark, or x86_64 NVIDIA RTX Blackwell sm_120 PREVIEW)."
+    ;;
 esac
 
-if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1 | grep -qi 'GB10'; then
-  GPU_OK=1
+RAW_ARCH="$(uname -m)"
+case "$RAW_ARCH" in
+  aarch64|arm64) ARCH="aarch64" ;;
+  x86_64|amd64)  ARCH="x86_64" ;;
+  *)
+    err "unsupported architecture '${RAW_ARCH}'. VeloEngine supports Linux aarch64 (NVIDIA GB10 / DGX Spark) and Linux x86_64 (NVIDIA RTX Blackwell sm_120 PREVIEW)."
+    ;;
+esac
+
+say ""
+if [ "$ARCH" = "aarch64" ]; then
+  say "${C_B}VeloEngine installer${C_0} ${C_D}(Linux aarch64 — NVIDIA GB10 / DGX Spark)${C_0}"
 else
-  say "${C_Y}note:${C_0} could not confirm an NVIDIA GB10 GPU on this box (nvidia-smi missing or no GB10 found)."
-  say "      VeloEngine runs ${C_B}only${C_0} on GB10 (DGX Spark) hardware."
-  printf "%b" "continue anyway? [y/N] "
-  read -r ANSWER
-  case "$ANSWER" in y|Y|yes|YES) ;; *) say "aborted (nothing was installed)"; exit 1 ;; esac
+  say "${C_B}VeloEngine installer${C_0} ${C_Y}[PREVIEW - BETA]${C_0} ${C_D}(Linux x86_64 — NVIDIA RTX / RTX PRO Blackwell sm_120)${C_0}"
+fi
+say ""
+
+if [ "$ARCH" = "aarch64" ]; then
+  if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1 | grep -qi 'GB10'; then
+    GPU_OK=1
+  else
+    say "${C_Y}note:${C_0} could not confirm an NVIDIA GB10 GPU on this box (nvidia-smi missing or no GB10 found)."
+    say "      The aarch64 build targets NVIDIA GB10 (DGX Spark) hardware."
+    printf "%b" "continue anyway? [y/N] "
+    read -r ANSWER
+    case "$ANSWER" in y|Y|yes|YES) ;; *) say "aborted (nothing was installed)"; exit 1 ;; esac
+  fi
+else
+  # x86_64 PREVIEW: verify Blackwell sm_120 (compute_cap 12.0) and NVIDIA driver >= 580
+  GPU_OK=0
+  DRV_OK=0
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    GPU_INFO=$(nvidia-smi --query-gpu=name,compute_cap,driver_version --format=csv,noheader 2>/dev/null || true)
+    if printf "%s\n" "$GPU_INFO" | grep -q ', *12\.0,'; then
+      GPU_OK=1
+    fi
+    DRV_VER=$(printf "%s\n" "$GPU_INFO" | head -1 | awk -F',' '{gsub(/ /,"",$3); print $3}')
+    DRV_MAJ=$(printf "%s" "$DRV_VER" | awk -F'.' '{print $1}')
+    case "$DRV_MAJ" in
+      ''|*[!0-9]*) DRV_OK=0 ;;
+      *) if [ "$DRV_MAJ" -ge 580 ]; then DRV_OK=1; fi ;;
+    esac
+  else
+    GPU_INFO=""
+    DRV_VER=""
+  fi
+  if [ "$GPU_OK" -ne 1 ]; then
+    say "${C_Y}note:${C_0} could not confirm an NVIDIA RTX Blackwell (compute_cap 12.0 / sm_120) GPU."
+    if [ -n "$GPU_INFO" ]; then
+      say "      detected: $(printf "%s\n" "$GPU_INFO" | head -1)"
+    fi
+    say "      VeloEngine x86_64 PREVIEW supports ONLY NVIDIA RTX / RTX PRO Blackwell GPUs"
+    say "      (RTX 5060/5070/5070 Ti/5080/5090, RTX PRO 4000/4500/5000/6000 Blackwell)."
+    say "      Ada (RTX 40-series), Hopper (H100), and Ampere GPUs are NOT supported."
+    printf "%b" "continue anyway? [y/N] "
+    read -r ANSWER
+    case "$ANSWER" in y|Y|yes|YES) ;; *) say "aborted (nothing was installed)"; exit 1 ;; esac
+  fi
+  if [ "$DRV_OK" -ne 1 ]; then
+    say "${C_Y}warning:${C_0} detected NVIDIA driver '${DRV_VER:-unknown}'. VeloEngine x86_64 requires"
+    say "         NVIDIA driver R580 or newer (CUDA 13 driver API compatibility)."
+    printf "%b" "continue anyway? [y/N] "
+    read -r ANSWER
+    case "$ANSWER" in y|Y|yes|YES) ;; *) say "aborted (nothing was installed)"; exit 1 ;; esac
+  fi
 fi
 
 # ---------- tools ----------
@@ -54,7 +114,6 @@ FETCH=""
 if command -v curl >/dev/null 2>&1; then FETCH="curl -fsSL"
 elif command -v wget >/dev/null 2>&1; then FETCH="wget -qO-"
 else err "need curl or wget to download the release."; fi
-# download to stdout / to a file (curl and wget spell the output option differently)
 fetch_stdout() { $FETCH "$1"; }
 fetch_to() {
   if command -v curl >/dev/null 2>&1; then curl -fsSL -o "$1" "$2"
@@ -70,95 +129,163 @@ TAG=$( fetch_stdout "https://api.github.com/repos/${REPO}/releases/latest" \
 [ -n "$TAG" ] || err "could not determine the latest release (network or GitHub API limit? try again shortly)."
 say "  latest release: ${C_B}${TAG}${C_0}"
 
-# ---------- download + verify ----------
+# ---------- download + mandatory sha256 verify ----------
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-# Release asset names, newest first. v0.8.7+ publishes
-# veloengine-<TAG>-linux-aarch64-sm121.tar.gz; older releases used
-# velogb10-<TAG>-gb10-sm121.tar.gz (the binary inside was gb10_inference).
 TARBALL=""
-URL=""
-for cand in "veloengine-${TAG}-linux-aarch64-sm121.tar.gz" \
-            "veloengine-${TAG}-linux-aarch64-sm120f.tar.gz" \
-            "velogb10-${TAG}-gb10-sm121.tar.gz"; do
+if [ "$ARCH" = "aarch64" ]; then
+  CANDS="veloengine-${TAG}-${OS}-aarch64-sm121.tar.gz veloengine-${TAG}-${OS}-aarch64-sm120f.tar.gz"
+else
+  CANDS="veloengine-${TAG}-${OS}-x86_64-sm120f.tar.gz"
+fi
+for cand in $CANDS; do
   step "downloading ${cand}…"
   if fetch_to "$TMP/$cand" "https://github.com/${REPO}/releases/download/${TAG}/${cand}"; then
     TARBALL="$cand"
-    URL="https://github.com/${REPO}/releases/download/${TAG}/${cand}"
     break
   fi
 done
-[ -n "$TARBALL" ] || err "could not download a release tarball for ${TAG} (tried veloengine-…-linux-aarch64-sm121.tar.gz and the older velogb10-…-gb10-sm121.tar.gz)."
+[ -n "$TARBALL" ] || err "could not download a release tarball for ${TAG} (${OS}/${ARCH})."
+
 if ! fetch_to "$TMP/SHA256SUMS" "https://github.com/${REPO}/releases/download/${TAG}/SHA256SUMS"; then
   if ! fetch_to "$TMP/SHA256SUMS" "https://github.com/${REPO}/releases/download/${TAG}/SHA256SUMS.txt"; then
-    say "${C_Y}note:${C_0} no SHA256SUMS asset published; skipping integrity check."
+    err "could not download SHA256SUMS for ${TAG}; refusing unverified installation."
   fi
 fi
 
-if [ -s "$TMP/SHA256SUMS" ]; then
-  step "verifying sha256…"
-  grep "$TARBALL" "$TMP/SHA256SUMS" | grep -q . || err "checksum line for ${TARBALL} not found in SHA256SUMS."
-  ( cd "$TMP" && echo "$( grep "$TARBALL" SHA256SUMS | awk '{print $1}' )  $TARBALL" | sha256sum -c - >/dev/null ) \
-    || err "sha256 mismatch — the download is corrupt. Re-run the installer."
-  say "  ${C_G}checksum ok${C_0}"
-fi
+step "verifying sha256…"
+SUM_LINE=$(awk -v f="$TARBALL" '{n=$2; sub(/^\*/,"",n); sub(/^.*\//,"",n); if (n==f) {print $1; exit}}' "$TMP/SHA256SUMS")
+[ -n "$SUM_LINE" ] || err "checksum line for ${TARBALL} not found in SHA256SUMS."
+( cd "$TMP" && printf "%s  %s\n" "$SUM_LINE" "$TARBALL" | sha256sum -c - >/dev/null ) \
+  || err "sha256 mismatch — the download is corrupt. Re-run the installer."
+say "  ${C_G}checksum ok${C_0}"
 
-# ---------- install ----------
-step "installing to ${DEST}…"
-mkdir -p "$DEST"
+# ---------- unpack & stage unified versioned bundle ----------
+step "unpacking ${TARBALL}…"
+mkdir -p "$DEST" "${SHARE}/releases"
 tar -xzf "$TMP/$TARBALL" -C "$TMP"
 BINPATH=$( find "$TMP" -type f -name "$BIN" | head -1 )
-LEGACY=0
-if [ -z "$BINPATH" ]; then
-  # pre-rename releases ship the same binary as gb10_inference
-  BINPATH=$( find "$TMP" -type f -name "$LEGACY_BIN" | head -1 )
-  LEGACY=1
+[ -n "$BINPATH" ] || err "the release tarball does not contain a '${BIN}' binary — please report this."
+
+LIBDIR=$( find "$TMP" -type d -name "lib" | while read -r d; do
+  if ls "$d"/*.so* >/dev/null 2>&1; then printf "%s\n" "$d"; break; fi
+done )
+
+REL_DIR="${SHARE}/releases/${TAG}"
+STAGE_DIR="${SHARE}/releases/${TAG}.tmp.$$"
+rm -rf "$STAGE_DIR"
+mkdir -p "$STAGE_DIR/bin"
+install -m 0755 "$BINPATH" "$STAGE_DIR/bin/$BIN"
+
+if [ -n "$LIBDIR" ]; then
+  mkdir -p "$STAGE_DIR/lib"
+  cp -a "$LIBDIR"/. "$STAGE_DIR/lib/"
+  PKG_ROOT=$(dirname "$LIBDIR")
+else
+  BIN_PARENT=$(dirname "$BINPATH")
+  if [ "$(basename "$BIN_PARENT")" = "bin" ]; then
+    PKG_ROOT=$(dirname "$BIN_PARENT")
+  else
+    PKG_ROOT="$BIN_PARENT"
+  fi
 fi
-[ -n "$BINPATH" ] || err "the tarball does not contain a '${BIN}' or '${LEGACY_BIN}' binary — please report this."
-if [ "$LEGACY" = 1 ]; then
-  say "${C_Y}note:${C_0} this release predates the ${BIN} rename; ${DEST}/${BIN} now holds the same binary (${LEGACY_BIN})."
+
+if [ -d "$PKG_ROOT/scripts" ]; then
+  cp -a "$PKG_ROOT/scripts" "$STAGE_DIR/scripts"
+else
+  for s in run_tp_node.sh run_tp_server.sh; do
+    if [ -f "$PKG_ROOT/$s" ]; then
+      mkdir -p "$STAGE_DIR/scripts"
+      install -m 0755 "$PKG_ROOT/$s" "$STAGE_DIR/scripts/$s"
+    fi
+  done
 fi
-install -m 0755 "$BINPATH" "$DEST/$BIN"
+if [ -f "$PKG_ROOT/THIRD_PARTY_NOTICES.txt" ]; then
+  cp -a "$PKG_ROOT/THIRD_PARTY_NOTICES.txt" "$STAGE_DIR/THIRD_PARTY_NOTICES.txt"
+fi
+
+# ---------- pre-activation linkage smoke check ----------
+step "verifying runtime linkage…"
+if ! VERSION=$("$STAGE_DIR/bin/$BIN" --version 2>&1 | head -1); then
+  rm -rf "$STAGE_DIR"
+  say ""
+  err "'${BIN} --version' failed to launch (${VERSION}). Check that your system has glibc >= 2.35 and NVIDIA driver R580+ (libcuda.so.1)."
+fi
+
+# ---------- atomic activation + rollback symlink + old-release prune ----------
+step "installing release bundle to ${REL_DIR}…"
+OLD_TARGET=""
+if [ -L "${SHARE}/current" ]; then
+  OLD_TARGET=$(readlink -f "${SHARE}/current" 2>/dev/null || readlink "${SHARE}/current" || true)
+fi
+if [ -d "$REL_DIR" ] && [ "$OLD_TARGET" != "$REL_DIR" ]; then
+  rm -rf "$REL_DIR"
+fi
+rm -rf "$REL_DIR"
+mv "$STAGE_DIR" "$REL_DIR"
+
+if [ -n "$OLD_TARGET" ] && [ "$OLD_TARGET" != "$REL_DIR" ] && [ -d "$OLD_TARGET" ]; then
+  ln -sfn "$OLD_TARGET" "${SHARE}/.prev.tmp.$$"
+  mv -T "${SHARE}/.prev.tmp.$$" "${SHARE}/prev"
+fi
+ln -sfn "$REL_DIR" "${SHARE}/.current.tmp.$$"
+mv -T "${SHARE}/.current.tmp.$$" "${SHARE}/current"
+
+# Point ~/.local/bin/velo_inference -> ~/.local/share/veloengine/current/bin/velo_inference
+ln -sfn "${SHARE}/current/bin/$BIN" "$DEST/.${BIN}.tmp.$$"
+mv -T "$DEST/.${BIN}.tmp.$$" "$DEST/$BIN"
+
+# Prune any older release directories beyond `current` and `prev`
+PREV_TARGET=""
+if [ -L "${SHARE}/prev" ]; then
+  PREV_TARGET=$(readlink -f "${SHARE}/prev" 2>/dev/null || readlink "${SHARE}/prev" || true)
+fi
+CUR_TARGET=$(readlink -f "${SHARE}/current" 2>/dev/null || printf "%s" "$REL_DIR")
+for d in "${SHARE}/releases"/*; do
+  [ -d "$d" ] || continue
+  D_CANON=$(readlink -f "$d" 2>/dev/null || printf "%s" "$d")
+  if [ "$D_CANON" != "$CUR_TARGET" ] && [ "$D_CANON" != "$PREV_TARGET" ]; then
+    rm -rf "$d"
+  fi
+done
+
+say ""
+say "${C_G}${C_B}installed:${C_0} ${DEST}/${BIN} -> ${REL_DIR}/bin/${BIN}  ${C_D}($VERSION)${C_0}"
+
 if [ -e "$DEST/$LEGACY_BIN" ]; then
-  say "${C_Y}note:${C_0} an older ${DEST}/${LEGACY_BIN} is still present — it is the pre-rename name and is no longer used."
-  say "      Remove it with: ${C_C}rm ${DEST}/${LEGACY_BIN}${C_0}"
+  say "${C_Y}note:${C_0} legacy pre-v0.9.0 binary ${DEST}/${LEGACY_BIN} is still on disk and is no longer used."
+  say "      Remove it cleanly with: ${C_C}rm -f ${DEST}/${LEGACY_BIN}${C_0}"
 fi
+
+case "$VERSION" in
+  *"uncommitted changes"*|*"-dev"*)
+    say ""
+    say "${C_R}${C_B}warning:${C_0} this release was built from an uncommitted tree."
+    say "         Re-run this installer when the next clean release is out:"
+    say "         ${C_C}curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | sh${C_0}"
+    ;;
+esac
 
 case ":$PATH:" in
   *":$DEST:"*) PATH_OK=1 ;;
   *) PATH_OK=0 ;;
 esac
-
-# ---------- done ----------
-VERSION=$( "$DEST/$BIN" --version 2>/dev/null | head -1 || echo "$TAG" )
-say ""
-say "${C_G}${C_B}installed:${C_0} ${DEST}/${BIN}  ${C_D}($VERSION)${C_0}"
-
-# ---------- self-update capability guard (added 2026-12-13, after v0.8.5) ----------
-# A binary built from an uncommitted tree carries a compile-time marker that makes its
-# `--update` refuse itself PERMANENTLY ("refused: this is a dev build"). Such a binary can
-# only ever be replaced by re-running this installer, so say so at install time instead of
-# letting the user discover it when they are trying to upgrade.
-case "$VERSION" in
-  *"uncommitted changes"*|*"-dev"*)
-    say ""
-    say "${C_R}${C_B}warning:${C_0} this release was built from an uncommitted tree."
-    say "         Its ${C_C}--update${C_0} command will refuse to run — permanently."
-    say "         To upgrade later, re-run this installer:"
-    say "         ${C_C}curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | sh${C_0}"
-    say "         ${C_D}Please report this: releases are meant to be clean builds.${C_0}"
-    ;;
-esac
 [ "$PATH_OK" = 1 ] || say "${C_Y}note:${C_0} ${DEST} is not on your PATH. Add it with:"
-say "      ${C_C}echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc && source ~/.bashrc${C_0}"
+[ "$PATH_OK" = 1 ] || say "      ${C_C}echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc && source ~/.bashrc${C_0}"
 say ""
-say "${C_B}Quick start${C_0} ${C_D}(TP=1, the Qwen3.5-0.8B tester model)${C_0}:"
+if [ "$ARCH" = "aarch64" ]; then
+  say "${C_B}Quick start${C_0} ${C_D}(DGX Spark / GB10 TP=1, Qwen4-35B-A3B VeloQ2):${C_0}"
+  say ""
+  say "  ${C_C}hf download doth4580/Qwen4-35B-A3B-VeloQ2-4.00bpw${C_0}"
+  say "  ${C_C}hf download doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-VeloQ2-PQD-NVFP4${C_0}"
+  say "  ${C_C}velo_inference --server --model-dir doth4580/Qwen4-35B-A3B-VeloQ2-4.00bpw --draft-dir doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-VeloQ2-PQD-NVFP4 --port 9000${C_0}"
+else
+  say "${C_B}Quick start${C_0} ${C_D}(RTX Blackwell PREVIEW, 32 GB+ VRAM):${C_0}"
+  say ""
+  say "  ${C_C}hf download doth4580/Qwen4-35B-A3B-VeloQ2-4.00bpw${C_0}"
+  say "  ${C_C}hf download doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-VeloQ2-PQD-NVFP4${C_0}"
+  say "  ${C_C}velo_inference --server --model-dir doth4580/Qwen4-35B-A3B-VeloQ2-4.00bpw --draft-dir doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-VeloQ2-PQD-NVFP4 --ple-offload auto --kv-pool lazy --port 9000${C_0}"
+fi
 say ""
-say "  ${C_C}velo_inference --server --model-dir Qwen/Qwen3.5-0.8B --port 9000${C_0}"
-say ""
-say "  ${C_D}--model-dir takes a local directory or a Hugging Face repo id (a local snapshot${C_0}"
-say "  ${C_D}is resolved from ~/.cache/huggingface/hub; download first: huggingface-cli download <id>).${C_0}"
-say ""
-say "${C_B}Multi-box (tensor parallel) users:${C_0} install ${C_B}the same version${C_0} on ${C_B}every node${C_0} —"
-say "a head and a node from different builds refuse to start together (by design)."
+say "${C_B}Self-update:${C_0} run ${C_C}velo_inference --update${C_0} to upgrade cleanly (install the same version on every TP node)."
 say ""

@@ -29,6 +29,7 @@ pub struct Settings {
     pub image_max_tokens: usize,
     /// WP08 streaming loop detector `(window, min_reps)` (default `Some((300, 3))`; `None` if `--loop-detect off`).
     pub loop_detect: Option<(usize, usize)>,
+    pub reasoning_defaults: crate::reasoning_opts::ServerReasoningDefaults,
 }
 
 pub struct App {
@@ -70,21 +71,7 @@ async fn metrics(State(a): State<Arc<App>>) -> Response {
 }
 
 fn parse_stops(v: Option<&Value>) -> Result<Vec<String>, ApiError> {
-    match v {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::String(s)) => Ok(if s.is_empty() { Vec::new() } else { vec![s.clone()] }),
-        Some(Value::Array(a)) => {
-            let mut out = Vec::with_capacity(a.len());
-            for it in a {
-                let s = it.as_str().ok_or_else(|| ApiError::bad("'stop' entries must be strings"))?;
-                if !s.is_empty() {
-                    out.push(s.to_string());
-                }
-            }
-            Ok(out)
-        }
-        Some(_) => Err(ApiError::bad("'stop' must be a string or a list of strings")),
-    }
+    crate::request_opts::parse_stops(v).map_err(ApiError::bad)
 }
 async fn models(State(a): State<Arc<App>>) -> Response {
     crate::server::models_list_response(model_json(&a))
@@ -99,9 +86,17 @@ async fn tokenize(State(a): State<Arc<App>>, body: String) -> Response {
         Err(e) => return json_resp(400, ApiError::bad(format!("invalid JSON: {e}")).json()),
     };
     let a2 = a.clone();
+    let trunc_limit = match crate::request_opts::parse_truncate_prompt_tokens(&v) {
+        Ok(t) => t,
+        Err(msg) => return json_resp(400, ApiError::bad(msg).json()),
+    };
     if v.get("messages").is_some() {
         let res = tokio::task::spawn_blocking(move || -> Result<Vec<u32>, ApiError> {
-            let d = Defaults { max_seq_len: 0, image_token_id: a2.settings.image_token_id };
+            let d = Defaults {
+                max_seq_len: 0,
+                image_token_id: a2.settings.image_token_id,
+                reasoning_defaults: a2.settings.reasoning_defaults.clone(),
+            };
             let mut ren = request::render(&v, &d, &a2.tok)?;
             if ren.n_images > 0 && a2.forward.vision() {
                 crate::ling32::vision::serve::prepare(&mut ren, a2.settings.image_token_id, a2.settings.image_max_tokens, 0)?;
@@ -118,7 +113,12 @@ async fn tokenize(State(a): State<Arc<App>>, body: String) -> Response {
         let s = p.to_string();
         let add_special = v.get("add_special_tokens").and_then(|x| x.as_bool()).unwrap_or(true);
         match tokio::task::spawn_blocking(move || a2.tok.encode(&s, add_special)).await {
-            Ok(Ok(ids)) => json_resp(200, serde_json::json!({"tokens": ids, "count": ids.len(), "max_model_len": a.settings.max_seq_len}).to_string()),
+            Ok(Ok(mut ids)) => {
+                if let Err(msg) = crate::request_opts::apply_truncate_prompt_tokens(&mut ids, trunc_limit, false) {
+                    return json_resp(400, ApiError::bad(msg).json());
+                }
+                json_resp(200, serde_json::json!({"tokens": ids, "count": ids.len(), "max_model_len": a.settings.max_seq_len}).to_string())
+            }
             _ => json_resp(400, ApiError::bad("tokenization failed").json()),
         }
     } else {
@@ -206,30 +206,42 @@ async fn chat(State(a): State<Arc<App>>, headers: axum::http::HeaderMap, body: S
         Ok(v) => v,
         Err(e) => return json_resp(400, ApiError::bad(format!("invalid JSON: {e}")).json()),
     };
+    if let Err(msg) = crate::request_opts::validate_n(&v) {
+        return json_resp(400, ApiError::bad(msg).json());
+    }
     let stream = v.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
     let include_usage = v.pointer("/stream_options/include_usage").and_then(|x| x.as_bool()).unwrap_or(false);
-    let temperature = v.get("temperature").and_then(|x| x.as_f64()).map(|x| x as f32).unwrap_or(a.settings.temperature);
-    let top_p = v.get("top_p").and_then(|x| x.as_f64()).map(|x| x as f32).unwrap_or(a.settings.top_p);
-    let top_k = v.get("top_k").and_then(|x| x.as_u64()).map(|x| x as usize).unwrap_or(a.settings.top_k);
-    let (min_p, repetition_penalty, frequency_penalty, presence_penalty) = match crate::sampler::parse_min_p_and_penalties(&v) {
-        Ok(p) => p,
+    let samp = match crate::request_opts::parse_sampling(&v, a.settings.temperature, a.settings.top_p, a.settings.top_k) {
+        Ok(s) => s,
         Err(msg) => return json_resp(400, ApiError::bad(msg).json()),
     };
-    let think_budget_cap = match crate::think_budget::parse_value(v.get("thinking_token_budget")) {
-        Ok(b) => b,
-        Err(msg) => return json_resp(400, ApiError::bad(msg).json()),
-    };
-    let seed = v.get("seed").and_then(|x| x.as_u64());
+    let (temperature, top_p, top_k, min_p, repetition_penalty, frequency_penalty, presence_penalty, seed) = (
+        samp.temperature, samp.top_p, samp.top_k, samp.min_p,
+        samp.repetition_penalty, samp.frequency_penalty, samp.presence_penalty, samp.seed,
+    );
+    crate::request_opts::note_top_k_shortlist(top_k, 64, "Ling-3.2");
     let stops = match parse_stops(v.get("stop")) {
         Ok(s) => s,
         Err(e) => return json_resp(e.status, e.json()),
     };
-    let req_max = v
-        .get("max_completion_tokens")
-        .or_else(|| v.get("max_tokens"))
-        .and_then(|x| x.as_u64())
-        .map(|x| x as usize)
-        .or(a.settings.default_max_tokens);
+    let req_max = match crate::request_opts::parse_max_tokens(&v, a.settings.default_max_tokens, false) {
+        Ok(m) => m,
+        Err(msg) => return json_resp(400, ApiError::bad(msg).json()),
+    };
+    let min_tokens = match crate::request_opts::parse_min_tokens(&v) {
+        Ok(m) => m,
+        Err(msg) => return json_resp(400, ApiError::bad(msg).json()),
+    };
+    let ignore_eos = match crate::request_opts::parse_ignore_eos(&v) {
+        Ok(b) => b,
+        Err(msg) => return json_resp(400, ApiError::bad(msg).json()),
+    };
+    let lp_req = match crate::request_opts::parse_chat_logprobs(&v) {
+        Ok(l) => l,
+        Err(msg) => return json_resp(400, ApiError::bad(msg).json()),
+    };
+    let logprobs = crate::request_opts::gate_logprobs_with_scrub(lp_req);
+    let want_lp = logprobs.is_some();
     let req_id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
     let scrub_mode = crate::tool_scrub::Mode::from_opt();
     let scrub_msgs = (scrub_mode != crate::tool_scrub::Mode::Off)
@@ -244,10 +256,14 @@ async fn chat(State(a): State<Arc<App>>, headers: axum::http::HeaderMap, body: S
         None
     };
 
-    let rf_val = v.get("response_format").cloned();
+    let rf_val = crate::request_opts::resolve_schema_input(&v);
     let a_prep = a.clone();
     let rendered = match tokio::task::spawn_blocking(move || -> Result<request::Rendered, ApiError> {
-        let d = Defaults { max_seq_len: a_prep.settings.max_seq_len, image_token_id: a_prep.settings.image_token_id };
+        let d = Defaults {
+            max_seq_len: a_prep.settings.max_seq_len,
+            image_token_id: a_prep.settings.image_token_id,
+            reasoning_defaults: a_prep.settings.reasoning_defaults.clone(),
+        };
         let mut r = request::render(&v, &d, &a_prep.tok)?;
         if r.n_images > 0 {
             if !a_prep.forward.vision() {
@@ -272,6 +288,11 @@ async fn chat(State(a): State<Arc<App>>, headers: axum::http::HeaderMap, body: S
     let prompt_tokens = rendered.prompt_ids.len();
     let room = a.settings.max_seq_len.saturating_sub(prompt_tokens).max(1);
     let max_new = req_max.unwrap_or(room).min(room);
+    let think_budget_cap = crate::think_budget::resolve_request_budget(
+        max_new,
+        rendered.think_budget_choice.resolve(None),
+        rendered.enable_thinking,
+    );
     let created = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
@@ -289,12 +310,24 @@ async fn chat(State(a): State<Arc<App>>, headers: axum::http::HeaderMap, body: S
         None
     };
 
+    let think_markers = crate::think_budget::Markers::from_encoder(
+        |s| a.tok.encode(s, false).ok(),
+        crate::think_budget::reasoning_cfg(),
+    );
     let defer_tok = if rendered.enable_thinking {
-        crate::think_budget::Markers::from_encoder(|s| a.tok.encode(s, false).ok(), crate::think_budget::reasoning_cfg())
-            .and_then(|m| (m.end.len() == 1).then(|| m.end[0]))
+        think_markers.as_ref().and_then(|m| (m.end.len() == 1).then(|| m.end[0]))
     } else {
         None
     };
+    let mut think_special_toks: Vec<u32> = Vec::new();
+    if let Some(mk) = &think_markers {
+        if mk.start.len() == 1 {
+            think_special_toks.push(mk.start[0]);
+        }
+        if mk.end.len() == 1 {
+            think_special_toks.push(mk.end[0]);
+        }
+    }
     let req_schema = crate::json_schema::compile_request_schema(
         rf_val.as_ref(),
         &a.tok,
@@ -325,12 +358,21 @@ async fn chat(State(a): State<Arc<App>>, headers: axum::http::HeaderMap, body: S
                 .map(|(w, r)| crate::loop_detect::LoopDetector::for_stop_on_loop(w, r));
             let mut looped = false;
             let mut deltas = Vec::new();
+            let lp_sink = want_lp.then(|| {
+                Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<crate::request_opts::TokenLogprob>::new()))
+            });
+            let mut pending_lps: Vec<crate::request_opts::TokenLogprob> = Vec::new();
+            let mut content_lps: Vec<crate::request_opts::TokenLogprob> = Vec::new();
             let mut job = Job::from_rendered(&rendered, max_new, temperature, top_p, top_k, seed);
+            job.min_tokens = min_tokens;
+            job.ignore_eos = ignore_eos;
             job.min_p = min_p;
             job.repetition_penalty = repetition_penalty;
             job.frequency_penalty = frequency_penalty;
             job.presence_penalty = presence_penalty;
             job.schema = schema_mask;
+            job.logprobs = logprobs;
+            job.logprobs_sink = lp_sink.clone();
             if let Some(b) = think_budget_cap {
                 if let Some(m) = crate::think_budget::Markers::from_encoder(|s| a2.tok.encode(s, false).ok(), crate::think_budget::reasoning_cfg()) {
                     crate::metrics::think_budget_applied();
@@ -340,10 +382,30 @@ async fn chat(State(a): State<Arc<App>>, headers: axum::http::HeaderMap, body: S
                 }
             }
             let (end, spec) = a2.forward.generate_stats(&job, &mut |id| {
+                let tok_lp = lp_sink.as_ref().and_then(|s| s.lock().ok()?.pop_front());
+                if think_special_toks.contains(&id) {
+                    pending_lps.clear();
+                } else if want_lp && !a2.settings.eos_ids.contains(&id) {
+                    if let Some(lp) = tok_lp {
+                        pending_lps.push(lp);
+                    }
+                }
                 if trace_turn.is_some() {
                     raw_bytes.extend_from_slice(&a2.tok.token_bytes(id, false));
                 }
-                deltas.extend(asm.push(id));
+                let ds = asm.push(id);
+                for d in &ds {
+                    match d {
+                        o::Delta::Content(_) if want_lp && !pending_lps.is_empty() => {
+                            content_lps.append(&mut pending_lps);
+                        }
+                        o::Delta::Reasoning(_) | o::Delta::Call { .. } => {
+                            pending_lps.clear();
+                        }
+                        _ => {}
+                    }
+                }
+                deltas.extend(ds);
                 if asm.stopped() {
                     return false;
                 }
@@ -363,12 +425,21 @@ async fn chat(State(a): State<Arc<App>>, headers: axum::http::HeaderMap, body: S
                 true
             })?;
             let end = if looped { End::LoopDetected } else if asm.stopped() { End::Stop } else { end };
-            deltas.extend(asm.finish());
+            let tail = asm.finish();
+            for d in &tail {
+                if matches!(d, o::Delta::Content(_)) && want_lp && !pending_lps.is_empty() {
+                    content_lps.append(&mut pending_lps);
+                } else if matches!(d, o::Delta::Reasoning(_) | o::Delta::Call { .. }) {
+                    pending_lps.clear();
+                }
+            }
+            deltas.extend(tail);
             log_tool_trace(trace_turn.as_ref(), &raw_bytes, &deltas, o::finish_reason(end, asm.calls()));
             let mut served = scrub_deltas(scrubber.as_mut(), deltas);
             served.extend(scrub_tail(scrubber.as_mut()));
             m::add(&m::TOKENS_OUT, asm.tokens as u64);
-            Ok(o::chat_json_with_spec(&req_id, created, &model_name, &served, end, prompt_tokens, asm.tokens, spec))
+            let lp_json = want_lp.then(|| crate::request_opts::chat_logprobs_json(&content_lps, |tid| a2.tok.token_bytes(tid, false)));
+            Ok(o::chat_json_with_spec_lp(&req_id, created, &model_name, &served, end, prompt_tokens, asm.tokens, spec, lp_json))
         })
         .await;
         match res {
@@ -406,12 +477,20 @@ async fn chat(State(a): State<Arc<App>>, headers: axum::http::HeaderMap, body: S
                 .loop_detect
                 .map(|(w, r)| crate::loop_detect::LoopDetector::for_stop_on_loop(w, r));
             let mut looped = false;
+            let lp_sink = want_lp.then(|| {
+                Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<crate::request_opts::TokenLogprob>::new()))
+            });
+            let mut pending_lps: Vec<crate::request_opts::TokenLogprob> = Vec::new();
             let mut job = Job::from_rendered(&rendered, max_new, temperature, top_p, top_k, seed);
+            job.min_tokens = min_tokens;
+            job.ignore_eos = ignore_eos;
             job.min_p = min_p;
             job.repetition_penalty = repetition_penalty;
             job.frequency_penalty = frequency_penalty;
             job.presence_penalty = presence_penalty;
             job.schema = schema_mask;
+            job.logprobs = logprobs;
+            job.logprobs_sink = lp_sink.clone();
             if let Some(b) = think_budget_cap {
                 if let Some(m) = crate::think_budget::Markers::from_encoder(|s| a2.tok.encode(s, false).ok(), crate::think_budget::reasoning_cfg()) {
                     crate::metrics::think_budget_applied();
@@ -421,6 +500,14 @@ async fn chat(State(a): State<Arc<App>>, headers: axum::http::HeaderMap, body: S
                 }
             }
             let (end, spec) = match a2.forward.generate_stats(&job, &mut |id| {
+                let tok_lp = lp_sink.as_ref().and_then(|s| s.lock().ok()?.pop_front());
+                if think_special_toks.contains(&id) {
+                    pending_lps.clear();
+                } else if want_lp && !a2.settings.eos_ids.contains(&id) {
+                    if let Some(lp) = tok_lp {
+                        pending_lps.push(lp);
+                    }
+                }
                 if trace_turn.is_some() {
                     raw_bytes.extend_from_slice(&a2.tok.token_bytes(id, false));
                 }
@@ -429,7 +516,18 @@ async fn chat(State(a): State<Arc<App>>, headers: axum::http::HeaderMap, body: S
                     trace_deltas.extend(raw_ds.iter().cloned());
                 }
                 for d in scrub_deltas(scrubber.as_mut(), raw_ds) {
-                    let frame = o::delta_chunk(&req_id, created, &model_name, &d);
+                    let lpv = match &d {
+                        o::Delta::Content(_) if want_lp && !pending_lps.is_empty() => {
+                            let items = std::mem::take(&mut pending_lps);
+                            Some(crate::request_opts::chat_logprobs_json(&items, |tid| a2.tok.token_bytes(tid, false)))
+                        }
+                        o::Delta::Reasoning(_) | o::Delta::Call { .. } => {
+                            pending_lps.clear();
+                            None
+                        }
+                        _ => None,
+                    };
+                    let frame = o::delta_chunk_lp(&req_id, created, &model_name, &d, lpv);
                     if let Some(ot) = otel_req.as_ref() {
                         ot.delta(crate::otel::sse_json(&frame));
                     }
@@ -469,7 +567,18 @@ async fn chat(State(a): State<Arc<App>>, headers: axum::http::HeaderMap, body: S
             let mut fin_ds = scrub_deltas(scrubber.as_mut(), raw_fin);
             fin_ds.extend(scrub_tail(scrubber.as_mut()));
             for d in fin_ds {
-                let frame = o::delta_chunk(&req_id, created, &model_name, &d);
+                let lpv = match &d {
+                    o::Delta::Content(_) if want_lp && !pending_lps.is_empty() => {
+                        let items = std::mem::take(&mut pending_lps);
+                        Some(crate::request_opts::chat_logprobs_json(&items, |tid| a2.tok.token_bytes(tid, false)))
+                    }
+                    o::Delta::Reasoning(_) | o::Delta::Call { .. } => {
+                        pending_lps.clear();
+                        None
+                    }
+                    _ => None,
+                };
+                let frame = o::delta_chunk_lp(&req_id, created, &model_name, &d, lpv);
                 if let Some(ot) = otel_req.as_ref() {
                     ot.delta(crate::otel::sse_json(&frame));
                 }
@@ -496,6 +605,7 @@ async fn chat(State(a): State<Arc<App>>, headers: axum::http::HeaderMap, body: S
         let mut r = Response::new(Body::from_stream(body_stream));
         r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
         r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        r.headers_mut().insert(header::HeaderName::from_static("x-accel-buffering"), HeaderValue::from_static("no"));
         crate::json_schema::attach_schema_header(&mut r, schema_enforced, schema_unenforced);
         r
     }
@@ -510,35 +620,59 @@ async fn completions(State(a): State<Arc<App>>, body: String) -> Response {
     if !v.is_object() {
         return json_resp(400, ApiError::bad("request body must be a JSON object").json());
     }
+    if let Err(msg) = crate::request_opts::validate_n(&v) {
+        return json_resp(400, ApiError::bad(msg).json());
+    }
     let echo = matches!(v.get("echo"), Some(Value::Bool(true)));
     let stream = v.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
     let include_usage = v.pointer("/stream_options/include_usage").and_then(|x| x.as_bool()).unwrap_or(false);
-    let temperature = v.get("temperature").and_then(|x| x.as_f64()).map(|x| x as f32).unwrap_or(a.settings.temperature);
-    let top_p = v.get("top_p").and_then(|x| x.as_f64()).map(|x| x as f32).unwrap_or(a.settings.top_p);
-    let top_k = v.get("top_k").and_then(|x| x.as_u64()).map(|x| x as usize).unwrap_or(a.settings.top_k);
-    let (min_p, repetition_penalty, frequency_penalty, presence_penalty) = match crate::sampler::parse_min_p_and_penalties(&v) {
-        Ok(p) => p,
+    let samp = match crate::request_opts::parse_sampling(&v, a.settings.temperature, a.settings.top_p, a.settings.top_k) {
+        Ok(s) => s,
         Err(msg) => return json_resp(400, ApiError::bad(msg).json()),
     };
-    let think_budget_cap = match crate::think_budget::parse_value(v.get("thinking_token_budget")) {
-        Ok(b) => b,
+    let (temperature, top_p, top_k, min_p, repetition_penalty, frequency_penalty, presence_penalty, seed) = (
+        samp.temperature, samp.top_p, samp.top_k, samp.min_p,
+        samp.repetition_penalty, samp.frequency_penalty, samp.presence_penalty, samp.seed,
+    );
+    crate::request_opts::note_top_k_shortlist(top_k, 64, "Ling-3.2");
+    let think_budget_cap = match crate::request_opts::parse_budget_choice(v.get("thinking_token_budget"), "thinking_token_budget", true)
+        .and_then(|c| Ok(c.or_else_choice(crate::request_opts::parse_budget_choice(v.get("think_budget"), "think_budget", true)?)))
+    {
+        Ok(c) => c.resolve(None),
         Err(msg) => return json_resp(400, ApiError::bad(msg).json()),
     };
-    let seed = v.get("seed").and_then(|x| x.as_u64());
     let stops = match parse_stops(v.get("stop")) {
         Ok(s) => s,
         Err(e) => return json_resp(e.status, e.json()),
     };
-    let req_max = v
-        .get("max_tokens")
-        .and_then(|x| x.as_u64())
-        .map(|x| x as usize)
-        .or(a.settings.default_max_tokens)
-        .unwrap_or(16);
-    if req_max == 0 {
-        return json_resp(400, ApiError::bad("'max_tokens' must be at least 1").json());
-    }
-    let (prompt_ids, echo_text) = match v.get("prompt") {
+    let req_max = match crate::request_opts::parse_max_tokens(&v, a.settings.default_max_tokens.or(Some(16)), false) {
+        Ok(Some(m)) => m,
+        Ok(None) => a.settings.max_seq_len,
+        Err(msg) => return json_resp(400, ApiError::bad(msg).json()),
+    };
+    let min_tokens = match crate::request_opts::parse_min_tokens(&v) {
+        Ok(m) => m,
+        Err(msg) => return json_resp(400, ApiError::bad(msg).json()),
+    };
+    let ignore_eos = match crate::request_opts::parse_ignore_eos(&v) {
+        Ok(b) => b,
+        Err(msg) => return json_resp(400, ApiError::bad(msg).json()),
+    };
+    let lp_req = match crate::request_opts::parse_completion_logprobs(&v) {
+        Ok(l) => l,
+        Err(msg) => return json_resp(400, ApiError::bad(msg).json()),
+    };
+    let as_token_ids = match crate::request_opts::parse_return_tokens_as_token_ids(&v) {
+        Ok(b) => b,
+        Err(msg) => return json_resp(400, ApiError::bad(msg).json()),
+    };
+    let logprobs = crate::request_opts::gate_logprobs_with_scrub(lp_req);
+    let want_lp = logprobs.is_some();
+    let trunc_limit = match crate::request_opts::parse_truncate_prompt_tokens(&v) {
+        Ok(t) => t,
+        Err(msg) => return json_resp(400, ApiError::bad(msg).json()),
+    };
+    let (mut prompt_ids, mut echo_text) = match v.get("prompt") {
         Some(Value::String(s)) => match a.tok.encode(s, true) {
             Ok(ids) => (ids, echo.then(|| s.clone())),
             Err(e) => return json_resp(400, ApiError::bad(format!("tokenizer: {e:#}")).json()),
@@ -557,6 +691,15 @@ async fn completions(State(a): State<Arc<App>>, body: String) -> Response {
         }
         _ => return json_resp(400, ApiError::bad("'prompt' must be a string or a list of token ids").json()),
     };
+    match crate::request_opts::apply_truncate_prompt_tokens(&mut prompt_ids, trunc_limit, false) {
+        Ok(0) => {}
+        Ok(_) => {
+            if echo {
+                echo_text = Some(a.tok.decode(&prompt_ids, false).unwrap_or_default());
+            }
+        }
+        Err(msg) => return json_resp(400, ApiError::bad(msg).json()),
+    }
     if prompt_ids.is_empty() {
         return json_resp(400, ApiError::bad("the prompt is empty").json());
     }
@@ -574,14 +717,16 @@ async fn completions(State(a): State<Arc<App>>, body: String) -> Response {
     }
     let prompt_tokens = prompt_ids.len();
     let max_new = req_max.min(a.settings.max_seq_len.saturating_sub(prompt_tokens).max(1));
+    let think_budget_cap = crate::think_budget::resolve_request_budget(max_new, think_budget_cap, true);
     let req_id = format!("cmpl-{}", uuid::Uuid::new_v4().simple());
     let created = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
     let model_name = a.settings.model_name.clone();
 
+    let rf_val = crate::request_opts::resolve_schema_input(&v);
     let req_schema = crate::json_schema::compile_request_schema(
-        v.get("response_format"),
+        rf_val.as_ref(),
         &a.tok,
         false,
         None,
@@ -602,6 +747,12 @@ async fn completions(State(a): State<Arc<App>>, body: String) -> Response {
             let mut looped = false;
             let mut tokens = 0usize;
             let mut full_text = echo_text.unwrap_or_default();
+            let start_char_off = full_text.chars().count();
+            let lp_sink = want_lp.then(|| {
+                Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<crate::request_opts::TokenLogprob>::new()))
+            });
+            let mut pending_lps: Vec<crate::request_opts::TokenLogprob> = Vec::new();
+            let mut all_lps: Vec<crate::request_opts::TokenLogprob> = Vec::new();
             let think_budget = think_budget_cap.and_then(|b| {
                 if let Some(m) = crate::think_budget::Markers::from_encoder(|s| a2.tok.encode(s, false).ok(), crate::think_budget::reasoning_cfg()) {
                     crate::metrics::think_budget_applied();
@@ -615,6 +766,8 @@ async fn completions(State(a): State<Arc<App>>, body: String) -> Response {
                 prompt: &prompt_ids,
                 vision: None,
                 max_new,
+                min_tokens,
+                ignore_eos,
                 temperature,
                 top_p,
                 min_p,
@@ -625,16 +778,29 @@ async fn completions(State(a): State<Arc<App>>, body: String) -> Response {
                 seed,
                 think_budget,
                 schema: schema_mask,
+                logprobs,
+                logprobs_sink: lp_sink.clone(),
             };
             let (end, spec) = a2.forward.generate_stats(&job, &mut |id| {
+                let tok_lp = lp_sink.as_ref().and_then(|s| s.lock().ok()?.pop_front());
                 tokens += 1;
-                if a2.settings.eos_ids.contains(&id) {
+                if a2.settings.eos_ids.contains(&id)
+                    && crate::request_opts::eos_stop_allowed(tokens - 1, min_tokens, ignore_eos)
+                {
                     return false;
+                }
+                if want_lp {
+                    if let Some(lp) = tok_lp {
+                        pending_lps.push(lp);
+                    }
                 }
                 let piece = dec.push(id);
                 let out = matcher.push(&piece);
                 if !out.is_empty() {
                     full_text.push_str(&out);
+                    if want_lp {
+                        all_lps.append(&mut pending_lps);
+                    }
                 }
                 if matcher.stopped {
                     return false;
@@ -653,9 +819,18 @@ async fn completions(State(a): State<Arc<App>>, body: String) -> Response {
                 true
             })?;
             let end = if looped { End::LoopDetected } else if matcher.stopped { End::Stop } else { end };
-            full_text.push_str(&matcher.finish());
+            let tail = matcher.finish();
+            if !tail.is_empty() {
+                full_text.push_str(&tail);
+                if want_lp {
+                    all_lps.append(&mut pending_lps);
+                }
+            }
             m::add(&m::TOKENS_OUT, tokens as u64);
-            Ok(o::text_completion_json(&req_id, created, &model_name, &full_text, end, prompt_tokens, tokens, spec))
+            let lp_json = want_lp.then(|| {
+                crate::request_opts::completion_logprobs_json_ex(&all_lps, start_char_off, |tid| a2.tok.token_bytes(tid, false), as_token_ids)
+            });
+            Ok(o::text_completion_json_lp(&req_id, created, &model_name, &full_text, end, prompt_tokens, tokens, spec, lp_json))
         })
         .await;
         match res {
@@ -680,6 +855,11 @@ async fn completions(State(a): State<Arc<App>>, body: String) -> Response {
             let mut looped = false;
             let mut tokens = 0usize;
             let mut echo_pending = echo_text;
+            let mut lp_char_off = echo_pending.as_deref().map_or(0, |s| s.chars().count());
+            let lp_sink = want_lp.then(|| {
+                Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<crate::request_opts::TokenLogprob>::new()))
+            });
+            let mut pending_lps: Vec<crate::request_opts::TokenLogprob> = Vec::new();
             let think_budget = think_budget_cap.and_then(|b| {
                 if let Some(m) = crate::think_budget::Markers::from_encoder(|s| a2.tok.encode(s, false).ok(), crate::think_budget::reasoning_cfg()) {
                     crate::metrics::think_budget_applied();
@@ -693,6 +873,8 @@ async fn completions(State(a): State<Arc<App>>, body: String) -> Response {
                 prompt: &prompt_ids,
                 vision: None,
                 max_new,
+                min_tokens,
+                ignore_eos,
                 temperature,
                 top_p,
                 min_p,
@@ -703,11 +885,21 @@ async fn completions(State(a): State<Arc<App>>, body: String) -> Response {
                 seed,
                 think_budget,
                 schema: schema_mask,
+                logprobs,
+                logprobs_sink: lp_sink.clone(),
             };
             let (end, spec) = match a2.forward.generate_stats(&job, &mut |id| {
+                let tok_lp = lp_sink.as_ref().and_then(|s| s.lock().ok()?.pop_front());
                 tokens += 1;
-                if a2.settings.eos_ids.contains(&id) {
+                if a2.settings.eos_ids.contains(&id)
+                    && crate::request_opts::eos_stop_allowed(tokens - 1, min_tokens, ignore_eos)
+                {
                     return false;
+                }
+                if want_lp {
+                    if let Some(lp) = tok_lp {
+                        pending_lps.push(lp);
+                    }
                 }
                 let piece = dec.push(id);
                 let out = matcher.push(&piece);
@@ -717,7 +909,15 @@ async fn completions(State(a): State<Arc<App>>, body: String) -> Response {
                             return false;
                         }
                     }
-                    if tx.blocking_send(o::text_delta_chunk(&req_id, created, &model_name, &out)).is_err() {
+                    let lpv = if want_lp && !pending_lps.is_empty() {
+                        let items = std::mem::take(&mut pending_lps);
+                        let v = crate::request_opts::completion_logprobs_json_ex(&items, lp_char_off, |tid| a2.tok.token_bytes(tid, false), as_token_ids);
+                        lp_char_off += out.chars().count();
+                        Some(v)
+                    } else {
+                        None
+                    };
+                    if tx.blocking_send(o::text_delta_chunk_lp(&req_id, created, &model_name, &out, lpv)).is_err() {
                         return false;
                     }
                 }
@@ -749,7 +949,13 @@ async fn completions(State(a): State<Arc<App>>, body: String) -> Response {
             }
             let tail = matcher.finish();
             if !tail.is_empty() {
-                let _ = tx.blocking_send(o::text_delta_chunk(&req_id, created, &model_name, &tail));
+                let lpv = if want_lp && !pending_lps.is_empty() {
+                    let items = std::mem::take(&mut pending_lps);
+                    Some(crate::request_opts::completion_logprobs_json_ex(&items, lp_char_off, |tid| a2.tok.token_bytes(tid, false), as_token_ids))
+                } else {
+                    None
+                };
+                let _ = tx.blocking_send(o::text_delta_chunk_lp(&req_id, created, &model_name, &tail, lpv));
             }
             m::add(&m::TOKENS_OUT, tokens as u64);
             let _ = tx.blocking_send(o::text_finish_chunk(&req_id, created, &model_name, end));
@@ -767,6 +973,7 @@ async fn completions(State(a): State<Arc<App>>, body: String) -> Response {
         let mut r = Response::new(Body::from_stream(body_stream));
         r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
         r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        r.headers_mut().insert(header::HeaderName::from_static("x-accel-buffering"), HeaderValue::from_static("no"));
         crate::json_schema::attach_schema_header(&mut r, schema_enforced, schema_unenforced);
         r
     }

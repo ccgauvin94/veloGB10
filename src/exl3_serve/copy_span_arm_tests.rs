@@ -433,6 +433,6 @@
         assert_eq!(s.matches(["cpv_on: false, cpv: ", "None, // COPYPF1"].concat().as_str()).count(), 2, "both harnesses");
         assert!(s.contains("let cpv_on = cpv_st == crate::copy_prefill::State::On;"));
         assert!(s.contains("copy_arm.is_some(),\n                                              if tp_rank.is_some() { (tp_world as usize).max(2) } else { 1 }, df2.is_some());"));
-        // the stretch consumes every sampler row it judged (rows past the first disagreement are never reused)
-        assert!(s.contains("lane.ctr = lane.ctr.wrapping_add((nn + 1) as u32);"));
+        // the stretch advances sampler counter via numerics::ctr_advance (staged rows in auto, emitted in bitwise)
+        assert!(s.contains("lane.ctr = lane.ctr.wrapping_add(crate::numerics::ctr_advance(\n                crate::numerics::numerics_bitwise(), false, nn + 1, ro.emitted.len()));"));
     }

@@ -95,6 +95,37 @@ impl GpuModel {
                     }
                 }
             }
+            // Opt-in 1C wide prefill Q8_128 Direct RS+AG (`--dsv41-wire-bf16 on`, world >= 3):
+            // 1.97x less PCIe/RDMA wire volume on large prefill frames with zero bf16<->f32 bounce.
+            if self.tp_world >= 3
+                && fab.wire_bf16_on()
+                && !crate::numerics::numerics_bitwise()
+                && n % (128 * (self.tp_world as usize)) == 0
+            {
+                if let Some(q8_chunk) = fab.wide_bf16_direct_rsag_q8_chunk(n) {
+                    let mut off = 0usize;
+                    let mut ok_all = true;
+                    while off < n {
+                        let chunk = (n - off).min(q8_chunk);
+                        if !fab.all_reduce_bf16_rsag_q8_raw(
+                            self.stream.stream,
+                            &self.stream,
+                            buf_ptr + (off * 2) as u64,
+                            chunk,
+                        ).expect("velo-fabric wide bf16 direct RS+AG Q8") {
+                            if off == 0 {
+                                ok_all = false;
+                                break;
+                            }
+                            panic!("velo-fabric wide bf16 direct RS+AG Q8 failed mid-frame at off={off} chunk={chunk}");
+                        }
+                        off += chunk;
+                    }
+                    if ok_all {
+                        return;
+                    }
+                }
+            }
             // Wide BF16 frames at world >= 3 (>= 256 KiB, outside CUDA graph capture):
             // pipelined G=3 dual-rail native BF16-IO Direct RS + Direct AG (ZERO bf16<->f32 DRAM
             // bounce, ZERO tp_f32_scratch, 1.33x..1.75x wire vs 2x..7x all-to-all across W={3,4,6,8}).
@@ -370,7 +401,11 @@ impl GpuModel {
     /// other format is refused rather than silently falling back to a bf16 round, which would defeat the
     /// entire point of the FP32-preserving reduction.
     pub(super) fn gemm_act_f32(&self, w: &W, x: &B, out: &mut S, inn: usize, outn: usize, batch: usize) {
-        let _rot_guard; let x: &B = if self.is_rotated(w) { _rot_guard = self.rot_x(x, inn, batch); &*_rot_guard } else { x };
+        let _rot_guard;
+        let x: &B = match self.rot_x_for(w, x, inn, batch) {
+            Some(g) => { _rot_guard = g; &*_rot_guard }
+            None => x,
+        };
         match w {
             W::Nvfp4 { qweight, scales, gs, .. } if batch <= MAX_VERIFY => {
                 // Same dispatch as gemm_act: the split-K reduce writes the FP32 partial to Cf with
@@ -385,38 +420,77 @@ impl GpuModel {
             // FP32-preserving there too, or --tp-fp32-partials is silently a no-op on exactly
             // the layers that dominate a hybrid model. Same epilogue Cf path as fp4.
             W::Fp8 { data, row_scale, k32, .. } if batch <= MAX_VERIFY => {
-                let kname = if *k32 { "gemm_mma_fp8_k32_b" } else { "gemm_mma_fp8_b" };
-                blaunch!(self, kname, ((outn / 16) as u32,1,1), (256,1,1), 0,
-                    (0u64, *data.device_ptr() as u64, d(row_scale),
-                     d(x), outn as i32, inn as i32, batch as i32, d(out)));
+                self.launch_gemm_fp8(
+                    0u64, *data.device_ptr() as u64, d(row_scale), *k32, d(x),
+                    outn, inn, batch, d(out),
+                );
             }
             W::Fp8Blk { data, blk_scale, .. } if batch <= MAX_VERIFY => {
-                blaunch!(self, "gemm_mma_fp8_blk_b", ((outn / 16) as u32,1,1), (256,1,1), 0,
+                let grid_y = batch.div_ceil(16) as u32;
+                blaunch!(self, "gemm_mma_fp8_blk_b", ((outn / 16) as u32, grid_y, 1), (256,1,1), 0,
                     (0u64, *data.device_ptr() as u64, d(blk_scale),
                      d(x), outn as i32, inn as i32, batch as i32, d(out)));
             }
+            W::Int8Grp { data, grp_scale, k32: true, .. } if batch <= MAX_VERIFY => {
+                self.launch_gemm_i8g128(
+                    0u64, *data.device_ptr() as u64, d(grp_scale), d(x),
+                    outn, inn, batch, d(out),
+                );
+            }
+            W::Mx8 { data, blk_scale, .. } if batch <= MAX_VERIFY => {
+                self.launch_gemm_mx8(
+                    0u64, *data.device_ptr() as u64, *blk_scale.device_ptr() as u64, d(x),
+                    outn, inn, batch, d(out),
+                );
+            }
             W::Bf12 { buf, esc_off, esc_kv, e_base, ntiles, .. } if batch <= MAX_VERIFY => {
-                let grid_x = ntiles.div_ceil(2) as u32;
-                let grid_y = batch.div_ceil(16) as u32;
-                blaunch!(self, "gemm_bf12_f32_b", (grid_x, grid_y, 1), (256, 1, 1), 0,
-                    (d(out), *buf.device_ptr() as u64, *esc_off.device_ptr() as u64,
-                     *esc_kv.device_ptr() as u64, *e_base, d(x),
-                     outn as i32, inn as i32, batch as i32, *ntiles as i32));
+                self.launch_gemm_bf12(
+                    d(out),
+                    *buf.device_ptr() as u64,
+                    *esc_off.device_ptr() as u64,
+                    *esc_kv.device_ptr() as u64,
+                    *e_base,
+                    d(x),
+                    outn,
+                    inn,
+                    batch,
+                    *ntiles,
+                    true,
+                );
+            }
+            W::Q2 { codes, scales, .. } if batch <= MAX_VERIFY => {
+                self.launch_gemm_q2(0, *codes.device_ptr() as u64, *scales.device_ptr() as u64,
+                                    d(x), outn, inn, batch, d(out));
             }
             W::Bf16(wb) if batch <= MAX_VERIFY => {
-                use cudarc::cublas::sys::{cudaDataType, cublasComputeType_t, cublasGemmAlgo_t};
-                let (one, zero) = (1.0f32, 0.0f32);
-                unsafe {
-                    cudarc::cublas::result::gemm_ex(*self.blas.handle(),
+                if crate::numerics::numerics_bitwise() {
+                    use cudarc::cublaslt::sys as ltsys;
+                    crate::numerics::cublaslt_gemm_canonical(
+                        self.stream.stream,
                         OP::CUBLAS_OP_T, OP::CUBLAS_OP_N,
                         outn as i32, batch as i32, inn as i32,
-                        &one as *const f32 as *const _,
-                        *wb.device_ptr() as *const _, cudaDataType::CUDA_R_16BF, inn as i32,
-                        d(x) as *const _, cudaDataType::CUDA_R_16BF, inn as i32,
-                        &zero as *const f32 as *const _,
-                        d(out) as *mut _, cudaDataType::CUDA_R_32F, outn as i32,
-                        cublasComputeType_t::CUBLAS_COMPUTE_32F,
-                        cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT).expect("gemm_act_f32 bf16");
+                        1.0,
+                        *wb.device_ptr() as u64, ltsys::cudaDataType_t::CUDA_R_16BF, inn as i64, 0,
+                        d(x), ltsys::cudaDataType_t::CUDA_R_16BF, inn as i64, 0,
+                        0.0,
+                        d(out), ltsys::cudaDataType_t::CUDA_R_32F, outn as i64, 0,
+                        1, ltsys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                    ).expect("canonical gemm_act_f32 bf16");
+                } else {
+                    use cudarc::cublas::sys::{cudaDataType, cublasComputeType_t, cublasGemmAlgo_t};
+                    let (one, zero) = (1.0f32, 0.0f32);
+                    unsafe {
+                        cudarc::cublas::result::gemm_ex(*self.blas.handle(),
+                            OP::CUBLAS_OP_T, OP::CUBLAS_OP_N,
+                            outn as i32, batch as i32, inn as i32,
+                            &one as *const f32 as *const _,
+                            *wb.device_ptr() as *const _, cudaDataType::CUDA_R_16BF, inn as i32,
+                            d(x) as *const _, cudaDataType::CUDA_R_16BF, inn as i32,
+                            &zero as *const f32 as *const _,
+                            d(out) as *mut _, cudaDataType::CUDA_R_32F, outn as i32,
+                            cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                            cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT).expect("gemm_act_f32 bf16");
+                    }
                 }
             }
             _ => panic!("FP32-preserving TP partials require NVFP4, FP8, or BF16 row-parallel weights at batch<={}; got another format. Disable --tp-fp32-partials for this model.", MAX_VERIFY),
@@ -498,7 +572,7 @@ impl GpuModel {
 
     /// Raw-pointer variant (same mode-2 no-rounding f32 gather), for callers holding a persistent
     /// scratch behind &self rather than a CudaSlice they can borrow.
-    fn tp_all_reduce_f32_ptr(&self, p: u64, n: usize) {
+    pub(super) fn tp_all_reduce_f32_ptr(&self, p: u64, n: usize) {
         if let Some(fab) = &self.tp_fabric {
             let chunk = fab.graph_safe_floats();
             let mut off = 0usize;
@@ -548,8 +622,8 @@ impl GpuModel {
     /// not verify semantics, and the tokens it produces are meaningless.
     pub fn tp_batch_probe(&self, batch: usize, iters: usize, max_seq_len: usize) {
         let mut pool = Pool::new(self.dev.clone());
-        let mut state = self.new_batch_state(batch.max(1), batch.max(1), max_seq_len);
-        let mut bufs = self.new_decode_buffers(batch);
+        let mut state = self.new_batch_state(batch.max(1), batch.max(1), max_seq_len).expect("alloc batch state");
+        let mut bufs = self.new_decode_buffers(batch).expect("alloc decode buffers");
         let toks: Vec<i32> = (0..batch).map(|i| (1000 + i) as i32).collect();
         let pos: Vec<i32> = (0..batch).map(|_| 8i32).collect();
         let slots: Vec<i32> = (0..batch).map(|i| i as i32).collect();
@@ -584,8 +658,8 @@ impl GpuModel {
         let h = self.cfg.hidden_size;
         let mut pool = Pool::new(self.dev.clone());
         let nslots = depth.max(2);
-        let mut state = self.new_batch_state(nslots, nslots, max_seq_len);
-        let mut bufs = self.new_decode_buffers(depth);
+        let mut state = self.new_batch_state(nslots, nslots, max_seq_len).expect("alloc batch state");
+        let mut bufs = self.new_decode_buffers(depth).expect("alloc decode buffers");
         let (_nkv, hd) = (self.cfg.num_kv_heads, self.cfg.head_dim);
         let mut mtp_kc = self.dev.alloc_zeros::<half::bf16>(self.mtp_kc_elems(max_seq_len)).unwrap();
         let mut mtp_vc = self.dev.alloc_zeros::<half::bf16>(self.mtp_kv_heads() * max_seq_len * hd).unwrap();

@@ -18,7 +18,7 @@ use super::metrics as m;
 use super::prefix::{snapshot_plan, PrefixPool};
 use super::sampler::{self, Sampling};
 use super::sink::{verdict, SinkCfg, Verdict};
-use crate::dsv41::chat::special::THINK_END_ID;
+use crate::dsv41::chat::special::{THINK_END_ID, THINK_START_ID};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Finish { Stop, Length }
@@ -40,6 +40,8 @@ fn batch_admit_mode() -> BatchAdmit {
 pub enum Out {
     /// admitted to a lane; `cached` prompt tokens came from a kept prefix state
     Admitted { cached: usize },
+    /// exact full-vocab `T = 1.0` logprobs for the immediately following `Out::Tok` (when requested)
+    Logprob(crate::request_opts::TokenLogprob),
     /// one committed token (a stop id is never sent)
     Tok(u32),
     Done { finish: Finish, prompt_tokens: usize, completion_tokens: usize },
@@ -61,6 +63,8 @@ pub struct Job {
     pub think_budget: Option<u64>,
     /// JSON-schema constrained decoding mask (`--json-schema-enforce on`), if active.
     pub schema: Option<Arc<crate::json_schema::SchemaMask>>,
+    /// Exact full-vocab `T = 1.0` logprobs (`Some(top_n)` for `top_n in 0..=20`; `None` = zero overhead).
+    pub logprobs: Option<u8>,
     pub cancel: Arc<AtomicBool>,
     pub tx: tokio::sync::mpsc::UnboundedSender<Out>,
     /// a score job (leg CE): an exact prefill of `prompt` and its per-token log-probs, no generation, no prefix state
@@ -83,6 +87,8 @@ pub struct EngineCfg {
     pub prefill_chunk: usize,
     /// the tokens the engine feeds to close a reasoning block at its budget (`</think>`, or `--reasoning-config`'s text)
     pub force_think_end: Vec<u32>,
+    /// Pre-encoded reasoning markers (including cognitive soft-wrapup tokens when `--cognitive-max-think` is active).
+    pub think_markers: crate::think_budget::Markers,
     /// leg CE3 (`--dsv41-prefix-near-end on`): with a forward whose mid-prompt states are encoder-only, also keep CE2's FULL grid
     /// state near the prompt end (the prefill ends a call there and computes a second decoder cone: ~0.9 s on every cold prompt)
     pub near_end: bool,
@@ -92,7 +98,22 @@ pub struct EngineCfg {
 
 impl EngineCfg {
     pub fn simple(lanes: usize, stop_ids: Vec<u32>) -> Self {
-        EngineCfg { lanes, stop_ids, sink: SinkCfg::OFF, prefix: None, grid_snaps: 4, prefill_chunk: 2048, force_think_end: vec![THINK_END_ID], near_end: false, tail_merge: 0 }
+        EngineCfg {
+            lanes,
+            stop_ids,
+            sink: SinkCfg::OFF,
+            prefix: None,
+            grid_snaps: 4,
+            prefill_chunk: 2048,
+            force_think_end: vec![THINK_END_ID],
+            think_markers: crate::think_budget::Markers::new(
+                vec![THINK_START_ID],
+                vec![THINK_END_ID],
+                vec![THINK_END_ID],
+            ),
+            near_end: false,
+            tail_merge: 0,
+        }
     }
 }
 
@@ -150,7 +171,7 @@ struct Lane {
     /// the token to feed at the next step
     feed: u32,
     prov: Option<Prov>,
-    think_left: Option<u64>,
+    think_budget: Option<crate::think_budget::ThinkBudget>,
     schema: Option<crate::json_schema::SchemaTracker>,
     forced: VecDeque<u32>,
     cached: usize,
@@ -198,6 +219,10 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
     }
     let n_lanes = cfg.lanes.min(fwd.lanes()).max(1);
     let mut lanes: Vec<Option<Lane>> = (0..n_lanes).map(|_| None).collect();
+    let mut lane_toks: Vec<(Vec<u32>, Vec<crate::dsv41::vision::preproc::ImageSpanKey>)> =
+        (0..n_lanes).map(|_| (Vec::new(), Vec::new())).collect();
+    let mut lane_last_used: Vec<u64> = vec![0u64; n_lanes];
+    let mut vmm_clock: u64 = 0;
     let mut queue: VecDeque<(Job, std::time::Instant)> = VecDeque::new();
     let mut pool = cfg.prefix.map(|(b, k)| PrefixPool::new(b, k));
     let mut pfx_pub = PoolPublished::default();
@@ -249,24 +274,52 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
         if let Some(p) = pool.as_mut() { govern(&mut *fwd, p, pool_budget); }
 
         // ---- admission ----
-        while let Some(li) = lanes.iter().position(|l| l.is_none()) {
+        while let Some(li) = (0..n_lanes).filter(|&i| lanes[i].is_none()).min_by_key(|&i| lane_last_used[i]) {
             let pick = crate::kelly_sched::pick_admission_idx(
                 queue.len(),
                 crate::kelly_sched::sched_policy(),
                 std::time::Instant::now(),
                 |i| (queue[i].0.prompt.len(), queue[i].1),
             );
-            let Some((job, _)) = pick.and_then(|idx| queue.remove(idx)) else { break };
-            waiting.fetch_sub(1, Ordering::SeqCst);
-            m::dec(&m::WAITING);
-            if job.cancel.load(Ordering::SeqCst) || job.tx.is_closed() { m::inc(&m::REQ_CANCELLED); continue; }
-            if job.prompt.is_empty() || job.prompt.len() + 1 > max_seq {
+            let Some(pick_idx) = pick else { break };
+            if queue[pick_idx].0.cancel.load(Ordering::SeqCst) || queue[pick_idx].0.tx.is_closed() {
+                let _ = queue.remove(pick_idx);
+                waiting.fetch_sub(1, Ordering::SeqCst);
+                m::dec(&m::WAITING);
+                m::inc(&m::REQ_CANCELLED);
+                continue;
+            }
+            let plen = queue[pick_idx].0.prompt.len();
+            if plen == 0 || plen + 1 > max_seq {
+                let (job, _) = queue.remove(pick_idx).unwrap();
+                waiting.fetch_sub(1, Ordering::SeqCst);
+                m::dec(&m::WAITING);
                 let _ = job.tx.send(Out::Failed(format!("the prompt has {} tokens and the lane holds {max_seq}", job.prompt.len())));
                 continue;
             }
-            if job.score {
+            if queue[pick_idx].0.score {
+                let (job, _) = queue.remove(pick_idx).unwrap();
+                waiting.fetch_sub(1, Ordering::SeqCst);
+                m::dec(&m::WAITING);
+                let active_mask = lanes.iter().enumerate().fold(0u32, |m, (i, l)| if l.is_some() { m | (1 << i) } else { m });
+                if fwd.vmm_is_lazy() {
+                    match fwd.vmm_prepare(li, 0, job.prompt.len().min(max_seq), active_mask, &lane_last_used) {
+                        Ok(Some(ev)) => {
+                            for v in 0..n_lanes { if ((ev >> v) & 1) != 0 { lane_toks[v].0.clear(); } }
+                        }
+                        Ok(None) => {
+                            let _ = job.tx.send(Out::Failed(format!("kv-vmm: pool too small for score prompt of {} tokens — raise --kv-pool-gb", job.prompt.len())));
+                            continue;
+                        }
+                        Err(e) => {
+                            let _ = job.tx.send(Out::Failed(format!("kv-vmm prepare failed: {e:#}")));
+                            continue;
+                        }
+                    }
+                }
                 // score mode: one exact prefill in this lane, the log-probs back, the lane free again
                 fwd.release(li);
+                lane_toks[li].0.clear();
                 let _ = job.tx.send(Out::Admitted { cached: 0 });
                 m::inc(&m::SCORE_REQS);
                 match fwd.score(li, &job.prompt) {
@@ -280,8 +333,109 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
                 fwd.release(li);
                 continue;
             }
-            match admit(&mut *fwd, pool.as_mut(), &cfg, li, job) {
-                Ok(l) => lanes[li] = Some(l),
+            let active_mask = lanes.iter().enumerate().fold(0u32, |m, (i, l)| if l.is_some() { m | (1 << i) } else { m });
+            let mut forked_pos: Option<usize> = None;
+            if fwd.vmm_is_lazy() {
+                let want = (plen + 32).min(max_seq);
+                let mut prepared = false;
+                if let Some(p) = pool.as_mut() {
+                    let mut refused: Vec<u64> = Vec::new();
+                    while let Some((id, pos)) = p.lookup_skip_vl(&queue[pick_idx].0.prompt, &queue[pick_idx].0.image_spans, &refused) {
+                        let snap = p.snapshot(id).expect("entry exists");
+                        if let Err(e) = fwd.can_resume(snap, pos, plen) {
+                            let label = snap.min_suffix;
+                            p.refuse(id, pos);
+                            refused.push(id);
+                            crate::reprintln!("dsv41: prefix state at {pos} (min suffix {}) cannot resume this {plen}-token prompt ({e:#}); trying the next kept state or a cold prefill (velogb10_dsv41_prefix_resume_refused_total)", label);
+                            continue;
+                        }
+                        let state_pos = snap.pos;
+                        let src_cand = (0..n_lanes).find(|&s| {
+                            s != li
+                                && lane_toks[s].0.len() >= state_pos
+                                && lane_toks[s].0[..state_pos] == queue[pick_idx].0.prompt[..state_pos]
+                                && lane_toks[s].1 == queue[pick_idx].0.image_spans
+                        });
+                        if let Some(src) = src_cand {
+                            match fwd.vmm_try_fork(li, src, snap, state_pos, want, active_mask, &lane_last_used) {
+                                Ok(Some(ev)) => {
+                                    for v in 0..n_lanes { if ((ev >> v) & 1) != 0 { lane_toks[v].0.clear(); } }
+                                    if pos < state_pos {
+                                        if let Err(e) = fwd.truncate(li, pos) {
+                                            let (job, _) = queue.remove(pick_idx).unwrap();
+                                            waiting.fetch_sub(1, Ordering::SeqCst);
+                                            m::dec(&m::WAITING);
+                                            let _ = job.tx.send(Out::Failed(format!("fork truncate failed: {e:#}")));
+                                            fwd.release(li);
+                                            prepared = true;
+                                            forked_pos = Some(usize::MAX);
+                                            break;
+                                        }
+                                    }
+                                    if plen - pos < super::prefix::MIN_KEEP { m::inc(&m::PFX_TAIL_RESUMES); }
+                                    forked_pos = Some(pos);
+                                    prepared = true;
+                                    break;
+                                }
+                                Ok(None) => break,
+                                Err(e) => {
+                                    let (job, _) = queue.remove(pick_idx).unwrap();
+                                    waiting.fetch_sub(1, Ordering::SeqCst);
+                                    m::dec(&m::WAITING);
+                                    let _ = job.tx.send(Out::Failed(format!("kv-vmm fork failed: {e:#}")));
+                                    fwd.release(li);
+                                    prepared = true;
+                                    forked_pos = Some(usize::MAX);
+                                    break;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+                if forked_pos == Some(usize::MAX) {
+                    continue;
+                }
+                if !prepared {
+                    match fwd.vmm_prepare(li, 0, want, active_mask, &lane_last_used) {
+                        Ok(Some(ev)) => {
+                            for v in 0..n_lanes { if ((ev >> v) & 1) != 0 { lane_toks[v].0.clear(); } }
+                        }
+                        Ok(None) => {
+                            if lanes.iter().any(Option::is_some) {
+                                break;
+                            }
+                            let (job, _) = queue.remove(pick_idx).unwrap();
+                            waiting.fetch_sub(1, Ordering::SeqCst);
+                            m::dec(&m::WAITING);
+                            let _ = job.tx.send(Out::Failed(format!(
+                                "kv-vmm: pool too small for dsv41 prompt of {plen} tokens — raise --kv-pool-gb"
+                            )));
+                            continue;
+                        }
+                        Err(e) => {
+                            let (job, _) = queue.remove(pick_idx).unwrap();
+                            waiting.fetch_sub(1, Ordering::SeqCst);
+                            m::dec(&m::WAITING);
+                            let _ = job.tx.send(Out::Failed(format!("kv-vmm prepare failed: {e:#}")));
+                            continue;
+                        }
+                    }
+                }
+            }
+            let (job, _) = queue.remove(pick_idx).unwrap();
+            waiting.fetch_sub(1, Ordering::SeqCst);
+            m::dec(&m::WAITING);
+            vmm_clock += 1;
+            lane_last_used[li] = vmm_clock;
+            lane_toks[li].0.clear();
+            match admit(&mut *fwd, pool.as_mut(), &cfg, li, job, forked_pos) {
+                Ok(l) => {
+                    if let Some(pos) = forked_pos {
+                        lane_toks[li] = (l.job.prompt[..pos].to_vec(), l.job.image_spans.clone());
+                    }
+                    lanes[li] = Some(l);
+                }
                 Err((job, e)) => { let _ = job.tx.send(Out::Failed(format!("admission failed: {e:#}"))); fwd.release(li); }
             }
         }
@@ -291,6 +445,8 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
         for (li, slot) in lanes.iter_mut().enumerate() {
             if slot.as_ref().map_or(false, |l| l.job.cancel.load(Ordering::SeqCst) || l.job.tx.is_closed()) {
                 *slot = None;
+                vmm_clock += 1;
+                lane_last_used[li] = vmm_clock;
                 fwd.release(li);
                 m::inc(&m::REQ_CANCELLED);
             }
@@ -364,6 +520,49 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
             start_ready_lanes(&mut *fwd, pool.as_mut(), &cfg, &mut lanes);
         }
 
+        // Update resident token record for any lane that just advanced prefill (enables active-lane `/btw` forks).
+        for li in 0..n_lanes {
+            if let Some(l) = lanes[li].as_ref() {
+                if l.pf_next > lane_toks[li].0.len() {
+                    let kept = l.pf_next.min(l.job.prompt.len());
+                    lane_toks[li] = (l.job.prompt[..kept].to_vec(), l.job.image_spans.clone());
+                }
+            }
+        }
+
+        // Under `--kv-pool lazy`, ensure every active decoding lane has mapped private headroom before decode!
+        if fwd.vmm_is_lazy() {
+            let mut active_mask = lanes.iter().enumerate().fold(0u32, |m, (i, l)| if l.is_some() { m | (1 << i) } else { m });
+            for li in 0..n_lanes {
+                let Some(cur_pos) = lanes[li].as_ref().and_then(|l| {
+                    (l.pf_next >= l.job.prompt.len() && !l.need_start)
+                        .then(|| fwd.lane_pos(li).unwrap_or(l.pos))
+                }) else {
+                    continue;
+                };
+                let want = (cur_pos + 256).min(max_seq);
+                match fwd.vmm_prepare(li, cur_pos, want, active_mask, &lane_last_used) {
+                    Ok(Some(ev)) => {
+                        for v in 0..n_lanes { if ((ev >> v) & 1) != 0 { lane_toks[v].0.clear(); } }
+                    }
+                    Ok(None) => {
+                        crate::kv_vmm::LENGTH_ENDS.fetch_add(1, Ordering::Relaxed);
+                        end(&mut *fwd, pool.as_mut(), li, &mut lanes[li], Finish::Length);
+                        lanes[li] = None;
+                        active_mask &= !(1u32 << li);
+                        vmm_clock += 1;
+                        lane_last_used[li] = vmm_clock;
+                        fwd.release(li);
+                    }
+                    Err(e) => {
+                        fail_lane(&mut *fwd, &mut lanes, li, &format!("kv-vmm decode prepare failed: {e:#}"));
+                        active_mask &= !(1u32 << li);
+                        lane_toks[li].0.clear();
+                    }
+                }
+            }
+        }
+
         // ---- one decode step over the decoding lanes ----
         if fwd.rounds() {
             let dec: Vec<(usize, usize)> = lanes.iter().enumerate().filter_map(|(i, l)| {
@@ -389,7 +588,12 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
                     Ok(chains) => {
                         m::inc(&m::TP_ROUNDS);
                         for (&(li, _), chain) in dec.iter().zip(chains) {
-                            if on_round(&mut *fwd, pool.as_mut(), &cfg, &mut lanes[li], li, chain, max_seq) { lanes[li] = None; fwd.release(li); }
+                            if on_round(&mut *fwd, pool.as_mut(), &cfg, &mut lanes[li], li, chain, max_seq) {
+                                lanes[li] = None;
+                                vmm_clock += 1;
+                                lane_last_used[li] = vmm_clock;
+                                fwd.release(li);
+                            }
                         }
                     }
                     Err(e) => { for &(li, _) in &dec { fail_lane(&mut *fwd, &mut lanes, li, &format!("forward round failed: {e:#}")); } }
@@ -471,17 +675,24 @@ fn take_snapshot(
     let pos = tokens.len();
     let min_pos = if is_tail { super::prefix::TAIL_MIN_POS } else { super::prefix::BLOCK };
     if pos < min_pos { return Ok(None); }
-    let est = fwd.state_bytes_for(pos, is_tail).unwrap_or(0);
+    let parent_cand = pool.best_parent_vl(tokens, spans, is_tail);
+    let keep_parent = parent_cand.map(|(pid, _)| pid);
+    let est = match parent_cand {
+        Some((_, ppos)) => fwd.state_bytes_delta(pos, ppos, is_tail),
+        None => fwd.state_bytes_for(pos, is_tail),
+    }
+    .unwrap_or(0);
     let (ev0, len0) = (pool.evictions, pool.len());
-    if !pool.prepare_insert_for_vl(tokens, spans, est, is_tail, is_full) {
+    if !pool.prepare_insert_for_vl_keeping(tokens, spans, est, is_tail, is_full, keep_parent) {
         if pool.evictions > ev0 || pool.len() < len0 { fwd.flush_frees()?; }
         return Ok(None);
     }
     if pool.evictions > ev0 || pool.len() < len0 {
         fwd.flush_frees()?;
     }
-    let snap = fwd.snapshot(li, pos)?;
-    let id = pool.insert_id_vl(tokens, spans, snap);
+    let parent_snap = keep_parent.and_then(|pid| pool.snapshot(pid));
+    let snap = fwd.snapshot_with_parent(li, pos, parent_snap)?;
+    let id = pool.insert_id_vl_with_parent(tokens, spans, snap, keep_parent);
     if id.is_some() { m::inc(&m::PFX_SNAPS); } else { fwd.flush_frees()?; }
     Ok(id)
 }
@@ -554,37 +765,39 @@ pub(crate) fn plan_for(fwd: &dyn Forward, cfg: &EngineCfg, plen: usize, cached: 
     }
 }
 
-fn admit(fwd: &mut dyn Forward, pool: Option<&mut PrefixPool>, cfg: &EngineCfg, li: usize, mut job: Job) -> Result<Lane, (Job, anyhow::Error)> {
-    fwd.release(li);
-    let mut cached = 0;
-    let mut fed = Vec::new();
-    let mut refused: Vec<u64> = Vec::new();
-    if let Some(pool) = pool {
-        // leg CE2: the forward checks every offered state BEFORE the lane is committed to it; a state it cannot resume this
-        // prompt from exactly is skipped (one line, counted), the next usable one or a cold prefill serves the request
-        while let Some((id, pos)) = pool.lookup_skip_vl(&job.prompt, &job.image_spans, &refused) {
-            let snap = pool.snapshot(id).expect("entry exists");
-            if let Err(e) = fwd.can_resume(snap, pos, job.prompt.len()) {
-                let label = snap.min_suffix;
-                pool.refuse(id, pos);
-                refused.push(id);
-                crate::reprintln!("dsv41: prefix state at {pos} (min suffix {}) cannot resume this {}-token prompt ({e:#}); trying the next kept state or a cold prefill (velogb10_dsv41_prefix_resume_refused_total)",
-                                  label, job.prompt.len());
-                continue;
+fn admit(fwd: &mut dyn Forward, pool: Option<&mut PrefixPool>, cfg: &EngineCfg, li: usize, mut job: Job, forked_pos: Option<usize>) -> Result<Lane, (Job, anyhow::Error)> {
+    let mut cached = forked_pos.unwrap_or(0);
+    let mut fed = if cached > 0 { job.prompt[..cached].to_vec() } else { Vec::new() };
+    if forked_pos.is_none() {
+        fwd.release(li);
+        let mut refused: Vec<u64> = Vec::new();
+        if let Some(pool) = pool {
+            // leg CE2: the forward checks every offered state BEFORE the lane is committed to it; a state it cannot resume this
+            // prompt from exactly is skipped (one line, counted), the next usable one or a cold prefill serves the request
+            while let Some((id, pos)) = pool.lookup_skip_vl(&job.prompt, &job.image_spans, &refused) {
+                let snap = pool.snapshot(id).expect("entry exists");
+                if let Err(e) = fwd.can_resume(snap, pos, job.prompt.len()) {
+                    let label = snap.min_suffix;
+                    pool.refuse(id, pos);
+                    refused.push(id);
+                    crate::reprintln!("dsv41: prefix state at {pos} (min suffix {}) cannot resume this {}-token prompt ({e:#}); trying the next kept state or a cold prefill (velogb10_dsv41_prefix_resume_refused_total)",
+                                      label, job.prompt.len());
+                    continue;
+                }
+                let state_pos = snap.pos;
+                match fwd.restore(li, snap) {
+                    Ok(()) => {}
+                    Err(e) => return Err((job, e)),
+                }
+                // leg CE3: a tail state resumes up to TAIL_BACK rows before its own end (the same prompt again, or its last tokens changed)
+                if pos < state_pos {
+                    if let Err(e) = fwd.truncate(li, pos) { return Err((job, e)); }
+                }
+                if job.prompt.len() - pos < super::prefix::MIN_KEEP { m::inc(&m::PFX_TAIL_RESUMES); }
+                cached = pos;
+                fed = job.prompt[..pos].to_vec();
+                break;
             }
-            let state_pos = snap.pos;
-            match fwd.restore(li, snap) {
-                Ok(()) => {}
-                Err(e) => return Err((job, e)),
-            }
-            // leg CE3: a tail state resumes up to TAIL_BACK rows before its own end (the same prompt again, or its last tokens changed)
-            if pos < state_pos {
-                if let Err(e) = fwd.truncate(li, pos) { return Err((job, e)); }
-            }
-            if job.prompt.len() - pos < super::prefix::MIN_KEEP { m::inc(&m::PFX_TAIL_RESUMES); }
-            cached = pos;
-            fed = job.prompt[..pos].to_vec();
-            break;
         }
     }
     // grid states are placed so a follow-up of the same length can resume from them: below the forward's
@@ -604,9 +817,31 @@ fn admit(fwd: &mut dyn Forward, pool: Option<&mut PrefixPool>, cfg: &EngineCfg, 
         }
     }
     if !full.is_empty() { fwd.prefill_snapshots(li, cached, job.prompt.len(), &full); }
-    let think_left = if job.starts_in_think { job.think_budget } else { None };
+    if fwd.rounds() && job.logprobs.is_some() {
+        if let Err(e) = fwd.set_logprobs(li, job.logprobs) {
+            return Err((job, e));
+        }
+    }
+    let think_budget = job.think_budget.and_then(|b| {
+        let mut markers = cfg.think_markers.clone();
+        if !cfg.force_think_end.is_empty() {
+            markers.force = cfg.force_think_end.clone();
+        }
+        let open_slice = [THINK_START_ID];
+        let init_prompt: &[u32] = if job.starts_in_think {
+            &open_slice
+        } else {
+            &job.prompt
+        };
+        let tb = crate::think_budget::ThinkBudget::new(b as usize, markers, init_prompt);
+        if job.starts_in_think || tb.in_think() {
+            Some(tb)
+        } else {
+            None
+        }
+    });
     let schema = job.schema.clone().map(crate::json_schema::SchemaTracker::new);
-    Ok(Lane { pos: cached, fed, pf_next: cached, need_start: false, plan, full, mid_snaps: Vec::new(), history: Vec::new(), gen: 0, feed: 0, prov: None, think_left,
+    Ok(Lane { pos: cached, fed, pf_next: cached, need_start: false, plan, full, mid_snaps: Vec::new(), history: Vec::new(), gen: 0, feed: 0, prov: None, think_budget,
               schema, forced: VecDeque::new(), cached, admitted_at: std::time::Instant::now(), job })
 }
 
@@ -677,21 +912,27 @@ fn prefill_batch_lanes(
     Ok(())
 }
 
+fn filter_dsv41_budget(l: &mut Lane, raw: u32) -> (u32, bool) {
+    let Some(tb) = l.think_budget.as_mut() else { return (raw, false); };
+    let ended_before = tb.forced;
+    let (out, forced) = tb.filter(raw);
+    if tb.forced > ended_before {
+        m::inc(&m::THINK_BUDGET_FORCED);
+        crate::metrics::think_budget_forced();
+    }
+    (out, forced)
+}
+
 fn finish_round_start(fwd: &mut dyn Forward, cfg: &EngineCfg, li: usize, l: &mut Lane, mut tok: u32) -> anyhow::Result<Option<Finish>> {
-    if l.think_left == Some(0) {
-        // `thinking_token_budget` 0: the reply's first token is the end of the reasoning block
-        l.forced = cfg.force_think_end.iter().copied().collect();
-        m::inc(&m::THINK_BUDGET_FORCED);
-        let f = l.forced.pop_front().expect("force sequence is never empty");
-        fwd.force(li, 1, f)?;
-        tok = f;
+    let mut lp = l.job.logprobs.and_then(|_| fwd.take_last_logprob(li)).filter(|x| x.token_id == tok);
+    let (out, _forced) = filter_dsv41_budget(l, tok);
+    if out != tok {
+        fwd.force(li, 1, out)?;
+        tok = out;
+        lp = None;
     }
-    let fin = consider(cfg, l, tok, Vec::new());
-    if fin.is_none() && l.think_left == Some(0) && l.forced.is_empty() {
-        // the first token spent the budget: the closing sequence goes in at the first round
-        l.forced = cfg.force_think_end.iter().copied().collect();
-        m::inc(&m::THINK_BUDGET_FORCED);
-    }
+    let ends = terminal(cfg, &l.job, l.gen, tok);
+    let fin = commit(cfg, l, tok, ends, lp);
     Ok(fin)
 }
 
@@ -806,22 +1047,37 @@ fn draw_next(cfg: &EngineCfg, l: &mut Lane, mut row: RowOut) -> Option<Finish> {
         st.mask_f32_slice(&mut row.logits, 0);
     }
     let tok = if let Some(t) = l.forced.pop_front() { t } else {
-        let budget_hit = l.think_left == Some(0);
-        if budget_hit {
-            l.forced = cfg.force_think_end.iter().copied().collect();
-            m::inc(&m::THINK_BUDGET_FORCED);
-            l.forced.pop_front().expect("force sequence is never empty")
-        } else {
-            let excl: &[u32] = if suppress_eos_now(&l.job, l.gen) { &cfg.stop_ids } else { &[] };
-            let drawn = sampler::sample(&row.logits, &l.job.sampling, &l.history, l.job.seed, position, excl, 0)
-                .or_else(|| if excl.is_empty() { None } else { sampler::sample(&row.logits, &l.job.sampling, &l.history, l.job.seed, position, &[], 0) });
-            match drawn {
-                Some(t) => t,
-                None => { let _ = l.job.tx.send(Out::Failed("the logits row had no finite entry".into())); return Some(Finish::Stop); }
-            }
-        }
+        let excl: &[u32] = if suppress_eos_now(&l.job, l.gen) { &cfg.stop_ids } else { &[] };
+        let drawn = sampler::sample(&row.logits, &l.job.sampling, &l.history, l.job.seed, position, excl, 0)
+            .or_else(|| if excl.is_empty() { None } else { sampler::sample(&row.logits, &l.job.sampling, &l.history, l.job.seed, position, &[], 0) });
+        let raw_tok = match drawn {
+            Some(t) => t,
+            None => { let _ = l.job.tx.send(Out::Failed("the logits row had no finite entry".into())); return Some(Finish::Stop); }
+        };
+        filter_dsv41_budget(l, raw_tok).0
     };
     consider(cfg, l, tok, row.logits)
+}
+
+fn host_row_logprob(
+    cfg: &EngineCfg,
+    l: &Lane,
+    mut logits: Vec<f32>,
+    tok: u32,
+) -> Option<crate::request_opts::TokenLogprob> {
+    let top_n = l.job.logprobs? as usize;
+    if logits.is_empty() {
+        return None;
+    }
+    sampler::apply_penalties(&mut logits, &l.history, &l.job.sampling);
+    if suppress_eos_now(&l.job, l.gen) {
+        for &sid in &cfg.stop_ids {
+            if let Some(x) = logits.get_mut(sid as usize) {
+                *x = f32::NEG_INFINITY;
+            }
+        }
+    }
+    Some(crate::request_opts::compute_token_logprob_f32(&logits, tok, top_n))
 }
 
 /// Commit `tok` now, or hold it as provisional (sink handling on and the token does not end the request).
@@ -833,18 +1089,19 @@ fn consider(cfg: &EngineCfg, l: &mut Lane, tok: u32, logits: Vec<f32>) -> Option
         l.feed = tok;
         return None;
     }
-    commit(cfg, l, tok, ends)
+    let lp = if !ends { host_row_logprob(cfg, l, logits, tok) } else { None };
+    commit(cfg, l, tok, ends, lp)
 }
 
 /// Commit a token (emit it unless it is a stop id) and decide whether the request is over.
-fn commit(_cfg: &EngineCfg, l: &mut Lane, tok: u32, ends: bool) -> Option<Finish> {
+fn commit(_cfg: &EngineCfg, l: &mut Lane, tok: u32, ends: bool, lp: Option<crate::request_opts::TokenLogprob>) -> Option<Finish> {
     if ends { return Some(Finish::Stop); }
+    if let Some(lp) = lp {
+        let _ = l.job.tx.send(Out::Logprob(lp));
+    }
     let _ = l.job.tx.send(Out::Tok(tok));
     l.history.push(tok);
     l.gen += 1;
-    if let Some(left) = l.think_left.as_mut() {
-        if tok == THINK_END_ID { l.think_left = None; } else { *left = left.saturating_sub(1); }
-    }
     if let Some(st) = l.schema.as_mut() {
         match st.step(tok) {
             crate::json_schema::SchemaStep::Continue => {}
@@ -877,7 +1134,8 @@ fn on_row(fwd: &mut dyn Forward, mut pool: Option<&mut PrefixPool>, cfg: &Engine
         match verdict(flagged, prov.rejected.len() as u32, cfg.sink.retries) {
             Verdict::Accept | Verdict::Fallthrough => {
                 if matches!(verdict(flagged, prov.rejected.len() as u32, cfg.sink.retries), Verdict::Fallthrough) { m::inc(&m::SINK_FALLTHROUGHS); }
-                if let Some(f) = commit(cfg, l, prov.tok, false) { return end(fwd, pool.take(), li, slot, f); }
+                let lp = host_row_logprob(cfg, l, prov.logits, prov.tok);
+                if let Some(f) = commit(cfg, l, prov.tok, false, lp) { return end(fwd, pool.take(), li, slot, f); }
             }
             Verdict::Reject => {
                 // the next alternate of the draw that produced the token (rejected ids excluded, an independent draw)
@@ -905,7 +1163,8 @@ fn on_row(fwd: &mut dyn Forward, mut pool: Option<&mut PrefixPool>, cfg: &Engine
                     None => {
                         // nothing else can be drawn: commit the sunk token
                         m::inc(&m::SINK_FALLTHROUGHS);
-                        if let Some(f) = commit(cfg, l, prov.tok, false) { return end(fwd, pool.take(), li, slot, f); }
+                        let lp = host_row_logprob(cfg, l, prov.logits, prov.tok);
+                        if let Some(f) = commit(cfg, l, prov.tok, false, lp) { return end(fwd, pool.take(), li, slot, f); }
                     }
                 }
             }
@@ -937,30 +1196,29 @@ fn end(fwd: &mut dyn Forward, pool: Option<&mut PrefixPool>, li: usize, slot: &m
 fn on_round(fwd: &mut dyn Forward, pool: Option<&mut PrefixPool>, cfg: &EngineCfg, slot: &mut Option<Lane>, li: usize, chain: Vec<u32>, max_seq: usize) -> bool {
     let Some(l) = slot.as_mut() else { return true };
     let n = chain.len();
+    let mut round_lp = l.job.logprobs.and_then(|_| fwd.take_last_logprob(li));
     // `thinking_token_budget`: tokens of the closing sequence still to place (the budget ran out on the lane's pending token, or the
     // sequence has several tokens): this round's whole chain is dropped and the next token of the sequence takes its place
     if let Some(f) = l.forced.pop_front() {
         if let Err(e) = fwd.force(li, n, f) { let _ = l.job.tx.send(Out::Failed(format!("forcing the reasoning end failed: {e:#}"))); return true; }
         let ends = terminal(cfg, &l.job, l.gen, f);
-        if let Some(fin) = commit(cfg, l, f, ends) { return end_rounds(fwd, pool, li, slot, fin); }
+        if let Some(fin) = commit(cfg, l, f, ends, None) { return end_rounds(fwd, pool, li, slot, fin); }
     } else {
         for (i, &t) in chain.iter().enumerate() {
-            let ends = terminal(cfg, &l.job, l.gen, t);
-            if let Some(f) = commit(cfg, l, t, ends) { return end_rounds(fwd, pool, li, slot, f); }
-            if l.think_left == Some(0) {
-                // the budget is spent: the reasoning block ends here. The rest of the chain is dropped and the closing sequence replaces it; when the
-                // spent token was the pending one (nothing left to drop) the sequence goes in at the next round
-                l.forced = cfg.force_think_end.iter().copied().collect();
-                m::inc(&m::THINK_BUDGET_FORCED);
-                let drop = n - 1 - i;
-                if drop >= 1 {
-                    let f = l.forced.pop_front().expect("force sequence is never empty");
-                    if let Err(e) = fwd.force(li, drop, f) { let _ = l.job.tx.send(Out::Failed(format!("forcing the reasoning end failed: {e:#}"))); return true; }
-                    let ends = terminal(cfg, &l.job, l.gen, f);
-                    if let Some(fin) = commit(cfg, l, f, ends) { return end_rounds(fwd, pool, li, slot, fin); }
+            let (out, _forced) = filter_dsv41_budget(l, t);
+            if out != t {
+                let drop = n - i;
+                if let Err(e) = fwd.force(li, drop, out) {
+                    let _ = l.job.tx.send(Out::Failed(format!("forcing the reasoning end failed: {e:#}")));
+                    return true;
                 }
+                let ends = terminal(cfg, &l.job, l.gen, out);
+                if let Some(fin) = commit(cfg, l, out, ends, None) { return end_rounds(fwd, pool, li, slot, fin); }
                 break;
             }
+            let ends = terminal(cfg, &l.job, l.gen, t);
+            let lp = if i == 0 { round_lp.take().filter(|x| x.token_id == t) } else { None };
+            if let Some(f) = commit(cfg, l, t, ends, lp) { return end_rounds(fwd, pool, li, slot, f); }
         }
     }
     if let Some(p) = fwd.lane_pos(li) {

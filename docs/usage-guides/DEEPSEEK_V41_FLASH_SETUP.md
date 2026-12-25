@@ -1,15 +1,17 @@
-# DeepSeek-V4.1-Flash (EXL3 + Engram & Stock Native FP8/MXFP4) — step-by-step setup
+# DeepSeek-V4.1-Flash (`1214 VeloQ1`, `1017 EXL3 + Engram`, & Stock Native `1214` / `1017` FP8/MXFP4) — step-by-step setup
 
-This guide walks through bringing up **DeepSeek-V4.1-Flash-1017** — in **both** the **EXL3 2.9 bpw + Engram** pack (`TP=2, 3, 4, 6, 8`) and the **Stock Native FP8/MXFP4 + Engram** checkpoint (`TP=3, 4, 6, 8`) — on **VeloEngine** over **Velo-Fabric** (dual-rail 200GbE RoCEv2 Ethernet, no NCCL, no MPI).
+This guide walks through bringing up **DeepSeek-V4.1-Flash-1214** and **DeepSeek-V4.1-Flash-1017** — across **`VeloQ1 2.50 bpw`** (`TP=1..8`, including **Solo `TP=1` on a single 128 GB GB10** via `v0.9.0` Tiered MoE Streaming!), **EXL3 2.9 bpw + Engram** (`TP=2..8`), and **Stock Native FP8/MXFP4 + Engram** (`TP=3..8`) — on **VeloEngine** (`velo_inference v0.9.0`) over **Velo-Fabric** (dual-rail 200GbE RoCEv2 Ethernet, no NCCL, no MPI).
 
-- **Supported model packs:**
-  - **Option A — EXL3 2.9 bpw + Engram *(recommended for fastest decode & TP=2 support)*:** **[doth4580/DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram](https://huggingface.co/doth4580/DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram)** — self-contained bundle (~386 GiB total on disk) combining:
-    - **EXL3 2.9 bpw EAQ weights** quantized by **Mia-AiLab** ([`Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw)): 39 shards (~197 GiB; `lm_head` 6-bit, 3-stage DSpark drafter 4-bit).
+- **Supported model packs (all public on Hugging Face):**
+  - **Option A0 — `DeepSeek-V4.1-Flash-1214 VeloQ1 2.50 bpw` *(latest `1214` release — recommended for `1214` quality, `TP=2..8` speed, AND Solo `TP=1` streaming!)*:** **[doth4580/DeepSeek-V4.1-Flash-1214-VeloQ1-2.50bpw](https://huggingface.co/doth4580/DeepSeek-V4.1-Flash-1214-VeloQ1-2.50bpw)** (`174.5 GiB` pack: variable-rate `TFP5 v5` 40 trunk MoE + 3 DSpark layers + exact native FP8 `[32,32]` UE8M0 / BF16 / F32 non-MoE spine + `1214` `_Prompt` special-token injection guard) paired with the native FP8 Engram shards (`model-00047-of-00048.safetensors` & `model-00048-of-00048.safetensors`, `~203 GiB`) from **[deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)** (`--engram-source ./DeepSeek-V4.1-Flash-1214` or symlinked into `engram_source/`, `~378 GiB` combined).
+    - **Supported topologies:** **`TP=1` (Solo 128 GB GB10 via `--expert-tier auto`: `8.0 tok/s` Code, `56.1 tok/s` `c=32`, `79.7%` L1 hit!)**, **TP=2, TP=3, TP=4, TP=6, and TP=8** (`1.000×` balanced `ExpertSplit::Inner` zero-copy TP shard shipping).
+  - **Option A — `1017` EXL3 2.9 bpw + Bundled Engram *(self-contained single-download pack, `TP=2..8`)*:** **[doth4580/DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram](https://huggingface.co/doth4580/DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram)** — self-contained bundle (~386 GiB total on disk) combining:
+    - **EXL3 2.9 bpw EAQ weights** (originally quantized by **Mia-AiLab**): 39 shards (~197 GiB; `lm_head` 6-bit, 3-stage DSpark drafter 4-bit).
     - **Native FP8 Engram tables** (`engram_source/model-00047-of-00048.safetensors` and `model-00048-of-00048.safetensors`, ~190 GiB) from [`deepseek-ai/DeepSeek-V4.1-Flash-1017`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017), auto-detected with no extra flags.
     - **Precomputed manifests & SHA-256 digests** (`shard_hashes.json` + `engram_source/engram_head0..7.manifest.json`) to avoid hashing hundreds of GB on first boot.
     - **Supported topologies:** **TP=2, TP=3, TP=4, TP=6, and TP=8**.
-  - **Option B — Stock Native FP8/MXFP4 + Engram *(official upstream weights, unmodified)*:** **[deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)** — `510.3 GB` (`475.3 GiB`, 48 shards including Engram tables; `4.34 bpw` effective linear weights).
-    - **Supported topologies:** **TP=3, TP=4, TP=6, and TP=8**. *(Exceeds TP=2 256 GB aggregate box memory; minimum is **TP=3** with `--max-batch 2 --engram-row-cache-mib 256`.)*
+  - **Option B — Stock Native FP8/MXFP4 + Engram *(official upstream weights, unmodified)*:** **[deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)** or **[deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)** — `~510 GB` (`48` shards including Engram tables; `4.34 bpw` effective linear weights).
+    - **Supported topologies:** **TP=3, TP=4, TP=6, and TP=8**. *(Exceeds TP=2 256 GB aggregate box memory without expert tiering; minimum full-resident topology is **TP=3** with `--max-batch 2 --engram-row-cache-mib 256`.)*
 - **Architecture:** 40 trunk layers + **3 bundled DSpark speculative stages** (block 5, Markov rank 256), hidden `5120`, `64` Q heads / `8` output groups (`head_dim 512`), `384` routed experts top-6 + `1` shared expert (`moe_inter 2304`), `8`-head Engram tables on layers `[1, 14]`, vocab `129,280`, 32-layer BF16 ViT + `3×3` vision aligner on rank 0.
 - **Full context:** trained up to **1,048,576 tokens (1M)** (`--max-seq-len 1048576` on TP=3/4/6/8 EXL3 & TP=4/6/8 Native; `--max-seq-len 65536`–`524288` recommended on tight-RAM TP=2 EXL3 / TP=3 Native).
 
@@ -30,20 +32,32 @@ This guide walks through bringing up **DeepSeek-V4.1-Flash-1017** — in **both*
 
 Download **one** of the two packs onto the **head** machine using the Hugging Face CLI (`pip install -U huggingface_hub`):
 
-#### Option A — EXL3 2.9 bpw + Bundled Engram (`~386 GiB`, TP=2/3/4/6/8 — recommended)
+#### Option A0 — `DeepSeek-V4.1-Flash-1214 VeloQ1 2.50 bpw` + Official `1214` Engram Shards (`174.5 GiB` + `203 GiB`, `TP=1..8` — latest recommended)
+
+```bash
+# 1. VeloQ1 2.50 bpw pack (174.5 GiB: 40 trunk + 3 DSpark TFP5 v5 layers + native FP8/BF16 spine)
+hf download doth4580/DeepSeek-V4.1-Flash-1214-VeloQ1-2.50bpw \
+  --local-dir ./DeepSeek-V4.1-Flash-1214-VeloQ1-2.50bpw
+
+# 2. Download ONLY the 2 native FP8 Engram shards (model-00047 & model-00048) from official 1214 into engram_source/
+hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
+  model-00047-of-00048.safetensors model-00048-of-00048.safetensors model.safetensors.index.json \
+  --local-dir ./DeepSeek-V4.1-Flash-1214-VeloQ1-2.50bpw/engram_source
+```
+
+#### Option A — `1017` EXL3 2.9 bpw + Bundled Engram (`~386 GiB`, `TP=2/3/4/6/8` — single-repo bundle)
 
 ```bash
 hf download doth4580/DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram \
   --local-dir ./DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram
 ```
 
-> **Alternative (separate EXL3 + upstream Engram directories):** If you downloaded `Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw` without the bundled `engram_source/` folder, also download `deepseek-ai/DeepSeek-V4.1-Flash-1017` and pass `--engram-source ./DeepSeek-V4.1-Flash-1017` on the head command line.
-
-#### Option B — Stock Native FP8/MXFP4 + Engram (`510.3 GB`, TP=3/4/6/8)
+#### Option B — Stock Native FP8/MXFP4 + Engram (`~510 GB`, `TP=3/4/6/8`)
 
 ```bash
-hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 \
-  --local-dir ./DeepSeek-V4.1-Flash-1017
+# Latest 1214 official checkpoint (or substitute deepseek-ai/DeepSeek-V4.1-Flash-1017)
+hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
+  --local-dir ./DeepSeek-V4.1-Flash-1214
 ```
 
 There is no separate drafter to download: the **3-stage DSpark speculative drafter** is built into both checkpoints and enabled automatically (`--mtp auto`).
@@ -73,7 +87,31 @@ Nodes require **no model path and no other flags** — the head ships each rank'
 
 All multi-node topologies automatically enable dual-rail RoCEv2 (when both ConnectX-7 ports are up), P7SP sequence-parallel prefill, LAGA attention All-to-All, and 3-stage DSpark speculation.
 
-### Part A — EXL3 2.9 bpw + Engram (`TP=2, 3, 4, 6, 8`)
+### Part A0 — `DeepSeek-V4.1-Flash-1214 VeloQ1 2.50 bpw` (`TP=2..8` Resident + Solo `TP=1` Tiered Streaming!)
+
+```bash
+# TP=8 (7 nodes + head — 32 concurrent lanes, 256K-1M context, 100% GPU-resident VeloQ1 + 8 Engram heads)
+./velo_inference --server --host 0.0.0.0 --port 9000 \
+  --model-dir ./DeepSeek-V4.1-Flash-1214-VeloQ1-2.50bpw \
+  --max-batch 32 --kv-pool lazy --kv-pool-gb 48 \
+  --max-seq-len 262144 --max-tokens 65536 \
+  --prefix-cache on --tp 8 \
+  --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500,192.0.2.17:29500,192.0.2.18:29500 \
+  --thermal-guard off
+
+# Solo TP=1 on ONE 128 GB GB10 (`378 GiB` = 3.0x RAM!) via v0.9.0 Tiered MoE + Engram Streaming:
+# Runs all 40 TFQ5 MoE layers + all 8 Engram heads + 3-stage DSpark simultaneously (8.0 tok/s Code, 56.1 tok/s c=32, 79.7% L1 hit)!
+./velo_inference --server --host 0.0.0.0 --port 9000 \
+  --model-dir ./DeepSeek-V4.1-Flash-1214-VeloQ1-2.50bpw \
+  --expert-tier auto --engram-row-cache-mib 256 \
+  --max-batch 32 --kv-pool lazy --kv-pool-gb 12 \
+  --max-seq-len 65536 --max-tokens 32768 \
+  --prefix-cache on --thermal-guard off
+```
+
+*(TP=2, TP=3, TP=4, and TP=6 use identical flags with `--tp 2|3|4|6` and the matching peer list.)*
+
+### Part A — `1017` EXL3 2.9 bpw + Engram (`TP=2, 3, 4, 6, 8`)
 
 #### TP=8 (7 nodes + head — peak decode `141–149 tok/s` & `6,864 tok/s` prefill)
 
@@ -236,7 +274,8 @@ Measured live on NVIDIA GB10 nodes over dual-port 200GbE ConnectX-7 RoCEv2 (`ctx
 - **LAGA BF16 attention All-to-All (`--dsv41-sp-laga auto`):** Enabled automatically on **TP=3, TP=4, TP=6, and TP=8**, cutting total forward-pass collective bytes by ~19%.
 - **Engram row cache (`--engram-row-cache-mib`):** Auto-sized by memory fit; explicitly set `256` on tight-RAM TP=2 EXL3 or TP=3 Native setups.
 - **DSpark speculation:** Enabled automatically (lossless greedy, distribution-exact sampled). Pass `--mtp off` to force plain decoding.
-- **Concurrency (`--max-batch`):** Supports `1..=8` concurrent lanes (default `4`). Includes WP08 `--loop-detect on`, live `stop` sequences, `POST /v1/completions` (with `echo: true`), and `usage.completion_tokens_details.reasoning_tokens`.
+- **Concurrency (`--max-batch`):** Supports **`1..=32` concurrent lanes** (`--max-batch 32` with `--kv-pool lazy`). Includes WP08 `--loop-detect on`, optional `--cognitive-anti-spin on` / `--cognitive-max-think`, live `stop` sequences, `POST /v1/completions` (with `echo: true`), universal `reasoning_effort` (`0`/`"none"`..`"high"`), and `usage.completion_tokens_details.reasoning_tokens`.
+- **Tiered MoE & Engram Streaming (`--expert-tier auto`):** Unlocks Solo `TP=1` execution of `378 GiB` `DeepSeek-V4.1-Flash-1214-VeloQ1-2.50bpw` (`3.0×` box memory) on a single `128 GB` GB10 via `O_DIRECT` `io_uring` + `FfnNorm` lookahead prefetch (`79.7%` L1 hit, `71.8%` lookahead hidden, `8.0 tok/s` Code, `56.1 tok/s` `c=32`).
 - **Live telemetry (`/metrics`):**
   ```bash
   curl -s http://127.0.0.1:9000/metrics | grep -E "velo_fabric|dsv41_sp|dsv41_tp_aborts|fatal_total"
@@ -247,6 +286,7 @@ Measured live on NVIDIA GB10 nodes over dual-port 200GbE ConnectX-7 RoCEv2 (`ctx
 
 ## 6. Credits & References
 
-- **Model & Engram Tables:** DeepSeek-AI ([`deepseek-ai/DeepSeek-V4.1-Flash-1017`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)).
-- **EXL3 2.9 bpw Quantization:** **Mia-AiLab** ([`Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw)); self-contained bundle at [`doth4580/DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram`](https://huggingface.co/doth4580/DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram).
-- **See also:** [BEST_WAYS_TO_RUN.md](BEST_WAYS_TO_RUN.md), [VELO_FABRIC.md](VELO_FABRIC.md).
+- **Models & Engram Tables:** DeepSeek-AI ([`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), [`deepseek-ai/DeepSeek-V4.1-Flash-1017`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)).
+- **`1214 VeloQ1 2.50 bpw` Pack:** DotH ([`doth4580/DeepSeek-V4.1-Flash-1214-VeloQ1-2.50bpw`](https://huggingface.co/doth4580/DeepSeek-V4.1-Flash-1214-VeloQ1-2.50bpw)).
+- **`1017` EXL3 2.9 bpw Quantization:** **Mia-AiLab** (self-contained public bundle with Engram tables hosted at [`doth4580/DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram`](https://huggingface.co/doth4580/DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram)).
+- **See also:** [BEST_WAYS_TO_RUN.md](BEST_WAYS_TO_RUN.md), [VELO_FABRIC.md](../../VELO_FABRIC.md).

@@ -7,7 +7,7 @@
 //! Hot-path replay overhead is a single `HashMap::get_mut` + u64 clock bump (0.00 ms GPU tax).
 
 use cudarc::driver::sys;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -43,6 +43,7 @@ struct Entry<M> {
     used: u64,
     replays: u64,
     bytes: u64,
+    pinned: bool,
 }
 
 /// Bounded LRU cache mapping family-specific graph keys `K` to `(CUgraphExec, M)`.
@@ -51,6 +52,7 @@ struct Entry<M> {
 /// `cuGraphExecDestroy`.
 pub struct GraphCache<K: Eq + Hash + Clone, M = ()> {
     map: HashMap<K, Entry<M>>,
+    seen: HashSet<K>,
     cap: usize,
     clock: u64,
     replays: u64,
@@ -73,6 +75,7 @@ impl<K: Eq + Hash + Clone, M> GraphCache<K, M> {
     pub fn new(cap: usize) -> Self {
         Self {
             map: HashMap::new(),
+            seen: HashSet::new(),
             cap: cap.max(1),
             clock: 0,
             replays: 0,
@@ -85,6 +88,7 @@ impl<K: Eq + Hash + Clone, M> GraphCache<K, M> {
     fn with_destroy(cap: usize, destroy: fn(sys::CUgraphExec)) -> Self {
         Self {
             map: HashMap::new(),
+            seen: HashSet::new(),
             cap: cap.max(1),
             clock: 0,
             replays: 0,
@@ -121,6 +125,12 @@ impl<K: Eq + Hash + Clone, M> GraphCache<K, M> {
         self.map.contains_key(key)
     }
 
+    /// Returns `true` if `key` has been seen before (allowing 2nd-hit graph capture);
+    /// records `key` and returns `false` on first occurrence (1st-hit eager execution).
+    pub fn seen_before_or_mark(&mut self, key: &K) -> bool {
+        !self.seen.insert(key.clone())
+    }
+
     /// Look up `key` for replay, advancing its LRU recency timestamp and replay counters.
     pub fn get_for_replay(&mut self, key: &K) -> Option<(sys::CUgraphExec, &mut M)> {
         let e = self.map.get_mut(key)?;
@@ -131,7 +141,7 @@ impl<K: Eq + Hash + Clone, M> GraphCache<K, M> {
         Some((e.exec, &mut e.meta))
     }
 
-    /// Evict least-recently-used entries until at least `room` new entries fit within `self.cap`.
+    /// Evict least-recently-used unpinned entries until at least `room` new entries fit within `self.cap`.
     /// Returns the number of evicted entries.
     pub fn make_room(&mut self, room: usize) -> usize {
         let mut evicted = 0usize;
@@ -139,6 +149,7 @@ impl<K: Eq + Hash + Clone, M> GraphCache<K, M> {
             let Some(oldest_key) = self
                 .map
                 .iter()
+                .filter(|(_, e)| !e.pinned)
                 .min_by_key(|(_, e)| e.used)
                 .map(|(k, _)| k.clone())
             else {
@@ -155,9 +166,7 @@ impl<K: Eq + Hash + Clone, M> GraphCache<K, M> {
         evicted
     }
 
-    /// Insert a freshly instantiated `CUgraphExec` under `key`, evicting LRU entries if needed.
-    /// If `key` already existed, destroys the replaced handle cleanly. Returns evicted count.
-    pub fn insert(&mut self, key: K, exec: sys::CUgraphExec, meta: M, bytes: u64) -> usize {
+    fn insert_inner(&mut self, key: K, exec: sys::CUgraphExec, meta: M, bytes: u64, pinned: bool) -> usize {
         let mut evicted = 0usize;
         if let Some(old) = self.map.remove(&key) {
             (self.destroy)(old.exec);
@@ -174,14 +183,34 @@ impl<K: Eq + Hash + Clone, M> GraphCache<K, M> {
                 used: self.clock,
                 replays: 0,
                 bytes,
+                pinned,
             },
         );
         LIVE_GRAPHS.fetch_add(1, Relaxed);
         evicted
     }
 
+    /// Insert a freshly instantiated `CUgraphExec` under `key`, evicting LRU entries if needed.
+    /// If `key` already existed, destroys the replaced handle cleanly. Returns evicted count.
+    pub fn insert(&mut self, key: K, exec: sys::CUgraphExec, meta: M, bytes: u64) -> usize {
+        self.insert_inner(key, exec, meta, bytes, false)
+    }
+
+    /// Insert a pinned `CUgraphExec` (e.g. boot-precaptured decode/verify graphs) skipped by LRU eviction.
+    pub fn insert_pinned(&mut self, key: K, exec: sys::CUgraphExec, meta: M, bytes: u64) -> usize {
+        self.insert_inner(key, exec, meta, bytes, true)
+    }
+
+    /// Pin all currently cached graphs so subsequent LRU inserts never evict them.
+    pub fn pin_all(&mut self) {
+        for e in self.map.values_mut() {
+            e.pinned = true;
+        }
+    }
+
     /// Destroy all live cached `CUgraphExec` handles immediately.
     pub fn clear(&mut self) {
+        self.seen.clear();
         for (_, e) in self.map.drain() {
             (self.destroy)(e.exec);
             LIVE_GRAPHS.fetch_sub(1, Relaxed);
@@ -404,5 +433,33 @@ mod tests {
         assert!(m.contains_key(&1));
         assert!(!m.contains_key(&2));
         assert!(m.contains_key(&3));
+    }
+
+    #[test]
+    fn seen_before_or_mark_gates_second_hit() {
+        let mut cache: GraphCache<u32, ()> = GraphCache::with_destroy(4, record_destroy);
+        assert!(!cache.seen_before_or_mark(&42));
+        assert!(cache.seen_before_or_mark(&42));
+        cache.clear();
+        assert!(!cache.seen_before_or_mark(&42));
+    }
+
+    #[test]
+    fn pinned_entries_survive_lru_eviction() {
+        let _ = take_destroyed();
+        {
+            let mut cache: GraphCache<u32, &'static str> = GraphCache::with_destroy(3, record_destroy);
+            assert_eq!(cache.insert_pinned(1, fake_exec(101), "pin", 1000), 0);
+            assert_eq!(cache.insert(2, fake_exec(102), "u1", 1000), 0);
+            assert_eq!(cache.insert(3, fake_exec(103), "u2", 1000), 0);
+            // Insert 4 must evict unpinned key 2 (oldest unpinned), never pinned key 1.
+            assert_eq!(cache.insert(4, fake_exec(104), "u3", 1000), 1);
+            assert!(cache.contains_key(&1));
+            assert!(!cache.contains_key(&2));
+            assert_eq!(take_destroyed(), vec![102]);
+        }
+        let mut dropped = take_destroyed();
+        dropped.sort_unstable();
+        assert_eq!(dropped, vec![101, 103, 104]);
     }
 }

@@ -219,7 +219,7 @@ pub(super) fn hc_fuse_co_residency(_dev: &Arc<CudaDevice>) -> u32 {
     };
     if r != sys::CUresult::CUDA_SUCCESS { return 0; }
     let mut dev_h: sys::CUdevice = 0;
-    if unsafe { sys::cuDeviceGet(&mut dev_h, 0) } != sys::CUresult::CUDA_SUCCESS { return 0; }
+    if unsafe { sys::cuDeviceGet(&mut dev_h, crate::tp::ipc_cuda_device()) } != sys::CUresult::CUDA_SUCCESS { return 0; }
     let mut sms: std::ffi::c_int = 0;
     let r = unsafe {
         sys::cuDeviceGetAttribute(&mut sms,

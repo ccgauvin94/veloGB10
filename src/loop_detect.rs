@@ -21,6 +21,11 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
+/// Default sliding window size (tokens) for loop detection.
+pub const DEFAULT_WINDOW: usize = 300;
+/// Default minimum consecutive repetitions inside the window before stopping.
+pub const DEFAULT_MIN_REPS: usize = 3;
+
 /// Streaming loop detector (see the module docs). Tokens are opaque ids.
 pub struct LoopDetector {
     w: usize,

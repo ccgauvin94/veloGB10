@@ -275,6 +275,7 @@ struct BulkCtx {
     _private: [u8; 0],
 }
 
+#[cfg(feature = "rdma")]
 extern "C" {
     fn bulk_open(
         dev_name: *const c_char,
@@ -296,6 +297,36 @@ extern "C" {
     fn bulk_recv_release(b: *mut BulkCtx, slot: u32) -> c_int;
     fn bulk_close(b: *mut BulkCtx);
 }
+
+#[cfg(not(feature = "rdma"))]
+#[allow(unused_variables)]
+mod no_rdma_bulk_stub {
+    use super::*;
+    pub unsafe fn bulk_open(
+        dev_name: *const c_char,
+        gid_idx: c_int,
+        chunk_bytes: u32,
+        slots: u32,
+        out_ep: *mut BulkEndpoint,
+    ) -> *mut BulkCtx {
+        eprintln!("[net] bulk RDMA disabled in this build (compiled without `--features rdma`)");
+        std::ptr::null_mut()
+    }
+    pub unsafe fn bulk_connect(b: *mut BulkCtx, peer: *const BulkEndpoint) -> c_int { -1 }
+    pub unsafe fn bulk_send_acquire(b: *mut BulkCtx, out_slot: *mut u32, out_ptr: *mut *mut u8) -> c_int { -1 }
+    pub unsafe fn bulk_send_commit(b: *mut BulkCtx, slot: u32, len: u32) -> c_int { -1 }
+    pub unsafe fn bulk_send_drain(b: *mut BulkCtx) -> c_int { -1 }
+    pub unsafe fn bulk_recv_next(
+        b: *mut BulkCtx,
+        out_slot: *mut u32,
+        out_ptr: *mut *const u8,
+        out_len: *mut u32,
+    ) -> c_int { -1 }
+    pub unsafe fn bulk_recv_release(b: *mut BulkCtx, slot: u32) -> c_int { -1 }
+    pub unsafe fn bulk_close(b: *mut BulkCtx) {}
+}
+#[cfg(not(feature = "rdma"))]
+use no_rdma_bulk_stub::*;
 
 /// Owned RoCEv2 bulk transfer connection (one per head<->node shipping stream).
 pub struct BulkLink {

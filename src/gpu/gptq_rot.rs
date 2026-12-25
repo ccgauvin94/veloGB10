@@ -19,20 +19,25 @@ impl GpuModel {
 impl GpuModel {
     pub(super) fn is_rotated(&self, w: &W) -> bool {
         if self.rotated.is_empty() { return false; }
-        match w { W::Nvfp4 { qweight, .. } | W::Nvfp4Raw { qweight, .. } => self.rotated.contains(&(*qweight.device_ptr() as u64)), _ => false }
+        match w {
+            W::Nvfp4 { qweight, .. } => self.rotated.contains(&(*qweight.device_ptr() as u64)),
+            W::Nvfp4Raw { qweight, .. } => self.rotated.contains(&(*qweight.device_ptr() as u64)),
+            _ => false,
+        }
     }
     pub(super) fn take_rotation_marker(&mut self, w: &W) -> bool {
         match w {
-            W::Nvfp4 { qweight, .. } | W::Nvfp4Raw { qweight, .. } => {
-                self.rotated.remove(&(*qweight.device_ptr() as u64))
-            }
+            W::Nvfp4 { qweight, .. } => self.rotated.remove(&(*qweight.device_ptr() as u64)),
+            W::Nvfp4Raw { qweight, .. } => self.rotated.remove(&(*qweight.device_ptr() as u64)),
             _ => false,
         }
     }
     pub(super) fn restore_rotation_marker(&mut self, rotated: bool, w: &W) {
         if rotated {
-            if let W::Nvfp4 { qweight, .. } | W::Nvfp4Raw { qweight, .. } = w {
-                self.rotated.insert(*qweight.device_ptr() as u64);
+            match w {
+                W::Nvfp4 { qweight, .. } => { self.rotated.insert(*qweight.device_ptr() as u64); }
+                W::Nvfp4Raw { qweight, .. } => { self.rotated.insert(*qweight.device_ptr() as u64); }
+                _ => {}
             }
         }
     }
@@ -48,6 +53,38 @@ impl GpuModel {
             blaunch!(self, "gptq_rotate_act_b", grid(n / 16), (256,1,1), 0, (d(buf), d(x), (n / 16) as i64));
         }
         parking_lot::MutexGuard::map(g, |o| o.as_mut().unwrap())
+    }
+    pub(super) fn is_h1024_rotated(&self, w: &W) -> bool {
+        if self.rotated_h1024.is_empty() { return false; }
+        let ptr = match w {
+            W::Q2 { codes, .. } => *codes.device_ptr() as u64,
+            W::Bf16(b) => *b.device_ptr() as u64,
+            _ => return false,
+        };
+        self.rotated_h1024.contains(&ptr)
+    }
+    /// x' = (H1024 / 32)·x per 1024-element block of the input dimension into `rot_small` scratch.
+    pub(super) fn rot_x_h1024(&self, x: &B, inn: usize, batch: usize) -> parking_lot::MappedMutexGuard<'_, B> {
+        assert!(inn % 1024 == 0, "H1024 rotation needs K % 1024 == 0 (K = {inn})");
+        let n = inn * batch;
+        let nblks = (inn / 1024) * batch;
+        let mut g = self.rot_small.lock();
+        if g.as_ref().map_or(true, |b| b.len() < n) { *g = Some(self.dev.alloc_zeros::<half::bf16>(n.max(1 << 18)).unwrap()); }
+        {
+            let buf = g.as_ref().unwrap();
+            blaunch!(self, "fwht1024_b", (nblks as u32, 1, 1), (256, 1, 1), 0, (d(buf), d(x), nblks as i32));
+        }
+        parking_lot::MutexGuard::map(g, |o| o.as_mut().unwrap())
+    }
+    /// Apply any per-weight input activation rotation (`H16/4` or `H1024/32`), returning a guard if rotated.
+    pub(super) fn rot_x_for(&self, w: &W, x: &B, inn: usize, batch: usize) -> Option<parking_lot::MappedMutexGuard<'_, B>> {
+        if self.is_rotated(w) {
+            Some(self.rot_x(x, inn, batch))
+        } else if self.is_h1024_rotated(w) {
+            Some(self.rot_x_h1024(x, inn, batch))
+        } else {
+            None
+        }
     }
     pub(super) fn rot_inplace(&self, x: &B, n: usize) {
         assert!(n % 16 == 0);
@@ -66,7 +103,13 @@ impl GpuModel {
         let groups: Vec<String> = t["groups"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
         let has = |g: &str| groups.iter().any(|x| x == g);
         let mut set = std::collections::HashSet::new();
-        let mut mark = |w: &W| { if let W::Nvfp4 { qweight, .. } | W::Nvfp4Raw { qweight, .. } = w { set.insert(*qweight.device_ptr() as u64); } };
+        let mut mark = |w: &W| {
+            match w {
+                W::Nvfp4 { qweight, .. } => { set.insert(*qweight.device_ptr() as u64); }
+                W::Nvfp4Raw { qweight, .. } => { set.insert(*qweight.device_ptr() as u64); }
+                _ => {}
+            }
+        };
         for l in &self.layers {
             if has("attn") { if let Some(fa) = &l.fa { match &fa.qkv { AttnIn::Fused(w) => mark(w), AttnIn::Split { q, k, v } => { mark(q); mark(k); mark(v); } } mark(&fa.o_proj); if let Some(ix) = &fa.indexer { mark(&ix.qk_proj); } } }
             if has("gdn") { if let Some(la) = &l.la { match &la.in_proj { GdnIn::Fused(w) => mark(w), GdnIn::Split { qkv, z, b, a } => { mark(qkv); mark(z); mark(b); mark(a); } } mark(&la.out_proj); } }
@@ -239,7 +282,11 @@ impl GpuModel {
     /// `--rotate`: the sequential pass must serve the freshly installed rotated weights with the
     /// activation micro-rotation, exactly like a loaded MR-GPTQ artifact.
     pub fn gptq_mark_rotated(&mut self, w: &W) {
-        if let W::Nvfp4 { qweight, .. } | W::Nvfp4Raw { qweight, .. } = w { self.rotated.insert(*qweight.device_ptr() as u64); }
+        match w {
+            W::Nvfp4 { qweight, .. } => { self.rotated.insert(*qweight.device_ptr() as u64); }
+            W::Nvfp4Raw { qweight, .. } => { self.rotated.insert(*qweight.device_ptr() as u64); }
+            _ => {}
+        }
     }
     /// Fresh bf16 layers must not inherit device-pointer markers from the base artifact.
     pub fn gptq_reset_rotation(&mut self) {

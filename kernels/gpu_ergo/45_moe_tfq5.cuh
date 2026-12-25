@@ -223,6 +223,7 @@ struct ErgoTfq5UpArgs {
     __half* act_rot;               // [rows * top_k][moe_ns] FP16 rotated+normalized (or float* partial in sk2)
     float* act_scale;              // [rows * top_k][moe_ns / 128] F32 per-row per-128-blk
     unsigned long long up_w_stride; // u32 words per local expert
+    const unsigned long long* up_word_offs; // optional per-expert u32 word offset (tiering; null -> stride)
     int top_k;
     int hidden;
     int moe_ns;
@@ -239,6 +240,7 @@ struct ErgoTfq5DownArgs {
     const ErgoMxPlan* plan;        // hoisted L2-resident ErgoMxPlan
     float* route_out;              // [rows * top_k][H] F32
     unsigned long long dn_w_stride; // u32 words per local expert
+    const unsigned long long* dn_word_offs; // optional per-expert u32 word offset (tiering; null -> stride)
     int top_k;
     int hidden;
     int moe_ns;
@@ -262,6 +264,7 @@ struct ErgoTfq5WideArgs {
     void* out;                     // up_w: E4M3/FP16 act_rot [slots][moe_ns]; down_w: F32 route_out [slots][H]
     float* out_scale;              // up_w: [slots][moe_ns/128] F32 (null for down_w)
     unsigned long long w_stride;   // u32 words per local expert
+    const unsigned long long* word_offs; // optional per-expert u32 word offset (tiering; null -> stride)
     int top_k;
     int n_out;                     // moe_ns (up_w) or H (down_w)
     int k_in;                      // H (up_w) or moe_ns (down_w)
@@ -319,15 +322,131 @@ extern "C" __global__ void __launch_bounds__(256) ergo_tfq5_prep_up_x(ErgoTfq5Pr
     }
 }
 
+// ST-MOE-056: 128-bit LDG.E.CS.128 coalesced half-block register staging + direct SMEM unpack.
+__device__ __forceinline__ uint32_t ergo_tfq5_ld_cs_u32(const uint32_t* p) {
+    uint32_t v; asm("ld.global.cs.b32 %0, [%1];" : "=r"(v) : "l"(p)); return v;
+}
+__device__ __forceinline__ uint4 ergo_tfq5_ld_cs_u4(const uint4* p) {
+    uint4 v;
+    asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+__device__ __forceinline__ uint32_t ergo_tfq5_pack_u16(uint32_t lo, uint32_t hi) {
+    uint32_t r; asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(r) : "r"(lo), "r"(hi)); return r;
+}
+template <uint32_t SH>
+__device__ __forceinline__ uint32_t ergo_tfq5_ext16_c(uint32_t hi32, uint32_t lo32) {
+    if constexpr (SH == 48u) return hi32 >> 16;
+    else if constexpr (SH == 40u) { uint32_t r; asm("prmt.b32 %0, %1, 0, 0x4421;" : "=r"(r) : "r"(hi32)); return r; }
+    else if constexpr (SH == 32u) { uint32_t r; asm("prmt.b32 %0, %1, 0, 0x4410;" : "=r"(r) : "r"(hi32)); return r; }
+    else if constexpr (SH > 32u)  return (hi32 >> (SH - 32u)) & 0xFFFFu;
+    else if constexpr (SH == 16u) return lo32 >> 16;
+    else if constexpr (SH == 8u)  { uint32_t r; asm("prmt.b32 %0, %1, 0, 0x4421;" : "=r"(r) : "r"(lo32)); return r; }
+    else if constexpr (SH == 0u)  { uint32_t r; asm("prmt.b32 %0, %1, 0, 0x4410;" : "=r"(r) : "r"(lo32)); return r; }
+    else if constexpr (SH < 16u)  return (lo32 >> SH) & 0xFFFFu;
+    else                          return __funnelshift_r(lo32, hi32, SH) & 0xFFFFu;
+}
+template <int RATE_X2>
+struct ErgoTfq5LaneMeta {
+    static constexpr uint32_t KE = static_cast<uint32_t>(RATE_X2) >> 1;
+    static constexpr uint32_t KO = (static_cast<uint32_t>(RATE_X2) + 1u) >> 1;
+    static constexpr uint32_t NW = 4u * static_cast<uint32_t>(RATE_X2);
+    static constexpr bool NEEDS_LO = (48u - 3u * static_cast<uint32_t>(RATE_X2) - KO) < 32u;
+    uint32_t src0, src1, src2, off;
+    bool widx_eq0, widx_le_nw, widx1_le_nw, widx2_le_nw;
+    __device__ __forceinline__ void init(uint32_t lane) {
+        const uint32_t b0 = 16u + 4u * lane * static_cast<uint32_t>(RATE_X2) + KE;
+        const uint32_t widx = b0 >> 5; off = b0 & 31u;
+        src0 = (widx > 0u) ? (widx - 1u) : 0u;
+        src1 = (widx < NW) ? widx : 0u;
+        src2 = (widx + 1u < NW) ? (widx + 1u) : 0u;
+        widx_eq0 = (widx == 0u); widx_le_nw = (widx <= NW);
+        widx1_le_nw = ((widx + 1u) <= NW); widx2_le_nw = ((widx + 2u) <= NW);
+    }
+};
+template <int RATE_X2> struct ErgoTfq5HalfReg { uint4 r0; };
+template <> struct ErgoTfq5HalfReg<9>  { uint4 r0, r1; };
+template <> struct ErgoTfq5HalfReg<10> { uint4 r0, r1; };
+
+template <int RATE_X2>
+__device__ __forceinline__ void ergo_tfq5_load_half_reg(
+        const uint32_t* __restrict__ g_src, uint32_t tid, ErgoTfq5HalfReg<RATE_X2>& reg) {
+    constexpr uint32_t HALF_U4 = 32u * static_cast<uint32_t>(RATE_X2);
+    if ((reinterpret_cast<uintptr_t>(g_src) & 15u) == 0u) {
+        const uint4* s4 = reinterpret_cast<const uint4*>(g_src);
+        if constexpr (HALF_U4 <= 256u) {
+            if (tid < HALF_U4) reg.r0 = ergo_tfq5_ld_cs_u4(&s4[tid]);
+        } else {
+            reg.r0 = ergo_tfq5_ld_cs_u4(&s4[tid]);
+            if (tid + 256u < HALF_U4) reg.r1 = ergo_tfq5_ld_cs_u4(&s4[tid + 256u]);
+        }
+    } else {
+        auto ld4 = [&](uint32_t idx) -> uint4 {
+            const uint32_t* p = g_src + (idx << 2);
+            return make_uint4(ergo_tfq5_ld_cs_u32(p + 0u), ergo_tfq5_ld_cs_u32(p + 1u),
+                              ergo_tfq5_ld_cs_u32(p + 2u), ergo_tfq5_ld_cs_u32(p + 3u));
+        };
+        if constexpr (HALF_U4 <= 256u) {
+            if (tid < HALF_U4) reg.r0 = ld4(tid);
+        } else {
+            reg.r0 = ld4(tid);
+            if (tid + 256u < HALF_U4) reg.r1 = ld4(tid + 256u);
+        }
+    }
+}
+template <int RATE_X2>
+__device__ __forceinline__ void ergo_tfq5_store_half_smem(
+        uint32_t* __restrict__ sm_dst, uint32_t tid, const ErgoTfq5HalfReg<RATE_X2>& reg) {
+    constexpr uint32_t HALF_U4 = 32u * static_cast<uint32_t>(RATE_X2);
+    uint4* d4 = reinterpret_cast<uint4*>(sm_dst);
+    if constexpr (HALF_U4 <= 256u) {
+        if (tid < HALF_U4) d4[tid] = reg.r0;
+    } else {
+        d4[tid] = reg.r0;
+        if (tid + 256u < HALF_U4) d4[tid + 256u] = reg.r1;
+    }
+}
+template <int RATE_X2>
+__device__ __forceinline__ void ergo_tfq5_mma_half_fp16_smem(
+        float (&blk_acc)[8], const uint32_t* __restrict__ W_sm,
+        const uint16_t* __restrict__ sm_lut, const __half* __restrict__ sm_a,
+        uint32_t kc_base, uint32_t warp, uint32_t lane, const ErgoTfq5LaneMeta<RATE_X2>& lm) {
+    constexpr uint32_t TW = 4u * static_cast<uint32_t>(RATE_X2);
+    constexpr uint32_t R  = static_cast<uint32_t>(RATE_X2);
+    constexpr uint32_t KO = ErgoTfq5LaneMeta<RATE_X2>::KO;
+    #pragma unroll
+    for (uint32_t t = 0u; t < 4u; ++t) {
+        const uint32_t* wp = W_sm + (8u * t + warp) * TW;
+        const uint32_t t0 = lm.widx_eq0 ? 0x00005A5Au : (lm.widx_le_nw ? wp[lm.src0] : 0u);
+        const uint32_t t1 = lm.widx1_le_nw ? wp[lm.src1] : 0u;
+        const uint32_t hi32 = __funnelshift_l(t1, t0, lm.off);
+        uint32_t lo32 = 0u;
+        if constexpr (ErgoTfq5LaneMeta<RATE_X2>::NEEDS_LO) {
+            lo32 = __funnelshift_l(lm.widx2_le_nw ? wp[lm.src2] : 0u, t1, lm.off);
+        }
+        const uint32_t b0_lo = ergo_tfq5_pack_u16(sm_lut[(ergo_tfq5_ext16_c<48u - 0u * R>(hi32, lo32) * 0x61C88647u) >> 21],
+                                                  sm_lut[(ergo_tfq5_ext16_c<48u - 0u * R - KO>(hi32, lo32) * 0x61C88647u) >> 21]);
+        const uint32_t b1_lo = ergo_tfq5_pack_u16(sm_lut[(ergo_tfq5_ext16_c<48u - 1u * R>(hi32, lo32) * 0x61C88647u) >> 21],
+                                                  sm_lut[(ergo_tfq5_ext16_c<48u - 1u * R - KO>(hi32, lo32) * 0x61C88647u) >> 21]);
+        const uint32_t b0_hi = ergo_tfq5_pack_u16(sm_lut[(ergo_tfq5_ext16_c<48u - 2u * R>(hi32, lo32) * 0x61C88647u) >> 21],
+                                                  sm_lut[(ergo_tfq5_ext16_c<48u - 2u * R - KO>(hi32, lo32) * 0x61C88647u) >> 21]);
+        const uint32_t b1_hi = ergo_tfq5_pack_u16(sm_lut[(ergo_tfq5_ext16_c<48u - 3u * R>(hi32, lo32) * 0x61C88647u) >> 21],
+                                                  sm_lut[(ergo_tfq5_ext16_c<48u - 3u * R - KO>(hi32, lo32) * 0x61C88647u) >> 21]);
+        ergo_tfq5_mma_f16_16x16x16(blk_acc, sm_a, kc_base + t * 16u, b0_lo, b1_lo, b0_hi, b1_hi, lane);
+    }
+}
+
 union ErgoTfq5DecSmBuf {
     __half a[2][16 * 136];
     float  out[16 * 128];
 };
 
 struct alignas(16) ErgoTfq5DecSm {
-    uint16_t lut[2048];
-    float    a_scale[2][16];
+    uint16_t         lut[2048];
+    float            a_scale[2][16];
     ErgoTfq5DecSmBuf buf;
+    alignas(16) uint32_t w[2][32 * 40];
 };
 
 template <int RATE_X2>
@@ -380,7 +499,8 @@ __device__ __forceinline__ void ergo_tfq5_up_g_body(const ErgoTfq5UpArgs& A, Erg
     for (uint32_t i = tid; i < 2048u; i += 256u) sm_lut[i] = __ldg(&A.lut_fp16[i]);
     __syncthreads();
 
-    const uint32_t* W_e = A.up_w + (size_t)e * A.up_w_stride;
+    const unsigned long long up_off = A.up_word_offs ? A.up_word_offs[e] : ((unsigned long long)e * A.up_w_stride);
+    const uint32_t* W_e = A.up_w + (size_t)up_off;
     const uint16_t* sc_e = A.up_scales + (size_t)e * nbr * nbc;
     const uint16_t* sv_e = A.up_sv + (size_t)e * A.moe_ns;
     const uint16_t* dn_su_e = A.down_su + (size_t)e * A.moe_ns;
@@ -403,11 +523,11 @@ __device__ __forceinline__ void ergo_tfq5_up_g_body(const ErgoTfq5UpArgs& A, Erg
             }
         }
 
-        uint32_t pf0 = 0u, pf1 = 0u, pf2 = 0u;
+        ErgoTfq5LaneMeta<RATE_X2> lm;
+        lm.init(lane);
+        ErgoTfq5HalfReg<RATE_X2> hreg;
         if (nbc > 0) {
-            ergo_tfq5_load_lane_words<RATE_X2>(
-                W_e + (size_t)br_base * nbc * (64ull * TW) + (size_t)warp * TW, lane, pf0, pf1, pf2
-            );
+            ergo_tfq5_load_half_reg<RATE_X2>(W_e + (size_t)br_base * nbc * (64ull * TW), tid, hreg);
         }
 
         for (int bc = 0; bc < nbc; ++bc) {
@@ -420,16 +540,14 @@ __device__ __forceinline__ void ergo_tfq5_up_g_body(const ErgoTfq5UpArgs& A, Erg
                 const uint2* s2 = reinterpret_cast<const uint2*>(A.x_rot + (size_t)slot * A.hidden + bc * 128);
                 reinterpret_cast<uint2*>(sm_a + m * 136)[lane] = s2[lane];
             }
-            __syncthreads();
-
-            const float s_lo = sm_sc[r_lo];
-            const float s_hi = sm_sc[r_hi];
 
             #pragma unroll
             for (int b = 0; b < NB; ++b) {
                 const int br = br_base + b;
                 if (br >= nbr) continue;
-                float blk_acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                ergo_tfq5_store_half_smem<RATE_X2>(sm.w[0], tid, hreg);
+                __syncthreads();
+
                 const uint32_t* W_blk = W_e + ((size_t)br * nbc + bc) * (64ull * TW);
                 const uint32_t* W_nxt = nullptr;
                 if (b + 1 < NB && (br + 1) < nbr) {
@@ -437,7 +555,20 @@ __device__ __forceinline__ void ergo_tfq5_up_g_body(const ErgoTfq5UpArgs& A, Erg
                 } else if (bc + 1 < nbc) {
                     W_nxt = W_e + ((size_t)br_base * nbc + (bc + 1)) * (64ull * TW);
                 }
-                ergo_tfq5_mma_block_fp16<RATE_X2>(blk_acc, W_blk, sm_lut, sm_a, warp, lane, pf0, pf1, pf2, W_nxt);
+                ergo_tfq5_load_half_reg<RATE_X2>(W_blk + (size_t)(32u * TW), tid, hreg);
+
+                const float s_lo = sm_sc[r_lo];
+                const float s_hi = sm_sc[r_hi];
+                float blk_acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                ergo_tfq5_mma_half_fp16_smem<RATE_X2>(blk_acc, sm.w[0], sm_lut, sm_a, 0u, warp, lane, lm);
+
+                ergo_tfq5_store_half_smem<RATE_X2>(sm.w[1], tid, hreg);
+                __syncthreads();
+                if (W_nxt != nullptr) {
+                    ergo_tfq5_load_half_reg<RATE_X2>(W_nxt, tid, hreg);
+                }
+                ergo_tfq5_mma_half_fp16_smem<RATE_X2>(blk_acc, sm.w[1], sm_lut, sm_a, 64u, warp, lane, lm);
+
                 const float fsc = __half2float(*reinterpret_cast<const __half*>(&sc_e[br * nbc + bc]));
                 const float fl = __fmul_rn(fsc, s_lo);
                 const float fh = __fmul_rn(fsc, s_hi);
@@ -536,7 +667,8 @@ __device__ __forceinline__ void ergo_tfq5_up_g1_sk2_body(const ErgoTfq5UpArgs& A
     for (uint32_t i = tid; i < 2048u; i += 256u) sm_lut[i] = __ldg(&A.lut_fp16[i]);
     __syncthreads();
 
-    const uint32_t* W_e = A.up_w + (size_t)e * A.up_w_stride;
+    const unsigned long long up_off = A.up_word_offs ? A.up_word_offs[e] : ((unsigned long long)e * A.up_w_stride);
+    const uint32_t* W_e = A.up_w + (size_t)up_off;
     const uint16_t* sc_e = A.up_scales + (size_t)e * nbr * nbc;
     float* partial = reinterpret_cast<float*>(A.act_rot);
 
@@ -552,14 +684,14 @@ __device__ __forceinline__ void ergo_tfq5_up_g1_sk2_body(const ErgoTfq5UpArgs& A
             }
         }
 
-        uint32_t pf0 = 0u, pf1 = 0u, pf2 = 0u;
+        ErgoTfq5LaneMeta<RATE_X2> lm;
+        lm.init(lane);
+        ErgoTfq5HalfReg<RATE_X2> hreg;
         if (bc0 < bc1) {
-            ergo_tfq5_load_lane_words<RATE_X2>(
-                W_e + ((size_t)br * nbc + bc0) * (64ull * TW) + (size_t)warp * TW, lane, pf0, pf1, pf2
-            );
+            ergo_tfq5_load_half_reg<RATE_X2>(W_e + ((size_t)br * nbc + bc0) * (64ull * TW), tid, hreg);
         }
         for (int bc = bc0; bc < bc1; ++bc) {
-            const int stg = bc & 1;
+            const int stg = (bc - bc0) & 1;
             __half* sm_a = sm_buf.a[stg];
             float* sm_sc = sm.a_scale[stg];
             for (int m = (int)warp; m < nb; m += 8) {
@@ -568,14 +700,25 @@ __device__ __forceinline__ void ergo_tfq5_up_g1_sk2_body(const ErgoTfq5UpArgs& A
                 const uint2* s2 = reinterpret_cast<const uint2*>(A.x_rot + (size_t)slot * A.hidden + bc * 128);
                 reinterpret_cast<uint2*>(sm_a + m * 136)[lane] = s2[lane];
             }
+            ergo_tfq5_store_half_smem<RATE_X2>(sm.w[0], tid, hreg);
             __syncthreads();
+
+            const uint32_t* W_blk = W_e + ((size_t)br * nbc + bc) * (64ull * TW);
+            const uint32_t* W_nxt = (bc + 1 < bc1) ? (W_blk + (64ull * TW)) : nullptr;
+            ergo_tfq5_load_half_reg<RATE_X2>(W_blk + (size_t)(32u * TW), tid, hreg);
 
             const float s_lo = sm_sc[r_lo];
             const float s_hi = sm_sc[r_hi];
             float blk_acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-            const uint32_t* W_blk = W_e + ((size_t)br * nbc + bc) * (64ull * TW);
-            const uint32_t* W_nxt = (bc + 1 < bc1) ? (W_e + ((size_t)br * nbc + (bc + 1)) * (64ull * TW)) : nullptr;
-            ergo_tfq5_mma_block_fp16<RATE_X2>(blk_acc, W_blk, sm_lut, sm_a, warp, lane, pf0, pf1, pf2, W_nxt);
+            ergo_tfq5_mma_half_fp16_smem<RATE_X2>(blk_acc, sm.w[0], sm_lut, sm_a, 0u, warp, lane, lm);
+
+            ergo_tfq5_store_half_smem<RATE_X2>(sm.w[1], tid, hreg);
+            __syncthreads();
+            if (W_nxt != nullptr) {
+                ergo_tfq5_load_half_reg<RATE_X2>(W_nxt, tid, hreg);
+            }
+            ergo_tfq5_mma_half_fp16_smem<RATE_X2>(blk_acc, sm.w[1], sm_lut, sm_a, 64u, warp, lane, lm);
+
             const float fsc = __half2float(*reinterpret_cast<const __half*>(&sc_e[br * nbc + bc]));
             const float fl = __fmul_rn(fsc, s_lo);
             const float fh = __fmul_rn(fsc, s_hi);
@@ -697,7 +840,8 @@ __device__ __forceinline__ void ergo_tfq5_down_g_body(const ErgoTfq5DownArgs& A,
     for (uint32_t i = tid; i < 2048u; i += 256u) sm_lut[i] = __ldg(&A.lut_fp16[i]);
     __syncthreads();
 
-    const uint32_t* W_e = A.down_w + (size_t)e * A.dn_w_stride;
+    const unsigned long long dn_off = A.dn_word_offs ? A.dn_word_offs[e] : ((unsigned long long)e * A.dn_w_stride);
+    const uint32_t* W_e = A.down_w + (size_t)dn_off;
     const uint16_t* sc_e = A.down_scales + (size_t)e * nbr * nbc;
     const uint16_t* sv_e = A.down_sv + (size_t)e * A.hidden;
 
@@ -718,11 +862,11 @@ __device__ __forceinline__ void ergo_tfq5_down_g_body(const ErgoTfq5DownArgs& A,
             }
         }
 
-        uint32_t pf0 = 0u, pf1 = 0u, pf2 = 0u;
+        ErgoTfq5LaneMeta<RATE_X2> lm;
+        lm.init(lane);
+        ErgoTfq5HalfReg<RATE_X2> hreg;
         if (nbc > 0) {
-            ergo_tfq5_load_lane_words<RATE_X2>(
-                W_e + (size_t)br_base * nbc * (64ull * TW) + (size_t)warp * TW, lane, pf0, pf1, pf2
-            );
+            ergo_tfq5_load_half_reg<RATE_X2>(W_e + (size_t)br_base * nbc * (64ull * TW), tid, hreg);
         }
 
         for (int bc = 0; bc < nbc; ++bc) {
@@ -735,16 +879,14 @@ __device__ __forceinline__ void ergo_tfq5_down_g_body(const ErgoTfq5DownArgs& A,
                 const uint2* s2 = reinterpret_cast<const uint2*>(A.act_rot + (size_t)slot * A.moe_ns + bc * 128);
                 reinterpret_cast<uint2*>(sm_a + m * 136)[lane] = s2[lane];
             }
-            __syncthreads();
-
-            const float s_lo = sm_sc[r_lo];
-            const float s_hi = sm_sc[r_hi];
 
             #pragma unroll
             for (int b = 0; b < NB; ++b) {
                 const int br = br_base + b;
                 if (br >= nbr) continue;
-                float blk_acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                ergo_tfq5_store_half_smem<RATE_X2>(sm.w[0], tid, hreg);
+                __syncthreads();
+
                 const uint32_t* W_blk = W_e + ((size_t)br * nbc + bc) * (64ull * TW);
                 const uint32_t* W_nxt = nullptr;
                 if (b + 1 < NB && (br + 1) < nbr) {
@@ -752,7 +894,20 @@ __device__ __forceinline__ void ergo_tfq5_down_g_body(const ErgoTfq5DownArgs& A,
                 } else if (bc + 1 < nbc) {
                     W_nxt = W_e + ((size_t)br_base * nbc + (bc + 1)) * (64ull * TW);
                 }
-                ergo_tfq5_mma_block_fp16<RATE_X2>(blk_acc, W_blk, sm_lut, sm_a, warp, lane, pf0, pf1, pf2, W_nxt);
+                ergo_tfq5_load_half_reg<RATE_X2>(W_blk + (size_t)(32u * TW), tid, hreg);
+
+                const float s_lo = sm_sc[r_lo];
+                const float s_hi = sm_sc[r_hi];
+                float blk_acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                ergo_tfq5_mma_half_fp16_smem<RATE_X2>(blk_acc, sm.w[0], sm_lut, sm_a, 0u, warp, lane, lm);
+
+                ergo_tfq5_store_half_smem<RATE_X2>(sm.w[1], tid, hreg);
+                __syncthreads();
+                if (W_nxt != nullptr) {
+                    ergo_tfq5_load_half_reg<RATE_X2>(W_nxt, tid, hreg);
+                }
+                ergo_tfq5_mma_half_fp16_smem<RATE_X2>(blk_acc, sm.w[1], sm_lut, sm_a, 64u, warp, lane, lm);
+
                 const float fsc = __half2float(*reinterpret_cast<const __half*>(&sc_e[br * nbc + bc]));
                 const float fl = __fmul_rn(fsc, s_lo);
                 const float fh = __fmul_rn(fsc, s_hi);
@@ -883,7 +1038,8 @@ __device__ __forceinline__ void ergo_tfq5_wide_fp8_body(const ErgoTfq5WideArgs& 
     for (uint32_t i = tid; i < 2048u; i += 256u) sm_lut8[i] = __ldg(&lut8[i]);
     __syncthreads();
 
-    const uint32_t* W_rb = A.w + (size_t)e * A.w_stride + (size_t)br * nbc * (64ull * TW);
+    const unsigned long long w_off = A.word_offs ? A.word_offs[e] : ((unsigned long long)e * A.w_stride);
+    const uint32_t* W_rb = A.w + (size_t)w_off + (size_t)br * nbc * (64ull * TW);
     const uint16_t* sc_row = A.scales + ((size_t)e * nbr + br) * nbc;
     const uint16_t* su_e = IS_UP ? (A.su + (size_t)e * A.k_in) : nullptr;
 
@@ -1123,7 +1279,8 @@ __device__ __forceinline__ void ergo_tfq5_wide_fp16_body(const ErgoTfq5WideArgs&
     for (uint32_t i = tid; i < 2048u; i += 256u) sm_lut[i] = __ldg(&lut16[i]);
     __syncthreads();
 
-    const uint32_t* W_rb = A.w + (size_t)e * A.w_stride + (size_t)br * nbc * (64ull * TW);
+    const unsigned long long w_off = A.word_offs ? A.word_offs[e] : ((unsigned long long)e * A.w_stride);
+    const uint32_t* W_rb = A.w + (size_t)w_off + (size_t)br * nbc * (64ull * TW);
     const uint16_t* sc_row = A.scales + ((size_t)e * nbr + br) * nbc;
     const uint16_t* su_e = IS_UP ? (A.su + (size_t)e * A.k_in) : nullptr;
 
@@ -1314,4 +1471,165 @@ extern "C" __global__ void __launch_bounds__(256, 2) ergo_tfq5_down_w_fp16(ErgoT
     ERGO_PDL_ENTRY();
     __shared__ ErgoTfq5WideFp16Sm sm;
     ERGO_TFQ5_SWITCH_RATE((uint32_t)A.rate_x2, ergo_tfq5_wide_fp16_body<false, R__>(A, sm));
+}
+
+// ---- Tiered MoE Expert Streaming Doorbell & Lookahead Prefetch (UpDown2, 0-ULP, CUDA-Graph safe) ----
+#define ERGO_TIER_MAX_EXPERTS 1024
+
+struct alignas(64) ErgoTierDoorbell {
+    unsigned long long req_seq;
+    unsigned long long gpu_seq;
+    unsigned int       layer_id;
+    unsigned int       n_req;
+    unsigned int       _pad0[10];
+
+    unsigned long long ack_seq;
+    unsigned int       n_patches;
+    unsigned int       abort_flag;
+    unsigned int       _pad1[12];
+
+    unsigned long long prefetch_seq;
+    unsigned long long gpu_pf_seq;
+    unsigned int       prefetch_layer_id;
+    unsigned int       n_prefetch;
+    unsigned int       _pad2[10];
+
+    unsigned int       req_experts[ERGO_TIER_MAX_EXPERTS];
+    unsigned int       patch_eid[ERGO_TIER_MAX_EXPERTS];
+    unsigned long long patch_gt[ERGO_TIER_MAX_EXPERTS];
+    unsigned long long patch_up[ERGO_TIER_MAX_EXPERTS];
+    unsigned long long patch_dn[ERGO_TIER_MAX_EXPERTS];
+    unsigned int       prefetch_experts[ERGO_TIER_MAX_EXPERTS];
+};
+
+__device__ __forceinline__ unsigned int ergo_ld_sys_u32(const unsigned int* p) {
+    unsigned int v;
+    asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+__device__ __forceinline__ unsigned long long ergo_ld_sys_u64(const unsigned long long* p) {
+    unsigned long long v;
+    asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(p));
+    return v;
+}
+__device__ __forceinline__ void ergo_st_sys_u32(unsigned int* p, unsigned int v) {
+    asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+}
+
+// 1-block (256-thread) mapped GPU doorbell for Ergo UpDown2 TFQ5 decode & verify.
+// Reads distinct local experts directly from `plan->dist_e[0..plan->n_dist]`, rings host worker,
+// and patches `up_word_offs` (from `patch_up`) + `dn_word_offs` (from `patch_dn`) in-place.
+extern "C" __global__ __launch_bounds__(256, 1) void ergo_tfq5_tier_doorbell(
+        ErgoTierDoorbell* __restrict__ db,
+        const ErgoMxPlan* __restrict__ plan,
+        unsigned long long* __restrict__ up_word_offs,
+        unsigned long long* __restrict__ dn_word_offs,
+        unsigned int layer_id,
+        unsigned int e_local) {
+    ERGO_PDL_ENTRY();
+    __shared__ unsigned int s_np;
+    const unsigned int tid = threadIdx.x;
+
+    if (tid == 0u) {
+        s_np = 0u;
+        const int nd = plan->n_dist;
+        if (nd > 0) {
+            unsigned int u = 0u;
+            for (int i = 0; i < nd && u < ERGO_TIER_MAX_EXPERTS; ++i) {
+                const int e = (int)plan->dist_e[i];
+                if (e >= 0 && (unsigned int)e < e_local) {
+                    ergo_st_sys_u32(&db->req_experts[u], (unsigned int)e);
+                    u += 1u;
+                }
+            }
+            if (u > 0u) {
+                ergo_st_sys_u32(&db->layer_id, layer_id);
+                ergo_st_sys_u32(&db->n_req, u);
+                const unsigned long long next_seq = db->gpu_seq + 1ull;
+                db->gpu_seq = next_seq;
+                asm volatile("st.release.sys.global.u64 [%0], %1;"
+                             :: "l"(&db->req_seq), "l"(next_seq) : "memory");
+
+                for (;;) {
+                    unsigned long long ack = 0ull;
+                    asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
+                                 : "=l"(ack) : "l"(&db->ack_seq) : "memory");
+                    if (ack >= next_seq) break;
+                    unsigned int ab = 0u;
+                    asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
+                                 : "=r"(ab) : "l"(&db->abort_flag) : "memory");
+                    if (ab != 0u) break;
+                    __nanosleep(64);
+                }
+
+                unsigned int np = ergo_ld_sys_u32(&db->n_patches);
+                if (np > ERGO_TIER_MAX_EXPERTS) np = ERGO_TIER_MAX_EXPERTS;
+                s_np = np;
+            }
+        }
+    }
+    __syncthreads();
+
+    const unsigned int np = s_np;
+    if (np == 0u) return;
+
+    for (unsigned int i = tid; i < np; i += 256u) {
+        const unsigned int e = ergo_ld_sys_u32(&db->patch_eid[i]);
+        if (e < e_local) {
+            up_word_offs[e] = ergo_ld_sys_u64(&db->patch_up[i]);
+            dn_word_offs[e] = ergo_ld_sys_u64(&db->patch_dn[i]);
+        }
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        __threadfence();
+    }
+}
+
+// 1-block (256-thread) fire-and-forget pre-attention lookahead prefetch doorbell for Ergo.
+extern "C" __global__ __launch_bounds__(256, 1) void ergo_tfq5_tier_prefetch(
+        ErgoTierDoorbell* __restrict__ db,
+        const int* __restrict__ ids,
+        int total_pairs,
+        unsigned int layer_id,
+        int e_base,
+        unsigned int e_local) {
+    ERGO_PDL_ENTRY();
+    __shared__ unsigned int s_seen[ERGO_TIER_MAX_EXPERTS / 32u];
+    const unsigned int tid = threadIdx.x;
+    if (tid < (ERGO_TIER_MAX_EXPERTS / 32u)) {
+        s_seen[tid] = 0u;
+    }
+    __syncthreads();
+
+    const unsigned int cap = (e_local <= ERGO_TIER_MAX_EXPERTS) ? e_local : ERGO_TIER_MAX_EXPERTS;
+    for (int i = (int)tid; i < total_pairs; i += 256) {
+        const int loc = ids[i] - e_base;
+        if (loc >= 0 && (unsigned int)loc < cap) {
+            atomicOr(&s_seen[(unsigned int)loc >> 5], 1u << ((unsigned int)loc & 31u));
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        unsigned int u = 0u;
+        const unsigned int nwords = (cap + 31u) >> 5;
+        for (unsigned int w = 0u; w < nwords && u < ERGO_TIER_MAX_EXPERTS; ++w) {
+            unsigned int mask = s_seen[w];
+            while (mask != 0u && u < ERGO_TIER_MAX_EXPERTS) {
+                const unsigned int b = (unsigned int)(__ffs(mask) - 1);
+                mask &= (mask - 1u);
+                ergo_st_sys_u32(&db->prefetch_experts[u], (w << 5) | b);
+                u += 1u;
+            }
+        }
+        if (u > 0u) {
+            ergo_st_sys_u32(&db->prefetch_layer_id, layer_id);
+            ergo_st_sys_u32(&db->n_prefetch, u);
+            const unsigned long long next_pf = db->gpu_pf_seq + 1ull;
+            db->gpu_pf_seq = next_pf;
+            asm volatile("st.release.sys.global.u64 [%0], %1;"
+                         :: "l"(&db->prefetch_seq), "l"(next_pf) : "memory");
+        }
+    }
 }

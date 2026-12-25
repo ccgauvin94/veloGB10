@@ -33,6 +33,7 @@ impl ApiError {
 pub struct Defaults {
     pub max_seq_len: usize,
     pub thinking_mode: Option<ThinkingMode>,
+    pub reasoning_defaults: crate::reasoning_opts::ServerReasoningDefaults,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +50,7 @@ pub struct Rendered {
     /// Prefix-cache safe boundary (prompt rendered with `add_generation_prompt=false`).
     pub prefix_boundary_len: usize,
     pub enable_thinking: bool,
+    pub think_budget_choice: crate::request_opts::BudgetChoice,
     pub catalogue: ToolCatalogue,
     pub tools_offered: bool,
     pub tool_choice: ToolChoice,
@@ -81,10 +83,15 @@ pub fn render(body: &Value, d: &Defaults, tok: &QwenTokenizer) -> Result<Rendere
         .iter()
         .enumerate()
         .map(|(i, m)| {
-            serde_json::from_value::<ChatMessage>(m.clone())
-                .map_err(|e| ApiError::bad(format!("messages[{i}]: {e}")))
+            let mut cm = serde_json::from_value::<ChatMessage>(m.clone())
+                .map_err(|e| ApiError::bad(format!("messages[{i}]: {e}")))?;
+            // Flint's native chat template distinguishes `<|developer|>` (`150018`) from `<|system|>`.
+            if m.get("role").and_then(Value::as_str) == Some("developer") {
+                cm.role = "developer".to_string();
+            }
+            Ok(cm)
         })
-        .collect::<Result<_, _>>()?;
+        .collect::<Result<_, ApiError>>()?;
 
     if let Some(m) = messages.iter().find(|m| !m.unsupported_parts.is_empty()) {
         return Err(ApiError::bad(format!(
@@ -111,8 +118,10 @@ pub fn render(body: &Value, d: &Defaults, tok: &QwenTokenizer) -> Result<Rendere
         Some(_) => return Err(ApiError::bad("'tools' must be a list")),
     };
     let (choice, named) = parse_tool_choice(body.get("tool_choice"))?;
+    let keep_none = crate::request_opts::keep_tools_when_none_enabled();
+    let prompt_has_tools = !tools_in.is_empty() && (choice != ToolChoice::None || keep_none);
     let offered = !tools_in.is_empty() && choice != ToolChoice::None;
-    let prompt_tools: Option<&[Value]> = if offered { Some(&tools_in) } else { None };
+    let prompt_tools: Option<&[Value]> = if prompt_has_tools { Some(&tools_in) } else { None };
     let mut catalogue = if offered {
         ToolCatalogue::from_openai_tools(&tools_in)
     } else {
@@ -121,6 +130,16 @@ pub fn render(body: &Value, d: &Defaults, tok: &QwenTokenizer) -> Result<Rendere
     if let Some(n) = named.as_deref() {
         catalogue = catalogue.only(n);
     }
+    let tc_act = match (&choice, named.as_deref()) {
+        (ToolChoice::Auto, _) => crate::request_opts::ToolChoiceAction::Auto,
+        (ToolChoice::None, _) => crate::request_opts::ToolChoiceAction::None,
+        (ToolChoice::Required, _) => crate::request_opts::ToolChoiceAction::Required,
+        (ToolChoice::Named, Some(n)) => crate::request_opts::ToolChoiceAction::Named(n.to_string()),
+        (ToolChoice::Named, None) => crate::request_opts::ToolChoiceAction::Auto,
+    };
+    if let Some(line) = tc_act.force_line(prompt_has_tools, keep_none) {
+        crate::request_opts::append_force_line_to_chat_messages(&mut messages, &line);
+    }
 
     let kw = body.get("chat_template_kwargs").filter(|v| !v.is_null());
     if let Some(k) = kw {
@@ -128,32 +147,38 @@ pub fn render(body: &Value, d: &Defaults, tok: &QwenTokenizer) -> Result<Rendere
             return Err(ApiError::bad("'chat_template_kwargs' must be a JSON object"));
         }
     }
-    let effort = body.get("reasoning_effort").and_then(|v| v.as_str());
-    let kw_enable = kw
-        .and_then(|k| k.get("enable_thinking"))
-        .and_then(|v| v.as_bool())
-        .or_else(|| body.get("enable_thinking").and_then(|v| v.as_bool()));
+    let mut srv = d.reasoning_defaults.clone();
+    if srv.thinking.is_none() {
+        srv.thinking = match d.thinking_mode {
+            Some(ThinkingMode::On) => Some(true),
+            Some(ThinkingMode::Off) => Some(false),
+            _ => None,
+        };
+    }
+    let resolved = crate::reasoning_opts::resolve_request(body, &srv, true)
+        .map_err(ApiError::bad)?;
+    let enable_thinking = resolved.enable_thinking;
+    let effort = resolved.effort.map(|e| e.as_openai_str());
     let server_mode = d.thinking_mode.unwrap_or(ThinkingMode::Auto);
-    let enable_thinking = crate::tokenizer::resolve_enable_thinking(kw_enable, effort, server_mode)
-        .unwrap_or(true);
+    let mut kwargs = kw.cloned().unwrap_or_else(|| serde_json::json!({}));
+    kwargs["enable_thinking"] = Value::Bool(enable_thinking);
 
     let mut prompt_text = tok
-        .apply_chat_template(&messages, prompt_tools, effort, kw, server_mode)
+        .apply_chat_template(&messages, prompt_tools, effort, Some(&kwargs), server_mode)
         .map_err(|e| ApiError::bad(format!("{e:#}")))?;
+    let trunc_limit = crate::request_opts::parse_truncate_prompt_tokens(body).map_err(ApiError::bad)?;
     let mut prompt_ids = tok
         .encode(&prompt_text, false)
         .map_err(|e| ApiError::bad(format!("tokenizer: {e:#}")))?;
-    if prompt_ids.is_empty() {
-        return Err(ApiError::bad("rendered prompt is empty"));
-    }
-    // Flint's stock `chat_template.jinja` always ends with bare `<|assistant|>` (`150004`).
-    // When `enable_thinking == false`, prefill an empty closed `<think></think>` (`[150006, 150007]`)
-    // right after `<|assistant|>` so generation begins cleanly in post-thinking answer mode with zero
-    // leaked chain-of-thought or stray `</think>` tokens.
     if !enable_thinking && prompt_ids.last() == Some(&super::TOK_ASSISTANT) {
         prompt_text.push_str("<think></think>");
         prompt_ids.push(super::TOK_THINK_OPEN);
         prompt_ids.push(super::TOK_THINK_CLOSE);
+    }
+    crate::request_opts::apply_truncate_prompt_tokens(&mut prompt_ids, trunc_limit, false)
+        .map_err(ApiError::bad)?;
+    if prompt_ids.is_empty() {
+        return Err(ApiError::bad("rendered prompt is empty"));
     }
     if d.max_seq_len > 0 && prompt_ids.len() + 1 > d.max_seq_len {
         return Err(ApiError::bad(format!(
@@ -164,12 +189,7 @@ pub fn render(body: &Value, d: &Defaults, tok: &QwenTokenizer) -> Result<Rendere
         .code("context_length_exceeded"));
     }
 
-    let prefix_boundary_len = tok
-        .apply_chat_template_no_gen(&messages, prompt_tools, effort, kw, server_mode)
-        .ok()
-        .and_then(|s| tok.encode(&s, false).ok())
-        .map(|v| v.len().min(prompt_ids.len()))
-        .unwrap_or_else(|| prompt_ids.len().saturating_sub(1));
+    let prefix_boundary_len = prompt_ids.len().saturating_sub(1);
 
     let max_calls = match body.get("parallel_tool_calls") {
         Some(Value::Bool(false)) => Some(1),
@@ -181,6 +201,7 @@ pub fn render(body: &Value, d: &Defaults, tok: &QwenTokenizer) -> Result<Rendere
         prompt_ids,
         prefix_boundary_len,
         enable_thinking,
+        think_budget_choice: resolved.budget_choice,
         catalogue,
         tools_offered: offered,
         tool_choice: choice,

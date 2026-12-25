@@ -93,6 +93,7 @@ mod generate;
 mod gptq_gpu;
 mod gptq_rot;
 mod graphs;
+pub mod kv_pool_geom;
 mod launch_args;
 mod launch_gemm;
 mod load;
@@ -108,7 +109,7 @@ mod qwen4_exp;
 mod seed_prefill;
 mod shard_ops;
 mod state;
-pub use state::SlotPrefixSnap;
+pub use state::{KvPoolRequest, RingStateSnap, SlotPrefixSnap};
 mod tp_comm;
 mod tp_shard;
 mod verify;
@@ -137,12 +138,15 @@ pub(crate) use self::construct::*;
 pub use self::dsv4_moe::*;
 use self::e9::*;
 use self::gemm_policy::*;
+pub use self::gemm_policy::is_high_sm_gpu;
+pub(crate) use self::gemm_policy::df2_fp4_nsplit;
 pub use self::gptq_gpu::*;
 pub use self::graphs::*;
 pub use self::launch_args::*;
 pub use self::pool::*;
 pub use self::qsa::*;
 pub(crate) use self::shard_ops::*;
+pub use self::shard_ops::{kv_heads_uniform_for, tp_local_kv_heads_for};
 pub use self::xchain::*;
 
 pub type S = cudarc::driver::CudaSlice<f32>;
@@ -192,11 +196,17 @@ impl GdnStateMode {
 }
 
 impl GpuModel {
-    /// Per-layer GDN recurrent state format. Layer 0 ALWAYS stays FP32 (raw-embedding dynamic range);
-    /// layers `li > 0` honor `--gdn-state` whenever `(kd == 128, vd % 32 == 0)` and head-proof is off.
+    /// Per-layer GDN recurrent state format. Layer 0 and memory-length-protected layers
+    /// (`c(tau_h, W)^2`, `arXiv:2612.12939` §5) ALWAYS stay FP32; remaining layers honor
+    /// `--gdn-state` whenever `(kd == 128, vd % 32 == 0)` and head-proof is off.
     #[inline]
     pub fn gdn_layer_mode(&self, li: usize) -> GdnStateMode {
-        if li == 0 || self.tp_head_proof() || self.cfg.lin_k_dim != 128 || self.cfg.lin_v_dim % 32 != 0 {
+        if li == 0
+            || self.gdn_fp32_mask.get(li).copied().unwrap_or(false)
+            || self.tp_head_proof()
+            || self.cfg.lin_k_dim != 128
+            || self.cfg.lin_v_dim % 32 != 0
+        {
             return GdnStateMode::Fp32;
         }
         GdnStateMode::from_cli()
@@ -206,7 +216,10 @@ impl GpuModel {
     /// Always a multiple of 16 bytes (and 4 bytes, so `s_state` stores `bytes / 4` f32 words).
     #[inline]
     pub fn gdn_s_slot_bytes(&self, li: usize) -> usize {
-        let lin_nh = self.eff_lin_v_heads();
+        self.gdn_s_slot_bytes_for_vh(li, self.eff_lin_v_heads())
+    }
+
+    pub(crate) fn gdn_s_slot_bytes_for_vh(&self, li: usize, lin_nh: usize) -> usize {
         let kd = self.cfg.lin_k_dim;
         let vd = self.cfg.lin_v_dim;
         match self.gdn_layer_mode(li) {
@@ -367,6 +380,17 @@ pub struct IgsHistogram {
     pub zero_blocks: u64,
     pub invalid_blocks: u64,
 }
+/// ST-SPEC-047: Full-vocab 2-bit symmetric Lloyd-Max draft LM-head screen + exact Top-512 rescore scratch.
+pub struct LmHead2Bit {
+    pub w2: cudarc::driver::CudaSlice<u32>,
+    pub s2: cudarc::driver::CudaSlice<f32>,
+    pub ntiles: usize,
+    pub vocab: usize,
+    pub k: usize,
+    pub sl_ids: cudarc::driver::CudaSlice<i32>,
+    pub sl_vals: cudarc::driver::CudaSlice<f32>,
+}
+
 pub struct GpuModel {
     dev: Arc<CudaDevice>,
     blas: CudaBlas,
@@ -410,6 +434,8 @@ pub struct GpuModel {
     /// DIRECTLY (gqa_attn_verify_e_k8v8 — the p8b kernel); prefill dequants to bf16 scratch
     /// (dequant_kv_k8v4, channel-agnostic) like the other packed modes.
     kv_k8v8: bool,
+    /// NVFP4 KV: 144 B/head row at hd 256 (K and V), FP8 QSA raw keys (`--kv-cache nvfp4`).
+    kv_nvfp4: bool,
     /// SealKV trellis-compressed KV cache (`--kv-cache sealkv|sealkv-k4v2|sealkv-k2v2`):
     /// [BF16 Sink-128 | Sealed L=10 Viterbi B=16 Blocks | BF16 Tail-Ring-2048], generalized to
     /// head_dim = 128 * nsub (nsub in {1, 2, 4}). Works with dense AND QSA sparse attention,
@@ -418,6 +444,9 @@ pub struct GpuModel {
     kv_sealkv_k2v2: bool,
     /// 1,024-entry (2 KiB) bijective-permuted FP16 Gaussian quantile LUT for SealKV (Some iff kv_sealkv).
     sealkv_lut_f16: Option<cudarc::driver::CudaSlice<u16>>,
+    /// Trans-KV (`arXiv:2612.16389`) static mixed K4/K2 subhead importance plan (auto-loaded from
+    /// `sealkv_q2_importance.json` in `model_dir` when `kv_sealkv` is active).
+    sealkv_trans_kv: Option<crate::trans_kv::TransKvPlan>,
     /// TQ host tables (uploaded once, the cos/sin-table pattern): a single f32 buffer
     /// [Pi | PiT | S | ST | cb2(4) | cb3(8) | qjl_scale] — see build_tq_tables and the TQ_TAB_*
     /// offsets in gpu_batch.cu.
@@ -435,6 +464,9 @@ pub struct GpuModel {
     /// MR-GPTQ artifacts (`quantization_config.transform = hadamard16`): the NVFP4 weights whose
     /// input activations are micro-rotated (H16/4 per 16-block) before the GEMM, by qweight pointer.
     pub(crate) rotated: std::collections::HashSet<u64>,
+    /// Hadamard-1024 rotated weights (`q2-ternary-h1024`): W::Q2 `codes` ptrs (and their `--dequant-at-load`
+    /// W::Bf16 twins) whose input activations undergo `fwht1024_b` before the GEMM.
+    pub(crate) rotated_h1024: std::collections::HashSet<u64>,
     /// Rotation scratch for the decode-sized GEMMs (graph-capturable: fixed address).
     pub(crate) rot_small: parking_lot::Mutex<Option<B>>,
     /// NVFP4 W4A4 prefill (src/w4a4.rs, --w4a4-prefill): None unless requested.
@@ -503,12 +535,21 @@ pub struct GpuModel {
     /// Phase Q3: Preallocated device buffers (~9 KiB) for Sun et al. Exact Block Verification
     /// (`spec_verify_dist_b` + `spec_block_verify_b`), lazily allocated once before graph capture.
     sv_blk: std::sync::OnceLock<SvBlockBufs>,
+    /// Zero-copy pinned DEVICEMAP step-input/output ring (`--dma-bypass auto|on|off`).
+    dma_ring: std::sync::OnceLock<parking_lot::Mutex<crate::dma_bypass::StepUploadRing>>,
+    /// Lazily allocated Host-RAM Tier-2 PrefixPool double-buffered 32 MiB GPU Stage-then-Scatter engine
+    /// (only initialized when `--prefix-pool-host-gb` activates; 0 B VRAM on GB10 UMA).
+    host_kv_stager: std::sync::OnceLock<parking_lot::Mutex<crate::host_kv_stage::HostKvStager>>,
     /// Phase Q4: 1-element device cap for opt-in `--moe-budget` (`moe_router_topk_budget_b`),
     /// updated asynchronously per verify replay (`min(max_cap, per_req * n_lanes)`) without graph recapture.
     moe_budget_dev: std::sync::OnceLock<cudarc::driver::CudaSlice<i32>>,
     /// Release guard (Q-A1): true ONLY inside speculative verify forward / verify graph capture,
     /// ensuring plain batched decode (`c = 2..16`, `--mtp off` or `c >= 5` burst) stays 100% exact full top-K.
     in_verify: std::sync::atomic::AtomicBool,
+    /// True during batched non-verify concurrent decode (`batch >= 8`, `!in_verify`): allows
+    /// throughput-oriented `c=8..32` dispatch (TC BF16 GEMM + throttled TFQ5 split-K) while keeping
+    /// `--probe-binv` and all decode/verify (`batch=1` vs `in_verify`) 0.0000000 bit-identical.
+    in_concurrent_decode: std::sync::atomic::AtomicBool,
     /// W2 (Phase 13): per-POSITION schema-mask scratch for the verify paths
     /// ([MAX_VERIFY][mask_words_for(vocab)] u32 + [MAX_VERIFY] i32 flags). The two AtomicU64s are
     /// the ACTIVE-mask pointers (0 = none) so the struct stays Sync; the buffers themselves are
@@ -529,11 +570,21 @@ pub struct GpuModel {
     /// Captured sampled verify graphs, keyed by (width n, tree2_a_len, ckpt_slot, has_penalty, rq_cand_k, graph_epoch).
     /// `tree2_a_len == 0` = linear chain; `> 0` = static 2-branch Pivot-Tree.
     verify_sample_graphs: std::sync::Mutex<crate::cuda_graph::BoundedGraphMap<(usize, usize, usize, bool, usize, u64), CudaGraph>>,
+    /// Persistent `[resid_width() * MAX_VERIFY]` hidden cursor for batched CUDA-graphed MTP drafting.
+    mtp_draft_cur: std::sync::OnceLock<B>,
+    /// Captured batched MTP draft+argmax graphs, keyed by (batch, ns_grid, kc_slab, vc_slab, kv_stride).
+    mtp_draft_graphs: std::sync::OnceLock<std::sync::Mutex<crate::cuda_graph::BoundedGraphMap<(usize, usize, u64, u64, usize), CudaGraph>>>,
+    mtp_reprime_graphs: std::sync::OnceLock<std::sync::Mutex<crate::cuda_graph::BoundedGraphMap<(usize, usize, u64, u64, usize), CudaGraph>>>,
     /// E0: per-state GDN slot-pointer tables feeding the fused `gdn_rollback_b` rollback kernel —
     /// [n_gdn] conv_state base pointers then [n_gdn] s_state base pointers, rank-local. Keyed by
     /// `graph_epoch` (the same lifetime discipline as `verify_graphs`: the table embeds the state's
     /// device pointers, so it must never outlive-select a dropped state).
     gdn_slot_tables: std::sync::Mutex<std::collections::HashMap<u64, (cudarc::driver::CudaSlice<u64>, i32)>>,
+    /// Memory-length-aware `c(tau_h, W)^2` (`arXiv:2612.12939` §5) per-layer FP32 protection mask
+    /// under `--gdn-state ruiz|q8ef` (computed from global `A_log`/`dt_bias` before TP sharding).
+    pub gdn_fp32_mask: Vec<bool>,
+    /// Wave 7: lazily allocated replay buffers for zero-checkpoint read-only forest GDN verify.
+    gdn_forest_replay: std::sync::OnceLock<GdnForestReplay>,
     /// bf16 scratch for dequantize-then-cuBLAS on the PREFILL path. Grown to the largest tensor.
     deq_scratch: std::sync::Mutex<Option<(B, usize)>>,
     /// F8 parity lane (2026-09-07): W8A8 e4m3 prefill GEMM state.
@@ -567,6 +618,11 @@ pub struct GpuModel {
     /// Row -> real token id for `draft_head`. Both draft paths already copy the chosen index back to
     /// the host, so the remap is a host-side lookup and costs nothing.
     draft_ids: Vec<u32>,
+    /// ST-SPEC-047: Full-vocab 2-bit symmetric Lloyd-Max draft head screen (~128 MB for 248K vocab)
+    /// + exact Top-512 target rescore scratch, lazily packed on GPU in ~3 ms and shared by MTP & DFlash2.
+    lm_head_2bit: std::sync::OnceLock<Option<LmHead2Bit>>,
+    /// True iff MTP drafting should use `lm_head_2bit` full-vocab screen + exact top-512 rescore.
+    use_2bit_draft_head: bool,
     /// All-zeros slot ids for every MTP-head forward. The MTP head owns a SINGLE-slot KV cache, so
     /// its `write_kv_b` slot is always 0 — but the kernel takes slot_ids like any other, and the
     /// callers had to hand it one. `new_decode_buffers` hands out the IDENTITY map [0,1,2,...], so a
@@ -637,10 +693,12 @@ pub struct GpuModel {
     /// `lm_head` stays exactly as loaded, so greedy losslessness is structural. Escape hatch for
     /// A/B: GB10_NO_DF2_QHEAD=1 keeps the bf16 `gemm_binv_b` path.
     df2_q_head: std::sync::OnceLock<Option<W>>,
-    /// Neutral `Asym-TFQ5` (`PWV5` v5 + `TFP5` v5) shared 2048-entry FP16 + FP8-E4M3 codebook LUTs
-    /// and preallocated decode/verify grouped-MoE scratch (`M <= MAX_VERIFY`, 100% CUDA-graph safe).
+    /// Neutral `Asym-TFQ5` (`PWV5` v5 + `TFP5` v5) shared 2048-entry FP16 + FP8-E4M3 + FP4-E2M1
+    /// codebook LUTs and preallocated decode/verify grouped-MoE scratch (`M <= MAX_VERIFY`, graph-safe).
     tfq5_lut: Option<cudarc::driver::CudaSlice<u16>>,
     tfq5_lut_e4m3: Option<cudarc::driver::CudaSlice<u8>>,
+    tfq5_lut_e2m1: Option<cudarc::driver::CudaSlice<u8>>,
+    tfq5_lut_e2m1_inv_gain: f32,
     tfq5_scratch: Option<Tfq5Scratch>,
     /// Pack-global average TFQ5 routed-expert BPW from `config.json` / `quant_manifest.json`.
     /// Must be used instead of rank-local `tfq5.avg_bpw()` in SPMD host decisions (e.g.
@@ -662,11 +720,144 @@ pub struct GpuModel {
     /// Milestone 5 (Item #9): Optional `SEED` shallow prefill emitters loaded from
     /// `<model-dir>/seed_emitters.safetensors` (`--seed-prefill auto|on|off`).
     seed_emitters: Option<seed_prefill::SeedEmitterBank>,
+    /// Shared 2 MiB-page CUDA VMM arena (`ST-PTX-001`) backing static `>= 2 MiB` weight slabs.
+    pub(crate) vmm_arena: Option<Arc<crate::vmm_arena::VmmArena>>,
+    /// Phase 2 neutral 3-tier MoE expert streaming manager (`None` when 100% VRAM-resident -> 0% overhead).
+    pub moe_tier: Option<Arc<crate::moe_tier::MoeTierManager>>,
+    /// UMA-HiDraft middle-layer page-score staging (+ optional dense-GQA 64-tok page-mean keys).
+    pub(super) hidraft_trunk: std::sync::OnceLock<HidraftTrunkBuf>,
+}
+
+/// UMA-HiDraft trunk-side middle full-attention layer buffers (`--hidraft auto|on`).
+/// Allocated lazily ONCE before any CUDA graph capture so addresses stay fixed forever.
+pub(super) struct HidraftTrunkBuf {
+    pub mid_fa_layer: usize,
+    pub stage_scores: S,
+    pub page_stride: usize,
+    pub k_page_mean: Option<B>,
+    pub mean_slots: usize,
+}
+
+impl GpuModel {
+    /// Lazily initialized 1-CTA `DEVICEMAP` DMA-bypass step-input/output ring (`--dma-bypass`).
+    /// 256 KiB payload per slot × 8 slots = 2 MiB pinned host RAM (covers `MAX_VERIFY=128` forest
+    /// topologies + `sv_cand` and 32-lane decode inputs with zero H2D/D2H DMA copy-engine traffic).
+    pub fn dma_ring(&self) -> &parking_lot::Mutex<crate::dma_bypass::StepUploadRing> {
+        self.dma_ring.get_or_init(|| {
+            let sf = self.bk["dma_bypass_scatter_b"].clone();
+            let gf = self.bk["dma_bypass_gather_b"].clone();
+            parking_lot::Mutex::new(crate::dma_bypass::StepUploadRing::new(
+                &self.dev,
+                256 * 1024,
+                sf,
+                gf,
+            ))
+        })
+    }
+
+    /// Lazily initialized Host-RAM Tier-2 PrefixPool double-buffered 32 MiB GPU stager.
+    pub fn host_kv_stager(&self) -> anyhow::Result<&parking_lot::Mutex<crate::host_kv_stage::HostKvStager>> {
+        if let Some(st) = self.host_kv_stager.get() {
+            return Ok(st);
+        }
+        let gfn = self.bk["stage_gather_tiles_b"].clone();
+        let sfn = self.bk["stage_scatter_tiles_b"].clone();
+        let stager = crate::host_kv_stage::HostKvStager::new(&self.dev, gfn, sfn)?;
+        let _ = self.host_kv_stager.set(parking_lot::Mutex::new(stager));
+        Ok(self.host_kv_stager.get().expect("host_kv_stager initialized"))
+    }
+
+    /// True iff `host_kv_stager` has already been initialized.
+    #[inline]
+    pub fn host_kv_stager_opt(&self) -> Option<&parking_lot::Mutex<crate::host_kv_stage::HostKvStager>> {
+        self.host_kv_stager.get()
+    }
+
+    /// True when prefill MoE runs on a fused low-memory scratch path (`--w4a4-prefill 1`
+    /// eliminates `x_perm`/`h_p`/`dn_p`; `TFQ5` uses compact FP8/FP4 prefill scratch), so
+    /// discrete 32 GiB GPUs can safely use `chunk=4096` at `>= 1.8 GiB` post-KV free VRAM.
+    #[inline]
+    pub fn has_fused_low_mem_prefill(&self) -> bool {
+        self.w4a4.is_some() || self.tfq5_lut.is_some()
+    }
+
+    /// True when UMA-HiDraft trunk page scoring is active (requires `--hidraft != off` and an
+    /// attached DFlash2 / DWarp drafter tap sink).
+    #[inline]
+    pub fn hidraft_trunk_enabled(&self) -> bool {
+        crate::hidraft::enabled()
+            && (self.df2_capture.is_some()
+                || self.df2_capture_tree.is_some()
+                || self.df2_prime.is_some())
+    }
+
+    /// Middle `LayerType::FullAttention` layer index used to score pages for UMA-HiDraft.
+    #[inline]
+    pub fn hidraft_mid_fa_layer(&self) -> Option<usize> {
+        let mut fa_layers = Vec::new();
+        for (li, lt) in self.cfg.layer_types.iter().enumerate() {
+            if *lt == LayerType::FullAttention {
+                fa_layers.push(li);
+            }
+        }
+        if fa_layers.is_empty() {
+            None
+        } else {
+            Some(fa_layers[fa_layers.len() / 2])
+        }
+    }
+
+    /// Ensure UMA-HiDraft trunk staging + optional dense-GQA `k_page_mean` are allocated once
+    /// (MUST be called before `cuStreamBeginCapture_v2` so pointers stay fixed inside CUDA graphs).
+    pub(super) fn ensure_hidraft_trunk(&self, kv_stride: usize, state_slots: usize) -> Option<&HidraftTrunkBuf> {
+        if !self.hidraft_trunk_enabled() {
+            return None;
+        }
+        let arch_cap = crate::hidraft::archive_cap_for(kv_stride);
+        if arch_cap == 0 {
+            return None;
+        }
+        let mid_fa_layer = self.hidraft_mid_fa_layer()?;
+        let use_qsa = self.qsa_enabled(kv_stride);
+        Some(self.hidraft_trunk.get_or_init(|| {
+            let page_stride = crate::hidraft::pages_for(arch_cap);
+            let stage_scores = self.dev.alloc_zeros::<f32>(MAX_VERIFY * page_stride)
+                .expect("alloc hidraft stage_scores");
+            let k_page_mean = if use_qsa {
+                None
+            } else {
+                let nkv = self.eff_num_kv_heads();
+                let hd = self.cfg.head_dim;
+                let elems = state_slots.max(1) * nkv * page_stride * hd;
+                Some(self.dev.alloc_zeros::<half::bf16>(elems)
+                    .expect("alloc hidraft k_page_mean"))
+            };
+            // Ensure NULL-stream zero-init completes before non-blocking self.stream touches buffers.
+            let _ = self.dev.synchronize();
+            HidraftTrunkBuf {
+                mid_fa_layer,
+                stage_scores,
+                page_stride,
+                k_page_mean,
+                mean_slots: state_slots.max(1),
+            }
+        }))
+    }
+
+    /// Device pointer + page stride of the middle-layer `stage_scores[MAX_VERIFY, page_stride]`
+    /// buffer if UMA-HiDraft trunk scoring has been initialized.
+    #[inline]
+    pub fn hidraft_stage_ptr(&self) -> Option<(u64, usize)> {
+        self.hidraft_trunk
+            .get()
+            .map(|h| (*h.stage_scores.device_ptr() as u64, h.page_stride))
+    }
 }
 
 pub(super) struct SvBlockBufs {
     pub dist_packed: cudarc::driver::CudaSlice<u64>, // [MAX_VERIFY * 64]
     pub dist_n: cudarc::driver::CudaSlice<i32>,      // [MAX_VERIFY]
+    pub chunk_stage: cudarc::driver::CudaSlice<u64>, // [8 * MAX_VERIFY * 64] single-GPU vocab-chunked top-64 stage
     pub lane_meta: cudarc::driver::CudaSlice<i32>,   // [MAX_VERIFY * 2]
     pub lane_seeds: cudarc::driver::CudaSlice<u32>,  // [MAX_VERIFY]
     pub out_nacc: cudarc::driver::CudaSlice<i32>,    // [MAX_VERIFY]
@@ -726,13 +917,126 @@ impl Drop for CudaEvent {
     }
 }
 
+/// Wave 7: persistent replay slab for zero-checkpoint read-only multi-lane forest GDN verify.
+pub(super) const GDN_JOURNAL_CAP: usize = 24;
+pub(super) const GDN_JOURNAL_FLUSH: usize = 16;
+pub(super) const GDN_JOURNAL_MAX_SLOTS: usize = 32;
+
+pub(super) struct GdnForestReplay {
+    pub(super) qkv_slab: B,
+    pub(super) bg_slab: S,
+    pub(super) j_qkv_slab: B,
+    pub(super) j_bg_slab: S,
+    pub(super) j_len_dev: cudarc::driver::CudaSlice<i32>,
+    pub(super) j_len_host: std::sync::Mutex<Vec<i32>>,
+    pub(super) j_descs_dev: cudarc::driver::CudaSlice<u64>,
+    pub(super) append_meta_dev: cudarc::driver::CudaSlice<i32>,
+    pub(super) append_meta_host: std::sync::Mutex<Vec<i32>>,
+    pub(super) commit_meta_dev: cudarc::driver::CudaSlice<i32>,
+    pub(super) commit_meta_host: std::sync::Mutex<Vec<i32>>,
+    pub(super) n_gdn: usize,
+    pub(super) qkv_layer_stride: usize,
+    pub(super) bg_layer_stride: usize,
+    pub(super) j_qkv_layer_stride: usize,
+    pub(super) j_bg_layer_stride: usize,
+}
+
+impl GdnForestReplay {
+    #[inline]
+    pub(super) fn qkv_layer_ptr(&self, g: usize) -> u64 {
+        *self.qkv_slab.device_ptr() as u64 + ((g * self.qkv_layer_stride) as u64) * 2
+    }
+    #[inline]
+    pub(super) fn bg_layer_ptr(&self, g: usize) -> u64 {
+        *self.bg_slab.device_ptr() as u64 + ((g * self.bg_layer_stride) as u64) * 4
+    }
+    #[inline]
+    pub(super) fn j_desc_ptr(&self, g: usize) -> u64 {
+        *self.j_descs_dev.device_ptr() as u64 + ((g * 4) as u64) * 8
+    }
+}
+
 /// Sentinel `tree2_a_len` value identifying a parameterized multi-lane forest CUDA graph in
 /// `verify_sample_graphs` / `verify_forward_core_topo_int` (per-column `sc_*` buffers uploaded
 /// async by host pre-replay; supports arbitrary `b=2..4` lane counts and widths summing to `n`).
 pub(super) const VERIFY_MODE_FOREST: usize = usize::MAX;
+pub(super) const VERIFY_MODE_FOREST_UNIFORM_BASE: usize = usize::MAX - 256;
+pub(super) const VERIFY_MODE_FOREST_RO_BASE: usize = usize::MAX - 512;
+pub(super) const VERIFY_MODE_FOREST_RAGGED_RO: usize = usize::MAX - 513;
+pub(super) const VERIFY_MODE_CHAIN_RO: usize = usize::MAX - 514;
+pub(super) const VERIFY_MODE_TREE_DFS_RO: usize = usize::MAX - 515;
 
-/// Widest verify the persistent stochastic scratch is sized for (matches GEMM_BINV_NMAX).
-pub const MAX_VERIFY: usize = 16;
+#[inline]
+pub(super) fn is_verify_mode_chain_ro(mode: usize) -> bool {
+    mode == VERIFY_MODE_CHAIN_RO
+}
+
+#[inline]
+pub(super) fn is_verify_mode_tree_dfs_ro(mode: usize) -> bool {
+    mode == VERIFY_MODE_TREE_DFS_RO
+}
+
+#[inline]
+pub(super) fn is_verify_mode_forest(mode: usize) -> bool {
+    mode >= VERIFY_MODE_FOREST_RAGGED_RO || mode == VERIFY_MODE_TREE_DFS_RO
+}
+
+#[inline]
+pub(super) fn is_verify_mode_forest_ro(mode: usize) -> bool {
+    (mode >= VERIFY_MODE_FOREST_RAGGED_RO && mode < VERIFY_MODE_FOREST_UNIFORM_BASE)
+        || mode == VERIFY_MODE_TREE_DFS_RO
+}
+
+#[inline]
+pub(super) fn verify_mode_forest_lanes(mode: usize) -> Option<usize> {
+    if mode >= VERIFY_MODE_FOREST_UNIFORM_BASE && mode < VERIFY_MODE_FOREST {
+        Some(mode - VERIFY_MODE_FOREST_UNIFORM_BASE)
+    } else if mode >= VERIFY_MODE_FOREST_RO_BASE && mode < VERIFY_MODE_FOREST_UNIFORM_BASE {
+        Some(mode - VERIFY_MODE_FOREST_RO_BASE)
+    } else if mode == VERIFY_MODE_TREE_DFS_RO {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+pub(super) fn make_verify_mode_forest_from_topo(topo: &TreeTopo) -> usize {
+    let parent = &topo.parent;
+    let n = parent.len();
+    let mut segs: Vec<(usize, usize)> = Vec::new();
+    let mut c = 0usize;
+    while c < n {
+        let start = c;
+        c += 1;
+        while c < n && parent[c] != -1 { c += 1; }
+        segs.push((start, c - start));
+    }
+    let nl = segs.len();
+    if nl == 1 && topo.gdn_ro && n <= 32 {
+        let has_branch = parent.iter().enumerate().any(|(idx, &p)| idx > 0 && p != idx as i32 - 1 && p != -1);
+        if has_branch {
+            return VERIFY_MODE_TREE_DFS_RO;
+        }
+    }
+    if nl >= 1 && nl <= 64 && (nl >= 2 || topo.gdn_ro) {
+        let d = segs[0].1;
+        if d > 0 && nl * d == n && segs.iter().enumerate().all(|(k, &(s, l))| l == d && s == k * d) {
+            return if topo.gdn_ro {
+                VERIFY_MODE_FOREST_RO_BASE + nl
+            } else {
+                VERIFY_MODE_FOREST_UNIFORM_BASE + nl
+            };
+        }
+    }
+    if topo.gdn_ro {
+        VERIFY_MODE_FOREST_RAGGED_RO
+    } else {
+        VERIFY_MODE_FOREST
+    }
+}
+
+/// Widest verify the persistent stochastic scratch is sized for (supports up to 32 concurrent lanes x d=4 / 16 x d=8).
+pub const MAX_VERIFY: usize = 128;
 
 /// W2 one-shot diagnostics (armed-mask shape, printed once each per process).
 static MASK_DIAG_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -790,31 +1094,102 @@ pub const fn sealkv_max_blocks(kv_stride: usize) -> usize {
 /// k8v4 ([kv-k8v4]=1), k8v8 ([kv-k8v8]=1), and SealKV ([kv-sealkv]=k4v2|k2v2) are mutually
 /// exclusive (asserted at load); the MTP draft cache is always Bf16.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum KVCacheMode { Bf16, Q4, Tq, K8v4, K8v8, SealKvK4v2, SealKvK2v2 }
+pub enum KVCacheMode { Bf16, Q4, Tq, K8v4, K8v8, Nvfp4, SealKvK4v2, SealKvK2v2, SealKvMixed }
 
 impl KVCacheMode {
     #[inline]
     pub const fn is_sealkv(self) -> bool {
-        matches!(self, KVCacheMode::SealKvK4v2 | KVCacheMode::SealKvK2v2)
+        matches!(self, KVCacheMode::SealKvK4v2 | KVCacheMode::SealKvK2v2 | KVCacheMode::SealKvMixed)
     }
     #[inline]
     pub const fn is_sealkv_k2v2(self) -> bool {
         matches!(self, KVCacheMode::SealKvK2v2)
     }
+    #[inline]
+    pub const fn is_sealkv_mixed(self) -> bool {
+        matches!(self, KVCacheMode::SealKvMixed)
+    }
 }
-/// SM count of the GB10 (DGX Spark) — the "48-SM GPU" of the launch-geometry notes throughout.
-/// The persistent-grid serving GEMM (`gemm_mma_fp4_b`) sizes its grid from it.
+/// Fallback SM count (GB10 / DGX Spark = 48 SMs) used only when CUDA is not initialized.
+/// Production launch geometry MUST use [`device_sm_count()`] so grids scale across all Blackwell
+/// GPUs (48-SM GB10, 84-SM RTX 5080, 170-SM RTX 5090, 188-SM RTX PRO 6000, etc.) with zero forks.
 pub const GB10_SMS: usize = 48;
+
+/// Runtime SM count of the process's active CUDA GPU (`CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT`).
+/// Returns `48` on GB10 (preserving exact legacy launch geometry), `170` on RTX 5090, `188` on
+/// RTX PRO 6000 Blackwell, etc. Falls back to [`GB10_SMS`] only if CUDA is unavailable.
+pub fn device_sm_count() -> usize {
+    static SMS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SMS.get_or_init(|| {
+        let ord = crate::tp::cuda_device_ordinal() as i32;
+        let query = || -> Option<usize> {
+            let mut dev_h: cudarc::driver::sys::CUdevice = 0;
+            let mut sms: i32 = 0;
+            let ok = unsafe {
+                cudarc::driver::sys::cuDeviceGet(&mut dev_h, ord) == cudarc::driver::sys::CUresult::CUDA_SUCCESS
+                    && cudarc::driver::sys::cuDeviceGetAttribute(
+                        &mut sms,
+                        cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
+                        dev_h,
+                    ) == cudarc::driver::sys::CUresult::CUDA_SUCCESS
+            };
+            if ok && sms > 0 { Some(sms as usize) } else { None }
+        };
+        if let Some(n) = query() {
+            return n;
+        }
+        let _ = unsafe { cudarc::driver::sys::cuInit(0) };
+        query().unwrap_or(GB10_SMS)
+    })
+}
+
+/// Fallback L2 cache size (GB10 / DGX Spark = 24 MiB) used only when CUDA is not initialized.
+pub const GB10_L2_BYTES: usize = 24 * 1024 * 1024;
+
+/// Runtime L2 cache size in bytes of the process's active CUDA GPU (`CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE`).
+/// Returns `24 MiB` on GB10, `96 MiB` on RTX 5090 / RTX PRO 6000 Blackwell, etc.
+pub fn device_l2_bytes() -> usize {
+    static L2: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *L2.get_or_init(|| {
+        let ord = crate::tp::cuda_device_ordinal() as i32;
+        let query = || -> Option<usize> {
+            let mut dev_h: cudarc::driver::sys::CUdevice = 0;
+            let mut bytes: i32 = 0;
+            let ok = unsafe {
+                cudarc::driver::sys::cuDeviceGet(&mut dev_h, ord) == cudarc::driver::sys::CUresult::CUDA_SUCCESS
+                    && cudarc::driver::sys::cuDeviceGetAttribute(
+                        &mut bytes,
+                        cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE,
+                        dev_h,
+                    ) == cudarc::driver::sys::CUresult::CUDA_SUCCESS
+            };
+            if ok && bytes > 0 { Some(bytes as usize) } else { None }
+        };
+        if let Some(n) = query() {
+            return n;
+        }
+        let _ = unsafe { cudarc::driver::sys::cuInit(0) };
+        query().unwrap_or(GB10_L2_BYTES)
+    })
+}
+
 /// Resident blocks per SM for `gemm_mma_fp4_b`, asserted by its `__launch_bounds__(256, 6)`.
-/// The persistent grid launches exactly GB10_SMS * this many blocks (capped at the tile count)
-/// so every launch is a single full wave with no partial-wave stranding (AGENTS.md §7, lever 2).
+/// The persistent grid launches `device_sm_count() * this` blocks (capped at the tile count)
+/// so every launch fills the active GPU with zero partial-wave stranding.
 const MMA_FP4_BLOCKS_PER_SM: usize = 6;
-/// Split-K bounds for the NVFP4 mma GEMM (gemm_mma_fp4_splitk_b). A shape splits only when its tile
-/// count fits the partials buffer: SPLITK_MAX_TILES tiles x SPLITK_MAX_S splits x 256 fp32
-/// (the 16x16 fragment slots) = 4.7 MB, preallocated at load so the decode-graph capture path
-/// never allocates. Both bounds are functions of the weight shape only — never of N (AGENTS.md §2.4).
-const SPLITK_MAX_TILES: usize = 2 * GB10_SMS * MMA_FP4_BLOCKS_PER_SM;
+/// Split-K bounds for serving GEMMs (`gemm_mma_fp4_splitk_b` and `gemm_bf12_splitk_b`).
+/// Preallocated at load so decode-graph capture never allocates. Scales automatically with
+/// [`device_sm_count()`] (`4.7 MiB` on 48-SM GB10; `18.5 MiB` on 188-SM RTX PRO 6000).
 const SPLITK_MAX_S: usize = 8;
+const BF12_SPLITK_MAX_S: usize = 32;
+#[inline]
+pub(super) fn splitk_max_tiles() -> usize {
+    2 * device_sm_count() * MMA_FP4_BLOCKS_PER_SM
+}
+#[inline]
+pub(super) fn splitk_partials_slots() -> usize {
+    splitk_max_tiles() * SPLITK_MAX_S
+}
 /// Query positions per gqa_attn_prefill block == warps per block == hd/32 (the kernel derives QT from
 /// blockDim). The warps sweep the SAME keys, so one K/V fetch from L2 serves hd/32 queries (8 at
 /// hd=256, 4 at hd=128). Kept for reference; the launch sites compute `hd / 32` directly.
@@ -927,6 +1302,16 @@ pub fn gdn_launch(kd: usize, vd: usize) -> (usize, u32) {
     gdn_launch_c(kd, vd, GDN_C)
 }
 
+/// Register-resident 16-lane subwarp SIMT Reduce-Scatter GDN (`kd == 128, C == 32`) needs only
+/// 1,056 B SMEM (aligned to 1,088 B, down from 2,080 B / 18,464 B) and 2 barriers/token.
+pub fn gdn_launch_reg(kd: usize, vd: usize) -> (usize, u32) {
+    if kd == 128 && vd % GDN_C == 0 {
+        (vd / GDN_C, 1088u32)
+    } else {
+        gdn_launch_c(kd, vd, GDN_C)
+    }
+}
+
 /// Adaptive V-column tile `C` for `delta_step_prefill`: keeps `lin_nh * (vd / C) >= 32` blocks
 /// (saturating 48 GB10 SMs at TP=4/6/8 where `lin_nh <= 8`), bit-identical because V-columns are independent.
 pub fn gdn_prefill_c(lin_nh: usize, vd: usize) -> (&'static str, usize) {
@@ -952,16 +1337,16 @@ unsafe impl Send for GpuModel {}
 /// everything else, including the LM head.
 pub enum W {
     Bf16(B),
-    Fp8 { data: cudarc::driver::CudaSlice<u8>, row_scale: S, m: usize, k: usize, k32: bool },
+    Fp8 { data: crate::vmm_arena::WeightBuf<u8>, row_scale: S, m: usize, k: usize, k32: bool },
     /// Qwen fine-grained FP8 (quant_method "fp8", weight_block_size [128,128]): E4M3 codes
     /// MMA-repacked like `Fp8`, but scales are per-128x128-block `weight_scale_inv` upcast to
     /// f32, stored flat [(m/128) * nb_k], nb_k = k/128. Decode runs `gemm_mma_fp8_blk_b`.
-    Fp8Blk { data: cudarc::driver::CudaSlice<u8>, blk_scale: S, nb_k: usize, m: usize, k: usize },
+    Fp8Blk { data: crate::vmm_arena::WeightBuf<u8>, blk_scale: S, nb_k: usize, m: usize, k: usize },
     /// `gs` is ONE reciprocal tensor-scale per 16-row MMA tile, not a scalar. A fused weight stacks
     /// several source tensors along M and each brought its own NVFP4 global scale; every segment
     /// boundary is 16-aligned, so a tile lies wholly inside one segment and the kernel reads its
     /// scale once per block.
-    Nvfp4 { qweight: cudarc::driver::CudaSlice<u8>, scales: cudarc::driver::CudaSlice<u8>,
+    Nvfp4 { qweight: crate::vmm_arena::WeightBuf<u8>, scales: crate::vmm_arena::WeightBuf<u8>,
             gs: S, m: usize, k: usize },
     /// RAW (non-MMA-repacked) NVFP4, used ONLY for MoE stacked experts: `qweight` [m, k/2], `scales`
     /// [m, k/16] E4M3, `gs` = 1/global_scale. The scalar `moe_experts_fp4_b` kernel reads this directly
@@ -971,7 +1356,7 @@ pub enum W {
     /// Lossless `bf12` (`16b -> 12b`, exact `-25.0%` VRAM/DRAM, 0-ULP bit-identical to BF16) B32-native
     /// tile layout (`768 B` per `16x32` tile + sorted per-tile escape table).
     Bf12 {
-        buf: cudarc::driver::CudaSlice<u8>,
+        buf: crate::vmm_arena::WeightBuf<u8>,
         esc_off: cudarc::driver::CudaSlice<i32>,
         esc_kv: cudarc::driver::CudaSlice<u64>,
         e_base: u32,
@@ -979,19 +1364,48 @@ pub enum W {
         k: usize,
         ntiles: usize,
     },
+    /// Group-128 per-row symmetric INT8 (`u8 = q + 128`, `q in [-127..127]`, 1.031 B/weight):
+    /// 39–44 dB SNR (+8..12 dB over FP8 E4M3) at FP8 decode bandwidth, unified `k32` panel layout.
+    Int8Grp {
+        data: crate::vmm_arena::WeightBuf<u8>,
+        grp_scale: cudarc::driver::CudaSlice<f32>,
+        m: usize,
+        k: usize,
+        k32: bool,
+    },
+    /// Packed 2-bit ternary weights (`0=-1, 1=0, 2=+1`, Marlin k-pair layout) with group-256 bf16 scales
+    /// `[M/16, K/256, 16]` stored as raw bf16 LE bytes.
+    Q2 {
+        codes: crate::vmm_arena::WeightBuf<u8>,
+        scales: crate::vmm_arena::WeightBuf<u8>,
+        m: usize,
+        k: usize,
+    },
+    /// Native OCP MXFP8 (`F8_E4M3` unified `k32` A-frag panels + `[M/16, K/32, 16]` `UE8M0` scales = 1.03125 B/w):
+    /// 0-ULP bit-exact to ModelOpt `MXFP8` checkpoints (zero BF16 round-trip, zero re-quantization).
+    Mx8 {
+        data: crate::vmm_arena::WeightBuf<u8>,
+        blk_scale: crate::vmm_arena::WeightBuf<u8>,
+        m: usize,
+        k: usize,
+    },
 }
 
 impl W {
     pub fn is_quantized(&self) -> bool { !matches!(self, W::Bf16(_)) }
-    /// The packed-storage device pointer (NVFP4 qweight / FP8 data / Bf12 buf; 0 for bf16) — the key the
+    /// The packed-storage device pointer (NVFP4 qweight / FP8 data / Bf12 buf / Q2 codes; 0 for bf16) — the key the
     /// mxfp4-native allowlist lookups and the shared-slot descriptor use.
     pub fn packed_ptr(&self) -> u64 {
         match self {
             W::Bf16(_) => 0,
             W::Fp8 { data, .. } => *data.device_ptr() as u64,
             W::Fp8Blk { data, .. } => *data.device_ptr() as u64,
-            W::Nvfp4 { qweight, .. } | W::Nvfp4Raw { qweight, .. } => *qweight.device_ptr() as u64,
+            W::Nvfp4 { qweight, .. } => *qweight.device_ptr() as u64,
+            W::Nvfp4Raw { qweight, .. } => *qweight.device_ptr() as u64,
             W::Bf12 { buf, .. } => *buf.device_ptr() as u64,
+            W::Int8Grp { data, .. } => *data.device_ptr() as u64,
+            W::Q2 { codes, .. } => *codes.device_ptr() as u64,
+            W::Mx8 { data, .. } => *data.device_ptr() as u64,
         }
     }
     /// The legacy single-stream path (`gemm_bf16` / `forward_token`) predates quantization and is not
@@ -1011,17 +1425,20 @@ impl W {
             W::Nvfp4 { m, k, .. } => m * k / 2 + m * k / 16 + m / 4,
             W::Nvfp4Raw { m, k, .. } => m * k / 2 + m * k / 16,
             W::Bf12 { buf, esc_off, esc_kv, .. } => buf.len() + esc_off.len() * 4 + esc_kv.len() * 8,
+            W::Int8Grp { m, k, .. } => m * k + m * (k / 128) * 4,
+            W::Q2 { codes, scales, .. } => codes.len() + scales.len(),
+            W::Mx8 { m, k, .. } => m * k + m * (k / 32),
         }
     }
 }
 
 /// M (output rows) of a packed weight — 0 for bf16, whose shape the slice length can't recover.
 fn w_m(w: &W) -> usize {
-    match w { W::Nvfp4 { m, .. } | W::Fp8 { m, .. } | W::Fp8Blk { m, .. } | W::Nvfp4Raw { m, .. } | W::Bf12 { m, .. } => *m, W::Bf16(_) => 0 }
+    match w { W::Nvfp4 { m, .. } | W::Fp8 { m, .. } | W::Fp8Blk { m, .. } | W::Nvfp4Raw { m, .. } | W::Bf12 { m, .. } | W::Int8Grp { m, .. } | W::Q2 { m, .. } | W::Mx8 { m, .. } => *m, W::Bf16(_) => 0 }
 }
 /// K (reduction dim) of a packed weight — the dim a ROW-parallel shard shrinks.
 fn w_k(w: &W) -> usize {
-    match w { W::Nvfp4 { k, .. } | W::Fp8 { k, .. } | W::Fp8Blk { k, .. } | W::Nvfp4Raw { k, .. } | W::Bf12 { k, .. } => *k, W::Bf16(_) => 0 }
+    match w { W::Nvfp4 { k, .. } | W::Fp8 { k, .. } | W::Fp8Blk { k, .. } | W::Nvfp4Raw { k, .. } | W::Bf12 { k, .. } | W::Int8Grp { k, .. } | W::Q2 { k, .. } | W::Mx8 { k, .. } => *k, W::Bf16(_) => 0 }
 }
 
 pub struct GpuMtpLayer {
@@ -1157,6 +1574,8 @@ pub struct GpuTfq5Moe {
     pub up_sv: cudarc::driver::CudaSlice<u16>,
     pub dn_su: cudarc::driver::CudaSlice<u16>,
     pub dn_sv: cudarc::driver::CudaSlice<u16>,
+    /// Phase 2 tiered MoE layer index into `GpuModel::moe_tier` (`None` = 100% resident VRAM, 0% overhead).
+    pub tier_layer: Option<usize>,
 }
 
 impl GpuTfq5Moe {
@@ -1178,15 +1597,21 @@ pub struct Tfq5Scratch {
     pub max_m: usize,
     pub max_tiles: usize,
     pub sk_max: usize,
+    pub sk_dn_max: usize,
     pub sorted_tok: cudarc::driver::CudaSlice<i32>,
     pub pair_pos: cudarc::driver::CudaSlice<i32>,
     pub tile_e: cudarc::driver::CudaSlice<i32>,
     pub tile_off: cudarc::driver::CudaSlice<i32>,
     pub tile_cnt: cudarc::driver::CudaSlice<i32>,
     pub total_tiles: cudarc::driver::CudaSlice<i32>,
+    pub gt_rot: cudarc::driver::CudaSlice<u16>,
+    pub gt_sc: cudarc::driver::CudaSlice<f32>,
+    pub up_rot: cudarc::driver::CudaSlice<u16>,
+    pub up_sc: cudarc::driver::CudaSlice<f32>,
     pub gu_part: cudarc::driver::CudaSlice<f32>,
     pub act_rot: cudarc::driver::CudaSlice<u16>,
     pub act_sc: cudarc::driver::CudaSlice<f32>,
+    pub dn_part: cudarc::driver::CudaSlice<f32>,
     pub moe_yf: cudarc::driver::CudaSlice<f32>,
 }
 
@@ -1304,6 +1729,7 @@ pub struct GpuHc {
 /// exact 0-ULP bit-identical to BF16), or ModelOpt FP8-E4M3 shards (device or SSD).
 pub enum PleTable {
     Device(cudarc::driver::CudaSlice<u8>),
+    HostRam(crate::ple::PleHostBuf),
     Ssd(crate::ple::PleSsd),
     Bf16Device(cudarc::driver::CudaSlice<u8>),
     Bf12Device {
@@ -1313,8 +1739,10 @@ pub enum PleTable {
         e_base: u32,
         bucket_rows: usize,
     },
+    Bf16HostRam(crate::ple::PleHostBuf),
     Bf16Ssd(crate::ple::PleBf16Ssd),
     Fp8Device { data: cudarc::driver::CudaSlice<u8>, scale: f32 },
+    Fp8HostRam { buf: crate::ple::PleHostBuf, scale: f32 },
     Fp8Ssd { ssd: crate::ple::PleBf16Ssd, scale: f32 },
 }
 

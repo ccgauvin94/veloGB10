@@ -448,7 +448,7 @@ impl GpuModel {
                 winsrc[c * ck + j] = if wd < 0 { wd } else { walk[wd as usize] };
             }
         }
-        TreeTopo { rope, kv_pos, parent: parent.to_vec(), path, winsrc, slot: None, col_pos_start: None }
+        TreeTopo { rope, kv_pos, parent: parent.to_vec(), path, winsrc, slot: None, col_pos_start: None, gdn_ro: false }
     }
 
     /// Step-2.9 TWIN-CHAIN byte gate. Plant a fork whose two branches carry IDENTICAL tokens; the two
@@ -621,7 +621,7 @@ impl GpuModel {
                 }
             }
         }
-        let topo = TreeTopo { rope, kv_pos, parent, path, winsrc, slot: Some(slotv), col_pos_start: Some(cps) };
+        let topo = TreeTopo { rope, kv_pos, parent, path, winsrc, slot: Some(slotv), col_pos_start: Some(cps), gdn_ro: false };
         // max_pc upper bound for the packed verify grid = max lane length + n.
         let pos_start_max = *plen_l.iter().max().unwrap();
 
@@ -726,7 +726,7 @@ impl GpuModel {
                 }
             }
         }
-        let topo = TreeTopo { rope, kv_pos, parent, path, winsrc, slot: Some(slotv), col_pos_start: Some(cps) };
+        let topo = TreeTopo { rope, kv_pos, parent, path, winsrc, slot: Some(slotv), col_pos_start: Some(cps), gdn_ro: false };
         let pos_start_max = *plen_l.iter().max().unwrap();
 
         // Packed forest verify with every lane restored from its snapshot.

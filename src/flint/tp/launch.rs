@@ -69,7 +69,7 @@ pub fn boot_head(
         nodes.iter().map(|n| n.addr.to_string()).collect::<Vec<_>>().join(", ")
     ));
     let watch = crate::cluster::watch_nodes_during_bring_up(&streams)?;
-    let dev = cudarc::driver::CudaDevice::new(0).context("CUDA device 0")?;
+    let dev = cudarc::driver::CudaDevice::new(crate::tp::cuda_device_ordinal()).context("CUDA device 0")?;
     let _ = crate::flint::gpu::FlintKernels::global(&dev)?;
     let _ = crate::dsv41::gpu::raw_fn("d41x_xc2_stage");
 
@@ -136,7 +136,7 @@ pub fn run_node(
         Ok(s) => s,
         Err(e) => return Err(fail(&mut stream, e)),
     };
-    let dev = match cudarc::driver::CudaDevice::new(0).context("CUDA device 0") {
+    let dev = match cudarc::driver::CudaDevice::new(crate::tp::cuda_device_ordinal()).context("CUDA device 0") {
         Ok(d) => d,
         Err(e) => return Err(fail(&mut stream, e)),
     };
@@ -157,18 +157,41 @@ pub fn run_node(
         let mut g = GpuModel::load_rank_opts(dir, &dev, Some(rank), su.stock_mode, su.stage_cache)?;
         g.kv_mode = su.kv_mode;
         g.tp = Some(TpRank::new(&dev, x, None)?);
-        let df2_state = if let Some(dd) = su.draft_dir.as_deref() {
+        crate::kv_vmm::note_tp_role();
+        crate::kv_vmm::note_tp_shards(g.kv_heads_uniform());
+        let df2_loaded = if let Some(dd) = su.draft_dir.as_deref() {
             ensure!(dd.exists(), "flint-node: --draft-dir {} missing on node", dd.display());
             let df2 = crate::flint::dflash2::FlintDFlash2::load(dd, &g, su.df2_weight_mode)?;
             g.tap_layers = df2.geom.tap_layers.clone();
+            Some(df2)
+        } else {
+            None
+        };
+        let boot_bytes = g.boot_lanes_bytes(
+            su.lanes,
+            su.settings.max_seq_len,
+            true,
+            df2_loaded.as_ref(),
+        );
+        crate::memwatch::check_boot_kv_fit(
+            "flint-node",
+            su.lanes,
+            su.settings.max_seq_len,
+            boot_bytes,
+            crate::memwatch::default_boot_headroom_bytes(false),
+        )?;
+        let df2_state = if let Some(df2) = df2_loaded {
             let dfw = df2.new_work(&g)?;
-            let dfl = df2.new_lanes(su.lanes)?;
+            let dfl = df2.new_lanes_with_ctx(su.lanes, su.settings.max_seq_len)?;
             Some((df2, dfw, dfl))
         } else {
             None
         };
-        let ws = g.new_work(su.settings.max_seq_len)?;
-        let lanes = g.new_lanes(su.lanes, su.settings.max_seq_len)?;
+        let mut ws = g.new_work(su.settings.max_seq_len)?;
+        if df2_state.as_ref().is_some_and(|(_, _, dfl)| dfl.iter().any(|l| l.hidraft.is_some())) {
+            g.ensure_hidraft(&mut ws, su.lanes, su.settings.max_seq_len)?;
+        }
+        let lanes = g.new_lanes_vmm(su.lanes, su.settings.max_seq_len, true)?;
         Ok((g, ws, lanes, df2_state))
     })();
     let (g, mut ws, mut lanes, mut df2_state) = match init {
@@ -196,7 +219,7 @@ fn node_loop(
 ) -> Result<()> {
     crate::kv_vmm::note_tp_role();
     crate::thermal::start();
-    crate::cpu_affinity::ensure_worker_mask(&[5, 18, 19]);
+    crate::cpu_affinity::ensure_worker_mask(&[5]);
     let _ = crate::net::pin_thread(5);
     let mut snaps: Vec<Option<crate::flint::model::prefix::Snap>> = (0..lanes.len().max(4)).map(|_| None).collect();
     let mut prev_tokens: Vec<u32> = Vec::new();
@@ -262,17 +285,21 @@ fn node_loop(
                     let base = crate::flint::gpu::dp(&ws.df2_taps);
                     for (r, (&lid, &p0)) in lids.iter().zip(&p0s).enumerate() {
                         df2.commit_ctx_from_ptr(dfw, &mut dfl[lid], base + (r as u64) * tap_stride, 1, p0)?;
+                        df2.commit_hidraft_row(ws, &mut dfl[lid], r)?;
                     }
                 }
             }
             Op::Df2Draft { lane, anchor, p0, cap, temperature, top_p, seed } => {
                 if let Some((df2, dfw, dfl)) = df2_state.as_mut() {
-                    let _ = df2.draft(g, ws, dfw, &dfl[lane], anchor, p0, cap, temperature, top_p, seed)?;
+                    let _ = df2.draft(g, ws, dfw, &mut dfl[lane], anchor, p0, cap, temperature, top_p, seed)?;
                 }
             }
             Op::Df2Reset { lane } => {
                 if let Some((_, _, dfl)) = df2_state.as_mut() {
                     dfl[lane].pos = 0;
+                    if let Some(ref mut hd) = dfl[lane].hidraft {
+                        hd.reset_lane(0);
+                    }
                 }
             }
             Op::CopyPfVerifyAndCommit { lane, p0, ids, temperature, top_p, min_p, top_k, seed, pos0, rem_new, pen } => {
@@ -306,16 +333,17 @@ fn node_loop(
                 let tok = g.sample_last_row_peer(ws, temperature, top_p, min_p, top_k, seed, pos0)?;
                 prev_tokens = vec![tok];
             }
-            Op::SnapSave { lane, slot, pos } => {
+            Op::SnapSave { lane, slot, pos, row_start, parent_slot } => {
                 lanes[lane].pos = pos;
                 if slot >= snaps.len() {
                     snaps.resize_with(slot + 1, || None);
                 }
-                if snaps[slot].is_none() {
-                    snaps[slot] = Some(g.new_snap(&lanes[lane])?);
-                }
+                snaps[slot] = Some(crate::flint::model::prefix::Snap::alloc_delta(&g.dev, &lanes[lane], row_start)?);
+                let depth = parent_slot
+                    .and_then(|p| snaps.get(p).and_then(|x| x.as_ref()).map(|sn| sn.depth + 1))
+                    .unwrap_or(0);
                 let sn = snaps[slot].as_mut().unwrap();
-                g.snap_save(&lanes[lane], sn)?;
+                g.snap_save_from(&lanes[lane], sn, row_start, parent_slot, depth)?;
                 if let Some((df2, _, dfl)) = df2_state.as_mut() {
                     dfl[lane].pos = pos;
                     if sn.df2.is_none() {
@@ -324,10 +352,19 @@ fn node_loop(
                     df2.snap_save(&dfl[lane], sn.df2.as_mut().unwrap())?;
                 }
             }
-            Op::SnapRestore { lane, slot, pos } => {
-                let s = snaps.get(slot).and_then(|x| x.as_ref()).context("prefix restore before save on node")?;
-                g.snap_restore(&mut lanes[lane], s, pos)?;
-                if let (Some((df2, _, dfl)), Some(ds)) = (df2_state.as_mut(), s.df2.as_ref()) {
+            Op::SnapRestore { lane, slot, pos, parts } => {
+                let leaf = snaps.get(slot).and_then(|x| x.as_ref()).context("prefix restore before save on node")?;
+                if parts.is_empty() {
+                    g.snap_restore(&mut lanes[lane], leaf, pos)?;
+                } else {
+                    let mut chain: Vec<(&crate::flint::model::prefix::Snap, usize, usize)> = Vec::with_capacity(parts.len());
+                    for &(pslot, lo, hi) in &parts {
+                        let ps = snaps.get(pslot).and_then(|x| x.as_ref()).context("prefix ancestor missing on node")?;
+                        chain.push((ps, lo, hi));
+                    }
+                    g.snap_restore_chain(&mut lanes[lane], &chain, leaf, pos)?;
+                }
+                if let (Some((df2, _, dfl)), Some(ds)) = (df2_state.as_mut(), leaf.df2.as_ref()) {
                     df2.snap_restore(&mut dfl[lane], ds, pos)?;
                 }
             }
@@ -346,6 +383,56 @@ fn node_loop(
             }
             Op::LogitsFromLastHidden { lane } => {
                 g.logits_from_last_hidden_peer(ws, &lanes[lane])?;
+            }
+            Op::GatherFullLogits { m } => {
+                let _ = g.gather_full_logits_rows(ws, m)?;
+            }
+            Op::VmmBootAgree { digest } => {
+                let mine = lanes.first().map_or(0, |l| l.slab.vmm_boot_digest());
+                ensure!(
+                    mine == digest,
+                    "FLINT TP KV-VMM BOOT MISMATCH: head digest={digest:#018x}, rank {} digest={mine:#018x}",
+                    g.rank.rank
+                );
+            }
+            Op::VmmPrepare { lane, keep_rows, want_rows, evict } => {
+                if let Some(pool) = lanes.first().and_then(|l| l.slab.vmm_pool.as_ref()) {
+                    let st = crate::flint::gpu::FlintKernels::global(&g.dev)?.stream.get();
+                    for v in evict {
+                        pool.truncate(v, 0, st)?;
+                    }
+                    pool.privatize_past(lane, keep_rows, st)?;
+                    if want_rows > 0 {
+                        pool.ensure(lane, want_rows)?;
+                    }
+                }
+            }
+            Op::VmmFork { src, dst, reuse, want_rows, evict, copy_df2 } => {
+                let slab = std::sync::Arc::clone(&lanes[dst].slab);
+                if let Some(pool) = slab.vmm_pool.as_ref() {
+                    let st = crate::flint::gpu::FlintKernels::global(&g.dev)?.stream.get();
+                    for v in evict {
+                        pool.truncate(v, 0, st)?;
+                    }
+                }
+                let _ = slab.vmm_fork_from(&g.dev, src, dst, reuse, want_rows)?;
+                lanes[dst].pos = reuse;
+                if copy_df2 {
+                    if let Some((df2, _, dfl)) = df2_state.as_mut() {
+                        let (src_ref, dst_mut) = if src < dst {
+                            let (a, b) = dfl.split_at_mut(dst);
+                            (&a[src], &mut b[0])
+                        } else {
+                            let (a, b) = dfl.split_at_mut(src);
+                            (&b[0], &mut a[dst])
+                        };
+                        df2.copy_lane(src_ref, dst_mut, reuse)?;
+                    }
+                    if let Some(ref trk) = ws.hidraft {
+                        let st = crate::flint::gpu::FlintKernels::global(&g.dev)?.stream.get();
+                        trk.copy_lane_means(st, src, dst)?;
+                    }
+                }
             }
             Op::Shutdown => return Ok(()),
         }

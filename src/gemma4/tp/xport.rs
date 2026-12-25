@@ -241,12 +241,20 @@ impl G4Xport {
                 // Decode/verify frames (<= SINGLE_CAP_BYTES, or world-2 <= 1 MiB slot) execute directly on
                 // `raw_stream` (100% CUDA-Graph capturable!). Wide eager frames that exceed single-stage
                 // bridge via hardware events onto `stream` so `all_reduce_raw` can use `Path::Pipe` safely.
+                let wire_b16 = rdma.wire_bf16_on() && n % 4 == 0;
                 let slot_cap = if self.world == 2 { crate::tp_xport::EPOCH_FLOATS * 4 } else { SINGLE_CAP_BYTES };
-                if !raw_stream.is_null() && n * 4 > slot_cap {
+                let eff_bytes = if wire_b16 { n * 2 } else { n * 4 };
+                if !raw_stream.is_null() && eff_bytes > slot_cap {
                     stream_order(raw_stream, stream.stream, ev_in)?;
-                    rdma.all_reduce_raw(std::ptr::null_mut(), stream, base, n, wide_row)?;
+                    if wire_b16 {
+                        rdma.all_reduce_raw_b16(std::ptr::null_mut(), stream, base, n, wide_row)?;
+                    } else {
+                        rdma.all_reduce_raw(std::ptr::null_mut(), stream, base, n, wide_row)?;
+                    }
                     stream_order(stream.stream, raw_stream, ev_out)?;
                     Ok(())
+                } else if wire_b16 {
+                    rdma.all_reduce_raw_b16(raw_stream, stream, base, n, wide_row)
                 } else {
                     rdma.all_reduce_raw(raw_stream, stream, base, n, wide_row)
                 }

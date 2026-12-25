@@ -183,7 +183,7 @@ pub fn calib_igs(
              { let mut p = ptrs.clone(); p.sort(); p.dedup(); p.len() }, weights.len());
     gpu.igs_arm(&ptrs);
     let mut pool = Pool::new(gpu.gptq_dev().clone());
-    let mut state = gpu.new_batch_state(1, 1, seqlen);
+    let mut state = gpu.new_batch_state(1, 1, seqlen)?;
     let nl = cfg.num_layers;
     for s in 0..sample_count {
         gpu.zero_slot_state(&mut state, 0, seqlen);

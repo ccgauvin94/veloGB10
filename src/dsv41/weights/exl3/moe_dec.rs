@@ -35,6 +35,8 @@ pub struct MdArgs {
     /// leg PF1: 1 = the combine OVERWRITES y (writes 0 + sum: a zeroed y's bits without a memset before the call)
     pub ow: i32,
     pub pad: i32,
+    /// Decoupled PDL (`arXiv:2612.16928` §3.3): optional device pointer to `[dim/128]` ready flags (`0` = off).
+    pub dpdl_rdy: u64,
 }
 
 /// The device's view of the geometry: the routing-header size (the block is header + 6 B per expert, 128-aligned).
@@ -218,6 +220,14 @@ pub fn run(l: &Launch, t: &MoeTable, ts: Option<&MoeTable>, w: &MoeWeight, sh: O
 #[allow(clippy::too_many_arguments)]
 pub fn run_ow(l: &Launch, t: &MoeTable, ts: Option<&MoeTable>, w: &MoeWeight, sh: Option<&MoeWeight>, x: &Act, route: &Route, y: &Act, s: Scratch,
               overwrite: bool) -> Result<()> {
+    run_ow_dpdl(l, t, ts, w, sh, x, route, y, s, overwrite, 0)
+}
+
+/// `run_ow` with optional Decoupled PDL per-128-col ready-flag array (`dpdl_rdy != 0` publishes
+/// `dpdl_rdy[cb] = 1` with `st.release.gpu` as each 128-float output block completes combine).
+#[allow(clippy::too_many_arguments)]
+pub fn run_ow_dpdl(l: &Launch, t: &MoeTable, ts: Option<&MoeTable>, w: &MoeWeight, sh: Option<&MoeWeight>, x: &Act, route: &Route, y: &Act, s: Scratch,
+                   overwrite: bool, dpdl_rdy: u64) -> Result<()> {
     ensure!(!overwrite || sh.is_some(), "moe {}: overwrite needs the shared expert (every block of every row written)", w.layer);
     let rows = x.rows;
     ensure!(rows >= 1 && rows <= 32, "decode MoE: {rows} rows");
@@ -251,7 +261,7 @@ pub fn run_ow(l: &Launch, t: &MoeTable, ts: Option<&MoeTable>, w: &MoeWeight, sh
         ncb: t.ncb as i32, kmax, kmin,
         slot: slot_gu as i32, ns: ns_gu as i32, wreg: wreg as i32, sms: sm_count(),
         chain: if with_chain { b + lay.chain as u64 } else { 0 },
-        ow: overwrite as i32, pad: 0,
+        ow: overwrite as i32, pad: 0, dpdl_rdy,
     };
     CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // PM1: the short-CTA structure (19_*) for the shapes it serves (measured dispatch; same bits)

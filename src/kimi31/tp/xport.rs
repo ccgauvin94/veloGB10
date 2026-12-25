@@ -210,6 +210,46 @@ impl Xport {
         }
     }
 
+    /// Decoupled PDL (`arXiv:2612.16928` §3.3): returns GPU `dpdl_rdy` pointer iff consumer-fused
+    /// `all_reduce_k31_resnorm_dpdl_raw` will execute via 1-RTT per-slice DPDL stage.
+    pub fn dpdl_rdy_for_k31_resnorm(&self, dim: usize, batch: usize, n_slices: usize) -> Option<u64> {
+        let n = batch * dim;
+        if self.world <= 1 || batch == 0 || dim % 4 != 0 || dim > 8192 {
+            return None;
+        }
+        match &self.kind {
+            Kind::Rdma { rdma, .. } if rdma.can_fuse_k31_bf16(n) => rdma.dpdl_rdy_for(n, 2, n_slices),
+            _ => None,
+        }
+    }
+
+    /// K10+W5-B + Decoupled PDL (`arXiv:2612.16928`): Consumer-fused BF16 Stage + Collect + RMSNorm
+    /// with per-slice Decoupled PDL stage (`dpdl_slices > 0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn all_reduce_k31_resnorm_dpdl_raw(
+        &self,
+        compute_stream: sys::CUstream,
+        normed: u64,
+        residual: u64,
+        local: u64,
+        w_norm: u64,
+        dim: usize,
+        batch: usize,
+        eps: f32,
+        round_norm_bf16: bool,
+        pf_ptr: u64,
+        pf_bytes: u32,
+        dpdl_slices: usize,
+    ) -> Result<bool> {
+        match &self.kind {
+            Kind::Rdma { rdma, .. } if self.world > 1 => rdma.all_reduce_k31_resnorm_dpdl_raw(
+                compute_stream, normed, residual, local, w_norm, dim, batch, eps, round_norm_bf16,
+                pf_ptr, pf_bytes, dpdl_slices,
+            ),
+            _ => Ok(false),
+        }
+    }
+
     /// K10+W5-B: Consumer-fused BF16 Stage + Collect + optional ResidualAdd + BF16 RMSNorm
     /// + interruptible RDMA-wait L2 prefetch of `[pf_ptr, pf_ptr + pf_bytes)`.
     #[allow(clippy::too_many_arguments)]

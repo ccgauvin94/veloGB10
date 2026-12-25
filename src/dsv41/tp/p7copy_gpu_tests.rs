@@ -155,7 +155,7 @@ fn dsv41_p7copy_gpu_slice_wideverify1_and_copypf1_exactness_and_speed() {
     m.load_stages(&src).expect("load_stages");
     let mut sp = TpSpec::new(&m, &comm, &cs, so.lanes).expect("TpSpec::new");
     sp.pen = Some(super::pen::Pen::new(&g, so.lanes, cfg.vocab, 0, cfg.vocab).expect("Pen::new"));
-    let mut s = TpServe::new(m, sp, &so, CedMode::Ced);
+    let mut s = TpServe::new(m, sp, &so, CedMode::Ced).expect("TpServe::new");
 
     // =========================================================================
     // 1. WIDEVERIFY1 (16-row / 15-copy) Greedy Bit-Identity + O(1) Rollbacks
@@ -209,7 +209,7 @@ fn dsv41_p7copy_gpu_slice_wideverify1_and_copypf1_exactness_and_speed() {
             cd.finish_request(0, &fake_turn);
             s.sp.copy = Some(cd);
 
-            let d = s.exec(Op::Round { nl: 1, mask: 1, copy: true, sup_mask: 0, obs: None }, None).expect("16-row WIDEVERIFY1 round");
+            let d = s.exec(Op::Round { nl: 1, mask: 1, copy: true, has_sup: false, obs: None }, None).expect("16-row WIDEVERIFY1 round");
             let em = &d.chains[0];
             assert_eq!(em.len(), acc + 1, "p0={p0} acc={acc}: expected {} emitted tokens, got {}", acc + 1, em.len());
             assert_eq!(em.as_slice(), &oracle_toks[1..=acc + 1], "p0={p0} acc={acc}: emitted tokens mismatch vs 1-row --mtp off");
@@ -476,7 +476,7 @@ fn dsv41_p7copy_gpu_slice_wideverify1_and_copypf1_exactness_and_speed() {
 
                     // Verify normal DSpark round continues cleanly right after the mismatch rollback!
                     s.sp.copy = None;
-                    let follow = s.exec(Op::Round { nl: 1, mask: 1, copy: false, sup_mask: 0, obs: None }, None).expect("post-stretch DSpark round");
+                    let follow = s.exec(Op::Round { nl: 1, mask: 1, copy: false, has_sup: false, obs: None }, None).expect("post-stretch DSpark round");
                     assert!(!follow.chains[0].is_empty());
                 }
                 crate::rprintln!("[p7copy-gpu] COPYPF1 mid-stretch mismatch rollbacks verified bit-for-bit at a=[0, 3, 19, 77] + clean DSpark continuation");
@@ -539,7 +539,7 @@ fn dsv41_p7copy_gpu_slice_wideverify1_and_copypf1_exactness_and_speed() {
             let mut out = vec![first];
             let mut rounds = 0usize;
             while out.len() < gen_target {
-                let d = s.exec(Op::Round { nl: 1, mask: 1, copy: false, sup_mask: 0, obs: None }, None).unwrap();
+                let d = s.exec(Op::Round { nl: 1, mask: 1, copy: false, has_sup: false, obs: None }, None).unwrap();
                 out.extend_from_slice(&d.chains[0]);
                 rounds += 1;
             }
@@ -576,7 +576,7 @@ fn dsv41_p7copy_gpu_slice_wideverify1_and_copypf1_exactness_and_speed() {
                     if let Some(cd_mut) = s.sp.copy.as_mut() {
                         cd_mut.cfg.start_w = cur_w.min(max_w);
                     }
-                    let d = s.exec(Op::Round { nl: 1, mask: 1, copy: true, sup_mask: 0, obs: None }, None).unwrap();
+                    let d = s.exec(Op::Round { nl: 1, mask: 1, copy: true, has_sup: false, obs: None }, None).unwrap();
                     out.extend_from_slice(&d.chains[0]);
                     rounds += 1;
                     cur_w = (cur_w * 2).min(max_w);
@@ -706,13 +706,13 @@ fn dsv41_p7copy_gpu_slice_wideverify1_and_copypf1_exactness_and_speed() {
                 // round, verifying `TpForward::truncate` returns cleanly without setting `fwd.dead = true`!):
                 assert!(handle.submit(Job {
                     prompt: pa, max_new: 25, sampling: samp.clone(), seed: 1, min_tokens: 0, ignore_eos: true,
-                    starts_in_think: false, think_budget: None, schema: None,
+                    starts_in_think: false, think_budget: None, schema: None, logprobs: None,
                     cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)), tx: tx_a, score: false,
                     vl_types: Vec::new(), vl_images: Vec::new(), image_spans: Vec::new(),
                 }).is_ok());
                 assert!(handle.submit(Job {
                     prompt: pb, max_new: 24, sampling: samp, seed: 1, min_tokens: 0, ignore_eos: true,
-                    starts_in_think: false, think_budget: None, schema: None,
+                    starts_in_think: false, think_budget: None, schema: None, logprobs: None,
                     cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)), tx: tx_b, score: false,
                     vl_types: Vec::new(), vl_images: Vec::new(), image_spans: Vec::new(),
                 }).is_ok());

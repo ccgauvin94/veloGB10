@@ -19,7 +19,7 @@ __device__ __forceinline__ void gqa_splitk_tq_gq_impl(
     const int gqa_ratio = nh / nkv;
     const int stride  = (int)(bs_packed & 0xFFFFF);
     const int ns_grid = (int)((bs_packed >> 20) & 0x3F);
-    const int B       = (int)((bs_packed >> 26) & 0x3F);
+    const int B       = (int)((bs_packed >> 52) & 0xFF);
 
     const int blk = blockIdx.x;
     // R2.1: b INNERMOST => the B verify columns of one (kvh, split) are co-scheduled and share the
@@ -257,7 +257,7 @@ extern "C" __global__ void gqa_attn_splitk_tq_dbg_scores(
     const int hd  = TQ_HD;
     const int gqa_ratio = nh / nkv;
     const int stride  = (int)(bs_packed & 0xFFFFF);
-    const int B       = (int)((bs_packed >> 26) & 0x3F);
+    const int B       = (int)((bs_packed >> 52) & 0xFF);
     const int blk = blockIdx.x;
     if (blk >= B * nh) return;
     const int b = blk / nh;
@@ -339,7 +339,7 @@ __device__ __forceinline__ void gqa_splitk_gq_impl(
     const int gqa_ratio = nh / nkv;
     const int stride  = (int)(bs_packed & 0xFFFFF);
     const int ns_grid = (int)((bs_packed >> 20) & 0x3F);
-    const int B       = (int)((bs_packed >> 26) & 0x3F);
+    const int B       = (int)((bs_packed >> 52) & 0xFF);
     // F0: the q row pitch (bits 32-51) — the fused qkv mtot for offset views, nh*hd for packed.
     const long long q_pitch = (bs_packed >> 32) & 0xFFFFF;
 
@@ -504,7 +504,7 @@ extern "C" __global__ void gqa_attn_splitk_gq(
 
 // ================== gqa_attn_verify_e (F8/C: trunk GQA verify attention on tensor cores) =====
 // F9: keep in sync with gpu.rs MAX_VERIFY (attn_dispatch debug_asserts the match).
-#define GVE_MAX_VERIFY 16
+#define GVE_MAX_VERIFY 128
 //
 // The bf16 splitk (gqa_attn_splitk_gq) computes q·k and p·v on SCALAR cores: at 30K ctx it ran
 // 2x over the KV roofline (17.6 ms/step TP2; ~580 ms at 290K), ALU-bound on the per-lane dot.
@@ -550,7 +550,7 @@ __device__ __forceinline__ void gve_impl(
     const int nkv = nh_packed & 0x3FF;
     const int stride  = (int)(bs_packed & 0xFFFFF);
     const int ns_grid = (int)((bs_packed >> 20) & 0x3F);
-    const int B       = (int)((bs_packed >> 26) & 0x3F);
+    const int B       = (int)((bs_packed >> 52) & 0xFF);
     const long long q_pitch = (bs_packed >> 32) & 0xFFFFF;
     const float scale = 1.0f / sqrtf((float)HDT);
     const int QG = nh / nkv, NQ = B * QG;           // row groups: gridDim.z = ceil(NQ/48)
@@ -736,7 +736,7 @@ __device__ __forceinline__ void gve_k8v8_impl(
     const int nkv = nh_packed & 0x3FF;
     const int stride  = (int)(bs_packed & 0xFFFFF);
     const int ns_grid = (int)((bs_packed >> 20) & 0x3F);
-    const int B       = (int)((bs_packed >> 26) & 0x3F);
+    const int B       = (int)((bs_packed >> 52) & 0xFF);
     const long long q_pitch = (bs_packed >> 32) & 0xFFFFF;
     const float scale = 1.0f / sqrtf((float)HDT);
     const int QG = nh / nkv, NQ = B * QG;           // row groups: gridDim.z = ceil(NQ/48)
@@ -985,7 +985,7 @@ __device__ __forceinline__ void gve_p3_impl(
     const int nkv = nh_packed & 0x3FF;
     const int stride  = (int)(bs_packed & 0xFFFFF);
     const int ns_grid = (int)((bs_packed >> 20) & 0x3F);
-    const int B       = (int)((bs_packed >> 26) & 0x3F);
+    const int B       = (int)((bs_packed >> 52) & 0xFF);
     const long long q_pitch = (bs_packed >> 32) & 0xFFFFF;
     const float scale = 1.0f / sqrtf((float)HDT);
     const int QG = nh / nkv, NQ = B * QG;           // row groups: gridDim.z = ceil(NQ/48)

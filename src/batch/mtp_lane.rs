@@ -7,17 +7,20 @@ use super::*;
 impl BatchScheduler {
     pub(super) fn mtp_lane_step(&mut self, i: usize) -> bool {
         crate::tel::note_step();   // A.2: per-step interval for the status route (lock-free)
-        // Fork-then-chain tree path (opt-in): rescues the chain-killing first-token miss.
-        if self.tree_draft && self.mtp.depth() >= 3 {
+        // Fork-then-chain tree path (opt-in): rescues the chain-killing first-token miss (unconstrained only).
+        if self.tree_draft && self.mtp.depth() >= 3 && !self.lanes[i].as_ref().unwrap().is_schema_armed() {
             return self.mtp_tree_step(i);
         }
         let h = self.gpu.mtp_hidden_width();   // backbone hidden width (hc streams on qwen4_exp)
-        let depth = self.mtp.depth();
+        let mut depth = self.mtp.depth();
+        if let Some(mgr) = self.gpu.moe_tier.as_ref() {
+            let rec_k = mgr.recommend_spec_depth(1, depth.saturating_sub(1), 18.0, 0.4, 0.25);
+            depth = (1 + rec_k).clamp(2, depth);
+        }
         let phys = self.lanes[i].as_ref().unwrap().phys;
         let snapshot = self.mtp_snapshot_slot;
         let kv_stride = self.kv_stride;
-        let mtp_kc_ptr = *self.mtp_kc[phys].device_ptr();
-        let mtp_vc_ptr = *self.mtp_vc[phys].device_ptr();
+        let (mtp_kc_ptr, mtp_vc_ptr, mtp_qsa_ptr) = self.mtp_slot_ptrs(phys);
         let h_save_ptr = *self.mtp_h_save.as_ref().unwrap().device_ptr();
         let cur_ptr = *self.mtp_cur_hidden.as_ref().unwrap().device_ptr();
 
@@ -38,9 +41,18 @@ impl BatchScheduler {
             (l.rep_penalty, l.presence_penalty, l.frequency_penalty, l.has_penalty())
         };
         let history: Vec<u32> = self.lanes[i].as_ref().unwrap().history.clone();
-        // W2: the lane's compiled schema + its current FSM state (None/0 = unconstrained).
-        let lane_schema = self.lanes[i].as_ref().unwrap().schema.clone();
-        let lane_schema_state = self.lanes[i].as_ref().unwrap().schema_state;
+        // Wave D2: armed JSON-schema FSM + optional deferred arm token (unlocks T > 0 schema + MTP!).
+        let (lane_schema, lane_schema_state, defer_tok) = {
+            let l = self.lanes[i].as_ref().unwrap();
+            let s = if l.is_schema_armed() { l.schema.clone() } else { None };
+            (s, l.schema_state, l.schema_defer_tok())
+        };
+        // W2 + Wave D2: armed JSON-schema FSM state (None when unconstrained or still deferred inside `<think>`).
+        let (lane_schema, lane_schema_state, defer_tok) = {
+            let l = self.lanes[i].as_ref().unwrap();
+            let s = if l.is_schema_armed() { l.schema.clone() } else { None };
+            (s, l.schema_state, l.schema_defer_tok())
+        };
 
         // h_save = h_prev (hidden at main_pos-1); saved for the post-accept re-prime step k=0.
         self.gpu.copy_hidden_col(h_save_ptr, &self.mtp_h_prev[phys], 0);
@@ -64,20 +76,38 @@ impl BatchScheduler {
         // readback never picks a draft). Zero effect when the step dump is off.
         let cov_on = self.cov_trace;
         let mut cov_draft_topk: Vec<Vec<(u32, f32)>> = Vec::new();
-        self.gpu.copy_hidden_col(cur_ptr, &self.mtp_h_prev[phys], 0);
+        let (mtp_kc_slab, mtp_vc_slab, mtp_qsa_slab) = self.mtp_slab_ptrs();
+        let use_graphed_mtp = mtp_kc_slab != 0 && mtp_vc_slab != 0;
+        if use_graphed_mtp {
+            let cur_batch_ptr = *self.gpu.mtp_draft_cur_buf().device_ptr() as u64;
+            self.gpu.copy_hidden_col(cur_batch_ptr, &self.mtp_h_prev[phys], 0);
+        } else {
+            self.gpu.copy_hidden_col(cur_ptr, &self.mtp_h_prev[phys], 0);
+        }
         let mut drafts: Vec<u32> = Vec::with_capacity(depth - 1);
         let mut cur_tok = committed_tok as i32;
         let mut dpos = mtp_pos;
         for _ in 0..depth - 1 {
-            let m = self.gpu.mtp_draft_step(
-                &mut self.pool, self.mtp_cur_hidden.as_ref().unwrap(), cur_tok, dpos,
-                mtp_kc_ptr, mtp_vc_ptr, kv_stride);
-            self.gpu.copy_hidden_col(cur_ptr, &m, 0);
-            self.pool.release_bf16(m, h);
-            cur_tok = self.gpu.argmax_hidden(&mut self.pool, self.mtp_cur_hidden.as_ref().unwrap()) as i32;
-            if cov_on {
-                cov_draft_topk.push(
-                    self.gpu.topk_hidden_kv(&mut self.pool, self.mtp_cur_hidden.as_ref().unwrap(), 8));
+            if use_graphed_mtp {
+                let (next_toks, cov_step) = self.gpu.mtp_draft_step_argmax_batch(
+                    &mut self.pool, &[cur_tok], &[dpos as i32], &[phys as i32],
+                    mtp_kc_slab, mtp_vc_slab, mtp_qsa_slab, kv_stride, cov_on,
+                );
+                cur_tok = next_toks[0] as i32;
+                if let Some(cs) = cov_step {
+                    cov_draft_topk.push(cs.into_iter().next().unwrap_or_default());
+                }
+            } else {
+                let m = self.gpu.mtp_draft_step_qsa(
+                    &mut self.pool, self.mtp_cur_hidden.as_ref().unwrap(), cur_tok, dpos,
+                    mtp_kc_ptr, mtp_vc_ptr, mtp_qsa_ptr, kv_stride);
+                self.gpu.copy_hidden_col(cur_ptr, &m, 0);
+                self.pool.release_bf16(m, h);
+                cur_tok = self.gpu.argmax_hidden(&mut self.pool, self.mtp_cur_hidden.as_ref().unwrap()) as i32;
+                if cov_on {
+                    cov_draft_topk.push(
+                        self.gpu.topk_hidden_kv(&mut self.pool, self.mtp_cur_hidden.as_ref().unwrap(), 8));
+                }
             }
             // PROMPT-LOOKUP OVERRIDE (see mtp_lane_step's twin logic in gpu.rs::bench_accept). If the
             // last `ngram` tokens recur earlier in this lane's context, propose the token that followed
@@ -98,6 +128,9 @@ impl BatchScheduler {
         }
 
         // ---- Verify [committed_tok, drafts...] on the main model at positions main_pos.. ----
+        if crate::numerics::numerics_bitwise() && self.gpu.kv_sealkv() {
+            drafts.truncate(super::df2::sealkv_bitwise_max_cols(main_pos).saturating_sub(1));
+        }
         let round_ms = step_t0.elapsed().as_secs_f32() * 1e3;
         let mut verify_input = vec![committed_tok];
         verify_input.extend(drafts.iter().copied());
@@ -148,6 +181,7 @@ impl BatchScheduler {
         };
         let relax_on = !cov_on && schema_valid.is_none()
             && self.gpu.spec_relax_packed().0 != 0 && self.gpu.spec_verify_block_enabled();
+        let use_gdn_ro = !cov_on && self.gpu.gdn_forest_replay_enabled();
         let (preds, vout, cov_tgt, relax_res) = if cov_on {
             let (logits, vout) = self.gpu.verify_forward_keep_logits(
                 &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
@@ -180,22 +214,35 @@ impl BatchScheduler {
         } else if relax_on {
             let qprobs = vec![1.0f32; drafts.len()];
             let seeds = vec![0u32; verify_input.len()];
-            let (vsample, vout) = self.gpu.verify_forward_sample(
-                &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
-                Some(snapshot), penalty, &drafts, &qprobs,
-                0.0f32, 1usize, 1.0f32, 0.0f32, &seeds, None);
+            let (vsample, vout) = if use_gdn_ro {
+                self.gpu.verify_forward_sample_ro(
+                    &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
+                    Some(snapshot), penalty, &drafts, &qprobs,
+                    0.0f32, 1usize, 1.0f32, 0.0f32, &seeds, None)
+            } else {
+                self.gpu.verify_forward_sample(
+                    &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
+                    Some(snapshot), penalty, &drafts, &qprobs,
+                    0.0f32, 1usize, 1.0f32, 0.0f32, &seeds, None)
+            };
             let (na, bn) = vsample.block_result.expect("mtp relax_on requires block_result");
             (Vec::new(), vout, None, Some((na, bn)))
         } else {
-            let (preds, vout) = self.gpu.verify_forward(
-                &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
-                Some(snapshot), penalty);
+            let (preds, vout) = if use_gdn_ro {
+                self.gpu.verify_forward_ro(
+                    &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
+                    Some(snapshot), penalty)
+            } else {
+                self.gpu.verify_forward(
+                    &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
+                    Some(snapshot), penalty)
+            };
             (preds, vout, None, None)
         };
         let verify_ms = verify_t0.elapsed().as_secs_f32() * 1e3;
 
         // ---- Accept longest prefix (exact argmax by default, or opt-in relaxed greedy). ----
-        let (mut nacc, bonus) = if let Some((na, bn)) = relax_res {
+        let (mut nacc, mut bonus) = if let Some((na, bn)) = relax_res {
             (na, bn)
         } else {
             let mut na = 0usize;
@@ -208,15 +255,17 @@ impl BatchScheduler {
             }
             (na, preds[na])
         };
-
-        // ---- GDN rollback on partial reject: restore S1 (the checkpoint — no second forward). ----
-        // vout column nacc is the hidden at the last accepted position, valid in both cases.
-        if nacc + 1 != depth {
-            // Restore the state as of the LAST ACCEPTED column, not column 0. Checkpoint slots are
-            // contiguous: slot (snapshot + t) holds the post-state of verify column t.
-            self.gpu.copy_gdn_slot(&self.state, snapshot + nacc, phys);
+        // Wave D2: if a deferred schema's arm token (`</think>`) appeared in accepted drafts,
+        // truncate right at that token so no unmasked post-`</think>` tokens escape!
+        if let Some(dt) = defer_tok {
+            if let Some(pos) = drafts[..nacc].iter().position(|&t| t == dt) {
+                nacc = pos;
+                bonus = dt;
+            }
         }
-        self.record_decode_ring_ckpts(phys, main_pos, nacc, snapshot);
+
+        // ---- Zero-checkpoint read-only GDN commit/defer (or legacy rollback). ----
+        self.commit_gdn_chain_step(phys, main_pos, nacc, depth, snapshot, use_gdn_ro, false);
 
         // h_prev = hidden at the last accepted position (vout column nacc).
         self.gpu.copy_hidden_col(*self.mtp_h_prev[phys].device_ptr(), &vout, nacc);
@@ -227,20 +276,33 @@ impl BatchScheduler {
         // once per accepted position — the causal-append attention makes column k see the KV that
         // columns < k just wrote, exactly as in the multi-token verify.
         let n_rp = nacc + 1;
-        let rp_hidden = self.pool.get_bf16(h * n_rp);
-        let rp_ptr = *rp_hidden.device_ptr();
         let mut rp_toks: Vec<u32> = Vec::with_capacity(n_rp);
-        self.gpu.copy_hidden_col(rp_ptr, self.mtp_h_save.as_ref().unwrap(), 0);
         rp_toks.push(committed_tok);
-        // vout columns 0..nacc-1 are CONTIGUOUS — one dtod for the whole accepted prefix.
-        self.gpu.copy_hidden_cols(rp_ptr + (h * 2) as u64, &vout, 0, nacc);
         for k in 1..=nacc {
             rp_toks.push(drafts[k - 1]);
         }
-        self.gpu.mtp_reprime(&mut self.pool, &rp_hidden, &rp_toks, main_pos - 1,
-                             mtp_kc_ptr, mtp_vc_ptr, kv_stride);
-        self.pool.release_bf16(rp_hidden, h * n_rp);
-        self.pool.release_bf16(vout, h * depth);
+        if use_graphed_mtp {
+            let rp_ptr = *self.gpu.mtp_draft_cur_buf().device_ptr() as u64;
+            self.gpu.copy_hidden_col(rp_ptr, self.mtp_h_save.as_ref().unwrap(), 0);
+            self.gpu.copy_hidden_cols(rp_ptr + (h * 2) as u64, &vout, 0, nacc);
+            // Release vout BEFORE graphed mtp_reprime_batch so pool pointers never alias vout!
+            self.pool.release_bf16(vout, h * depth);
+            let rp_pos: Vec<i32> = (0..n_rp).map(|k| (main_pos - 1 + k) as i32).collect();
+            let rp_slots = vec![phys as i32; n_rp];
+            self.gpu.mtp_reprime_batch(
+                &mut self.pool, None, &rp_toks, &rp_pos, &rp_slots,
+                mtp_kc_slab, mtp_vc_slab, mtp_qsa_slab, kv_stride,
+            );
+        } else {
+            let rp_hidden = self.pool.get_bf16(h * n_rp);
+            let rp_ptr = *rp_hidden.device_ptr();
+            self.gpu.copy_hidden_col(rp_ptr, self.mtp_h_save.as_ref().unwrap(), 0);
+            self.gpu.copy_hidden_cols(rp_ptr + (h * 2) as u64, &vout, 0, nacc);
+            self.gpu.mtp_reprime_qsa(&mut self.pool, &rp_hidden, &rp_toks, main_pos - 1,
+                                 mtp_kc_ptr, mtp_vc_ptr, mtp_qsa_ptr, kv_stride);
+            self.pool.release_bf16(rp_hidden, h * n_rp);
+            self.pool.release_bf16(vout, h * depth);
+        }
 
         // ---- Emit accepted drafts + bonus, honoring EOS and max_new. ----
         //
@@ -255,12 +317,12 @@ impl BatchScheduler {
         for &d in drafts.iter().take(nacc) {
             if generated + new_toks.len() >= max_new { break; }
             new_toks.push(d);
-            if eos.contains(&d) && !ignore_eos && generated + new_toks.len() >= min_new { hit_eos = true; break; }
+            if eos.contains(&d) && crate::request_opts::eos_stop_allowed(generated + new_toks.len() - 1, min_new, ignore_eos) { hit_eos = true; break; }
         }
         // Bonus (the greedy next token after the last accepted position) — always progress.
         if !hit_eos && generated + new_toks.len() < max_new {
             new_toks.push(bonus);
-            if eos.contains(&bonus) && !ignore_eos && generated + new_toks.len() >= min_new { hit_eos = true; }
+            if eos.contains(&bonus) && crate::request_opts::eos_stop_allowed(generated + new_toks.len() - 1, min_new, ignore_eos) { hit_eos = true; }
         }
 
         let emit_count = new_toks.len();
@@ -359,6 +421,9 @@ impl BatchScheduler {
         self.mtp_stat_verify_fwds += 1;
         // Feed the auto-policy: it needs tokens-per-step to decide whether MTP is still paying.
         self.mtp.record_step(drafts.len() as u64, nacc as u64, emit_count as u64);
+        if let Some(mgr) = self.gpu.moe_tier.as_ref() {
+            mgr.observe_spec_round(nacc, drafts.len());
+        }
         self.log_draft_step(i, main_pos, committed_tok, &drafts, &preds, nacc);
         self.rec_step(SpecStepRec {
             greedy: true, pos: main_pos as u32, drafts: drafts.len() as u32, nacc: nacc as u32,
@@ -437,12 +502,15 @@ impl BatchScheduler {
     pub(super) fn mtp_lane_step_sample(&mut self, i: usize) -> bool {
         crate::tel::note_step();   // A.2: per-step interval for the status route (lock-free)
         let h = self.gpu.mtp_hidden_width();   // backbone hidden width (hc streams on qwen4_exp)
-        let depth = self.mtp.depth();
+        let mut depth = self.mtp.depth();
+        if let Some(mgr) = self.gpu.moe_tier.as_ref() {
+            let rec_k = mgr.recommend_spec_depth(1, depth.saturating_sub(1), 18.0, 0.4, 0.25);
+            depth = (1 + rec_k).clamp(2, depth);
+        }
         let phys = self.lanes[i].as_ref().unwrap().phys;
         let snapshot = self.mtp_snapshot_slot;
         let kv_stride = self.kv_stride;
-        let mtp_kc_ptr = *self.mtp_kc[phys].device_ptr();
-        let mtp_vc_ptr = *self.mtp_vc[phys].device_ptr();
+        let (mtp_kc_ptr, mtp_vc_ptr, mtp_qsa_ptr) = self.mtp_slot_ptrs(phys);
         let h_save_ptr = *self.mtp_h_save.as_ref().unwrap().device_ptr();
         let cur_ptr = *self.mtp_cur_hidden.as_ref().unwrap().device_ptr();
 
@@ -466,6 +534,12 @@ impl BatchScheduler {
             (l.rep_penalty, l.presence_penalty, l.frequency_penalty, l.has_penalty())
         };
         let history: Vec<u32> = self.lanes[i].as_ref().unwrap().history.clone();
+        // Wave D2: armed JSON-schema FSM + optional deferred arm token (unlocks T > 0 schema + MTP!).
+        let (lane_schema, lane_schema_state, defer_tok) = {
+            let l = self.lanes[i].as_ref().unwrap();
+            let s = if l.is_schema_armed() { l.schema.clone() } else { None };
+            (s, l.schema_state, l.schema_defer_tok())
+        };
         // All RNG for this step derives from one key (device column seeds + host accept draws,
         // domain-separated); the lane key advances exactly once per step.
         let step_key = self.lanes[i].as_ref().unwrap().seed;
@@ -478,7 +552,14 @@ impl BatchScheduler {
         // dramatically improving acceptance vs. sampling from the weak 1-layer MTP head.
         // Rejection sampling still corrects the output distribution to match non-MTP sampling.
         let step_t0 = std::time::Instant::now();
-        self.gpu.copy_hidden_col(cur_ptr, &self.mtp_h_prev[phys], 0);
+        let (mtp_kc_slab, mtp_vc_slab, mtp_qsa_slab) = self.mtp_slab_ptrs();
+        let use_graphed_mtp = mtp_kc_slab != 0 && mtp_vc_slab != 0;
+        if use_graphed_mtp {
+            let cur_batch_ptr = *self.gpu.mtp_draft_cur_buf().device_ptr() as u64;
+            self.gpu.copy_hidden_col(cur_batch_ptr, &self.mtp_h_prev[phys], 0);
+        } else {
+            self.gpu.copy_hidden_col(cur_ptr, &self.mtp_h_prev[phys], 0);
+        }
         let mut drafts: Vec<u32> = Vec::with_capacity(depth - 1);
         let mut qprobs: Vec<f32> = Vec::with_capacity(depth - 1);
         let mut cur_tok = committed_tok as i32;
@@ -488,22 +569,58 @@ impl BatchScheduler {
         let cov_on = self.cov_trace;
         let mut cov_draft_topk: Vec<Vec<(u32, f32)>> = Vec::new();
         for _ in 0..depth - 1 {
-            let m = self.gpu.mtp_draft_step(
-                &mut self.pool, self.mtp_cur_hidden.as_ref().unwrap(), cur_tok, dpos,
-                mtp_kc_ptr, mtp_vc_ptr, kv_stride);
-            self.gpu.copy_hidden_col(cur_ptr, &m, 0);
-            self.pool.release_bf16(m, h);
-            let tok = self.gpu.argmax_hidden(&mut self.pool, self.mtp_cur_hidden.as_ref().unwrap());
+            let tok = if use_graphed_mtp {
+                let (next_toks, cov_step) = self.gpu.mtp_draft_step_argmax_batch(
+                    &mut self.pool, &[cur_tok], &[dpos as i32], &[phys as i32],
+                    mtp_kc_slab, mtp_vc_slab, mtp_qsa_slab, kv_stride, cov_on,
+                );
+                if let Some(cs) = cov_step {
+                    cov_draft_topk.push(cs.into_iter().next().unwrap_or_default());
+                }
+                next_toks[0]
+            } else {
+                let m = self.gpu.mtp_draft_step_qsa(
+                    &mut self.pool, self.mtp_cur_hidden.as_ref().unwrap(), cur_tok, dpos,
+                    mtp_kc_ptr, mtp_vc_ptr, mtp_qsa_ptr, kv_stride);
+                self.gpu.copy_hidden_col(cur_ptr, &m, 0);
+                self.pool.release_bf16(m, h);
+                let t = self.gpu.argmax_hidden(&mut self.pool, self.mtp_cur_hidden.as_ref().unwrap());
+                if cov_on {
+                    cov_draft_topk.push(
+                        self.gpu.topk_hidden_kv(&mut self.pool, self.mtp_cur_hidden.as_ref().unwrap(), 8));
+                }
+                t
+            };
             cur_tok = tok as i32;
-            if cov_on {
-                cov_draft_topk.push(
-                    self.gpu.topk_hidden_kv(&mut self.pool, self.mtp_cur_hidden.as_ref().unwrap(), 8));
-            }
             drafts.push(tok);
             qprobs.push(1.0); // greedy draft = point mass
             dpos += 1;
         }
         let round_ms = step_t0.elapsed().as_secs_f32() * 1e3;
+
+        // ---- Wave D2: JSON-schema mask chain at T > 0 (truncate drafts to FSM-valid prefix
+        // so every verify column carries a live non-empty mask; 0 dead columns!). ----
+        let schema_masked = if let Some(ref sm) = lane_schema {
+            let mut st = lane_schema_state;
+            let mut masks: Vec<Option<std::sync::Arc<Vec<u32>>>> = Vec::with_capacity(drafts.len() + 1);
+            masks.push(Some(sm.allowed(st)));
+            let mut valid = 0usize;
+            for &d in &drafts {
+                if let Some(ns) = sm.step(st, d) {
+                    st = ns;
+                    valid += 1;
+                    masks.push(Some(sm.allowed(st)));
+                } else {
+                    break;
+                }
+            }
+            drafts.truncate(valid);
+            qprobs.truncate(valid);
+            self.gpu.set_verify_mask(&masks);
+            true
+        } else {
+            false
+        };
 
         // ---- Build verify penalty (same as greedy). ----
         let verify_penalty = self.make_penalty_drafts(i, &drafts, rep_pen, presence_pen, freq_pen, has_penalty);
@@ -511,25 +628,37 @@ impl BatchScheduler {
         // ---- Build verify input + seeds for spec_verify_b. ----
         let mut verify_input = vec![committed_tok];
         verify_input.extend(drafts.iter().copied());
+        let vlen = verify_input.len();
         // Per-column device seeds, domain-separated from the host accept draws below.
         let verify_seeds: Vec<u32> =
-            (0..depth).map(|j| rng_u32(step_key, RNG_DOM_VERIFY, j)).collect();
+            (0..vlen).map(|j| rng_u32(step_key, RNG_DOM_VERIFY, j)).collect();
 
         // ---- Verify with stochastic output. ----
         let verify_t0 = std::time::Instant::now();
         // PLAN/25 Phase 0: the dump-only top-20 table rides out on `cov_t20` when the step
         // dump is armed (verify_forward_sample's existing t20_out hook).
+        let use_gdn_ro = !cov_on && self.gpu.gdn_forest_replay_enabled();
         let mut cov_t20: Vec<u64> = Vec::new();
-        let (vsample, vout) = self.gpu.verify_forward_sample(
-            &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
-            Some(snapshot), verify_penalty,
-            &drafts, &qprobs, temperature, top_k, top_p, min_p, &verify_seeds,
-            if cov_on { Some(&mut cov_t20) } else { None });
+        let (vsample, vout) = if use_gdn_ro {
+            self.gpu.verify_forward_sample_ro(
+                &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
+                Some(snapshot), verify_penalty,
+                &drafts, &qprobs, temperature, top_k, top_p, min_p, &verify_seeds, None)
+        } else {
+            self.gpu.verify_forward_sample(
+                &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
+                Some(snapshot), verify_penalty,
+                &drafts, &qprobs, temperature, top_k, top_p, min_p, &verify_seeds,
+                if cov_on { Some(&mut cov_t20) } else { None })
+        };
+        if schema_masked {
+            self.gpu.clear_verify_mask();
+        }
         let verify_ms = verify_t0.elapsed().as_secs_f32() * 1e3;
 
         // ---- Speculative rejection sampling accept loop (Sun Alg. 2 block verify / opt-in fast, or Leviathan token). ----
         let mut nacc = 0usize;
-        let mut emitted: Vec<u32> = Vec::with_capacity(depth);
+        let mut emitted: Vec<u32> = Vec::with_capacity(vlen);
         if let Some((na, bn)) = vsample.block_result {
             emitted.extend_from_slice(&drafts[..na]);
             emitted.push(bn);
@@ -553,14 +682,17 @@ impl BatchScheduler {
                 emitted.push(vsample.bonus_tok);
             }
         }
-
-        // ---- GDN rollback on partial reject. ----
-        if nacc + 1 != depth {
-            // Restore the state as of the LAST ACCEPTED column, not column 0. Checkpoint slots are
-            // contiguous: slot (snapshot + t) holds the post-state of verify column t.
-            self.gpu.copy_gdn_slot(&self.state, snapshot + nacc, phys);
+        if let Some(dt) = defer_tok {
+            if let Some(pos) = emitted.iter().position(|&t| t == dt) {
+                if pos < nacc {
+                    nacc = pos;
+                    emitted.truncate(pos + 1);
+                }
+            }
         }
-        self.record_decode_ring_ckpts(phys, main_pos, nacc, snapshot);
+
+        // ---- Zero-checkpoint read-only GDN commit/defer (or legacy rollback). ----
+        self.commit_gdn_chain_step(phys, main_pos, nacc, vlen, snapshot, use_gdn_ro, false);
 
         // ---- h_prev = hidden at the last accepted position (vout column nacc). ----
         self.gpu.copy_hidden_col(*self.mtp_h_prev[phys].device_ptr(), &vout, nacc);
@@ -571,31 +703,45 @@ impl BatchScheduler {
         // replacement token at index nacc is NOT re-primed here — it becomes the next step's
         // committed token and is primed then.
         let n_rp = nacc + 1;
-        let rp_hidden = self.pool.get_bf16(h * n_rp);
-        let rp_ptr = *rp_hidden.device_ptr();
         let mut rp_toks: Vec<u32> = Vec::with_capacity(n_rp);
-        self.gpu.copy_hidden_col(rp_ptr, self.mtp_h_save.as_ref().unwrap(), 0);
         rp_toks.push(committed_tok);
-        // vout columns 0..nacc-1 are CONTIGUOUS — one dtod for the whole accepted prefix.
-        self.gpu.copy_hidden_cols(rp_ptr + (h * 2) as u64, &vout, 0, nacc);
         for k in 1..=nacc {
             rp_toks.push(drafts[k - 1]);
         }
-        self.gpu.mtp_reprime(&mut self.pool, &rp_hidden, &rp_toks, main_pos - 1,
-                             mtp_kc_ptr, mtp_vc_ptr, kv_stride);
-        self.pool.release_bf16(rp_hidden, h * n_rp);
-        self.pool.release_bf16(vout, h * depth);
+        if use_graphed_mtp {
+            let rp_ptr = *self.gpu.mtp_draft_cur_buf().device_ptr() as u64;
+            self.gpu.copy_hidden_col(rp_ptr, self.mtp_h_save.as_ref().unwrap(), 0);
+            self.gpu.copy_hidden_cols(rp_ptr + (h * 2) as u64, &vout, 0, nacc);
+            // Release vout BEFORE graphed mtp_reprime_batch so pool pointers never alias vout!
+            self.pool.release_bf16(vout, h * vlen);
+            let rp_pos: Vec<i32> = (0..n_rp).map(|k| (main_pos - 1 + k) as i32).collect();
+            let rp_slots = vec![phys as i32; n_rp];
+            self.gpu.mtp_reprime_batch(
+                &mut self.pool, None, &rp_toks, &rp_pos, &rp_slots,
+                mtp_kc_slab, mtp_vc_slab, mtp_qsa_slab, kv_stride,
+            );
+        } else {
+            let rp_hidden = self.pool.get_bf16(h * n_rp);
+            let rp_ptr = *rp_hidden.device_ptr();
+            self.gpu.copy_hidden_col(rp_ptr, self.mtp_h_save.as_ref().unwrap(), 0);
+            self.gpu.copy_hidden_cols(rp_ptr + (h * 2) as u64, &vout, 0, nacc);
+            self.gpu.mtp_reprime_qsa(&mut self.pool, &rp_hidden, &rp_toks, main_pos - 1,
+                                 mtp_kc_ptr, mtp_vc_ptr, mtp_qsa_ptr, kv_stride);
+            self.pool.release_bf16(rp_hidden, h * n_rp);
+            self.pool.release_bf16(vout, h * vlen);
+        }
 
         // ---- Emit accepted tokens + replacement/bonus, honoring EOS and max_new. ----
         let mut hit_eos = false;
         let mut to_emit: Vec<u32> = Vec::with_capacity(emitted.len());
         for &t in &emitted {
             to_emit.push(t);
-            if eos.contains(&t) && !ignore_eos && generated + to_emit.len() >= min_new { hit_eos = true; break; }
+            if eos.contains(&t) && crate::request_opts::eos_stop_allowed(generated + to_emit.len() - 1, min_new, ignore_eos) { hit_eos = true; break; }
             if generated + to_emit.len() >= max_new { break; }
         }
         let emit_count = to_emit.len();
-        let finished = hit_eos || generated + emit_count >= max_new;
+        let schema_done = self.schema_advance(i, &to_emit);
+        let finished = hit_eos || generated + emit_count >= max_new || schema_done;
 
         // Same as the greedy path: the verify FED [committed_tok] ++ drafts[..nacc], and the GDN state
         // was rolled back to the last accepted column. On a rejection the REPLACEMENT token emitted at
@@ -635,6 +781,9 @@ impl BatchScheduler {
         self.mtp_stat_verify_fwds += 1;
         // Feed the auto-policy: it needs tokens-per-step to decide whether MTP is still paying.
         self.mtp.record_step(drafts.len() as u64, nacc as u64, emit_count as u64);
+        if let Some(mgr) = self.gpu.moe_tier.as_ref() {
+            mgr.observe_spec_round(nacc, drafts.len());
+        }
         // preds omitted: the stochastic verify SAMPLES rather than taking an argmax, so there is no
         // greedy per-column prediction to record (the parity gate uses the greedy path anyway).
         self.log_draft_step(i, main_pos, committed_tok, &drafts, &[], nacc);

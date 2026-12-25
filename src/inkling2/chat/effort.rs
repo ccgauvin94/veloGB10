@@ -18,31 +18,53 @@ pub struct Effort {
     pub mapped: Option<String>,
 }
 
-fn name_level(s: &str) -> Option<f64> { NAMES.iter().find(|(n, _)| *n == s).map(|(_, v)| *v) }
+fn name_level(s: &str) -> Option<f64> { NAMES.iter().find(|(n, _)| n.eq_ignore_ascii_case(s)).map(|(_, v)| *v) }
 
 fn one(v: &Value) -> Result<(Value, f64, Option<String>), String> {
     match v {
+        Value::Bool(false) => Ok((
+            Value::String("none".into()),
+            0.0,
+            Some("reasoning_effort=false mapped to \"none\"".into()),
+        )),
         Value::Number(n) => {
             let x = n.as_f64().ok_or("reasoning_effort is not a finite number")?;
-            if !(0.0..=0.99).contains(&x) { return Err(format!("reasoning_effort {x} is outside [0.0, 0.99]")); }
+            if (0.99..=1.0).contains(&x) && x > 0.99 {
+                return Ok((
+                    serde_json::json!(0.99),
+                    0.99,
+                    Some(format!("reasoning_effort {x} clamped to 0.99 (Inkling-2 template max)")),
+                ));
+            }
+            if !(0.0..=0.99).contains(&x) { return Err(format!("reasoning_effort {x} is outside [0.0, 1.0]")); }
             Ok((v.clone(), x, None))
         }
         Value::String(s) => {
             let k = s.trim();
-            if let Some(x) = name_level(k) { return Ok((Value::String(k.to_string()), x, None)); }
+            let kl = k.to_ascii_lowercase();
+            if let Some(x) = name_level(&kl) {
+                let note = (k != kl).then(|| format!("reasoning_effort {k:?} normalized to \"{kl}\""));
+                return Ok((Value::String(kl), x, note));
+            }
             // OpenAI's / this engine's no-think spellings: the template's own off value is "none"
-            if matches!(k.to_ascii_lowercase().as_str(), "off" | "no_think" | "disabled" | "false") {
+            if matches!(kl.as_str(), "off" | "no_think" | "nothink" | "disabled" | "false") {
                 return Ok((Value::String("none".into()), 0.0, Some(format!("reasoning_effort {k:?} mapped to \"none\" (this template's off value)"))));
+            }
+            if matches!(kl.as_str(), "on" | "enabled" | "true") {
+                return Ok((Value::String("high".into()), 0.9, Some(format!("reasoning_effort {k:?} mapped to \"high\""))));
             }
             // a number sent as text
             if let Ok(x) = k.parse::<f64>() {
+                if (0.99..=1.0).contains(&x) && x > 0.99 {
+                    return Ok((serde_json::json!(0.99), 0.99, Some(format!("reasoning_effort {k:?} clamped to 0.99"))));
+                }
                 if (0.0..=0.99).contains(&x) {
                     return Ok((serde_json::json!(x), x, Some(format!("reasoning_effort {k:?} read as the number {x}"))));
                 }
             }
-            Err(format!("reasoning_effort {s:?} is not one of none, minimal, low, medium, high, xhigh, max or a number in [0.0, 0.99]"))
+            Err(format!("reasoning_effort {s:?} is not one of none, minimal, low, medium, high, xhigh, max or a number in [0.0, 1.0]"))
         }
-        _ => Err("reasoning_effort must be a string or a number".into()),
+        _ => Err("reasoning_effort must be a string, number, or boolean".into()),
     }
 }
 

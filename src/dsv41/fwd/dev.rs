@@ -12,9 +12,14 @@ use std::sync::Arc;
 
 pub struct Gpu { pub dev: Arc<CudaDevice>, pub stream: u64 }
 
-/// A device buffer of raw bytes.
-pub struct Buf { pub mem: CudaSlice<u8>, pub bytes: usize }
+/// A device buffer of raw bytes (standard `CudaSlice` or CUDA VMM-backed `KvBuf`).
+pub struct Buf { pub mem: crate::kv_vmm::planes::KvBuf<u8>, pub bytes: usize }
 impl Buf {
+    pub fn from_vmm(view: crate::kv_vmm::planes::KvBuf<u8>) -> Self {
+        use cudarc::driver::DeviceSlice;
+        let bytes = view.as_slice().len();
+        Self { mem: view, bytes }
+    }
     pub fn ptr(&self) -> u64 { *self.mem.device_ptr() }
     pub fn p(&self) -> DevPtr { DevPtr(self.ptr()) }
 }
@@ -23,7 +28,7 @@ pub fn dp<T>(s: &CudaSlice<T>) -> u64 { *s.device_ptr() }
 
 impl Gpu {
     pub fn new() -> Result<Gpu> {
-        let dev = CudaDevice::new(0).context("CUDA device 0")?;
+        let dev = CudaDevice::new(crate::tp::cuda_device_ordinal()).context("CUDA device 0")?;
         crate::dsv41::gpu::load_module(&dev)?;
         let mut st: sys::CUstream = std::ptr::null_mut();
         // flags 0 = CU_STREAM_DEFAULT: a BLOCKING stream (never NonBlocking: AGENTS §2.1)
@@ -48,7 +53,7 @@ impl Gpu {
     pub fn buf(&self, bytes: usize) -> Result<Buf> {
         let n = bytes.max(256);
         let mem = unsafe { self.dev.alloc::<u8>(n) }.context("device alloc")?;
-        let b = Buf { mem, bytes: n };
+        let b = Buf { mem: crate::kv_vmm::planes::KvBuf::owned(mem), bytes: n };
         self.memset(b.ptr(), n, 0)?;
         Ok(b)
     }

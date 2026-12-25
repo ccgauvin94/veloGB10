@@ -44,10 +44,12 @@ impl Df2Round {
         // ---- block input: [anchor, MASK×(B-1)] from the TRUNK's real embed table ----
         let toks: Vec<i32> = [anchor as i32].iter().copied()
             .chain(std::iter::repeat(crate::dflash2::mask_token_id() as i32).take(block() - 1)).collect();
-        self.dev.htod_sync_copy_into(&toks, &mut self.toks_blk)?;
-        if let Some(dw) = &mut self.dwarp {
-            self.dev.htod_sync_copy_into(&dw.host_carry_toks, &mut dw.carry_toks)?;
-            self.dev.htod_sync_copy_into(&dw.host_is_carry, &mut dw.is_carry)?;
+        unsafe {
+            cudarc::driver::result::memcpy_htod_sync(d(&self.toks_blk), &toks).context("toks_blk")?;
+            if let Some(dw) = &self.dwarp {
+                cudarc::driver::result::memcpy_htod_sync(d(&dw.carry_toks), &dw.host_carry_toks).context("carry_toks")?;
+                cudarc::driver::result::memcpy_htod_sync(d(&dw.is_carry), &dw.host_is_carry).context("is_carry")?;
+            }
         }
         self.embed_gather();
         self.dwarp_apply_block_in();
@@ -72,6 +74,11 @@ impl Df2Round {
         }
 
         // ---- borrowed head + top-K on the MASK rows (vocab-parallel when TP fabric attached) ----
+        if matches!(self.head, Some(BorrowedW::Screen2Bit(_))) {
+            self.head_and_top16_at(1, levels());
+            timer.mark(self.stream.stream);
+            timer.mark(self.stream.stream);
+        } else {
         self.head_logits();
         timer.mark(self.stream.stream);
         if let Some(vt) = &self.vocab_tp {
@@ -111,42 +118,57 @@ impl Df2Round {
                 (d(&self.out_vals), d(&self.out_ids), d(&self.logits), vocab() as i32, levels() as i32));
         }
         timer.mark(self.stream.stream);
+        }
 
         // ---- hidden_projection [256,D] × h_sel [D,L] (rows 1..B-1) → hp (or DWarp hp_mod) ----
-        self.gemm_dsp(&self.hp_bf16, &self.hp_w, d(&self.blk.h_final) + (hidden() * 2) as u64, selector_rank(), hidden());
+        let h_sel_ptr = d(&self.blk.h_final) + (hidden() * 2) as u64;
+        self.gemm_dsp(&self.hp_bf16, &self.hp_w, h_sel_ptr, selector_rank(), hidden());
         self.compute_hp_f32(ntot, false);
+        self.rec_project_gi(h_sel_ptr, levels());
 
         // ---- the greedy chain (sign-flip control negates the unary term) ----
         let unary_src: &CudaSlice<f32> = if flip_unary {
             let vals: Vec<f32> = self.dev.dtoh_sync_copy(&self.out_vals)?;
-            let neg: Vec<f32> = vals.iter().map(|&v| -v).collect();
+            let neg: Vec<f32> = vals[..levels() * sel_k].iter().map(|&v| -v).collect();
             self.dev.htod_sync_copy_into(&neg, &mut self.unary_ctl)?;
             &self.unary_ctl
         } else {
             &self.out_vals
         };
-        let walk_k = if sel_k == 64 {
-            if crate::dflash2::dwarp_cpa_enabled() { "df2_sel_walk64_cpa_b" } else { "df2_sel_walk64_b" }
+        if let Some(rec) = &self.rec_head {
+            let walk_k = if sel_k == 64 { "df2_sel_walk64_rec_b" } else { "df2_sel_walk16_rec_b" };
+            let flags = (levels() as i32) | (1 << 17) | if rec.additive { 1 << 18 } else { 0 };
+            klaunch!(self, walk_k, (1u32, 1, 1), (256, 1, 1), 0,
+                (d(&self.walk_tokens), d(&self.walk_scores), d(&self.hp_f32), d(&self.out_ids),
+                 d(unary_src), d(&rec.rec_ptrs), anchor, self.anchor_dev, flags));
         } else {
-            "df2_sel_walk_b"
-        };
-        klaunch!(self, walk_k, (1u32, 1, 1), (256, 1, 1), 0,
-            (d(&self.walk_tokens), d(&self.walk_scores), d(&self.hp_f32), d(&self.out_ids),
-             d(unary_src), d(&self.pred_cb), d(&self.succ_cb), anchor, self.anchor_dev,
-             selector_rank() as i32, levels() as i32));
+            let walk_k = if sel_k == 64 {
+                if crate::dflash2::dwarp_cpa_enabled() { "df2_sel_walk64_cpa_b" } else { "df2_sel_walk64_b" }
+            } else {
+                "df2_sel_walk_b"
+            };
+            klaunch!(self, walk_k, (1u32, 1, 1), (256, 1, 1), 0,
+                (d(&self.walk_tokens), d(&self.walk_scores), d(&self.hp_f32), d(&self.out_ids),
+                 d(unary_src), d(&self.pred_cb), d(&self.succ_cb), anchor, self.anchor_dev,
+                 selector_rank() as i32, levels() as i32));
+        }
         self.dwarp_compute_conf(anchor, ntot, false, false);
         timer.mark(self.stream.stream);
 
         // ---- read back ----
         let tokens: Vec<u32> = self.dev.dtoh_sync_copy(&self.walk_tokens)?.to_vec();
         let scores: Vec<f32> = self.dev.dtoh_sync_copy(&self.walk_scores)?.to_vec();
-        let candidates: Vec<u32> = self.dev.dtoh_sync_copy(&self.out_ids)?.to_vec();
-        let unary: Vec<f32> = self.dev.dtoh_sync_copy(&self.out_vals)?.to_vec();
+        let mut candidates: Vec<u32> = self.dev.dtoh_sync_copy(&self.out_ids)?.to_vec();
+        candidates.truncate(levels() * sel_k);
+        let mut unary: Vec<f32> = self.dev.dtoh_sync_copy(&self.out_vals)?.to_vec();
+        unary.truncate(levels() * sel_k);
         let mut hf: Vec<bf16> = self.dev.dtoh_sync_copy(&self.blk.h_final)?;
         hf.truncate(hidden() * block());   // guard row never leaves the device
         let h_final: Vec<f32> = hf.iter().map(|x| x.to_f32()).collect();
         let (logits, hp) = if dump {
-            let lg: Vec<bf16> = self.dev.dtoh_sync_copy(&self.logits)?;
+            let mut lg: Vec<bf16> = self.dev.dtoh_sync_copy(&self.logits)?;
+            let v_rows = self.vocab_tp.as_ref().map_or(vocab(), |vt| vt.v_local);
+            lg.truncate(v_rows * levels());
             let hp_out = if self.dwarp.is_some() {
                 let mut hpf: Vec<f32> = self.dev.dtoh_sync_copy(&self.hp_f32)?;
                 hpf.truncate(selector_rank() * levels());
@@ -176,10 +198,12 @@ impl Df2Round {
         // ---- block input: [anchor, MASK×(B-1)] from the TRUNK's real embed table ----
         let toks: Vec<i32> = [anchor as i32].iter().copied()
             .chain(std::iter::repeat(crate::dflash2::mask_token_id() as i32).take(block() - 1)).collect();
-        self.dev.htod_sync_copy_into(&toks, &mut self.toks_blk)?;
-        if let Some(dw) = &mut self.dwarp {
-            self.dev.htod_sync_copy_into(&dw.host_carry_toks, &mut dw.carry_toks)?;
-            self.dev.htod_sync_copy_into(&dw.host_is_carry, &mut dw.is_carry)?;
+        unsafe {
+            cudarc::driver::result::memcpy_htod_sync(d(&self.toks_blk), &toks).context("toks_blk")?;
+            if let Some(dw) = &self.dwarp {
+                cudarc::driver::result::memcpy_htod_sync(d(&dw.carry_toks), &dw.host_carry_toks).context("carry_toks")?;
+                cudarc::driver::result::memcpy_htod_sync(d(&dw.is_carry), &dw.host_is_carry).context("is_carry")?;
+            }
         }
         let (ntot_save, anchor_save) = (self.ntot_dev, self.anchor_dev);
         self.ntot_dev = 0;
@@ -192,6 +216,13 @@ impl Df2Round {
         self.dsync()?;
         let tokens: Vec<u32> = self.dev.dtoh_sync_copy(&self.walk_tokens)?.to_vec();
         Ok(tokens)
+    }
+
+    pub(super) fn rec_project_gi(&self, h_ptr: u64, cols: usize) {
+        let Some(rec) = &self.rec_head else { return };
+        if cols == 0 { return; }
+        klaunch!(self, "df2_rec_gi_proj_b", (64u32, cols as u32, 1), (256, 1, 1), 0,
+            (d(&rec.gi_f32), d(&rec.w_gi_u), d(&rec.b_gi), h_ptr, hidden() as i32, cols as i32));
     }
 
     /// DWarp-v1/v2 block-input adapter (`carry_emb` gather + `edit_proj` + `dwarp_block_in_b`).
@@ -322,9 +353,11 @@ impl Df2Round {
         }
         self.rmsnorm(&self.blk.h_final, &self.blk.h, &self.glob.norm, hidden(), eff_block);
         self.head_and_top16_at(1, eff_l);
-        self.gemm_dsp_n(&self.hp_bf16, &self.hp_w, d(&self.blk.h_final) + (hidden() * 2) as u64,
+        let h_sel_ptr = d(&self.blk.h_final) + (hidden() * 2) as u64;
+        self.gemm_dsp_n(&self.hp_bf16, &self.hp_w, h_sel_ptr,
                         selector_rank(), hidden(), eff_l);
         self.compute_hp_f32_at(ntot, graph_mode, eff_block, 1, eff_l);
+        self.rec_project_gi(h_sel_ptr, eff_l);
         let sel_k = selector_top_k();
         match sample {
             Some((seeds, temperature, top_k, top_p, min_p)) => {
@@ -343,30 +376,50 @@ impl Df2Round {
                     let _ = self.dsync();
                 }
                 let k_temp = if graph_mode { -1.0f32 } else { temperature };
-                let walk_s = if sel_k == 64 {
-                    if crate::dflash2::dwarp_cpa_enabled() { "df2_sel_walk64_cpa_sample_b" } else { "df2_sel_walk64_sample_b" }
+                if let Some(rec) = &self.rec_head {
+                    let walk_s = if sel_k == 64 { "df2_sel_walk64_rec_sample_b" } else { "df2_sel_walk16_rec_sample_b" };
+                    let flags = (eff_l as i32) | (1 << 17) | if rec.additive { 1 << 18 } else { 0 };
+                    klaunch!(self, walk_s, (1u32, 1, 1), (256, 1, 1), 0,
+                        (d(&self.walk_out_tok), d(&self.walk_out_q),
+                         d(&self.hp_f32), d(&self.out_ids), d(&self.out_vals),
+                         d(&rec.rec_ptrs),
+                         anchor, if graph_mode { self.anchor_dev } else { 0 },
+                         d(&self.walk_seeds), k_temp, flags));
                 } else {
-                    "df2_sel_walk_sample_b"
-                };
-                klaunch!(self, walk_s, (1u32, 1, 1), (256, 1, 1), 0,
-                    (d(&self.walk_out_tok), d(&self.walk_out_q),
-                     d(&self.hp_f32), d(&self.out_ids), d(&self.out_vals),
-                     d(&self.pred_cb), d(&self.succ_cb),
-                     anchor, if graph_mode { self.anchor_dev } else { 0 },
-                     d(&self.walk_seeds), k_temp,
-                     ((selector_rank() as i32) << 8) | eff_l as i32));
+                    let walk_s = if sel_k == 64 {
+                        if crate::dflash2::dwarp_cpa_enabled() { "df2_sel_walk64_cpa_sample_b" } else { "df2_sel_walk64_sample_b" }
+                    } else {
+                        "df2_sel_walk_sample_b"
+                    };
+                    klaunch!(self, walk_s, (1u32, 1, 1), (256, 1, 1), 0,
+                        (d(&self.walk_out_tok), d(&self.walk_out_q),
+                         d(&self.hp_f32), d(&self.out_ids), d(&self.out_vals),
+                         d(&self.pred_cb), d(&self.succ_cb),
+                         anchor, if graph_mode { self.anchor_dev } else { 0 },
+                         d(&self.walk_seeds), k_temp,
+                         ((selector_rank() as i32) << 8) | eff_l as i32));
+                }
             }
             None => {
-                let walk_k = if sel_k == 64 {
-                    if crate::dflash2::dwarp_cpa_enabled() { "df2_sel_walk64_cpa_b" } else { "df2_sel_walk64_b" }
+                if let Some(rec) = &self.rec_head {
+                    let walk_k = if sel_k == 64 { "df2_sel_walk64_rec_b" } else { "df2_sel_walk16_rec_b" };
+                    let flags = (eff_l as i32) | (1 << 17) | if rec.additive { 1 << 18 } else { 0 };
+                    klaunch!(self, walk_k, (1u32, 1, 1), (256, 1, 1), 0,
+                        (d(&self.walk_tokens), d(&self.walk_scores), d(&self.hp_f32), d(&self.out_ids),
+                         d(&self.out_vals), d(&rec.rec_ptrs),
+                         anchor, if graph_mode { self.anchor_dev } else { 0 }, flags));
                 } else {
-                    "df2_sel_walk_b"
-                };
-                klaunch!(self, walk_k, (1u32, 1, 1), (256, 1, 1), 0,
-                    (d(&self.walk_tokens), d(&self.walk_scores), d(&self.hp_f32), d(&self.out_ids),
-                     d(&self.out_vals), d(&self.pred_cb), d(&self.succ_cb),
-                     anchor, if graph_mode { self.anchor_dev } else { 0 },
-                     selector_rank() as i32, eff_l as i32));
+                    let walk_k = if sel_k == 64 {
+                        if crate::dflash2::dwarp_cpa_enabled() { "df2_sel_walk64_cpa_b" } else { "df2_sel_walk64_b" }
+                    } else {
+                        "df2_sel_walk_b"
+                    };
+                    klaunch!(self, walk_k, (1u32, 1, 1), (256, 1, 1), 0,
+                        (d(&self.walk_tokens), d(&self.walk_scores), d(&self.hp_f32), d(&self.out_ids),
+                         d(&self.out_vals), d(&self.pred_cb), d(&self.succ_cb),
+                         anchor, if graph_mode { self.anchor_dev } else { 0 },
+                         selector_rank() as i32, eff_l as i32));
+                }
             }
         }
         self.dwarp_compute_conf_n(anchor, ntot, graph_mode, sample.is_some(), eff_block);
@@ -405,20 +458,39 @@ impl Df2Round {
         let h_ptr = d(&self.blk.h_final) + (COL_START * hidden() * 2) as u64;
         self.gemm_dsp_n(&self.hp_bf16, &self.hp_w, h_ptr, selector_rank(), hidden(), EFF_L);
         self.compute_hp_f32_at(ntot, graph_mode, EFF_B, COL_START, EFF_L);
+        self.rec_project_gi(h_ptr, EFF_L);
         let sel_k = selector_top_k();
         if is_sample {
-            let walk_s = if sel_k == 64 {
-                if crate::dflash2::dwarp_cpa_enabled() { "df2_sel_walk64_cpa_sample_b" } else { "df2_sel_walk64_sample_b" }
+            if let Some(rec) = &self.rec_head {
+                let walk_s = if sel_k == 64 { "df2_sel_walk64_rec_sample_b" } else { "df2_sel_walk16_rec_sample_b" };
+                // read_s_init=1 inherits s_0 (after Pass-1 anchor) so Branch-B advances B1 -> B2 -> B3.
+                let flags = (EFF_L as i32) | (1 << 16) | if rec.additive { 1 << 18 } else { 0 };
+                klaunch!(self, walk_s, (1u32, 1, 1), (256, 1, 1), 0,
+                    (d(&self.walk_b_tok), d(&self.walk_b_q),
+                     d(&self.hp_f32), d(&self.out_ids), d(&self.out_vals),
+                     d(&rec.rec_ptrs), 0u32, self.anchor_dev,
+                     d(&self.walk_seeds), -1.0f32, flags));
             } else {
-                "df2_sel_walk_sample_b"
-            };
-            klaunch!(self, walk_s, (1u32, 1, 1), (256, 1, 1), 0,
-                (d(&self.walk_b_tok), d(&self.walk_b_q),
+                let walk_s = if sel_k == 64 {
+                    if crate::dflash2::dwarp_cpa_enabled() { "df2_sel_walk64_cpa_sample_b" } else { "df2_sel_walk64_sample_b" }
+                } else {
+                    "df2_sel_walk_sample_b"
+                };
+                klaunch!(self, walk_s, (1u32, 1, 1), (256, 1, 1), 0,
+                    (d(&self.walk_b_tok), d(&self.walk_b_q),
+                     d(&self.hp_f32), d(&self.out_ids), d(&self.out_vals),
+                     d(&self.pred_cb), d(&self.succ_cb),
+                     0u32, self.anchor_dev,
+                     d(&self.walk_seeds), -1.0f32,
+                     ((selector_rank() as i32) << 8) | EFF_L as i32));
+            }
+        } else if let Some(rec) = &self.rec_head {
+            let walk_k = if sel_k == 64 { "df2_sel_walk64_rec_b" } else { "df2_sel_walk16_rec_b" };
+            let flags = (EFF_L as i32) | (1 << 16) | if rec.additive { 1 << 18 } else { 0 };
+            klaunch!(self, walk_k, (1u32, 1, 1), (256, 1, 1), 0,
+                (d(&self.walk_b_tok), d(&self.walk_scores),
                  d(&self.hp_f32), d(&self.out_ids), d(&self.out_vals),
-                 d(&self.pred_cb), d(&self.succ_cb),
-                 0u32, self.anchor_dev,
-                 d(&self.walk_seeds), -1.0f32,
-                 ((selector_rank() as i32) << 8) | EFF_L as i32));
+                 d(&rec.rec_ptrs), 0u32, self.anchor_dev, flags));
         } else {
             let walk_k = if sel_k == 64 {
                 if crate::dflash2::dwarp_cpa_enabled() { "df2_sel_walk64_cpa_b" } else { "df2_sel_walk64_b" }
@@ -452,17 +524,18 @@ impl Df2Round {
         assert_eq!(seeds.len(), l_,
             "draft_round_dev_sample needs block()-1 = {l_} selector seeds");
         let with_edit = self.has_active_carry(block());
+        let eff_nprev = self.prepare_hidraft_for_round();
         let graph_opt = if with_edit {
             self.round_graph_sample_edit.as_ref().or(self.round_graph_sample.as_ref())
         } else {
             self.round_graph_sample.as_ref()
         };
         if let Some(g) = graph_opt {
-            let ntot = self.nprev + block();
+            let ntot = eff_nprev + block();
             let mut stage: Vec<i32> = Vec::with_capacity(4 * block() + 2 + l_ + 4);
             stage.push(anchor as i32);
             stage.extend(std::iter::repeat(crate::dflash2::mask_token_id() as i32).take(block() - 1));
-            stage.extend((0..block()).map(|b| (self.nprev + b) as i32));
+            stage.extend((0..block()).map(|b| (eff_nprev + b) as i32));
             stage.push(ntot as i32);
             stage.push(anchor as i32);
             for &s in seeds { stage.push(s as i32); }
@@ -515,10 +588,12 @@ impl Df2Round {
         }
         let toks: Vec<i32> = [anchor as i32].iter().copied()
             .chain(std::iter::repeat(crate::dflash2::mask_token_id() as i32).take(block() - 1)).collect();
-        self.dev.htod_sync_copy_into(&toks, &mut self.toks_blk)?;
-        if let Some(dw) = &mut self.dwarp {
-            self.dev.htod_sync_copy_into(&dw.host_carry_toks, &mut dw.carry_toks)?;
-            self.dev.htod_sync_copy_into(&dw.host_is_carry, &mut dw.is_carry)?;
+        unsafe {
+            cudarc::driver::result::memcpy_htod_sync(d(&self.toks_blk), &toks).context("toks_blk")?;
+            if let Some(dw) = &self.dwarp {
+                cudarc::driver::result::memcpy_htod_sync(d(&dw.carry_toks), &dw.host_carry_toks).context("carry_toks")?;
+                cudarc::driver::result::memcpy_htod_sync(d(&dw.is_carry), &dw.host_is_carry).context("is_carry")?;
+            }
         }
         let (ntot_save, anchor_save) = (self.ntot_dev, self.anchor_dev);
         self.ntot_dev = 0;
@@ -553,6 +628,7 @@ impl Df2Round {
         assert!(seeds.len() >= eff_l,
             "draft_round_dev_sample_lean_ex needs >= {eff_l} seeds, got {}", seeds.len());
         let with_edit = self.has_active_carry(eff_b);
+        let eff_nprev = self.prepare_hidraft_for_round();
         let graph_opt = match (use_b4, use_b8, with_edit) {
             (true, _, true) => self.round_graph_sample_b4_packed_edit.as_ref().or(self.round_graph_sample_b4_packed.as_ref()),
             (true, _, false) => self.round_graph_sample_b4_packed.as_ref(),
@@ -562,68 +638,60 @@ impl Df2Round {
             (false, false, false) => self.round_graph_sample.as_ref(),
         };
         if let Some(g) = graph_opt {
-            let ntot = self.nprev + eff_b;
-            let mut stage: Vec<i32> = Vec::with_capacity(4 * eff_b + 2 + eff_l + 4);
-            stage.push(anchor as i32);
-            stage.extend(std::iter::repeat(crate::dflash2::mask_token_id() as i32).take(eff_b - 1));
-            stage.extend((0..eff_b).map(|b| (self.nprev + b) as i32));
-            stage.push(ntot as i32);
-            stage.push(anchor as i32);
-            for &s in &seeds[..eff_l] { stage.push(s as i32); }
-            stage.push(temperature.to_bits() as i32);
-            stage.push(crate::sampler::gpu_top_k(top_k));
-            stage.push(top_p.to_bits() as i32);
-            stage.push(min_p.to_bits() as i32);
-            if with_edit {
-                if let Some(dw) = &self.dwarp {
-                    stage.extend_from_slice(&dw.host_carry_toks[..eff_b]);
-                    stage.extend_from_slice(&dw.host_is_carry[..eff_b]);
-                }
+            let ntot = (eff_nprev + eff_b) as i32;
+            let anchor_i = anchor as i32;
+            let mut toks_h = [crate::dflash2::mask_token_id() as i32; 32];
+            let mut pos_h = [0i32; 32];
+            toks_h[0] = anchor_i;
+            for b in 0..eff_b {
+                pos_h[b] = (eff_nprev + b) as i32;
             }
-            unsafe {
-                cudarc::driver::result::memcpy_htod_async(
-                    d(&self.h2d_stage), &stage[..], self.stream.stream,
-                ).expect("df2 sample lean h2d_stage async");
+            let mut seeds_h = [0i32; 36];
+            for (j, &s) in seeds[..eff_l].iter().enumerate() {
+                seeds_h[j] = s as i32;
             }
+            seeds_h[eff_l] = temperature.to_bits() as i32;
+            seeds_h[eff_l + 1] = crate::sampler::gpu_top_k(top_k);
+            seeds_h[eff_l + 2] = top_p.to_bits() as i32;
+            seeds_h[eff_l + 3] = min_p.to_bits() as i32;
             {
-                let sbase = d(&self.h2d_stage);
-                let stream = self.stream.stream;
-                let cpy = |dst: u64, src_byte_off: u64, bytes: usize| unsafe {
-                    cudarc::driver::result::memcpy_dtod_async(dst, sbase + src_byte_off, bytes, stream)
-                        .unwrap();
-                };
-                cpy(d(&self.toks_blk), 0, eff_b * 4);
-                cpy(d(&self.pos_blk), eff_b as u64 * 4, eff_b * 4);
-                cpy(d(self.ntot_buf.as_ref().expect("ntot")), 2 * eff_b as u64 * 4, 4);
-                cpy(d(self.anchor_buf.as_ref().expect("anchor")), (2 * eff_b + 1) as u64 * 4, 4);
-                cpy(d(&self.walk_seeds), (2 * eff_b + 2) as u64 * 4, (eff_l + 4) * 4);
+                let mut ring = self.dma_ring().lock();
+                let mut up = ring.begin_upload(&self.stream);
+                up.push_slice(d(&self.toks_blk), &toks_h[..eff_b])?;
+                up.push_slice(d(&self.pos_blk), &pos_h[..eff_b])?;
+                up.push_slice(d(self.ntot_buf.as_ref().expect("ntot")), &[ntot])?;
+                up.push_slice(d(self.anchor_buf.as_ref().expect("anchor")), &[anchor_i])?;
+                up.push_slice(d(&self.walk_seeds), &seeds_h[..eff_l + 4])?;
                 if with_edit {
                     if let Some(dw) = &self.dwarp {
-                        let off0 = (2 * eff_b + 2 + eff_l + 4) as u64 * 4;
-                        cpy(d(&dw.carry_toks), off0, eff_b * 4);
-                        cpy(d(&dw.is_carry), off0 + eff_b as u64 * 4, eff_b * 4);
+                        up.push_slice(d(&dw.carry_toks), &dw.host_carry_toks[..eff_b])?;
+                        up.push_slice(d(&dw.is_carry), &dw.host_is_carry[..eff_b])?;
                     }
                 }
+                up.commit()?;
             }
             self.gather_rope(&self.blk.cos8, &self.blk.sin8, d(&self.pos_blk), eff_b);
             g.launch();
-            let mut pack = vec![0u32; 11 * eff_l + 2 * sel_k];
-            unsafe {
-                cudarc::driver::result::memcpy_dtoh_async(
-                    &mut pack[..], d(&self.sample_host_pack), self.stream.stream,
-                ).expect("df2 sample lean dtoh pack");
-            }
+            let pack_words = 11 * eff_l + 2 * sel_k;
+            let rb_ticket = {
+                let mut ring = self.dma_ring().lock();
+                let mut rb = ring.begin_readback(&self.stream);
+                rb.push_dev(d(&self.sample_host_pack), pack_words * 4)?;
+                rb.commit()?
+            };
             self.dsync()?;
-            drop(stage);
+            let pack: Vec<u32> = self.dma_ring().lock().readback_vec(&rb_ticket, 0);
             return Ok(Self::unpack_sample_lean(&pack, eff_l, sel_k, self.dwarp.is_some()));
         } else {
             let toks: Vec<i32> = [anchor as i32].iter().copied()
                 .chain(std::iter::repeat(crate::dflash2::mask_token_id() as i32).take(block() - 1)).collect();
-            self.dev.htod_sync_copy_into(&toks, &mut self.toks_blk)?;
-            if with_edit {
-                if let Some(dw) = &mut self.dwarp {
-                    self.dev.htod_sync_copy_into(&dw.host_carry_toks, &mut dw.carry_toks)?;
-                    self.dev.htod_sync_copy_into(&dw.host_is_carry, &mut dw.is_carry)?;
+            unsafe {
+                cudarc::driver::result::memcpy_htod_sync(d(&self.toks_blk), &toks).context("toks_blk")?;
+                if with_edit {
+                    if let Some(dw) = &self.dwarp {
+                        cudarc::driver::result::memcpy_htod_sync(d(&dw.carry_toks), &dw.host_carry_toks).context("carry_toks")?;
+                        cudarc::driver::result::memcpy_htod_sync(d(&dw.is_carry), &dw.host_is_carry).context("is_carry")?;
+                    }
                 }
             }
             let (ntot_save, anchor_save) = (self.ntot_dev, self.anchor_dev);
@@ -758,7 +826,7 @@ impl Df2Round {
         self.anchor_dev = *anchor_buf.device_ptr() as u64;
         let pos_max: Vec<i32> = (0..block()).map(|b| (self.max_c + b) as i32).collect();
         self.pos_at = None;
-        if dev.htod_sync_copy_into(&pos_max, &mut self.pos_blk).is_err() { return false; }
+        if unsafe { cudarc::driver::result::memcpy_htod_sync(d(&self.pos_blk), &pos_max) }.is_err() { return false; }
         self.gather_rope(&self.blk.cos8, &self.blk.sin8, d(&self.pos_blk), block());
         if dev.synchronize().is_err() { return false; }
 
@@ -847,7 +915,9 @@ impl Df2Round {
     /// replay included), so the tree lane can run the CAPTURED graph and pay one 448 B dtoh
     /// instead of the eager full round's ~640 KB `h_final` readback.
     pub fn candidate_table(&self) -> Result<Vec<u32>> {
-        Ok(self.dev.dtoh_sync_copy(&self.out_ids)?.to_vec())
+        let mut ids: Vec<u32> = self.dev.dtoh_sync_copy(&self.out_ids)?.to_vec();
+        ids.truncate(levels() * selector_top_k());
+        Ok(ids)
     }
 
     /// Ultra-fast (~15 us) greedy Branch-B selector walk starting from `b1_tok` across levels
@@ -859,16 +929,26 @@ impl Df2Round {
         assert!(1 + b_cont <= levels(), "walk_branch_b_greedy b_cont={b_cont} exceeds levels");
         let hp_off = (selector_rank() * 4) as u64;
         let cand_off = (sel_k * 4) as u64;
-        let walk_k = if sel_k == 64 {
-            if crate::dflash2::dwarp_cpa_enabled() { "df2_sel_walk64_cpa_b" } else { "df2_sel_walk64_b" }
+        if let Some(rec) = &self.rec_head {
+            let walk_k = if sel_k == 64 { "df2_sel_walk64_rec_b" } else { "df2_sel_walk16_rec_b" };
+            let flags = (b_cont as i32) | (1 << 8) | (1 << 16) | if rec.additive { 1 << 18 } else { 0 };
+            klaunch!(self, walk_k, (1u32, 1, 1), (256, 1, 1), 0,
+                (d(&self.walk_tokens), d(&self.walk_scores),
+                 d(&self.hp_f32) + hp_off, d(&self.out_ids) + cand_off,
+                 d(&self.out_vals) + cand_off, d(&rec.rec_ptrs),
+                 b1_tok, 0u64, flags));
         } else {
-            "df2_sel_walk_b"
-        };
-        klaunch!(self, walk_k, (1u32, 1, 1), (256, 1, 1), 0,
-            (d(&self.walk_tokens), d(&self.walk_scores),
-             d(&self.hp_f32) + hp_off, d(&self.out_ids) + cand_off,
-             d(&self.out_vals) + cand_off, d(&self.pred_cb), d(&self.succ_cb),
-             b1_tok, 0u64, selector_rank() as i32, b_cont as i32));
+            let walk_k = if sel_k == 64 {
+                if crate::dflash2::dwarp_cpa_enabled() { "df2_sel_walk64_cpa_b" } else { "df2_sel_walk64_b" }
+            } else {
+                "df2_sel_walk_b"
+            };
+            klaunch!(self, walk_k, (1u32, 1, 1), (256, 1, 1), 0,
+                (d(&self.walk_tokens), d(&self.walk_scores),
+                 d(&self.hp_f32) + hp_off, d(&self.out_ids) + cand_off,
+                 d(&self.out_vals) + cand_off, d(&self.pred_cb), d(&self.succ_cb),
+                 b1_tok, 0u64, selector_rank() as i32, b_cont as i32));
+        }
         self.dsync()?;
         let toks: Vec<u32> = self.dev.dtoh_sync_copy(&self.walk_tokens)?.to_vec();
         Ok(toks[..b_cont].to_vec())
@@ -900,14 +980,24 @@ impl Df2Round {
         }
         let hp_off = (selector_rank() * 4) as u64;
         let cand_off = (sel_k * 4) as u64;
-        let walk_s = if sel_k == 64 { "df2_sel_walk64_sample_b" } else { "df2_sel_walk_sample_b" };
         assert!(b_cont <= 4, "walk_branch_b_sample b_cont={b_cont} exceeds 4");
-        klaunch!(self, walk_s, (1u32, 1, 1), (256, 1, 1), 0,
-            (d(&self.walk_b_tok), d(&self.walk_b_q),
-             d(&self.hp_f32) + hp_off, d(&self.out_ids) + cand_off,
-             d(&self.out_vals) + cand_off, d(&self.pred_cb), d(&self.succ_cb),
-             b1_tok, 0u64, d(&self.walk_seeds), temperature,
-             ((selector_rank() as i32) << 8) | b_cont as i32));
+        if let Some(rec) = &self.rec_head {
+            let walk_s = if sel_k == 64 { "df2_sel_walk64_rec_sample_b" } else { "df2_sel_walk16_rec_sample_b" };
+            let flags = (b_cont as i32) | (1 << 8) | (1 << 16) | if rec.additive { 1 << 18 } else { 0 };
+            klaunch!(self, walk_s, (1u32, 1, 1), (256, 1, 1), 0,
+                (d(&self.walk_b_tok), d(&self.walk_b_q),
+                 d(&self.hp_f32) + hp_off, d(&self.out_ids) + cand_off,
+                 d(&self.out_vals) + cand_off, d(&rec.rec_ptrs),
+                 b1_tok, 0u64, d(&self.walk_seeds), temperature, flags));
+        } else {
+            let walk_s = if sel_k == 64 { "df2_sel_walk64_sample_b" } else { "df2_sel_walk_sample_b" };
+            klaunch!(self, walk_s, (1u32, 1, 1), (256, 1, 1), 0,
+                (d(&self.walk_b_tok), d(&self.walk_b_q),
+                 d(&self.hp_f32) + hp_off, d(&self.out_ids) + cand_off,
+                 d(&self.out_vals) + cand_off, d(&self.pred_cb), d(&self.succ_cb),
+                 b1_tok, 0u64, d(&self.walk_seeds), temperature,
+                 ((selector_rank() as i32) << 8) | b_cont as i32));
+        }
         self.dsync()?;
         drop(sw);
         let out_tok: Vec<u32> = self.dev.dtoh_sync_copy(&self.walk_b_tok)?.to_vec();
@@ -947,13 +1037,23 @@ impl Df2Round {
         }
         let hp_off = (selector_rank() * 4) as u64;
         let cand_off = (sel_k * 4) as u64;
-        let walk_s = if sel_k == 64 { "df2_sel_walk64_sample_b" } else { "df2_sel_walk_sample_b" };
-        klaunch!(self, walk_s, (1u32, 1, 1), (256, 1, 1), 0,
-            (d(&self.walk_b_tok), d(&self.walk_b_q),
-             d(&self.hp_f32) + hp_off, d(&self.out_ids) + cand_off,
-             d(&self.out_vals) + cand_off, d(&self.pred_cb), d(&self.succ_cb),
-             b1_tok, 0u64, d(&self.walk_seeds), temperature,
-             ((selector_rank() as i32) << 8) | b_cont as i32));
+        if let Some(rec) = &self.rec_head {
+            let walk_s = if sel_k == 64 { "df2_sel_walk64_rec_sample_b" } else { "df2_sel_walk16_rec_sample_b" };
+            let flags = (b_cont as i32) | (1 << 8) | (1 << 16) | if rec.additive { 1 << 18 } else { 0 };
+            klaunch!(self, walk_s, (1u32, 1, 1), (256, 1, 1), 0,
+                (d(&self.walk_b_tok), d(&self.walk_b_q),
+                 d(&self.hp_f32) + hp_off, d(&self.out_ids) + cand_off,
+                 d(&self.out_vals) + cand_off, d(&rec.rec_ptrs),
+                 b1_tok, 0u64, d(&self.walk_seeds), temperature, flags));
+        } else {
+            let walk_s = if sel_k == 64 { "df2_sel_walk64_sample_b" } else { "df2_sel_walk_sample_b" };
+            klaunch!(self, walk_s, (1u32, 1, 1), (256, 1, 1), 0,
+                (d(&self.walk_b_tok), d(&self.walk_b_q),
+                 d(&self.hp_f32) + hp_off, d(&self.out_ids) + cand_off,
+                 d(&self.out_vals) + cand_off, d(&self.pred_cb), d(&self.succ_cb),
+                 b1_tok, 0u64, d(&self.walk_seeds), temperature,
+                 ((selector_rank() as i32) << 8) | b_cont as i32));
+        }
         let mut tokens = vec![0u32; b_cont];
         let mut q_rows = vec![0.0f32; b_cont];
         unsafe {
@@ -989,12 +1089,13 @@ impl Df2Round {
         let b_cont = seeds.len();
         if b_cont == 0 { return Ok((Vec::new(), Vec::new())); }
         assert!(b_cont <= 2, "pass2_branch_b_sample supports b_cont <= 2, got {b_cont}");
+        let eff_nprev = self.prepare_hidraft_for_round();
         let g = self.round_graph_b4_sample.as_ref().expect("round_graph_b4_sample");
-        let ntot = self.nprev + 4;
+        let ntot = eff_nprev + 4;
         let mask_id = crate::dflash2::mask_token_id() as i32;
         let stage: [i32; 16] = [
             anchor as i32, b1_tok as i32, mask_id, mask_id,
-            self.nprev as i32, (self.nprev + 1) as i32, (self.nprev + 2) as i32, (self.nprev + 3) as i32,
+            eff_nprev as i32, (eff_nprev + 1) as i32, (eff_nprev + 2) as i32, (eff_nprev + 3) as i32,
             ntot as i32, b1_tok as i32,
             seeds[0] as i32, seeds.get(1).copied().unwrap_or(0) as i32,
             temperature.to_bits() as i32, crate::sampler::gpu_top_k(top_k),
@@ -1037,12 +1138,13 @@ impl Df2Round {
     pub fn pass2_branch_b_greedy(&mut self, anchor: u32, b1_tok: u32, b_cont: usize) -> Result<Vec<u32>> {
         if b_cont == 0 { return Ok(Vec::new()); }
         assert!(b_cont <= 2, "pass2_branch_b_greedy supports b_cont <= 2, got {b_cont}");
+        let eff_nprev = self.prepare_hidraft_for_round();
         let g = self.round_graph_b4_greedy.as_ref().expect("round_graph_b4_greedy");
-        let ntot = self.nprev + 4;
+        let ntot = eff_nprev + 4;
         let mask_id = crate::dflash2::mask_token_id() as i32;
         let stage: [i32; 10] = [
             anchor as i32, b1_tok as i32, mask_id, mask_id,
-            self.nprev as i32, (self.nprev + 1) as i32, (self.nprev + 2) as i32, (self.nprev + 3) as i32,
+            eff_nprev as i32, (eff_nprev + 1) as i32, (eff_nprev + 2) as i32, (eff_nprev + 3) as i32,
             ntot as i32, b1_tok as i32,
         ];
         unsafe {
@@ -1079,6 +1181,7 @@ impl Df2Round {
         let eff_b = if use_b4 { 4usize } else if use_b8 { 8usize } else { block() };
         let eff_l = eff_b - 1;
         let with_edit = self.has_active_carry(eff_b);
+        let eff_nprev = self.prepare_hidraft_for_round();
         let graph_opt = match (use_b4, use_b8, with_edit) {
             (true, _, true) => self.round_graph_b4_packed_edit.as_ref().or(self.round_graph_b4_packed.as_ref()),
             (true, _, false) => self.round_graph_b4_packed.as_ref(),
@@ -1092,11 +1195,11 @@ impl Df2Round {
         };
         let tr = crate::opts::var(crate::opt!("round-trace")).is_ok();
         let mut t = std::time::Instant::now();
-        let ntot = self.nprev + eff_b;
+        let ntot = eff_nprev + eff_b;
         let mut stage: Vec<i32> = Vec::with_capacity(4 * eff_b + 2);
         stage.push(anchor as i32);
         stage.extend(std::iter::repeat(crate::dflash2::mask_token_id() as i32).take(eff_b - 1));
-        stage.extend((0..eff_b).map(|b| (self.nprev + b) as i32));
+        stage.extend((0..eff_b).map(|b| (eff_nprev + b) as i32));
         stage.push(ntot as i32);
         stage.push(anchor as i32);
         if with_edit {
@@ -1223,4 +1326,257 @@ impl Df2Round {
         self.layer_forward_n(li, ntot, window, ctl_dual_write, block());
     }
 
+    /// Phase B: Build a single-pass conditional beam-search draft tree (`N <= 32`) directly from
+    /// Pass-1's already-resident device shortlist (`out_ids`, `out_vals`, `hp_f32`, and optional
+    /// `rec_head.gi_f32`) with ZERO second 5-layer backbone pass!
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_ctree_from_pass1(
+        &mut self,
+        anchor: u32,
+        eff_block: usize,
+        n_tot: usize,
+        beam: usize,
+        temp: f32,
+        top_k: usize,
+        top_p: f32,
+        min_p: f32,
+        seed0: u32,
+    ) -> Result<CTreeOut> {
+        let sel_k = selector_top_k();
+        let eff_l = (eff_block - 1).clamp(1, 15);
+        let n_req = n_tot.clamp(2, 32);
+        let b_req = beam.clamp(1, 8);
+        let is_sample = temp >= 1e-6f32;
+        let tk_gpu = if is_sample { crate::sampler::gpu_top_k(top_k) as u32 } else { 0u32 };
+
+        let ctrl = [
+            anchor,
+            if is_sample { temp.to_bits() } else { 0u32 },
+            tk_gpu,
+            top_p.to_bits(),
+            min_p.to_bits(),
+            seed0,
+            0u32,
+            0u32,
+        ];
+        {
+            let mut ring = self.dma_ring().lock();
+            let mut up = ring.begin_upload(&self.stream);
+            up.push_slice(d(&self.ctree_ctrl), &ctrl).expect("dma ctree ctrl");
+            up.commit().expect("dma ctree ctrl commit");
+        }
+
+        let (rec_ptrs_dev, rec_add, has_rec) = match &self.rec_head {
+            Some(rec) => (d(&rec.rec_ptrs), if rec.additive { 1u64 } else { 0u64 }, 1u64),
+            None => (0u64, 1u64, 0u64),
+        };
+        let dims_packed: u64 = (sel_k as u64 & 0xFF)
+            | ((eff_l as u64 & 0xFF) << 8)
+            | ((b_req as u64 & 0xFF) << 16)
+            | ((n_req as u64 & 0xFF) << 24)
+            | (rec_add << 32)
+            | (has_rec << 33);
+
+        klaunch!(self, "df2_ctree_build_b", (1u32, 1, 1), (256u32, 1, 1), 0,
+            (d(&self.ctree_tok), d(&self.ctree_par), d(&self.ctree_q), d(&self.ctree_meta),
+             d(&self.out_ids), d(&self.out_vals), d(&self.hp_f32),
+             d(&self.pred_cb), d(&self.succ_cb), rec_ptrs_dev,
+             d(&self.ctree_ctrl), dims_packed));
+
+        let ticket = {
+            let mut ring = self.dma_ring().lock();
+            let mut rb = ring.begin_readback(&self.stream);
+            rb.push_dev(d(&self.ctree_meta), 4 * 4).expect("rb ctree meta");
+            rb.push_dev(d(&self.ctree_tok), n_req * 4).expect("rb ctree tok");
+            rb.push_dev(d(&self.ctree_par), n_req * 4).expect("rb ctree par");
+            if is_sample {
+                rb.push_dev(d(&self.ctree_q), n_req * sel_k * 4).expect("rb ctree q");
+                rb.push_dev(d(&self.out_ids), eff_l * sel_k * 4).expect("rb ctree cand");
+            }
+            rb.commit().expect("rb ctree commit")
+        };
+        self.dsync()?;
+
+        let (meta, tok_i, par_i, q_prob, cand_tok) = {
+            let ring = self.dma_ring().lock();
+            let m = ring.readback_vec::<i32>(&ticket, 0);
+            let t = ring.readback_vec::<i32>(&ticket, 1);
+            let p = ring.readback_vec::<i32>(&ticket, 2);
+            let (q, c) = if is_sample {
+                (ring.readback_vec::<f32>(&ticket, 3), ring.readback_vec::<i32>(&ticket, 4))
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            (m, t, p, q, c)
+        };
+        let n_act = (meta[0] as usize).clamp(1, n_req);
+        let max_depth = meta[1].max(0) as usize;
+        let exp_tau = f32::from_bits(meta[2] as u32);
+        let tokens: Vec<u32> = tok_i[..n_act].iter().map(|&x| x as u32).collect();
+        let parent: Vec<i32> = par_i[..n_act].to_vec();
+        let q_trim = if is_sample { q_prob[..n_act * sel_k].to_vec() } else { Vec::new() };
+        Ok(CTreeOut {
+            tokens,
+            parent,
+            cand_tok,
+            q_prob: q_trim,
+            max_depth,
+            exp_tau,
+            sel_k,
+        })
+    }
+}
+
+/// Pure-Rust exact lossless conditional tree verifier (`T = 0` argmax & `T > 0` k-stage
+/// without-replacement Leviathan `SpecTree` rejection sampling).
+///
+/// Returns `(accepted_path_cols, emitted_tokens, took_non_primary_branch)`.
+/// - `accepted_path_cols[0] == 0` (root), `nacc = accepted_path_cols.len() - 1`.
+/// - `emitted_tokens.len() == nacc + 1` (all `nacc` accepted draft tokens + 1 bonus/replacement token).
+/// - `took_non_primary_branch` is true whenever an accepted child was not the first child of its parent.
+pub fn verify_ctree_exact<F>(
+    tree: &CTreeOut,
+    dist_packed: &[u64],
+    dist_n: &[i32],
+    temp: f32,
+    mut next_u01: F,
+) -> (Vec<usize>, Vec<u32>, bool)
+where
+    F: FnMut(usize, usize) -> f32,
+{
+    const SAMPLE_K_MAX: usize = 64;
+    let n = tree.tokens.len();
+    let mut path: Vec<usize> = Vec::with_capacity(tree.max_depth + 2);
+    let mut emitted: Vec<u32> = Vec::with_capacity(tree.max_depth + 2);
+    path.push(0);
+    let mut u = 0usize;
+    let mut took_alt = false;
+
+    if temp < 1e-6f32 {
+        // Exact greedy argmax tree walk (100% bit-identical to standalone AR greedy).
+        loop {
+            let want = (dist_packed[u * SAMPLE_K_MAX] & 0xFFFF_FFFF) as u32;
+            emitted.push(want);
+            let mut found = None;
+            let mut child_ord = 0usize;
+            for c in (u + 1)..n {
+                if tree.parent[c] == u as i32 {
+                    if tree.tokens[c] == want {
+                        found = Some((c, child_ord));
+                        break;
+                    }
+                    child_ord += 1;
+                }
+            }
+            if let Some((w, ord)) = found {
+                if ord > 0 { took_alt = true; }
+                path.push(w);
+                u = w;
+            } else {
+                break;
+            }
+        }
+        return (path, emitted, took_alt);
+    }
+
+    // Exact T > 0 k-stage without-replacement Leviathan (`SpecTree`) verification.
+    let sel_k = tree.sel_k;
+    let mut depth = 0usize;
+    let sample_cat = |toks: &[u32], probs: &[f32], r: f32| -> u32 {
+        let mut acc = 0.0f32;
+        let mut last = toks[0];
+        for i in 0..toks.len() {
+            if probs[i] > 0.0 { last = toks[i]; }
+            acc += probs[i];
+            if r < acc { return toks[i]; }
+        }
+        last
+    };
+
+    loop {
+        let mut kids = [0usize; 8];
+        let mut n_kids = 0usize;
+        for c in (u + 1)..n {
+            if tree.parent[c] == u as i32 && n_kids < 8 {
+                kids[n_kids] = c;
+                n_kids += 1;
+            }
+        }
+        let dn = (dist_n[u] as usize).clamp(1, SAMPLE_K_MAX);
+        let mut p_toks = [0u32; SAMPLE_K_MAX];
+        let mut p_cur = [0.0f32; SAMPLE_K_MAX];
+        for s in 0..dn {
+            let pk = dist_packed[u * SAMPLE_K_MAX + s];
+            p_toks[s] = (pk & 0xFFFF_FFFF) as u32;
+            p_cur[s] = f32::from_bits((pk >> 32) as u32);
+        }
+        if n_kids == 0 || (depth + 1) * sel_k > tree.cand_tok.len() || (u + 1) * sel_k > tree.q_prob.len() {
+            let r = next_u01(depth, 99);
+            emitted.push(sample_cat(&p_toks[..dn], &p_cur[..dn], r));
+            break;
+        }
+        let q_row = &tree.q_prob[u * sel_k..(u + 1) * sel_k];
+        let c_row = &tree.cand_tok[depth * sel_k..(depth + 1) * sel_k];
+        let mut q_rem = 1.0f32;
+        let mut excluded = [false; 64];
+        let mut accepted = None;
+        for ci in 0..n_kids {
+            let w = kids[ci];
+            let w_tok = tree.tokens[w];
+            let mut w_slot = None;
+            let mut q_raw = 0.0f32;
+            for k in 0..sel_k {
+                if !excluded[k] && c_row[k] as u32 == w_tok {
+                    w_slot = Some(k);
+                    q_raw = q_row[k];
+                    break;
+                }
+            }
+            let q_cond = if q_rem > 1e-12 { (q_raw / q_rem).min(1.0) } else { 0.0 };
+            let p_w = (0..dn).find(|&s| p_toks[s] == w_tok).map(|s| p_cur[s]).unwrap_or(0.0);
+            let alpha = if q_cond > 1e-12 { (p_w / q_cond).min(1.0) } else { 0.0 };
+            let r_acc = next_u01(depth, ci);
+            if r_acc < alpha {
+                if ci > 0 { took_alt = true; }
+                emitted.push(w_tok);
+                path.push(w);
+                accepted = Some(w);
+                break;
+            }
+            // Update residual target distribution: p_next = norm(max(0, p_cur - q^{(ci)}))
+            let inv_qrem = if q_rem > 1e-12 { 1.0 / q_rem } else { 0.0 };
+            let mut p_next = [0.0f32; SAMPLE_K_MAX];
+            let mut p_sum = 0.0f32;
+            for s in 0..dn {
+                let t = p_toks[s];
+                let mut q_t = 0.0f32;
+                for k in 0..sel_k {
+                    if !excluded[k] && c_row[k] as u32 == t {
+                        q_t = q_row[k] * inv_qrem;
+                        break;
+                    }
+                }
+                let rem = (p_cur[s] - q_t).max(0.0);
+                p_next[s] = rem;
+                p_sum += rem;
+            }
+            if p_sum > 1e-12 {
+                let inv = 1.0 / p_sum;
+                for s in 0..dn { p_cur[s] = p_next[s] * inv; }
+            }
+            if let Some(k) = w_slot {
+                excluded[k] = true;
+                q_rem = (q_rem - q_raw).max(0.0);
+            }
+        }
+        if let Some(w) = accepted {
+            u = w;
+            depth += 1;
+        } else {
+            let r_res = next_u01(depth, 99);
+            emitted.push(sample_cat(&p_toks[..dn], &p_cur[..dn], r_res));
+            break;
+        }
+    }
+    (path, emitted, took_alt)
 }

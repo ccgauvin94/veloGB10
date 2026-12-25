@@ -315,11 +315,25 @@ __device__ __forceinline__ float g4_e4m3_to_f32(uint8_t u) {
     return __half2float(__ushort_as_half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t)u, __NV_E4M3).x));
 }
 __device__ __forceinline__ uint2 g4_fp8_unpack4_bf16(uint32_t u4, float sc) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    // ST-PTX-005: Blackwell hardware dual-lane E4M3->FP16x2 conversion (cvt.rn.f16x2.e4m3x2)
+    uint32_t h01, h23;
+    const uint16_t p01 = (uint16_t)(u4 & 0xFFFFu);
+    const uint16_t p23 = (uint16_t)(u4 >> 16);
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h01) : "h"(p01));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h23) : "h"(p23));
+    const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&h01));
+    const float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&h23));
+    const __nv_bfloat162 b01 = __floats2bfloat162_rn(__fmul_rn(f01.x, sc), __fmul_rn(f01.y, sc));
+    const __nv_bfloat162 b23 = __floats2bfloat162_rn(__fmul_rn(f23.x, sc), __fmul_rn(f23.y, sc));
+    return make_uint2(*reinterpret_cast<const uint32_t*>(&b01), *reinterpret_cast<const uint32_t*>(&b23));
+#else
     const uint32_t b0 = (uint32_t)__bfloat16_as_ushort(__float2bfloat16_rn(__fmul_rn(g4_e4m3_to_f32((uint8_t)(u4 & 0xFFu)), sc)));
     const uint32_t b1 = (uint32_t)__bfloat16_as_ushort(__float2bfloat16_rn(__fmul_rn(g4_e4m3_to_f32((uint8_t)((u4 >> 8) & 0xFFu)), sc)));
     const uint32_t b2 = (uint32_t)__bfloat16_as_ushort(__float2bfloat16_rn(__fmul_rn(g4_e4m3_to_f32((uint8_t)((u4 >> 16) & 0xFFu)), sc)));
     const uint32_t b3 = (uint32_t)__bfloat16_as_ushort(__float2bfloat16_rn(__fmul_rn(g4_e4m3_to_f32((uint8_t)((u4 >> 24) & 0xFFu)), sc)));
     return make_uint2(b0 | (b1 << 16), b2 | (b3 << 16));
+#endif
 }
 
 template <int HD, bool WITH_SCALE, bool DO_ROPE>
@@ -441,6 +455,163 @@ extern "C" __global__ void __launch_bounds__(32) g4_qkv_rope_kv_fp8_hd512(
     G4_PDL_ENTRY();
     g4_qkv_rope_kv_fp8_body<512>(q_in, k_in, v_in, q_norm_w, k_norm_w, inv_freq, row_pos, row_lane,
                                  q_out, kv_k, kv_k_scale, kv_v, kv_v_scale, rows, nq, nkv, kv_cap, sliding_window, rot_dim, eps);
+}
+
+// =========================================================================
+// Tier 3B: Per-16-dim Inline NVFP4 (E2M1 + UE4M3) KV Cache (`--kv-cache nvfp4`)
+//   - HD=256: 128 B E2M1 nibbles + 16 B E4M3 scales = 144 B/head (3.56x smaller than BF16!)
+//   - HD=512: 256 B E2M1 nibbles + 32 B E4M3 scales = 288 B/head (3.56x smaller than BF16!)
+//   - Zero separate scale buffer; 144 & 288 are exact 16 B multiples for cp.async.
+// =========================================================================
+__device__ __forceinline__ float g4_e2m1_f(uint32_t c) {
+    uint32_t h2;
+    const uint16_t packed = (uint16_t)(c & 0xFu);
+    asm("{ .reg .b8 b0, b1; mov.b16 {b0, b1}, %1; cvt.rn.f16x2.e2m1x2 %0, b0; }"
+        : "=r"(h2) : "h"(packed));
+    return __half2float(*reinterpret_cast<const __half*>(&h2));
+}
+__device__ __forceinline__ uint8_t g4_cvt_e2m1x2_canon(float lo, float hi) {
+    uint32_t b;
+    asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; cvt.u32.u8 %0, q; }"
+        : "=r"(b) : "f"(lo), "f"(hi));
+    b &= 0x77u | (((b & 0x77u) + 0x77u) & 0x88u);
+    return (uint8_t)b;
+}
+__device__ __forceinline__ uint2 g4_nvfp4_unpack4_bf16(uint32_t nib4, float sc) {
+    uint32_t r0, r1;
+    const uint16_t hw = (uint16_t)(nib4 & 0xFFFFu);
+    asm("{ .reg .b8 b0, b1; mov.b16 {b0, b1}, %2; "
+        "cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1; }"
+        : "=r"(r0), "=r"(r1) : "h"(hw));
+    const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&r0));
+    const float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&r1));
+    const __nv_bfloat162 b01 = __floats2bfloat162_rn(__fmul_rn(f01.x, sc), __fmul_rn(f01.y, sc));
+    const __nv_bfloat162 b23 = __floats2bfloat162_rn(__fmul_rn(f23.x, sc), __fmul_rn(f23.y, sc));
+    return make_uint2(*reinterpret_cast<const uint32_t*>(&b01), *reinterpret_cast<const uint32_t*>(&b23));
+}
+
+template <int HD, bool WITH_SCALE, bool DO_ROPE>
+__device__ __forceinline__ void g4_head_norm_rope_nvfp4(
+    const float* __restrict__ src,
+    const __nv_bfloat16* __restrict__ w,
+    const float* __restrict__ inv_freq,
+    uint8_t* __restrict__ dst_nv4,
+    int pos, int rot_dim, float eps, int lane
+) {
+    constexpr int EPT = HD / 32; // 8 (HD=256) or 16 (HD=512)
+    float reg[EPT];
+    float ss = 0.f;
+    #pragma unroll
+    for (int i = 0; i < EPT; ++i) {
+        const int idx = i * 32 + lane;
+        const float v = src[idx];
+        reg[i] = v;
+        ss = __fmaf_rn(v, v, ss);
+    }
+    const float inv = rsqrtf(__fadd_rn(__fdiv_rn(g4_warp_sum(ss), (float)HD), eps));
+    #pragma unroll
+    for (int i = 0; i < EPT; ++i) {
+        const int idx = i * 32 + lane;
+        float v = __fmul_rn(reg[i], inv);
+        if constexpr (WITH_SCALE) v = __fmul_rn(v, __bfloat162float(w[idx]));
+        reg[i] = v;
+    }
+    if constexpr (DO_ROPE) {
+        constexpr int HALF_HEAD = EPT / 2;
+        const int rot_iters = (rot_dim / 2) / 32;
+        #pragma unroll
+        for (int i = 0; i < HALF_HEAD; ++i) {
+            if (i < rot_iters) {
+                const int j = i * 32 + lane;
+                float s, c;
+                g4_sincos(__fmul_rn((float)pos, inv_freq[j]), s, c);
+                const float x0 = reg[i];
+                const float x1 = reg[i + HALF_HEAD];
+                reg[i] = __fmaf_rn(x0, c, -__fmul_rn(x1, s));
+                reg[i + HALF_HEAD] = __fmaf_rn(x1, c, __fmul_rn(x0, s));
+            }
+        }
+    }
+    const int half_lane = lane >> 4; // 0 for lanes 0..15, 1 for lanes 16..31
+    const int sub = lane & 15;
+    #pragma unroll
+    for (int i = 0; i < EPT; ++i) {
+        float amax = fabsf(reg[i]);
+        #pragma unroll
+        for (int o = 1; o < 16; o <<= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const uint8_t sc = (amax > 0.f) ? g4_f32_to_e4m3(amax / 6.0f) : 0u;
+        const float s = sc ? g4_e4m3_to_f32(sc) : 0.f;
+        const float inv_s = (s > 0.f) ? (1.0f / s) : 0.f;
+        const float scaled = __fmul_rn(reg[i], inv_s);
+        const float peer_scaled = __shfl_xor_sync(0xffffffffu, scaled, 1);
+        const int blk = 2 * i + half_lane;
+        if ((lane & 1) == 0) dst_nv4[blk * 8 + (sub >> 1)] = g4_cvt_e2m1x2_canon(scaled, peer_scaled);
+        if (sub == 0) dst_nv4[(HD >> 1) + blk] = sc;
+    }
+}
+
+template <int HD>
+__device__ __forceinline__ void g4_qkv_rope_kv_nvfp4_body(
+    const float* __restrict__ q_in,
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    const __nv_bfloat16* __restrict__ q_norm_w,
+    const __nv_bfloat16* __restrict__ k_norm_w,
+    const float* __restrict__ inv_freq,
+    const int* __restrict__ row_pos,
+    const int* __restrict__ row_lane,
+    float* __restrict__ q_out,
+    uint8_t* __restrict__ kv_k,
+    uint8_t* __restrict__ kv_v,
+    int rows, int nq, int nkv, int kv_cap, int sliding_window, int rot_dim, float eps
+) {
+    constexpr size_t HB = (size_t)(HD >> 1) + (size_t)(HD >> 4); // 144 (HD=256) or 288 (HD=512)
+    const int h = blockIdx.x, row = blockIdx.y, lane = threadIdx.x;
+    if (row >= rows) return;
+    const int pos = row_pos[row];
+    const int l_id = row_lane[row];
+    const int slot = (sliding_window > 0) ? (pos % kv_cap) : pos;
+    const size_t head_slot = ((size_t)l_id * kv_cap + (size_t)slot) * (size_t)nkv;
+
+    if (h < nq) {
+        const size_t off = ((size_t)row * nq + h) * HD;
+        g4_head_norm_rope<HD, true, true>(q_in + off, q_norm_w, inv_freq, q_out + off, nullptr, pos, rot_dim, eps, lane);
+    } else if (h < nq + nkv) {
+        const int kvh = h - nq;
+        const size_t in_off = ((size_t)row * nkv + kvh) * HD;
+        const size_t hi = head_slot + (size_t)kvh;
+        g4_head_norm_rope_nvfp4<HD, true, true>(k_in + in_off, k_norm_w, inv_freq, kv_k + hi * HB, pos, rot_dim, eps, lane);
+    } else {
+        const int kvh = h - nq - nkv;
+        if (kvh >= nkv) return;
+        const size_t in_off = ((size_t)row * nkv + kvh) * HD;
+        const size_t hi = head_slot + (size_t)kvh;
+        g4_head_norm_rope_nvfp4<HD, false, false>(v_in + in_off, nullptr, nullptr, kv_v + hi * HB, pos, 0, eps, lane);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(32) g4_qkv_rope_kv_nvfp4_hd256(
+    const float* q_in, const float* k_in, const float* v_in,
+    const __nv_bfloat16* q_norm_w, const __nv_bfloat16* k_norm_w, const float* inv_freq,
+    const int* row_pos, const int* row_lane,
+    float* q_out, uint8_t* kv_k, uint8_t* kv_v,
+    int rows, int nq, int nkv, int kv_cap, int sliding_window, int rot_dim, float eps
+) {
+    G4_PDL_ENTRY();
+    g4_qkv_rope_kv_nvfp4_body<256>(q_in, k_in, v_in, q_norm_w, k_norm_w, inv_freq, row_pos, row_lane,
+                                   q_out, kv_k, kv_v, rows, nq, nkv, kv_cap, sliding_window, rot_dim, eps);
+}
+
+extern "C" __global__ void __launch_bounds__(32) g4_qkv_rope_kv_nvfp4_hd512(
+    const float* q_in, const float* k_in, const float* v_in,
+    const __nv_bfloat16* q_norm_w, const __nv_bfloat16* k_norm_w, const float* inv_freq,
+    const int* row_pos, const int* row_lane,
+    float* q_out, uint8_t* kv_k, uint8_t* kv_v,
+    int rows, int nq, int nkv, int kv_cap, int sliding_window, int rot_dim, float eps
+) {
+    G4_PDL_ENTRY();
+    g4_qkv_rope_kv_nvfp4_body<512>(q_in, k_in, v_in, q_norm_w, k_norm_w, inv_freq, row_pos, row_lane,
+                                   q_out, kv_k, kv_v, rows, nq, nkv, kv_cap, sliding_window, rot_dim, eps);
 }
 
 // ---- DeepSpeed-Ulysses 1-RTT All-to-All pack/unpack kernels (BF16 wire) ----

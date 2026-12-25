@@ -5,6 +5,7 @@
 
 use anyhow::{anyhow, Context, Result};
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MiniCpm5SpecialIds {
@@ -42,6 +43,7 @@ pub struct MiniCpm5Tokenizer {
     pub vocab_size: usize,
     /// ST-SERV-020: Load-time pre-decoded single-token table for O(1) lock-free SSE decode!
     tok_cache: Vec<String>,
+    vocab_cache: OnceLock<Arc<crate::json_schema::VocabTable>>,
 }
 
 fn load_hf_tokenizer(path: &Path) -> Result<tokenizers::Tokenizer> {
@@ -96,6 +98,11 @@ impl MiniCpm5Tokenizer {
         if !stop_ids.contains(&im_end) {
             stop_ids.push(im_end);
         }
+        for id in crate::request_opts::load_eos_token_ids(dir, &[]) {
+            if !stop_ids.contains(&id) {
+                stop_ids.push(id);
+            }
+        }
         let mut tok_cache = Vec::with_capacity(vocab_size);
         for id in 0..vocab_size {
             let tid = id as u32;
@@ -118,6 +125,7 @@ impl MiniCpm5Tokenizer {
             },
             vocab_size,
             tok_cache,
+            vocab_cache: OnceLock::new(),
         })
     }
 
@@ -125,7 +133,50 @@ impl MiniCpm5Tokenizer {
         let mut special = MiniCpm5SpecialIds::default();
         special.im_end = 2;
         special.stop_ids = vec![1, 2];
-        Self { backend: Backend::SyntheticByte, special, vocab_size, tok_cache: Vec::new() }
+        Self {
+            backend: Backend::SyntheticByte,
+            special,
+            vocab_size,
+            tok_cache: Vec::new(),
+            vocab_cache: OnceLock::new(),
+        }
+    }
+
+    /// Cached vocabulary byte trie for `crate::json_schema` constrained decoding.
+    pub fn vocab_table(&self) -> Arc<crate::json_schema::VocabTable> {
+        self.vocab_cache
+            .get_or_init(|| {
+                let mut pieces = Vec::new();
+                match &self.backend {
+                    Backend::Hf(_) => {
+                        pieces.reserve(self.tok_cache.len());
+                        for (id, s) in self.tok_cache.iter().enumerate() {
+                            let tid = id as u32;
+                            if self.is_stop(tid)
+                                || tid == self.special.bos
+                                || self.special.im_start == Some(tid)
+                                || self.special.think_open == Some(tid)
+                                || self.special.think_close == Some(tid)
+                            {
+                                continue;
+                            }
+                            if !s.is_empty() {
+                                pieces.push((tid, s.as_bytes().to_vec()));
+                            }
+                        }
+                    }
+                    Backend::SyntheticByte => {
+                        for b in 0u32..=255 {
+                            let id = (32 + b) % (self.vocab_size.max(300) as u32);
+                            if !self.is_stop(id) && id != self.special.bos {
+                                pieces.push((id, vec![b as u8]));
+                            }
+                        }
+                    }
+                }
+                Arc::new(crate::json_schema::VocabTable::build(pieces))
+            })
+            .clone()
     }
 
     pub fn is_stop(&self, id: u32) -> bool {

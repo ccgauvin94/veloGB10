@@ -22,8 +22,7 @@ impl GpuModel {
         let bn = self.pf8_pad(batch);
         let mut gate = pool.get_bf16(im*bn);
         let mut upb = pool.get_bf16(im*bn);
-        self.gemm_act(&mlp.gate, x, &mut gate, h, im, batch);
-        self.gemm_act(&mlp.up, x, &mut upb, h, im, batch);
+        self.gemm_act_pair(&mlp.gate, &mut gate, im, &mlp.up, &mut upb, im, x, h, batch);
         blaunch!(self, "silu_mul_b", grid(im*batch), (256,1,1), 0, (d(&gate), d(&gate), d(&upb), (im*batch) as i32));
         if crate::opts::var(crate::opt!("layer-fullhash")).is_ok() && batch > 16 {
             self.sync_stream();
@@ -118,7 +117,7 @@ impl GpuModel {
                     let rows = |w: &W| -> usize { match w {
                         W::Bf16(v) => v.len() / h.max(1),
                         W::Fp8 { m, .. } | W::Fp8Blk { m, .. } | W::Nvfp4 { m, .. }
-                        | W::Nvfp4Raw { m, .. } | W::Bf12 { m, .. } => *m, } };
+                        | W::Nvfp4Raw { m, .. } | W::Bf12 { m, .. } | W::Int8Grp { m, .. } | W::Mx8 { m, .. } | W::Q2 { m, .. } => *m, } };
                     let (rq, rz, rb, ra) = (rows(pq), rows(pz), rows(pb), rows(pa));
                     assert_eq!(rq, conv_dim, "split-GDN geometry: in_proj_qkv rows {rq} != local conv_dim {conv_dim} (world {})", self.tp_world);
                     assert_eq!(rz, value_dim, "split-GDN geometry: in_proj_z rows {rz} != local value_dim {value_dim} (world {})", self.tp_world);
@@ -132,8 +131,12 @@ impl GpuModel {
                 // At world==1 nh_src == nh, so this is byte-identical to the old local call.
                 let mut bb = pool.get_bf16(nh_src*batch);
                 let mut ab = pool.get_bf16(nh_src*batch);
-                self.gemm_act_pdl(pq, hidden, &mut qkvb, h, conv_dim, batch);
-                self.gemm_act(pz, hidden, &mut zb, h, value_dim, batch);
+                if self.is_h1024_rotated(pq) && self.is_h1024_rotated(pz) {
+                    self.gemm_act_pair(pq, &mut qkvb, conv_dim, pz, &mut zb, value_dim, hidden, h, batch);
+                } else {
+                    self.gemm_act_pdl(pq, hidden, &mut qkvb, h, conv_dim, batch);
+                    self.gemm_act(pz, hidden, &mut zb, h, value_dim, batch);
+                }
                 self.gemm_act(pb, hidden, &mut bb, h, nh_src, batch);
                 self.gemm_act(pa, hidden, &mut ab, h, nh_src, batch);
                 qkv = Some(qkvb); z = Some(zb); b = Some(bb); a = Some(ab);
@@ -168,7 +171,11 @@ impl GpuModel {
         let nh_launch = if fault { self.cfg.lin_num_v_heads } else { nh };
         let nk_launch = if fault { self.cfg.lin_num_k_heads } else { self.eff_lin_k_heads() };
         let core = pool.get_bf16(nh_launch*vd*batch);
-        let (nchunk, smem) = gdn_launch(kd, vd);
+        let (nchunk, smem) = if matches!(gdn_mode, GdnStateMode::Fp32) {
+            gdn_launch_reg(kd, vd)
+        } else {
+            gdn_launch(kd, vd)
+        };
         if self.tp_head_proof() {
             // Proof C. NOTE what this asserts on: `nh_launch`/`nk_launch`, the values ACTUALLY handed to
             // the kernel — not the eff_* accessors. The first version of this check read the accessors,
@@ -359,6 +366,9 @@ impl GpuModel {
             // (K1-only + tp_reduce_resnorm_b) when they are single-barrier; the FFN site needs the
             // fused-residual config too (§4 — its unfused add_residual_b + rmsnorm_b chain has a
             // different rounding placement, so a fused run with the unfused config is not bit-equal).
+            // Phase 3 lookahead prefetch: 0-overhead no-op when resident; overlaps L's NVMe/L2
+            // expert reads with L's attention/GDN/QSA mixer (0-ULP exact, 0 graph recaptures).
+            self.moe_tier_prefetch_layer(pool, d(&residual), layer, batch);
             let reduce_fuse = self.tp_reduce_fuse_on();
             let mixer = match layer.layer_type {
                 LayerType::LinearAttention => {
@@ -637,9 +647,13 @@ impl GpuModel {
                 let world = self.tp_world as usize;
                 let (v_off, hv) = self.vocab_span_for_rank(rank);
                 let half = pool.get(hv * batch);
-                let smem = (batch * 256 * 4) as u32;
-                blaunch!(self, "gemm_binv_f32_b", (hv as u32,1,1), (256,1,1), smem,
-                    (d(&half), d(wb), d(hidden), hv as i32, h as i32, batch as i32));
+                for c0 in (0..batch).step_by(16) {
+                    let cb = 16usize.min(batch - c0);
+                    let smem = (cb * 256 * 4) as u32;
+                    blaunch!(self, "gemm_binv_f32_b", (hv as u32,1,1), (256,1,1), smem,
+                        (d(&half) + (c0 * hv) as u64 * 4, d(wb),
+                         d(hidden) + (c0 * h) as u64 * 2, hv as i32, h as i32, cb as i32));
+                }
                 if let Some(fab) = &self.tp_fabric {
                     let spans: Vec<(usize, usize)> = (0..world).map(|r_idx| self.vocab_span_for_rank(r_idx)).collect();
                     let byte_spans: Vec<(usize, usize)> = spans.iter()
@@ -712,9 +726,16 @@ impl GpuModel {
         let w = self.lm_head.as_ref().unwrap_or(&self.embed);
         match w {
             W::Bf16(wb) if batch <= MAX_VERIFY => {
-                let smem = (batch * 256 * 4) as u32;
-                blaunch!(self, "gemm_binv_f32_b", (v as u32,1,1), (256,1,1), smem,
-                    (d(&logits), d(wb), d(hidden), v as i32, h as i32, batch as i32));
+                for c0 in (0..batch).step_by(16) {
+                    let cb = 16usize.min(batch - c0);
+                    let smem = (cb * 256 * 4) as u32;
+                    blaunch!(self, "gemm_binv_f32_b", (v as u32,1,1), (256,1,1), smem,
+                        (d(&logits) + (c0 * v) as u64 * 4, d(wb),
+                         d(hidden) + (c0 * h) as u64 * 2, v as i32, h as i32, cb as i32));
+                }
+            }
+            W::Nvfp4 { .. } | W::Fp8 { .. } | W::Fp8Blk { .. } | W::Bf12 { .. } | W::Int8Grp { .. } | W::Mx8 { .. } | W::Q2 { .. } if batch <= MAX_VERIFY => {
+                self.gemm_act_f32(w, hidden, &mut logits, h, v, batch);
             }
             _ => {
                 let tmp = self.logits_batch(pool, hidden, batch);

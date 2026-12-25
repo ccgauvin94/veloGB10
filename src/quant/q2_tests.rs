@@ -74,3 +74,65 @@
         assert!(rows.contains(&248044) && rows.contains(&248046));
         assert!(rows.len() < 248320 / 2);
     }
+
+    #[test]
+    fn q2_pair_slots_are_bijective() {
+        let mut seen = [[false; 4]; 128];
+        for r in 0..MMA_M {
+            for c in 0..32 {
+                let (byte, shift) = q2_pair_slot(r, c);
+                assert!(byte < MMA_TILE_Q2_PAIR && shift % 2 == 0 && shift < 8);
+                let sub = shift / 2;
+                assert!(!seen[byte][sub], "collision at byte={byte} sub={sub} for r={r} c={c}");
+                seen[byte][sub] = true;
+            }
+        }
+        assert!(seen.iter().flatten().all(|&x| x), "q2_pair_slot did not fill all 512 slots");
+    }
+
+    #[test]
+    fn q2_repack_roundtrips_and_dequantizes() {
+        let (m, k) = (32usize, 512usize);
+        let ngroups = k / Q2_SCALE_GROUP;
+        let mut codes = vec![0u8; m * (k / 4)];
+        let mut scales = vec![0u8; m * ngroups * 2];
+        for r in 0..m {
+            for g in 0..ngroups {
+                let sb = bf16::from_f32(0.05 + 0.01 * (r as f32) + 0.1 * (g as f32)).to_le_bytes();
+                scales[(r * ngroups + g) * 2] = sb[0];
+                scales[(r * ngroups + g) * 2 + 1] = sb[1];
+            }
+            for cb in 0..(k / 4) {
+                let mut byte = 0u8;
+                for sub in 0..4 {
+                    let q = (((r * 7 + cb * 13 + sub * 3) % 3) as u8) & 3;
+                    byte |= q << (sub * 2);
+                }
+                codes[r * (k / 4) + cb] = byte;
+            }
+        }
+        let ref_bf16 = dequantize_q2_ternary(&codes, &scales, m, k);
+        let (wt, st) = repack_q2_mma(&codes, &scales, m, k);
+        let nq4 = k / 128;
+        // Exact inverse mapping matching the CUDA tiled reader (`q2_tiled_at`).
+        for r in 0..m {
+            for col in 0..k {
+                let (mt, rr) = (r >> 4, r & 15);
+                let (p, c) = (col >> 5, col & 31);
+                let (tile, cc) = (c >> 4, c & 15);
+                let g = rr & 7;
+                let t = (cc & 7) >> 1;
+                let lane = g * 4 + t;
+                let j = (rr >> 3) | ((cc >> 3) << 1);
+                let e = j * 2 + (cc & 1);
+                let bit = tile * 16 + e * 2;
+                let off = (((mt * nq4 + (p >> 2)) * 32 + lane) * 4 + (p & 3)) * 4;
+                let w32 = u32::from_le_bytes([wt[off], wt[off + 1], wt[off + 2], wt[off + 3]]);
+                let q = ((w32 >> bit) & 3) as i32 - 1;
+                let gb = col / Q2_SCALE_GROUP;
+                let so = (mt * ngroups + gb) * MMA_M * 2 + rr * 2;
+                let s = bf16::from_le_bytes([st[so], st[so + 1]]).to_f32();
+                assert_eq!(bf16::from_f32((q as f32) * s), ref_bf16[r * k + col], "mismatch at ({r},{col})");
+            }
+        }
+    }

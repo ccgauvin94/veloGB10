@@ -80,6 +80,8 @@ pub enum Op {
         shared_prefix: usize,
         #[serde(default)]
         pen: Option<crate::sampler::SparsePenalties>,
+        #[serde(default)]
+        no_lazy: bool,
     },
     /// Speculative verify pass (`M <= MAX_VERIFY`) with KDA state + conv rollback checkpoints saved at each step.
     Verify {
@@ -208,14 +210,49 @@ pub enum Op {
         pos0: usize,
         prev_check: Vec<u32>,
     },
-    /// Save hybrid prefix-cache snapshot into cost-weighted `slot` for `lane`.
-    SnapSave { lane: usize, slot: usize, pos: usize },
-    /// Restore hybrid prefix-cache snapshot from `slot` into `lane` at `pos`.
-    SnapRestore { lane: usize, slot: usize, pos: usize },
+    /// Exact full-vocab `T = 1.0` log-softmax partition function + global top-64 candidates on `ws.logits`.
+    LogSoftmaxTop64 {
+        rows: usize,
+        probe_ids: Vec<i32>,
+    },
+    /// Save hybrid prefix-cache snapshot into cost-weighted `slot` for `lane` (`PFXPOOL2` delta `[row_start..pos)`).
+    SnapSave {
+        lane: usize,
+        slot: usize,
+        pos: usize,
+        #[serde(default)]
+        row_start: usize,
+        #[serde(default)]
+        parent_slot: Option<usize>,
+    },
+    /// Restore hybrid prefix-cache snapshot from `slot` (and `PFXPOOL2` ancestor `parts`) into `lane` at `pos`.
+    SnapRestore {
+        lane: usize,
+        slot: usize,
+        pos: usize,
+        #[serde(default)]
+        parts: Vec<(usize, usize, usize)>,
+    },
     /// Evict prefix-cache `slots` under UMA memory pressure and trim allocator.
     SnapEvict { slots: Vec<usize> },
     /// Compute final RMSNorm + vocab-parallel LM head from `lane.last_hidden` (exact-prompt prefix hit, 0 layers!).
     LogitsFromLastHidden { lane: usize },
+    /// Shared CUDA VMM KV pool lockstep ops (`--kv-pool lazy|full`).
+    VmmBootAgree { digest: u64 },
+    VmmPrepare {
+        lane: usize,
+        keep: usize,
+        want: usize,
+        victims: Vec<usize>,
+    },
+    VmmFork {
+        src: usize,
+        dst: usize,
+        snap_slot: usize,
+        reuse: usize,
+        want: usize,
+        victims: Vec<usize>,
+    },
     Shutdown,
 }
 

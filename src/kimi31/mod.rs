@@ -5,10 +5,10 @@
 //! Primary target: `wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC` (`k6-compact` / `k8-compact` / `original`
 //! multi-core EXL3 MCG `0xCBAC1FED`, ~85.2 GiB/Spark on TP=8).
 //! Secondary targets: `bullix/kimi-k3.1-pro-exl3-1.0bpw` (EXL3 MUL1 `0x83DCD12D`, fits TP=4/8 for bring-up),
-//! native MXFP4 checkpoints (e.g. `vllm/Kimi-K3.1-Pro-pruned75` smoke tests).
+//! and native MXFP4 checkpoints (`doth4580/Kimi-K3.1-Pro-VeloQ1-1.86bpw`).
 //!
-//! Designed for `--head` on the staging host (3.7 TB NVMe) shipping per-rank TP=8 shards to
-//! `.11`–`.17` over Velo-Fabric (`TpBranch::Kimi31`, `row_bytes = 7168 * 4`).
+//! Designed for `--head` on `<head-node>` (`192.0.2.18`, 3.7 TB NVMe) shipping per-rank TP=8 shards to
+//! peer ranks (`192.0.2.11`–`192.0.2.17`) over Velo-Fabric (`TpBranch::Kimi31`, `row_bytes = 7168 * 4`).
 
 pub mod boot;
 pub mod chat;

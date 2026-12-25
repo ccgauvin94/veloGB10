@@ -124,7 +124,7 @@ pub(super) fn local_ipv4s() -> Vec<String> {
     out
 }
 
-/// Other gb10_inference processes on this box (/proc/*/comm; no spawn).
+/// Other velo_inference (or legacy gb10_inference) processes on this box (/proc/*/comm; no spawn).
 pub(super) fn other_engines() -> Vec<u32> {
     let me = std::process::id();
     let mut v = Vec::new();
@@ -133,7 +133,7 @@ pub(super) fn other_engines() -> Vec<u32> {
             let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
             if pid == me { continue; }
             if let Ok(c) = std::fs::read_to_string(e.path().join("comm")) {
-                if c.trim() == "gb10_inference" { v.push(pid); }
+                if matches!(c.trim(), "velo_inference" | "gb10_inference") { v.push(pid); }
             }
         }
     }
@@ -154,7 +154,7 @@ pub(super) fn resident_apps() -> Option<Vec<String>> {
 pub(super) fn preflight() -> std::result::Result<(), String> {
     let others = other_engines();
     if !others.is_empty() {
-        return Err(format!("other gb10_inference processes are running (pids {others:?}) — the GPU is not idle"));
+        return Err(format!("other velo_inference processes are running (pids {others:?}) — the GPU is not idle"));
     }
     match resident_apps() {
         None => Err("nvidia-smi --query-compute-apps failed — cannot prove the GPU is idle".into()),

@@ -58,6 +58,7 @@ impl BatchScheduler {
         let t0 = std::time::Instant::now();
         let arm = self.copy_arm?;
         let kv_stride = self.kv_stride;
+        let max_verify_live = self.max_verify_live;
         let df2_room = if mode == CopyMode::Df2 {
             self.df2.as_ref().map_or(usize::MAX, |d| d.max_c().saturating_sub(d.nprev()))
         } else { usize::MAX };
@@ -93,6 +94,7 @@ impl BatchScheduler {
         // the DFlash2 ring's room (a copy round writes w + 1 rows from `pos`)
         let budget = lane.max_new.saturating_sub(lane.generated);
         let w = arm.max_w
+            .min(max_verify_live.saturating_sub(1))
             .min(budget.saturating_sub(1))
             .min(kv_stride.saturating_sub(lane.pos + 1))
             .min(df2_room.saturating_sub(1));
@@ -185,18 +187,19 @@ impl BatchScheduler {
         let h = self.gpu.mtp_hidden_width();
         let snapshot = self.mtp_snapshot_slot;
         let kv_stride = self.kv_stride;
-        let (phys, committed_tok, main_pos, generated, max_new, ignore_eos, min_new, greedy,
+        let max_verify_live = self.max_verify_live;
+        let (phys, committed_tok, main_pos, generated, max_new, ignore_eos, min_new, defer_tok, greedy,
              temperature, top_k, top_p, min_p, rep_pen, presence_pen, freq_pen, has_penalty, step_key) = {
             let l = self.lanes[i].as_ref().unwrap();
-            (l.phys, l.last_tok, l.pos, l.generated, l.max_new, l.ignore_eos, l.min_new, l.greedy,
+            (l.phys, l.last_tok, l.pos, l.generated, l.max_new, l.ignore_eos, l.min_new, l.schema_defer_tok(), l.greedy,
              l.temperature, l.top_k, l.top_p, l.min_p, l.rep_penalty, l.presence_penalty, l.frequency_penalty,
              l.has_penalty(), l.seed)
         };
         let eos = self.eos.clone();
         let drafts: Vec<u32> = prop.tokens.clone();
         let n = drafts.len() + 1;
-        assert!(n >= 2 && n <= crate::gpu::MAX_VERIFY, "copy round width {n} outside 2..={}", crate::gpu::MAX_VERIFY);
-        let (mtp_kc_ptr, mtp_vc_ptr) = (*self.mtp_kc[phys].device_ptr(), *self.mtp_vc[phys].device_ptr());
+        assert!(n >= 2 && n <= self.max_verify_live, "copy round width {n} outside 2..={}", self.max_verify_live);
+        let (mtp_kc_ptr, mtp_vc_ptr, mtp_qsa_ptr) = self.mtp_slot_ptrs(phys);
         if mode == CopyMode::Mtp {
             // h_save = h_prev (hidden at main_pos-1): column 0 of the re-prime below
             let h_save_ptr = *self.mtp_h_save.as_ref().unwrap().device_ptr();
@@ -210,10 +213,17 @@ impl BatchScheduler {
         verify_input.extend_from_slice(&drafts);
         let penalty = self.make_penalty_drafts(i, &drafts, rep_pen, presence_pen, freq_pen, has_penalty);
         let relax_on = self.gpu.spec_relax_packed().0 != 0 && self.gpu.spec_verify_block_enabled();
-        let (nacc, emitted, vout) = if greedy && !relax_on {
-            let (preds, vout) = self.gpu.verify_forward(
-                &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
-                Some(snapshot), penalty);
+        let use_gdn_ro = self.gpu.gdn_forest_replay_enabled();
+        let (mut nacc, mut emitted, vout) = if greedy && !relax_on {
+            let (preds, vout) = if use_gdn_ro {
+                self.gpu.verify_forward_ro(
+                    &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
+                    Some(snapshot), penalty)
+            } else {
+                self.gpu.verify_forward(
+                    &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
+                    Some(snapshot), penalty)
+            };
             let mut nacc = 0usize;
             while nacc < drafts.len() && preds[nacc] == drafts[nacc] { nacc += 1; }
             let mut e = drafts[..nacc].to_vec();
@@ -226,14 +236,25 @@ impl BatchScheduler {
                 (0..n).map(|j| rng_u32(step_key, RNG_DOM_VERIFY, j)).collect()
             };
             let qprobs = vec![1.0f32; n - 1];   // a copied token is a point-mass proposal
-            let (vs, vout) = self.gpu.verify_forward_sample(
-                &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
-                Some(snapshot), penalty, &drafts, &qprobs,
-                if greedy { 0.0f32 } else { temperature },
-                if greedy { 1usize } else { top_k },
-                if greedy { 1.0f32 } else { top_p },
-                if greedy { 0.0f32 } else { min_p },
-                &seeds, None);
+            let (vs, vout) = if use_gdn_ro {
+                self.gpu.verify_forward_sample_ro(
+                    &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
+                    Some(snapshot), penalty, &drafts, &qprobs,
+                    if greedy { 0.0f32 } else { temperature },
+                    if greedy { 1usize } else { top_k },
+                    if greedy { 1.0f32 } else { top_p },
+                    if greedy { 0.0f32 } else { min_p },
+                    &seeds, None)
+            } else {
+                self.gpu.verify_forward_sample(
+                    &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
+                    Some(snapshot), penalty, &drafts, &qprobs,
+                    if greedy { 0.0f32 } else { temperature },
+                    if greedy { 1usize } else { top_k },
+                    if greedy { 1.0f32 } else { top_p },
+                    if greedy { 0.0f32 } else { min_p },
+                    &seeds, None)
+            };
             let mut nacc = 0usize;
             let mut e: Vec<u32> = Vec::with_capacity(n);
             if let Some((na, bn)) = vs.block_result {
@@ -256,12 +277,15 @@ impl BatchScheduler {
             }
             (nacc, e, vout)
         };
-
-        // GDN rollback to the last accepted column (slot snapshot + t = post-state of column t)
-        if nacc + 1 != n {
-            self.gpu.copy_gdn_slot(&self.state, snapshot + nacc, phys);
+        if let Some(dt) = defer_tok {
+            if let Some(pos) = drafts[..nacc].iter().position(|&t| t == dt) {
+                nacc = pos;
+                emitted.truncate(pos + 1);
+            }
         }
-        self.record_decode_ring_ckpts(phys, main_pos, nacc, snapshot);
+
+        // Zero-checkpoint read-only GDN commit/defer (or legacy rollback).
+        self.commit_gdn_chain_step(phys, main_pos, nacc, n, snapshot, use_gdn_ro, false);
         match mode {
             CopyMode::Mtp => {
                 // h_prev = hidden at the last accepted position; re-prime the head over the span
@@ -274,8 +298,8 @@ impl BatchScheduler {
                 let mut rp_toks: Vec<u32> = Vec::with_capacity(n_rp);
                 rp_toks.push(committed_tok);
                 rp_toks.extend_from_slice(&drafts[..nacc]);
-                self.gpu.mtp_reprime(&mut self.pool, &rp_hidden, &rp_toks, main_pos - 1,
-                                     mtp_kc_ptr, mtp_vc_ptr, kv_stride);
+                self.gpu.mtp_reprime_qsa(&mut self.pool, &rp_hidden, &rp_toks, main_pos - 1,
+                                     mtp_kc_ptr, mtp_vc_ptr, mtp_qsa_ptr, kv_stride);
                 self.pool.release_bf16(rp_hidden, h * n_rp);
             }
             CopyMode::Df2 => {
@@ -310,7 +334,7 @@ impl BatchScheduler {
         for &t in &emitted {
             if generated + to_emit.len() >= max_new { break; }
             to_emit.push(t);
-            if eos.contains(&t) && !ignore_eos && generated + to_emit.len() >= min_new { hit_eos = true; break; }
+            if eos.contains(&t) && crate::request_opts::eos_stop_allowed(generated + to_emit.len() - 1, min_new, ignore_eos) { hit_eos = true; break; }
         }
         let emit_count = to_emit.len();
         let finished = hit_eos || generated + emit_count >= max_new;

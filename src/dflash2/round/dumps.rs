@@ -15,7 +15,7 @@ impl Df2Round {
         self.pos_at = None;
         let n = self.nprev;
         let pos: Vec<i32> = (0..block()).map(|b| (n + b) as i32).collect();
-        self.dev.htod_sync_copy_into(&pos, &mut self.pos_blk)?;
+        unsafe { cudarc::driver::result::memcpy_htod_sync(d(&self.pos_blk), &pos).context("refresh pos_blk")?; }
         let ctl: Vec<i32> = (0..block()).map(|b| (n + b) as i32).collect();
         self.dev.htod_sync_copy_into(&ctl, &mut self.wrow_ctl)?;
         self.gather_rope(&self.blk.cos8, &self.blk.sin8, d(&self.pos_blk), block());
@@ -48,7 +48,8 @@ impl Df2Round {
         klaunch!(self, "gqa_attn_band_b", ((block() * nq) as u32, 1, 1), (head_dim() as u32, 1, 1), smem as u32,
             (d(&self.blk.attn), d(&self.blk.q), d(&self.k_ring[0]), d(&self.v_ring[0]),
              d(&self.pos_blk), ntot_stride, nh_packed, window_b, fbits(scale)));
-        let a: Vec<bf16> = self.dev.dtoh_sync_copy(&self.blk.attn)?;
+        let mut a: Vec<bf16> = self.dev.dtoh_sync_copy(&self.blk.attn)?;
+        a.truncate(num_heads() * head_dim() * block());
         Ok(a.iter().map(|x| x.to_f32()).collect())
     }
 
@@ -133,7 +134,8 @@ impl Df2Round {
 
     /// The staging buffer read back as f32 (probe).
     pub fn dump_staging(&self) -> Result<Vec<f32>> {
-        let s: Vec<bf16> = self.dev.dtoh_sync_copy(&self.staging)?;
+        let mut s: Vec<bf16> = self.dev.dtoh_sync_copy(&self.staging)?;
+        s.truncate(tap_concat_dim() * block());
         Ok(s.iter().map(|x| x.to_f32()).collect())
     }
 
@@ -145,44 +147,53 @@ impl Df2Round {
 
     /// The block hidden (pre-final-norm) read back (probe).
     pub fn dump_block_h(&self) -> Result<Vec<f32>> {
-        let h: Vec<bf16> = self.dev.dtoh_sync_copy(&self.blk.h)?;
+        let mut h: Vec<bf16> = self.dev.dtoh_sync_copy(&self.blk.h)?;
+        h.truncate(hidden() * block());
         Ok(h.iter().map(|x| x.to_f32()).collect())
     }
 
     /// The block's last-layer k/v scratch BEFORE write_kv (probe determinism localization).
     pub fn dump_block_kv(&self) -> Result<(Vec<f32>, Vec<f32>)> {
-        let k: Vec<bf16> = self.dev.dtoh_sync_copy(&self.blk.k)?;
-        let v: Vec<bf16> = self.dev.dtoh_sync_copy(&self.blk.v)?;
+        let mut k: Vec<bf16> = self.dev.dtoh_sync_copy(&self.blk.k)?;
+        let mut v: Vec<bf16> = self.dev.dtoh_sync_copy(&self.blk.v)?;
+        let n = num_kv_heads() * head_dim() * block();
+        k.truncate(n);
+        v.truncate(n);
         Ok((k.iter().map(|x| x.to_f32()).collect(), v.iter().map(|x| x.to_f32()).collect()))
     }
 
     /// The block's last-layer k/v scratch BEFORE write_kv (probe determinism localization).
     /// The last-run layer's post-input_ln normed buffer (probe determinism localization).
     pub fn dump_block_normed(&self) -> Result<Vec<f32>> {
-        let v: Vec<bf16> = self.dev.dtoh_sync_copy(&self.blk.normed)?;
+        let mut v: Vec<bf16> = self.dev.dtoh_sync_copy(&self.blk.normed)?;
+        v.truncate(hidden() * block());
         Ok(v.iter().map(|x| x.to_f32()).collect())
     }
 
     /// The last-run layer's dyn conv coefficients (probe determinism localization).
     pub fn dump_block_dyn(&self) -> Result<Vec<f32>> {
-        let v: Vec<bf16> = self.dev.dtoh_sync_copy(&self.blk.dyn_attn)?;
+        let mut v: Vec<bf16> = self.dev.dtoh_sync_copy(&self.blk.dyn_attn)?;
+        v.truncate(2 * conv_kernel() * conv_groups() * block());
         Ok(v.iter().map(|x| x.to_f32()).collect())
     }
 
     pub fn dump_block_q(&self) -> Result<Vec<f32>> {
-        let v: Vec<bf16> = self.dev.dtoh_sync_copy(&self.blk.q)?;
+        let mut v: Vec<bf16> = self.dev.dtoh_sync_copy(&self.blk.q)?;
+        v.truncate(num_heads() * head_dim() * block());
         Ok(v.iter().map(|x| x.to_f32()).collect())
     }
 
     /// The block's last-layer conv input scratch (probe determinism localization).
     pub fn dump_block_x(&self) -> Result<Vec<f32>> {
-        let v: Vec<bf16> = self.dev.dtoh_sync_copy(&self.blk.x_conv)?;
+        let mut v: Vec<bf16> = self.dev.dtoh_sync_copy(&self.blk.x_conv)?;
+        v.truncate(hidden() * block());
         Ok(v.iter().map(|x| x.to_f32()).collect())
     }
 
     /// Access the block scratch attention buffer (control diff source).
     pub fn dump_attn_scratch(&self) -> Result<Vec<f32>> {
-        let a: Vec<bf16> = self.dev.dtoh_sync_copy(&self.blk.attn)?;
+        let mut a: Vec<bf16> = self.dev.dtoh_sync_copy(&self.blk.attn)?;
+        a.truncate(num_heads() * head_dim() * block());
         Ok(a.iter().map(|x| x.to_f32()).collect())
     }
 }

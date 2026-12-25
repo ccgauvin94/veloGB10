@@ -286,10 +286,10 @@ pub fn try_dispatch(args: &[String]) -> Option<Result<()>> {
             df2.commit_ctx(&ws, &mut dfw, &mut df2_lane, plen, 0)?;
 
             // 1. GPU DFlash2 round 0 (captures CUDA Graph!) vs replay (replays CUDA Graph!) vs CPU Dflash2Oracle
-            let dr_cap = df2.draft(&g, &ws, &mut dfw, &df2_lane, tok0, plen, df2.block - 1, 0.0, 1.0, 42)?;
+            let dr_cap = df2.draft(&g, &ws, &mut dfw, &mut df2_lane, tok0, plen, df2.block - 1, 0.0, 1.0, 42)?;
             let h_gpu = df2.read_final_h_f32(&dfw)?;
             let mask_logits_gpu = df2.read_mask_logits_f32(&dfw)?;
-            let dr_rep = df2.draft(&g, &ws, &mut dfw, &df2_lane, tok0, plen, df2.block - 1, 0.0, 1.0, 42)?;
+            let dr_rep = df2.draft(&g, &ws, &mut dfw, &mut df2_lane, tok0, plen, df2.block - 1, 0.0, 1.0, 42)?;
             ensure!(
                 dr_cap.toks == dr_rep.toks && dr_cap.q_cands == dr_rep.q_cands,
                 "DFlash2 CUDA Graph capture vs replay mismatch: {:?} vs {:?}",
@@ -331,7 +331,7 @@ pub fn try_dispatch(args: &[String]) -> Option<Result<()>> {
             let rounds_t0 = 16usize;
             for _ in 0..rounds_t0 {
                 let p0 = lane.pos;
-                let dr = df2.draft(&g, &ws, &mut dfw, &df2_lane, cur, p0, df2.block - 1, 0.0, 1.0, 42)?;
+                let dr = df2.draft(&g, &ws, &mut dfw, &mut df2_lane, cur, p0, df2.block - 1, 0.0, 1.0, 42)?;
                 let mut v_ids = Vec::with_capacity(1 + dr.toks.len());
                 v_ids.push(cur);
                 v_ids.extend_from_slice(&dr.toks);
@@ -382,7 +382,7 @@ pub fn try_dispatch(args: &[String]) -> Option<Result<()>> {
             let mut t1_accepted = 0usize;
             for _ in 0..24 {
                 let p0 = lane.pos;
-                let dr = df2.draft(&g, &ws, &mut dfw, &df2_lane, s_cur, p0, df2.block - 1, 1.0, 0.95, 2026)?;
+                let dr = df2.draft(&g, &ws, &mut dfw, &mut df2_lane, s_cur, p0, df2.block - 1, 1.0, 0.95, 2026)?;
                 let mut v_ids = Vec::with_capacity(1 + dr.toks.len());
                 v_ids.push(s_cur);
                 v_ids.extend_from_slice(&dr.toks);

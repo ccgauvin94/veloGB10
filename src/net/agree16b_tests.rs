@@ -64,8 +64,11 @@
         inert(drill_plan(None, Some("16"), false, Some((0, 2))), "on an NVFP4 pack");
         inert(drill_plan(None, Some("1"), true, Some((1, 2))), "N > 1");
         inert(drill_plan(None, Some("3"), true, Some((3, 4))), "N > 3");
-        for bad in ["0", "-1", "32", "sixteen", ""] { inert(drill_plan(None, Some(bad), true, Some((0, 2))), "not an integer from 1 to 31"); }
-        assert_eq!(drill_plan(None, Some("31"), true, Some((0, 2))).width, Some(31));
+        let max_s = AGREE_WIDTH_MAX.to_string();
+        let over_s = (AGREE_WIDTH_MAX + 1).to_string();
+        let why_range = format!("not an integer from 1 to {AGREE_WIDTH_MAX}");
+        for bad in ["0", "-1", over_s.as_str(), "sixteen", ""] { inert(drill_plan(None, Some(bad), true, Some((0, 2))), &why_range); }
+        assert_eq!(drill_plan(None, Some(&max_s), true, Some((0, 2))).width, Some(AGREE_WIDTH_MAX));
         assert_eq!(drill_plan(None, Some("2"), true, Some((1, 2))).width, Some(2));
         // NVFP4 hash drill
         let p = drill_plan(Some("5"), None, false, Some((1, 2)));

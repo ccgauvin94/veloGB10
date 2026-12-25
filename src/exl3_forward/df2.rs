@@ -18,6 +18,9 @@ impl FwdModel {
                            prime: Option<std::sync::Arc<crate::dflash2::capture::Df2PrimeSink>>) {
         self.df2_sink = sink;
         self.df2_prime = prime;
+        if self.df2_sink.is_some() {
+            let _ = self.ensure_hidraft();
+        }
     }
 
     /// EXL27C-DF2: one DFlash2 draft round - the EXL3 mirror of the trunk's `df2_lane_step`
@@ -144,6 +147,10 @@ impl FwdModel {
         }
         round.sync_staging_from_sink()?;
         if tr { let _ = self.dsync(); eprintln!("[df2trace] staging synced ms={:.1}", ttr.elapsed().as_secs_f32()*1e3); ttr = std::time::Instant::now(); }
+        if let Some((stage_ptr, stage_stride)) = self.hidraft_stage_ptr() {
+            let acc_cols: Vec<usize> = (0..=(out.a)).collect();
+            round.commit_hidraft_page_scores(stage_ptr, stage_stride, &acc_cols);
+        }
         round.inject_dev(out.a + 1, None)?;
         if tr { let _ = self.dsync(); eprintln!("[df2trace] injected {} ms={:.1}", out.a + 1, ttr.elapsed().as_secs_f32()*1e3); }
         Ok(out)
@@ -167,6 +174,11 @@ impl FwdModel {
     /// is DF2 again instead of falling back forever (`df2_round` advances the ring itself).
     pub fn df2_reprime(&self, round: &mut crate::dflash2::round::Df2Round, n: usize) -> Result<()> {
         round.sync_staging_from_sink()?;
+        if let Some((stage_ptr, stage_stride)) = self.hidraft_stage_ptr() {
+            self.dsync()?;
+            let acc_cols: Vec<usize> = (0..n.min(MTP_MAX_K + 1)).collect();
+            round.commit_hidraft_page_scores(stage_ptr, stage_stride, &acc_cols);
+        }
         round.inject_dev(n, None)?;
         Ok(())
     }
@@ -333,5 +345,12 @@ impl FwdModel {
     pub fn scratch_vrows(dev: &Arc<CudaDevice>, cfg: &crate::qwen::Config, w: usize, max_pos: usize,
                          vrows: usize) -> Result<Scratch> {
         Scratch::new_vrows(dev, cfg, w, cfg.rotary_dim, max_pos, vrows)
+    }
+
+    /// Scratch with per-row buffers bounded at `w` (`<= 16`) and per-slot buffers (`taps_keep`,
+    /// `pen_hist`) sized for `slot_cap` active lanes (`<= 32`).
+    pub fn scratch_vrows_slots(dev: &Arc<CudaDevice>, cfg: &crate::qwen::Config, w: usize, max_pos: usize,
+                               vrows: usize, slot_cap: usize) -> Result<Scratch> {
+        Scratch::new_vrows_slots(dev, cfg, w, cfg.rotary_dim, max_pos, vrows, slot_cap)
     }
 }

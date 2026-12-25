@@ -73,8 +73,25 @@ pub(crate) fn run_server(args: &[String]) {
         eprintln!("error: --model-dir {model_path} does not exist on this box (TP nodes do not need it; the head does)");
         std::process::exit(2);
     }
+    let refuse_bitwise_family = |family: &str| {
+        if gb10_inference::numerics::numerics_bitwise() {
+            gb10_inference::boot_report::error(&format!(
+                "--numerics bitwise is not supported for {family} (supported on Qwen4/Flash-Next batch scheduler and EXL3 serve); use --numerics auto"
+            ));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 2);
+        }
+    };
+    let refuse_kv_nvfp4_family = |family: &str| {
+        if gb10_inference::opts::var(gb10_inference::opt!("kv-nvfp4")).ok().as_deref() == Some("1") {
+            gb10_inference::boot_report::error(&format!(
+                "--kv-cache nvfp4 is not supported for legacy {family} bundle (supported across all 11 active serving families + trunk); choose a KV format supported by {family}"
+            ));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 2);
+        }
+    };
     // MINICPM5: openbmb/MiniCPM5-15B-A2.5B (Asym-TFQ5 + Raw BF16) + DotH-DWarp-v1 (block-16 speculator).
     if gb10_inference::minicpm5::cli::is_minicpm5_pack(&model_path) {
+        refuse_bitwise_family("minicpm5");
         if let Err(e) = gb10_inference::minicpm5::cli::run_serve(args, &model_path) {
             gb10_inference::boot_report::error(&format!("minicpm5 serve: {e:#}"));
             gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
@@ -83,6 +100,7 @@ pub(crate) fn run_server(args: &[String]) {
     }
     // ERGO: Amazon-FMR/Ergo (1.1T / 55B MXFP4 MoE) + Ergo-dspark (3.24B block-8 speculator).
     if gb10_inference::ergo::cli::is_ergo_pack(&model_path) {
+        refuse_bitwise_family("ergo");
         if let Err(e) = gb10_inference::ergo::cli::run_serve(args, &model_path) {
             gb10_inference::boot_report::error(&format!("ergo serve: {e:#}"));
             gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
@@ -92,14 +110,43 @@ pub(crate) fn run_server(args: &[String]) {
     // GEMMA4: a Gemma 4 pack of ANY weight format (EXL3 SC 2-7b, NVFP4, or BF16) serves through its own shell,
     // checked BEFORE `is_exl3_pack` can claim an EXL3 Gemma 4 pack for the Qwen EXL3 trunk.
     if gb10_inference::gemma4::serve::is_gemma4_pack(&model_path) {
+        refuse_bitwise_family("gemma4");
         if let Err(e) = gb10_inference::gemma4::serve::run(args, &model_path) {
             gb10_inference::boot_report::error(&format!("gemma4 serve: {e:#}"));
             gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
         }
         return;
     }
+    // HY4: tencent/Hy4-flash (`hy_v4_flash`) VeloQ1 TFP5 + CHALICE-NVFP4 + Engram + DFly2 + ViT, checked BEFORE `is_exl3_pack`!
+    if gb10_inference::hy4::serve::is_hy4_pack(&model_path) {
+        refuse_bitwise_family("hy4");
+        if let Err(e) = gb10_inference::hy4::serve::run(args, &model_path) {
+            gb10_inference::boot_report::error(&format!("hy4 serve: {e:#}"));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+        }
+        return;
+    }
+    // GLM53: zai-org/GLM-5.3 (`glm_moe_dsa`) & GLM-5.3-Flash (`glm5_next`) EXL3/BF16 packs, checked BEFORE `is_exl3_pack`!
+    if gb10_inference::glm53::serve::is_glm53_pack(&model_path) {
+        refuse_bitwise_family("glm53");
+        if let Err(e) = gb10_inference::glm53::serve::run(args, &model_path) {
+            gb10_inference::boot_report::error(&format!("glm53 serve: {e:#}"));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+        }
+        return;
+    }
+    // NEMOCHONK: Mistral 5 (`NemoChonk-Nano-95B` & `NemoChonk-Flash-422B`, OCP MXFP4 or VeloQ1 TFP5).
+    if gb10_inference::nemochonk::serve::is_nemochonk_pack(&model_path) {
+        refuse_bitwise_family("nemochonk");
+        if let Err(e) = gb10_inference::nemochonk::serve::run(args, &model_path) {
+            gb10_inference::boot_report::error(&format!("nemochonk serve: {e:#}"));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+        }
+        return;
+    }
     // LING32: inclusionAI/Ling-3.2-air (bailing_moe_v3_vl; ModelOpt MXFP8+NVFP4 or Stock FP8-b128).
     if gb10_inference::ling32::serve::is_ling32_pack(&model_path) {
+        refuse_bitwise_family("ling32");
         if let Err(e) = gb10_inference::ling32::serve::run(args, &model_path) {
             gb10_inference::boot_report::error(&format!("ling32 serve: {e:#}"));
             gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
@@ -108,14 +155,25 @@ pub(crate) fn run_server(args: &[String]) {
     }
     // FLINT: RecursiveSI/flint-v1.1 & flint-v1.1-nvfp4 (`model_type: "flint"`).
     if gb10_inference::flint::serve::is_flint_pack(&model_path) {
+        refuse_bitwise_family("flint");
         if let Err(e) = gb10_inference::flint::serve::run(args, &model_path) {
             gb10_inference::boot_report::error(&format!("flint serve: {e:#}"));
             gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
         }
         return;
     }
+    // MUSE_GLIMMER: Meta Muse-Glimmer-1.5-30B (`model_type: "muse_glimmer"`).
+    if gb10_inference::muse_glimmer::serve::is_muse_pack(&model_path) {
+        refuse_bitwise_family("muse_glimmer");
+        if let Err(e) = gb10_inference::muse_glimmer::serve::run(args, &model_path) {
+            gb10_inference::boot_report::error(&format!("muse_glimmer serve: {e:#}"));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+        }
+        return;
+    }
     // KIMI31: moonshotai/Kimi-K3.1-Pro (kimi_k31; EXL3 MCG/MUL1 or MXFP4; checked BEFORE is_exl3_pack).
     if gb10_inference::kimi31::serve::is_kimi31_pack(&model_path) {
+        refuse_bitwise_family("kimi31");
         if let Err(e) = gb10_inference::kimi31::serve::run(args, &model_path) {
             gb10_inference::boot_report::error(&format!("kimi31 serve: {e:#}"));
             gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
@@ -125,6 +183,7 @@ pub(crate) fn run_server(args: &[String]) {
     // INKLING2 (leg T1): an Inkling-2 pack of ANY weight format serves through its own shell, asked BEFORE `is_exl3_pack` can claim an
     // EXL3 Inkling-2 pack for the Flash-Next trunk. Every other family's path below is untouched.
     if gb10_inference::inkling2::serve::is_inkling2_pack(&model_path) {
+        refuse_bitwise_family("inkling2");
         if let Err(e) = gb10_inference::inkling2::serve::run(args, &model_path) {
             gb10_inference::boot_report::error(&format!("inkling2 serve: {e:#}"));
             gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
@@ -142,6 +201,7 @@ pub(crate) fn run_server(args: &[String]) {
     // DSV41 (leg SV): a DeepSeek-V4.1 pack of ANY weight format serves through its own shell, asked BEFORE `is_exl3_pack` can claim
     // an EXL3 dsv41 pack for the Flash-Next trunk. Every other family's path below is untouched.
     if gb10_inference::dsv41::serve::is_dsv41_pack(&model_path) {
+        refuse_bitwise_family("dsv41");
         if let Err(e) = gb10_inference::dsv41::serve::run(args, &model_path) {
             gb10_inference::boot_report::error(&format!("dsv41 serve: {e:#}"));
             gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
@@ -157,11 +217,18 @@ pub(crate) fn run_server(args: &[String]) {
             || gb10_inference::naive::config::NaiveConfig::is_naive_dir(&model_path)) {
         gb10_inference::exl3_serve::copy_span_family_fallback();
     }
-    // NAIVE S5: a Naive-N0.5 pack serves TP-only (137 GB; no single GB10 holds it): this box is the head
+    // NAIVE S5 + Phase 4 BlobTier: TP >= 2 uses RDMA head; TP=1 serves via `run_single` (with EXL3 expert tiering).
     if gb10_inference::naive::config::NaiveConfig::is_naive_dir(&model_path) {
+        refuse_bitwise_family("naive");
         match parse_tp_world(args) {
             Some(w) if w >= 2 => { run_naive_tp_head(args, &model_path, "serve"); return; }
-            _ => { eprintln!("Naive-N0.5: the pack needs --tp 2 (two GB10s); start the node with `--node` on the other box"); std::process::exit(2); }
+            _ => {
+                if let Err(e) = gb10_inference::naive::serve::run_single(args, &model_path) {
+                    gb10_inference::boot_report::error(&format!("naive serve: {e:#}"));
+                    gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+                }
+                return;
+            }
         }
     }
     if gb10_inference::exl3_serve::is_exl3_pack(&model_path) {
@@ -196,8 +263,8 @@ pub(crate) fn run_server(args: &[String]) {
     gb10_inference::metrics::set_max_batch_requested(max_batch_raw);
     if max_batch_raw > max_batch {
         gb10_inference::boot_report::notice(&format!(
-            "--max-batch {max_batch_raw}: this server serves at most {} lanes at once (the same \
-             cap as the EXL3 server); booting with {max_batch} — further requests wait in the queue",
+            "--max-batch {max_batch_raw}: this server serves at most {} lanes at once; \
+             booting with {max_batch} — further requests wait in the queue",
             gb10_inference::batch::SERVE_MAX_LANES));
     }
     // W3 (Phase 13): fail FAST on an unsupported KV-mode x lane-width combination — before the
@@ -239,6 +306,8 @@ pub(crate) fn run_server(args: &[String]) {
     // The bundle is TP=2-sharded by construction — there is no single-node serve of it, so --tp is
     // required. The node stays zero-config (resident supervisor + shipped TpConfig, as for qwen).
     if is_dsv4_bundle(std::path::Path::new(&model_path)) {
+        refuse_bitwise_family("dsv4");
+        refuse_kv_nvfp4_family("dsv4");
         if !tp {
             gb10_inference::boot_report::error("[dsv4] this bundle is TP=2-sharded: serving requires --tp --nodes <peer:29500>");
             std::process::exit(1);
@@ -283,9 +352,9 @@ pub(crate) fn run_server(args: &[String]) {
         }
     }
 
-    let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
-
-    rt.block_on(async {
+    // Keep model loading synchronous across all 20 cores; build the pinned 4-worker HTTP Tokio
+    // runtime only AFTER load completes and `cpu_affinity::apply_for_serve` sets the big-core mask.
+    {
         // Use streaming loader for all models (reads bf16 directly, no f32 intermediate)
         let is_dir = std::path::Path::new(&model_path).is_dir();
 
@@ -301,6 +370,19 @@ pub(crate) fn run_server(args: &[String]) {
         // handshake up front BOTH ranks load CONCURRENTLY; the first all-reduce (calibration)
         // remains the rendezvous the watchdog already tolerates multi-minute load skew on.
         // Warm-cache bring-up becomes max(head_load, node_load) instead of head_load + node_load.
+        // Wave D2: wire Kelly-Stall scheduler + Sarathi chunked-prefill and `--loop-*` detector
+        // early so both single-node serving and TP head/mirror configs resolve identically.
+        if let Err(e) = gb10_inference::kelly_sched::set_from_args(args) {
+            gb10_inference::boot_report::error(&format!("{e:#}"));
+            std::process::exit(1);
+        }
+        let loop_detect = match gb10_inference::ling32::serve::parse_loop_detect(args) {
+            Ok(v) => v,
+            Err(e) => {
+                gb10_inference::boot_report::error(&format!("{e:#}"));
+                std::process::exit(1);
+            }
+        };
         let mut pre_tokenizer: Option<QwenTokenizer> = None;
         // (max_position_embeddings, eos_token_id) as the pre-read saw them — the post-load
         // guardrail asserts the loaded cfg agrees (the reorder must not change any value).
@@ -312,9 +394,9 @@ pub(crate) fn run_server(args: &[String]) {
             let pre = gb10_inference::qwen::Config::from_config_json(
                 &format!("{}/config.json", model_path.trim_end_matches('/')))
                 .expect("pre-read config.json");
-            let max_seq_pre = if max_seq_len > pre.max_position_embeddings {
-                pre.max_position_embeddings
-            } else { max_seq_len };
+            let (yarn_pre, _yarn_pre_src) = gb10_inference::qwen::resolved_yarn(&pre);
+            let (max_seq_pre, _why_pre) = gb10_inference::exl3_serve::clamp_ctx(
+                max_seq_len, Some(pre.yarn_native_window), yarn_pre as f64);
             let st_tok_pre = gb10_inference::boot_report::Stage::begin("tokenizer");
             if gb10_inference::boot_report::debug() {
                 println!("Loading tokenizer from {}...", tokenizer_path);
@@ -353,7 +435,11 @@ pub(crate) fn run_server(args: &[String]) {
                                         "on" | "true" | "1" | "yes");
             tpc.ngram_draft = parse_arg(args, "--ngram-draft").and_then(|s| s.parse().ok()).unwrap_or(0);
             tpc.tree_draft = matches!(parse_arg(args, "--tree-draft").unwrap_or("off"), "on"|"true"|"1"|"yes");
-            tpc.mtp_lanes = matches!(gb10_inference::opt_or_arg(args, "--mtp-lanes").as_deref().unwrap_or("off"), "on"|"true"|"1"|"yes");
+            tpc.mtp_lanes = match gb10_inference::opt_or_arg(args, "--mtp-lanes").as_deref().unwrap_or("auto") {
+                "on" | "true" | "1" | "yes" => true,
+                "off" | "false" | "0" | "no" => false,
+                _ => max_batch >= 2 && mtp_force_pre != Some(false),
+            };
             tpc.mtp_force = mtp_force_pre;
             tpc.mtp_depth_pin = mtp_depth_pre;
             tpc.no_decode_graphs = gb10_inference::opts::var(gb10_inference::opt!("no-decode-graphs")).is_ok();
@@ -401,6 +487,16 @@ pub(crate) fn run_server(args: &[String]) {
             // PLAN/25 Phase 0: coverage-trace flag rides the config here TOO (this is the live
             // session-sync arm — the flag must be in the tpc the head actually ships).
             tpc.df2_step_dump = cov_dump.is_some();
+            tpc.kelly_chunk_mode = gb10_inference::kelly_sched::chunked_prefill_mode() as u8;
+            tpc.think_markers = gb10_inference::think_budget::Markers::from_encoder(
+                |s| tok_pre.encode(s, false).ok(),
+                gb10_inference::think_budget::reasoning_cfg(),
+            )
+            .map(|m| m.with_vocab_pieces(|| tok_pre.vocab_pieces()));
+            tpc.loop_detect = loop_detect;
+            tpc.prefill_chunk = parse_arg(args, "--prefill-chunk")
+                .and_then(|s| s.parse::<usize>().ok())
+                .map(|v| v.clamp(512, gb10_inference::batch::PREFILL_CHUNK));
             // Installing before the load is behavior-neutral: the only loader consumer
             // (gpu.rs shard-at-load shard_mixers) ORs tp_config with the very env var
             // TpConfig::from_opts mirrors, so it reads the same value either way.
@@ -471,11 +567,19 @@ pub(crate) fn run_server(args: &[String]) {
                 Some("k2v2") | Some("2") => gb10_inference::gpu::KVCacheMode::SealKvK2v2,
                 _ if matches!(gb10_inference::opts::var(gb10_inference::opt!("kv-tq")).ok().as_deref(), Some("1") | Some("3")) => gb10_inference::gpu::KVCacheMode::Tq,
                 _ if gb10_inference::opts::var(gb10_inference::opt!("kv-k8v8")).ok().as_deref() == Some("1") => gb10_inference::gpu::KVCacheMode::K8v8,
+                _ if gb10_inference::opts::var(gb10_inference::opt!("kv-nvfp4")).ok().as_deref() == Some("1") => gb10_inference::gpu::KVCacheMode::Nvfp4,
                 _ if gb10_inference::opts::var(gb10_inference::opt!("kv-k8v4")).ok().as_deref() == Some("1") => gb10_inference::gpu::KVCacheMode::K8v4,
                 _ if gb10_inference::opts::var(gb10_inference::opt!("kv-quant")).is_ok() => gb10_inference::gpu::KVCacheMode::Q4,
                 _ => gb10_inference::gpu::KVCacheMode::Bf16,
             };
-            mem_budget_report(&model_path, &cfg_pre, tp, max_seq_len, max_batch, km);
+            mem_budget_report(
+                &model_path,
+                &cfg_pre,
+                if tp { tp_world.unwrap_or(2) as usize } else { 1 },
+                max_seq_len,
+                max_batch,
+                km,
+            );
             st_config.ok();
         }
         let st_weights = gb10_inference::boot_report::Stage::begin("weights");
@@ -591,8 +695,8 @@ pub(crate) fn run_server(args: &[String]) {
         // past the end of its own turn and hallucinate the next one: a fabricated `user` message, a new
         // `<think>` block, sometimes a second conflicting tool call. See QwenTokenizer::stop_token_ids.
         // COPY27B accounting: the think-tag ids for the per-request reasoning/answer split ([copy-acct])
-        if let (Ok(o), Ok(c)) = (tokenizer.encode("<think>", false), tokenizer.encode("</think>", false)) {
-            if o.len() == 1 && c.len() == 1 { gb10_inference::batch::set_think_ids(o[0], c[0]); }
+        if let (Some(o), Some(c)) = (tokenizer.token_id_single("<think>"), tokenizer.token_id_single("</think>")) {
+            gb10_inference::batch::set_think_ids(o, c);
         }
         let eos = tokenizer.stop_token_ids(config_eos);
         // A3: AppState needs its own copy of the stop set (the original `eos` is moved into the
@@ -602,13 +706,28 @@ pub(crate) fn run_server(args: &[String]) {
             println!("Stop tokens: {:?}  (config.json advertises {})", eos, config_eos);
         }
 
+        // NUMERICS-BITWISE: batch scheduler validates the resolved settings the same way EXL3 serve does.
+        if let Err(e) = gb10_inference::numerics::numerics_bitwise_check(false) {
+            gb10_inference::boot_report::error(&format!("{e:#}"));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 2);
+        }
+        if gb10_inference::numerics::numerics_bitwise() {
+            gb10_inference::boot_report::notice(
+                "numerics: bitwise (batch scheduler: seeded draws keyed by token position; solo DWarp/DFlash2 uses coupled acceptance, other sampled spec paths decode plain)"
+            );
+        }
+
         // Serving-option values, parsed once here so the TP config (below) and BatchScheduler::new
         // (further down) agree. The explanatory prints stay at their original spots.
         let prefix_cache = matches!(parse_arg(args, "--prefix-cache").unwrap_or("off"),
                                     "on" | "true" | "1" | "yes");
         let ngram_draft: usize = parse_arg(args, "--ngram-draft").and_then(|s| s.parse().ok()).unwrap_or(0);
         let tree_draft = matches!(parse_arg(args, "--tree-draft").unwrap_or("off"), "on"|"true"|"1"|"yes");
-        let mtp_lanes = matches!(gb10_inference::opt_or_arg(args, "--mtp-lanes").as_deref().unwrap_or("off"), "on"|"true"|"1"|"yes");
+        let mtp_lanes = match gb10_inference::opt_or_arg(args, "--mtp-lanes").as_deref().unwrap_or("auto") {
+            "on" | "true" | "1" | "yes" => true,
+            "off" | "false" | "0" | "no" => false,
+            _ => max_batch >= 2 && !matches!(gb10_inference::opt_or_arg(args, "--mtp").as_deref(), Some("off" | "0" | "false")),
+        };
         // P11 W5a: --prefill-sched <inline|cursor> (default cursor = the scheduler default-ON).
         let pf_sched_inline = gb10_inference::opt_or_arg(args, "--prefill-sched").map(|s| s == "inline").unwrap_or(false);
 
@@ -695,6 +814,16 @@ pub(crate) fn run_server(args: &[String]) {
                     // mirror must run the identical trace op sequence; only the head keeps the
                     // dump handle and writes records).
                     tpc.df2_step_dump = cov_dump.is_some();
+                    tpc.kelly_chunk_mode = gb10_inference::kelly_sched::chunked_prefill_mode() as u8;
+                    tpc.think_markers = gb10_inference::think_budget::Markers::from_encoder(
+                        |s| tokenizer.encode(s, false).ok(),
+                        gb10_inference::think_budget::reasoning_cfg(),
+                    )
+                    .map(|m| m.with_vocab_pieces(|| tokenizer.vocab_pieces()));
+                    tpc.loop_detect = loop_detect;
+                    tpc.prefill_chunk = parse_arg(args, "--prefill-chunk")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .map(|v| v.clamp(512, gb10_inference::batch::PREFILL_CHUNK));
                     gb10_inference::tp::set_tp_config(tpc.clone());
                     let (_nodes, streams) = gb10_inference::cluster::run_head_session(
                         std::path::Path::new(&model_path), explicit, wait, &tpc)
@@ -749,12 +878,22 @@ pub(crate) fn run_server(args: &[String]) {
             let mut cpool = gb10_inference::gpu::Pool::new(gpu.dev().clone());
             let calib_points = gb10_inference::gpu::mtp_calib_ctx_points(max_seq_len);
             let calib_seq = *calib_points.last().unwrap();
-            let mut cstate = gpu.new_batch_state(1, 2 + gb10_inference::gpu::PROFILE_MAX_N, calib_seq);
+            let mut cstate = match gpu.new_batch_state(1, 2 + gb10_inference::gpu::PROFILE_MAX_N, calib_seq) {
+                Ok(s) => s,
+                Err(e) => {
+                    if tp { gb10_inference::net::abort_link(); }
+                    gb10_inference::boot_report::error(&format!("MTP calibration alloc failed: {e:#}"));
+                    gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+                }
+            };
             let probe = tokenizer.encode("The capital of France is", true).expect("probe encode");
             // TP boot barrier (the node's twin is before its SPMD calibration): ranks finish their own setup at
             // different times; the calibration's all-reduces must not start under the 10 s per-step watchdog.
             if tp { gb10_inference::net::boot_barrier(0xCA1B).expect("TP boot barrier before the MTP calibration"); }
             let bs = gpu.calibrate_mtp_r(&mut cpool, &mut cstate, &probe, calib_seq);
+            drop(cstate);
+            drop(cpool);
+            let _ = gpu.dev().synchronize();
             for (ctx, t) in &bs {
                 for &(d, r) in t {
                     if gb10_inference::boot_report::debug() {
@@ -805,6 +944,9 @@ pub(crate) fn run_server(args: &[String]) {
                       Qwen3.8-27B-DSpark round (b==1 lanes); MTP remains the fallback (standing \
                       directive)");
         }
+        if df2.is_none() && dspark.is_none() {
+            gpu.release_unused_df2_full_head();
+        }
         // TP serving: ship the head's cost tables to EVERY node. Each node has already run the
         // identical SPMD calibration forwards (and discarded its own tables); every rank's MtpPolicy
         // must be built from ONE identical set of numbers or the live depth decisions would diverge.
@@ -832,10 +974,17 @@ pub(crate) fn run_server(args: &[String]) {
         let policy = gb10_inference::batch::MtpPolicy::with_source(
             gpu.mtp_present(), mtp_force, mtp_depth, mtp_r, spec_source);
         // Captured before `policy` moves into the scheduler (PR #4: the HTTP clamp mirror).
-        let mtp_active_at_start = policy.active();
-        if !gpu.mtp_present() {
+        let mtp_active_at_start = policy.active()
+            || (policy.ext_active() && (df2.is_some() || dspark.is_some()
+                || matches!(spec_source, gb10_inference::batch::SpecSource::DFlash)));
+        if !gpu.mtp_present() && !mtp_active_at_start {
             if gb10_inference::boot_report::debug() {
                 println!("MTP: model has no MTP head — plain decode.");
+            }
+        } else if !gpu.mtp_present() {
+            if gb10_inference::boot_report::debug() {
+                println!("Speculation: no built-in MTP head — using external drafter (spec-source={}).",
+                    spec_source.cli_name());
             }
         } else {
             if gb10_inference::boot_report::debug() {
@@ -895,9 +1044,17 @@ pub(crate) fn run_server(args: &[String]) {
             None => (None, None, None),
         };
         let st_graphs = gb10_inference::boot_report::Stage::begin("graphs");
-        let mut scheduler = gb10_inference::batch::BatchScheduler::with_df2(
+        let mut scheduler = match gb10_inference::batch::BatchScheduler::with_df2(
             gpu, max_batch, max_seq_len, eos, srx, policy, prefix_cache, ngram_draft, tree_draft, mtp_lanes,
-            df2_round, df2_sink, df2_prime, dspark_round, dspark_sink, dspark_prime, cov_dump);
+            df2_round, df2_sink, df2_prime, dspark_round, dspark_sink, dspark_prime, cov_dump)
+        {
+            Ok(s) => s,
+            Err(e) => {
+                if tp { gb10_inference::net::abort_link(); }
+                gb10_inference::boot_report::error(&format!("trunk scheduler init failed: {e:#}"));
+                gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+            }
+        };
         st_graphs.ok();
         // P14: the DFlash v1 lane (--spec-source dflash). The artifact is REQUIRED and the install is
         // loud: a missing dir or a failed load refuses to start rather than silently serving MTP.
@@ -925,6 +1082,14 @@ pub(crate) fn run_server(args: &[String]) {
         // DF2_CARRY: keep DFlash2/DWarp in the draft seat across prefix-cache hits (default ON
         // for DWarp artifacts, OFF for legacy stock DFlash2).
         scheduler.set_df2_carry(resolve_df2_carry(args));
+        // Wave D2: wire thinking-budget markers + loop detector on Trunk NVFP4 scheduler.
+        let think_markers = gb10_inference::think_budget::Markers::from_encoder(
+            |s| tokenizer.encode(s, false).ok(),
+            gb10_inference::think_budget::reasoning_cfg(),
+        )
+        .map(|m| m.with_vocab_pieces(|| tokenizer.vocab_pieces()));
+        scheduler.set_think_markers(think_markers);
+        scheduler.set_loop_detect(loop_detect);
         // S-B9-REL-VISIONFIX2 V2d: the vision tower is built HERE, before the scheduler is spawned, not
         // after. `GpuVisualTower::new_with_drill` uploads its weights through the legacy (NULL) stream
         // (332 `htod_sync_copy(..).unwrap()`, a cuBLAS handle, a module load): a call that is refused,
@@ -964,7 +1129,7 @@ pub(crate) fn run_server(args: &[String]) {
         // Soft-fail — a GPU-less / PTX-less box keeps the CPU tower (or text-only behavior).
         let vision_gpu = if vision_cpu { None } else {
             vision_tower.as_ref().and_then(|t| {
-                let dev = match cudarc::driver::CudaDevice::new(0) {
+                let dev = match cudarc::driver::CudaDevice::new(gb10_inference::tp::cuda_device_ordinal()) {
                     Ok(d) => d,
                     Err(e) => { gb10_inference::boot_report::warn(&format!("[vision] no CUDA device ({e}); image requests use the CPU path.")); return None; }
                 };
@@ -975,30 +1140,56 @@ pub(crate) fn run_server(args: &[String]) {
             })
         };
 
+        // Pin serving/HTTP host threads onto Cortex-X925 big cores BEFORE spawning the scheduler
+        // thread or building the Tokio HTTP runtime so spawned workers inherit the clean big-core
+        // mask (excluding dedicated launch core 9; Velo-Fabric RDMA proxies live on A725 3/4/13/14).
+        if let Err(e) = gb10_inference::cpu_affinity::apply_for_serve(args, &[9], "trunk") {
+            gb10_inference::reprintln!("[serve] cpu-affinity skipped: {e:#}");
+        }
+
         // If the scheduler dies, the server must DIE WITH IT. It used to be a bare tokio::spawn: a panic
         // inside (an OOM, say) killed the task silently, and the HTTP layer went on accepting requests
         // and answering every one of them with ZERO TOKENS, forever. A loud crash is recoverable; a
         // zombie that looks healthy is not.
         match tp_streams {
             None => {
-                tokio::spawn(async move {
-                    if let Err(e) = tokio::spawn(scheduler.run()).await {
-                        eprintln!("\n*** FATAL: the scheduler task died ({e}). The server cannot serve without \
-                                   it and will not pretend to. Exiting. ***\n");
+                // Dedicated pinned Cortex-X925 thread (core 9) for TP=1 as well as TP>=2 so the
+                // GPU launch loop never migrates across Tokio workers or lands on an A725 core.
+                std::thread::Builder::new()
+                    .name("trunk-scheduler".into())
+                    .spawn(move || {
+                        if !gb10_inference::cpu_affinity::pin_tp1_launch_core(9) {
+                            gb10_inference::cpu_affinity::pin_worker();
+                        }
+                        let rt = tokio::runtime::Builder::new_current_thread().enable_all()
+                            .build().expect("scheduler runtime");
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                            || rt.block_on(scheduler.run())));
+                        match res {
+                            Ok(()) => eprintln!("\n*** FATAL: the scheduler loop returned unexpectedly. Exiting. ***\n"),
+                            Err(_) => eprintln!("\n*** FATAL: the scheduler task panicked. Exiting. ***\n"),
+                        }
                         gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 70); // H7
-                    }
-                    eprintln!("\n*** FATAL: the scheduler loop returned unexpectedly. Exiting. ***\n");
-                    gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 70); // H7
-                });
+                    })
+                    .expect("spawn trunk-scheduler");
             }
             Some(mut streams) => {
                 // Bind HTTP only after EVERY node's mirror is armed: a client request admitted before
                 // any mirror's first Step recv would desync the lockstep.
                 for (i, s) in streams.iter_mut().enumerate() {
-                    match gb10_inference::tp_serve::recv_serving(s).expect("node Ready") {
-                        gb10_inference::tp_serve::ServingMsg::Ready =>
+                    match gb10_inference::tp_serve::recv_serving(s) {
+                        Ok(gb10_inference::tp_serve::ServingMsg::Ready) =>
                             println!("TP -- node rank {} READY (mirror scheduler armed)", i + 1),
-                        other => panic!("expected Ready from node rank {}, got {other:?}", i + 1),
+                        Ok(other) => {
+                            gb10_inference::net::abort_link();
+                            gb10_inference::boot_report::error(&format!("expected Ready from node rank {}, got {other:?}", i + 1));
+                            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+                        }
+                        Err(e) => {
+                            gb10_inference::net::abort_link();
+                            gb10_inference::boot_report::error(&format!("TP node rank {} failed during scheduler init: {e:#}", i + 1));
+                            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+                        }
                     }
                 }
                 println!("TP -- all {} node(s) READY; binding HTTP", streams.len());
@@ -1031,15 +1222,10 @@ pub(crate) fn run_server(args: &[String]) {
         // per token, never runs on a GPU thread, does no GPU work). `None` when --otel-endpoint
         // is absent. model.id / topology auto-derive from the serve config + --tp world unless
         // --otel-model-id / --otel-topology override.
-        let otel_sink = match otel_cfg.clone() {
-            Some(cfg) => {
-                let sink = gb10_inference::otel::OtelSink::new(
-                    cfg, &model_name, &gb10_inference::otel::topology_from_world(tp_world));
-                tokio::spawn(gb10_inference::otel::run_sender(std::sync::Arc::clone(&sink)));
-                Some(sink)
-            }
-            None => None,
-        };
+        let otel_sink = otel_cfg.clone().map(|cfg| {
+            gb10_inference::otel::OtelSink::new(
+                cfg, &model_name, &gb10_inference::otel::topology_from_world(tp_world))
+        });
         gb10_inference::memwatch::phase("srv:post-otel");
 
         // --tool-call-format <xml|json>: Froggeric-class templates accept a `tool_call_format`
@@ -1063,11 +1249,9 @@ pub(crate) fn run_server(args: &[String]) {
         // later, so retain the startup value for the server lifetime; the scheduler's own
         // `admit` re-checks per request (its clamp is authoritative).
         let decode_headroom = gb10_inference::batch::decode_headroom(mtp_active_at_start);
+        // Served window (after YaRN clamp) and lane count are final here; initialize trunk KV gauges.
+        gb10_inference::metrics::kv_pool_init(max_batch, max_seq_len);
         gb10_inference::metrics::set_max_batch(max_batch);
-        // Phase P0: pin serving/scheduler host threads onto Cortex-X925 big cores (5-9,15-19) on GB10.
-        if let Err(e) = gb10_inference::cpu_affinity::apply_for_serve(args, &[5, 18, 19], "trunk") {
-            gb10_inference::reprintln!("[serve] cpu-affinity skipped: {e:#}");
-        }
         // FLASHNEXT-DF2-B (ISSUES work[113]): the pack's generation_config.json decides the
         // unsent-field sampler defaults (LEGACY 0.7/0.8/20 only when the pack has none).
         // LOOPFIX (2026-11-06): a pack WITHOUT generation_config.json falls back to its Qwen3.5 / 3.6 /
@@ -1093,14 +1277,16 @@ pub(crate) fn run_server(args: &[String]) {
             // None = unspecified: each model family's OWN template picks its baked-in default
             // (Qwen -> xhigh, hy_v3 -> low). An explicit --reasoning-effort sets a server-wide
             // override. Accept the union of both families' vocabularies.
-            reasoning_effort: parse_arg(args, "--reasoning-effort").map(|s| s.to_string())
-                .map(|e| match e.as_str() {
-                    "no_think" | "low" | "high" | "medium" | "xhigh" => e,
-                    other => {
-                        eprintln!("--reasoning-effort must be no_think|low|high|medium|xhigh (got '{other}')");
+            reasoning_effort: parse_arg(args, "--reasoning-effort").and_then(|raw| {
+                match gb10_inference::reasoning_opts::parse_effort_str(raw) {
+                    Ok(Some(lvl)) => Some(lvl.as_openai_str().to_string()),
+                    Ok(None) => None,
+                    Err(e) => {
+                        eprintln!("--reasoning-effort: {e}");
                         std::process::exit(1);
                     }
-                }),
+                }
+            }),
             // W1 (Phase 13): `--thinking auto|on|off`. Auto is the default and passes NOTHING to
             // the chat template, so the model's own chat_template.jinja decides — this is the fix
             // that lets a customer-edited template (thinking defaulted OFF) actually take effect.
@@ -1118,11 +1304,10 @@ pub(crate) fn run_server(args: &[String]) {
             max_seq_len,
             decode_headroom,
             prefix_cache,
-            // this scheduler applies a schema from the first token
-            schema_defer: false,
-            // PR #30 port: this scheduler computes no log probabilities (served with logprobs null, counted);
-            // W2: it applies response_format masks itself (greedy MTP verify included), the TP head too
-            logprobs_ok: false,
+            // Wave D2: defer JSON-schema masking until `</think>` when thinking is enabled.
+            schema_defer: true,
+            // Wave D4: exact full-vocab T=1.0 logprobs & top_logprobs (streaming + non-streaming).
+            logprobs_ok: true,
             schema_ok: true,
             // Vision tower(s) (v3): load the 333 model.visual.* tensors, and build the GPU fast path
             // on the shared device. Fails softly — a text-only / GPU-less server keeps its exact
@@ -1131,6 +1316,7 @@ pub(crate) fn run_server(args: &[String]) {
             vision_gpu: vision_gpu.clone(),
             vision_cpu,
             otel: otel_sink,
+            epistemic: gb10_inference::epistemic::EpistemicRuntime::from_opts(),
             stop_ids: stop_ids_for_state,
         };
 
@@ -1175,8 +1361,11 @@ pub(crate) fn run_server(args: &[String]) {
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| if resolve_df2_carry(args) { "<default:on>".into() } else { "<default:off>".into() });
             let df2_shard_boot = parse_arg(args, "--df2-round-shard").unwrap_or("<default:on>");
-            let mtp_lanes_boot = matches!(gb10_inference::opt_or_arg(args, "--mtp-lanes").as_deref().unwrap_or("off"),
-                                          "on" | "true" | "1" | "yes");
+            let mtp_lanes_boot = match gb10_inference::opt_or_arg(args, "--mtp-lanes").as_deref().unwrap_or("auto") {
+                "on" | "true" | "1" | "yes" => true,
+                "off" | "false" | "0" | "no" => false,
+                _ => max_batch >= 2 && !matches!(mtp_boot_s.as_deref(), Some("off" | "0" | "false")),
+            };
             let pf_sched_s = gb10_inference::opt_or_arg(args, "--prefill-sched");
             let pf_sched_boot = pf_sched_s.as_deref().unwrap_or("cursor");
             let fp8_pf_s = gb10_inference::opt_or_arg(args, "--fp8-prefill");
@@ -1207,37 +1396,48 @@ pub(crate) fn run_server(args: &[String]) {
         }
         gb10_inference::memwatch::phase("serve:pre-bind");
         let prefix_on = state.prefix_cache; // OUT1: read before `state` moves into the router.
+        let otel_sender = state.otel.clone();
         let app = create_router(state);
-        let listener = gb10_inference::server::http_listen(port).await;
-        let url_boot = listener.local_addr().map_or_else(|_| format!("0.0.0.0:{port}"), |a| a.to_string());
-        if gb10_inference::boot_report::debug() {
-            println!("OpenAI-compatible server running on http://{}", url_boot);
-            println!("Serving model: {}  (GET /v1/models)", model_name);
-            println!("POST /v1/chat/completions   max_batch={}  default max_tokens={}", max_batch, default_max_tokens);
-            println!("POST /v1/tokenize           vLLM-compatible: {{tokens, count, max_model_len}} — pure tokenizer, no forward (prompt | messages)");
-            println!("POST /v1/detokenize         vLLM-compatible: {{model, prompt}} — decode half of the pair (exact-N prompt building)");
-        }
-        {
-            // OUT1: THE one idle line. Field values are the RESOLVED posture (defaults shown resolved).
-            let kvb_s = gb10_inference::opt_or_arg(args, "--kv-cache");
-            let kvb = kvb_s.as_deref().unwrap_or("bf16");
-            let mtp_b = if mtp_force == Some(false) { "off" }
-                        else if !mtp_active_at_start { "none" }
-                        else if mtp_force.is_some() { "on" } else { "auto" };
-            gb10_inference::boot_report::serving(&gb10_inference::boot_report::ServingLine {
-                family: "nvfp4", model: &model_name, tp: parse_tp_world(args).unwrap_or(1),
-                ctx: max_seq_len, batch: max_batch, kv: kvb,
-                prefix: if prefix_on { "on" } else { "off" },
-                mtp: mtp_b, spec: spec_source.cli_name(), port,
-                url: format!("http://{url_boot}"),
-            });
-        }
-        // WP01: TCP_NODELAY on accepted sockets — SSE token chunks are small writes that Nagle +
-        // delayed-ACK can hold for tens of ms. Bytes on the wire are unchanged, only when they
-        // leave. --wp01-off=1 = legacy (OS default, Nagle on).
-        let wp01_off = gb10_inference::opts::var(gb10_inference::opt!("wp01-off")).map_or(false, |v| !v.is_empty() && v != "0");
-        let srv = axum::serve(listener, app);
-        let srv = if wp01_off { srv } else { srv.tcp_nodelay(true) };
-        srv.await.unwrap();
-    });
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("Failed to create tokio runtime");
+        rt.block_on(async {
+            if let Some(sink) = otel_sender {
+                tokio::spawn(gb10_inference::otel::run_sender(sink));
+            }
+            let listener = gb10_inference::server::http_listen(port).await;
+            let url_boot = listener.local_addr().map_or_else(|_| format!("0.0.0.0:{port}"), |a| a.to_string());
+            if gb10_inference::boot_report::debug() {
+                println!("OpenAI-compatible server running on http://{}", url_boot);
+                println!("Serving model: {}  (GET /v1/models)", model_name);
+                println!("POST /v1/chat/completions   max_batch={}  default max_tokens={}", max_batch, default_max_tokens);
+                println!("POST /v1/tokenize           vLLM-compatible: {{tokens, count, max_model_len}} — pure tokenizer, no forward (prompt | messages)");
+                println!("POST /v1/detokenize         vLLM-compatible: {{model, prompt}} — decode half of the pair (exact-N prompt building)");
+            }
+            {
+                // OUT1: THE one idle line. Field values are the RESOLVED posture (defaults shown resolved).
+                let kvb_s = gb10_inference::opt_or_arg(args, "--kv-cache");
+                let kvb = kvb_s.as_deref().unwrap_or("bf16");
+                let mtp_b = if mtp_force == Some(false) { "off" }
+                            else if !mtp_active_at_start { "none" }
+                            else if mtp_force.is_some() { "on" } else { "auto" };
+                gb10_inference::boot_report::serving(&gb10_inference::boot_report::ServingLine {
+                    family: "nvfp4", model: &model_name, tp: parse_tp_world(args).unwrap_or(1),
+                    ctx: max_seq_len, batch: max_batch, kv: kvb,
+                    prefix: if prefix_on { "on" } else { "off" },
+                    mtp: mtp_b, spec: spec_source.cli_name(), port,
+                    url: format!("http://{url_boot}"),
+                });
+            }
+            // WP01: TCP_NODELAY on accepted sockets — SSE token chunks are small writes that Nagle +
+            // delayed-ACK can hold for tens of ms. Bytes on the wire are unchanged, only when they
+            // leave. --wp01-off=1 = legacy (OS default, Nagle on).
+            let wp01_off = gb10_inference::opts::var(gb10_inference::opt!("wp01-off")).map_or(false, |v| !v.is_empty() && v != "0");
+            let srv = axum::serve(listener, app);
+            let srv = if wp01_off { srv } else { srv.tcp_nodelay(true) };
+            srv.await.unwrap();
+        });
+    }
 }

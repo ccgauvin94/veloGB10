@@ -528,29 +528,21 @@ pub(crate) fn go_fence_word(hs: u64, hn: usize) -> u32 {
     fnv32(0x60, [hs as u32, (hs >> 32) as u32, hn as u32, (hn as u64 >> 32) as u32].into_iter())
 }
 
-/// Boot check (TP=2 only): the pairwise lockstep token names a round's width in five bits, and a shared
-/// plain step is as wide as the busy lanes, so `--max-batch` above 31 could reach a round the token
-/// cannot name. Refuse at boot instead of aborting the link mid-serve at the first such round. World > 2
-/// frames carry whole u32 words and TP=1 has no lockstep: both are unbounded here.
+/// Boot check (TP=2 only): the pairwise lockstep token names a round's width in seven bits (`0..=127`),
+/// and `step_plain` micro-batches active lanes in chunks of `<= 16`, so `--max-batch <= 32` fits cleanly.
 pub(crate) fn tp_lane_width_fits(world: u32, max_batch: usize) -> std::result::Result<(), String> {
     if world == 2 && max_batch > crate::net::AGREE_WIDTH_MAX {
-        return Err(format!("--max-batch {max_batch} at TP=2: a plain step shared by more than {} lanes cannot be named in the \
-                            pairwise lockstep token (5-bit verify-width field); use --max-batch <= {}",
+        return Err(format!("--max-batch {max_batch} at TP=2: a round wider than {} cannot be named in the \
+                            pairwise lockstep token (7-bit verify-width field); use --max-batch <= {}",
                            crate::net::AGREE_WIDTH_MAX, crate::net::AGREE_WIDTH_MAX));
     }
     Ok(())
 }
 
-/// F2 (owner 2026-10-10: "it should output a message and clearly show the cap at 16 lanes"): the EXL3
-/// server serves at most 16 requests at the same time — the PLE prefill kernels cap a plain step at
-/// m <= 16 (a 17th lane used to error every in-flight request and go DEAD under TP), the packed
-/// verify widths are 4..=16, and the old TP=2 rule capped at `AGREE_WIDTH_MAX`. A `--max-batch`
-/// above 16 now BOOTS WITH 16: one plain line at the boot, `velogb10_max_batch` reports 16, the KV
-/// is sized for 16, and the head ships 16 to the TP nodes (the same resolver on the same argv).
-/// Further requests wait in the queue — `--max-waiting` semantics are unchanged.
-/// PREHARD1 [ISSUES 104]: ONE authority — this is `batch::SERVE_MAX_LANES`, the cap the trunk
-/// (NVFP4) serve path now shares; the two can no longer diverge.
-pub(crate) const EXL3_MAX_LANES: usize = crate::batch::SERVE_MAX_LANES;
+/// EXL3 server active-lane ceiling (`32` concurrent lanes; plain steps micro-batch `<= 16` rows per
+/// `forward_step` call while keeping all `m = 1..=16` specialized kernels and CUDA graphs unchanged).
+/// A `--max-batch` above `32` boots at `32` and further requests wait in the queue.
+pub(crate) const EXL3_MAX_LANES: usize = 32;
 
 /// `--max-batch` as the serve resolves it from an argv: the ONE parser (`build_serve` and the
 /// pre-network refusal below), so the two cannot come to read different defaults.
@@ -597,9 +589,7 @@ pub fn tp_pack_width_preflight(dir: &str) -> Result<()> {
 }
 
 pub fn tp_lane_width_refusal(args: &[String], world: u32) -> Result<()> {
-    // F2: the 16-lane cap is applied FIRST, so this can no longer refuse anything — 16 always fits
-    // the pairwise agree width (`AGREE_WIDTH_MAX` 31). The function stays as the backstop that keeps
-    // a future caller that bypasses the cap from booting a width the agree token cannot name.
+    // EXL3_MAX_LANES (32) always fits the 7-bit pairwise agree width (`AGREE_WIDTH_MAX = 127`).
     let (width, _) = resolved_max_batch(args);
     tp_lane_width_fits(world, width).map_err(|e| anyhow::anyhow!(e))
 }
@@ -612,7 +602,7 @@ pub(crate) fn tp_agree_decide(accept: u8, k_verify: u8, hash: u32, peer: Option<
         None => Err("link aborted or peer timeout".into()),
         Some((pa, pw)) if pa == accept && pw == word => Ok(()),
         Some((pa, pw)) => Err(format!("MISMATCH: this rank (accept {accept}, width {k_verify}, word {word:08x}) vs peer (accept {pa}, \
-                                       width {}, word {pw:08x}) [word = width in bits 27..31 | 27-bit digest]", pw >> 27)),
+                                       width {}, word {pw:08x}) [word = width in bits 24..31 | 24-bit digest]", pw >> 24)),
     }
 }
 
@@ -630,8 +620,5 @@ pub(super) fn fnv32(h: u32, words: impl Iterator<Item = u32>) -> u32 {
 /// WP02: a CUDA error that poisons the context — every later call fails too, so the engine is dead
 /// (cudarc's DriverError prints the CUresult name; anyhow's {:?} carries the whole chain).
 pub(super) fn sticky_cuda_error(e: &anyhow::Error) -> bool {
-    let s = format!("{e:?}");
-    ["ILLEGAL_ADDRESS", "LAUNCH_FAILED", "MISALIGNED_ADDRESS", "ILLEGAL_INSTRUCTION", "ECC_UNCORRECTABLE",
-     "HARDWARE_STACK_ERROR", "INVALID_PC", "INVALID_ADDRESS_SPACE", "CUDA_ERROR_ASSERT", "LAUNCH_TIMEOUT",
-     "CONTEXT_IS_DESTROYED"].iter().any(|t| s.contains(t))
+    crate::server::sticky_cuda_error(e)
 }

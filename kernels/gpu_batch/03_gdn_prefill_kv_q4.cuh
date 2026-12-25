@@ -202,9 +202,9 @@ extern "C" __global__ __launch_bounds__(GTC_THR, 1) void gdn_chunk_tc_b(
                 // S-A3-w: A[t,s] = (gamma_t / gamma_s)(k_t . k_s) — g_t S_{t-1} carries gamma_t, so the
                 // exponent is lg[row + 1] (was lg[row] = gamma_{t-1}: one gate factor short per row; the
                 // recorded "~2.2e-2 bf16 envelope" was mostly this — S-A3-v found it on the EXL3 twin).
-                Af[row * C + scol] = (scol < row) ? accA[e] * __expf(lg[row + 1] - lg[scol + 1]) : 0.f;
+                Af[row * C + scol] = (scol < row) ? accA[e] * __expf(fminf(0.0f, lg[row + 1] - lg[scol + 1])) : 0.f;
                 Db[row * CD2 + scol] =
-                    (scol <= row && scol < n) ? f2b(accD[e] * __expf(lg[row + 1] - lg[scol + 1])) : f2b(0.f);
+                    (scol <= row && scol < n) ? f2b(accD[e] * __expf(fminf(0.0f, lg[row + 1] - lg[scol + 1]))) : f2b(0.f);
             }
         }
         __syncthreads();
@@ -234,7 +234,7 @@ extern "C" __global__ __launch_bounds__(GTC_THR, 1) void gdn_chunk_tc_b(
                     const int row = mt * 16 + g + 8 * (e >= 2);
                     const int col = (nt0 + j) * 8 + 2 * tq + (e & 1);
                     const float v = (row < n) ? b2f(Vb[row * VD2 + col]) : 0.f;
-                    Wf[row * VC + col] = v - __expf(lg[row + 1]) * acc[j][e];
+                    Wf[row * VC + col] = v - __expf(fminf(0.0f, lg[row + 1])) * acc[j][e];
                 }
         }
         __syncthreads();
@@ -252,12 +252,12 @@ extern "C" __global__ __launch_bounds__(GTC_THR, 1) void gdn_chunk_tc_b(
 
         // ---- materialize Ub (unscaled) and Ulb (lambda_s = exp(lg[n]-lg[s+1])) ----
         {
-            const float gn = __expf(lg[n]);
+            const float gn = __expf(fminf(0.0f, lg[n]));
             for (int i = t; i < C * VC; i += GTC_THR) {
                 int s = i / VC, c = i % VC;
                 const float u = (s < n) ? Wf[s * VC + c] : 0.f;
                 Ub[s * VD2 + c] = f2b(u);
-                Ulb[s * VD2 + c] = f2b(u * __expf(lg[n] - lg[s + 1]));
+                Ulb[s * VD2 + c] = f2b(u * __expf(fminf(0.0f, lg[n] - lg[s + 1])));
             }
             (void)gn;
         }
@@ -287,7 +287,7 @@ extern "C" __global__ __launch_bounds__(GTC_THR, 1) void gdn_chunk_tc_b(
                 for (int e = 0; e < 4; e++) {
                     const int row = mt * 16 + g + 8 * (e >= 2);
                     const int col = (nt0 + j) * 8 + 2 * tq + (e & 1);
-                    acc[j][e] = __expf(lg[row + 1]) * acc[j][e];
+                    acc[j][e] = __expf(fminf(0.0f, lg[row + 1])) * acc[j][e];
                 }
             for (int ks = 0; ks < C; ks += 16) {
                 const int r0 = mt * 16 + g, r1 = r0 + 8, cc = ks + 4 * tq;
@@ -319,7 +319,7 @@ extern "C" __global__ __launch_bounds__(GTC_THR, 1) void gdn_chunk_tc_b(
         // ---- S' = gamma S + Kt . Ulb  (mma out KD x VC = 8 tiles/warp; k=C) ----
         {
             const int mt = warp;                   // 8 m-tiles of 16 kd-rows
-            const float gam = __expf(lg[n]);
+            const float gam = __expf(fminf(0.0f, lg[n]));
             float acc[8][4];
 #pragma unroll
             for (int j = 0; j < 8; j++)
@@ -545,8 +545,8 @@ extern "C" __global__ __launch_bounds__(256, 3) void gdn_chunk_tc_v2_b(
         for (int e = 0; e < 4; ++e) {
             const int row = mt * 16 + g + 8 * (e >= 2);
             const int col = nt * 8 + 2 * tq + (e & 1);
-            const float exp_row = __expf(lg[row + 1]);
-            const float decay = (col <= row) ? __expf(lg[row + 1] - lg[col + 1]) : 0.f;
+            const float exp_row = __expf(fminf(0.0f, lg[row + 1]));
+            const float decay = (col <= row) ? __expf(fminf(0.0f, lg[row + 1] - lg[col + 1])) : 0.f;
             const float b_r = bt[row];
             Af[row * 32 + col] = (col < row) ? (b_r * accA[e] * decay) : ((col == row) ? 1.0f : 0.f);
             Db[row * CD2 + col] = (col <= row && col < n) ? f2b(accD[e] * decay) : f2b(0.f);
@@ -654,10 +654,10 @@ extern "C" __global__ __launch_bounds__(256, 3) void gdn_chunk_tc_v2_b(
 
         // ---- Phase 4: State update Sr = exp(lg[n])*Sr + Kt @ Ulb_t (8 MMAs) + refresh Sb_t ----
         const float lg_n = lg[n];
-        Ub_t[u_col * CD2 + u_r0 + 0] = f2b((u_r0 + 0 < n) ? (u0 * __expf(lg_n - lg[u_r0 + 1])) : 0.f);
-        Ub_t[u_col * CD2 + u_r0 + 1] = f2b((u_r0 + 1 < n) ? (u1 * __expf(lg_n - lg[u_r0 + 2])) : 0.f);
-        Ub_t[u_col * CD2 + u_r0 + 2] = f2b((u_r0 + 2 < n) ? (u2 * __expf(lg_n - lg[u_r0 + 3])) : 0.f);
-        Ub_t[u_col * CD2 + u_r0 + 3] = f2b((u_r0 + 3 < n) ? (u3 * __expf(lg_n - lg[u_r0 + 4])) : 0.f);
+        Ub_t[u_col * CD2 + u_r0 + 0] = f2b((u_r0 + 0 < n) ? (u0 * __expf(fminf(0.0f, lg_n - lg[u_r0 + 1]))) : 0.f);
+        Ub_t[u_col * CD2 + u_r0 + 1] = f2b((u_r0 + 1 < n) ? (u1 * __expf(fminf(0.0f, lg_n - lg[u_r0 + 2]))) : 0.f);
+        Ub_t[u_col * CD2 + u_r0 + 2] = f2b((u_r0 + 2 < n) ? (u2 * __expf(fminf(0.0f, lg_n - lg[u_r0 + 3]))) : 0.f);
+        Ub_t[u_col * CD2 + u_r0 + 3] = f2b((u_r0 + 3 < n) ? (u3 * __expf(fminf(0.0f, lg_n - lg[u_r0 + 4]))) : 0.f);
         for (int i = t; i < C * KD; i += 256) {
             const int tt = i >> 7, kd_i = i & 127;
             Kt[kd_i * CD2 + tt] = Kb[tt * KD2 + kd_i];
@@ -908,8 +908,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void gdn_chunk_tc_v2_vc64_b(
         for (int e = 0; e < 4; ++e) {
             const int row = mt * 16 + g + 8 * (e >= 2);
             const int col = nt * 8 + 2 * tq + (e & 1);
-            const float exp_row = __expf(lg[row + 1]);
-            const float decay = (col <= row) ? __expf(lg[row + 1] - lg[col + 1]) : 0.f;
+            const float exp_row = __expf(fminf(0.0f, lg[row + 1]));
+            const float decay = (col <= row) ? __expf(fminf(0.0f, lg[row + 1] - lg[col + 1])) : 0.f;
             Af[row * 36 + col] = (col < row) ? (accA[e] * decay) : 0.f;
             Db[row * CD2 + col] = (col <= row && col < n) ? f2b(accD[e] * decay) : f2b(0.f);
             #pragma unroll
@@ -971,7 +971,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void gdn_chunk_tc_v2_vc64_b(
         __syncthreads();
 
         // ---- Phase 4: State update Sr[8][4] = exp(lg[n])*Sr + Kt @ Ulb_t (16 MMAs) + refresh Sb_t ----
-        const float lam = (lane < n) ? __expf(lg[n] - lg[lane + 1]) : 0.f;
+        const float lam = (lane < n) ? __expf(fminf(0.0f, lg[n] - lg[lane + 1])) : 0.f;
         #pragma unroll
         for (int k = 0; k < 8; ++k) Ub_t[(c0_w + k) * CD2 + lane] = f2b(u[k] * lam);
         for (int i = t; i < C * KD; i += 256) {
@@ -1121,9 +1121,10 @@ extern "C" __global__ __launch_bounds__(GSC_THR, 1) void gdn_chunk_states_b(
         }
         if (t == 0) lg[0] = 0.f;
         __syncthreads();
-        const float gn = __expf(lg[n]);
+        const float lg_n = lg[n];
+        const float gn = __expf(fminf(0.0f, lg_n));
         for (int i = t; i < GSC_C; i += GSC_THR)
-            lam[i] = (i < n) ? __expf(gn - lg[i + 1]) * bt[i] : 0.f;
+            lam[i] = (i < n) ? __expf(fminf(0.0f, lg_n - lg[i + 1])) * bt[i] : 0.f;
         // scale K^T rows by lam (the direct WY-form recurrence operand)
         for (int i = t; i < n * 128; i += GSC_THR) {
             int s = i / 128, r = i % 128;
@@ -1296,13 +1297,9 @@ extern "C" __global__ __launch_bounds__(GTC_THR, 1) void gdn_chunk_wuo_b(
         for (int e = 0; e < 4; e++) {
             const int row = mt * 16 + g + 8 * (e >= 2);
             const int scol = nt * 8 + 2 * tq + (e & 1);
-            // S-A3-w: this is the gamma_{t-1} off-by-one fixed in gdn_chunk_tc_b / gdn_chunk_prefill_b
-            // (the exponent must be lg[row + 1]). NOT changed here: this split arm (GB10_GDN_SPLIT,
-            // default off) is independently BROKEN on qwen4_exp — NaN state, "!!!!" output on both the
-            // pre- and post-fix binaries — so an edit here could not be proven. Parked with the arm.
-            Af[row * C + scol] = (scol < row) ? accA[e] * __expf(lg[row] - lg[scol + 1]) : 0.f;
+            Af[row * C + scol] = (scol < row) ? accA[e] * __expf(fminf(0.0f, lg[row + 1] - lg[scol + 1])) : 0.f;
             Db[row * CD2 + scol] =
-                (scol <= row && scol < n) ? f2b(accD[e] * __expf(lg[row + 1] - lg[scol + 1])) : f2b(0.f);
+                (scol <= row && scol < n) ? f2b(accD[e] * __expf(fminf(0.0f, lg[row + 1] - lg[scol + 1]))) : f2b(0.f);
         }
     }
     __syncthreads();

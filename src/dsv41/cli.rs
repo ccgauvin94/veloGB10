@@ -170,12 +170,13 @@ fn census_cli(args: &[String]) -> Result<()> {
     let _ = writeln!(md, "| pack | quantization | tensors | index keys | bytes | index total_size | census = index | problems |\n|---|---|---:|---:|---:|---:|---|---:|");
     let mut ok = true;
     for c in &packs {
-        let eq = c.index_keys == c.entries.len() && c.index_total == Some(c.total_bytes()) && c.problems.is_empty();
+        let st_bytes = c.safetensors_bytes();
+        let eq = c.index_keys == c.entries.len() && c.index_total == Some(st_bytes) && c.problems.is_empty();
         ok &= eq;
         let _ = writeln!(md, "| `{}` | {} | {} | {} | {} | {} | **{}** | {} |", c.dir.display(), c.cfg.quant.method, c.entries.len(), c.index_keys,
-                         c.total_bytes(), c.index_total.map_or("-".into(), |t| t.to_string()), if eq { "EQUAL" } else { "NOT EQUAL" }, c.problems.len());
-        println!("{}: {} tensors = {} index keys, {} bytes = index total {:?}: {}", c.dir.display(), c.entries.len(), c.index_keys,
-                 c.total_bytes(), c.index_total, if eq { "EQUAL" } else { "NOT EQUAL" });
+                         st_bytes, c.index_total.map_or("-".into(), |t| t.to_string()), if eq { "EQUAL" } else { "NOT EQUAL" }, c.problems.len());
+        println!("{}: {} tensors = {} index keys, {} safetensors bytes = index total {:?} (total pack {} bytes): {}", c.dir.display(), c.entries.len(), c.index_keys,
+                 st_bytes, c.index_total, c.total_bytes(), if eq { "EQUAL" } else { "NOT EQUAL" });
         for p in c.problems.iter().take(10) { println!("  problem: {p}"); }
     }
     // ---- config ----

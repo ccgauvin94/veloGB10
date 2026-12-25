@@ -71,7 +71,7 @@ fn is_exl3(m: &Module) -> bool { matches!(m.format, LinearFormat::Exl3 { .. }) }
 /// The rank's cut of an expert-shaped module's inner width (`moe_inter`): EXL3 blocks of 128 rotated by `id`,
 /// native groups of 32.
 fn inner_cut(cfg: &Dsv41Config, m: &Module, axis: Axis, o: &PlanOpts, rank: usize, id: usize) -> Cut {
-    let unit = if is_exl3(m) { HAD } else { QGROUP };
+    let unit = if is_exl3(m) || matches!(m.format, LinearFormat::Tfq5 { .. }) { HAD } else { QGROUP };
     let total = cfg.moe_inter as u64;
     let (a, n) = splits::part(total / unit, o.world, rank, id);
     Cut::range(axis, total, a * unit, n * unit)

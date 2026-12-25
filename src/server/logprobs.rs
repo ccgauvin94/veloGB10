@@ -33,13 +33,11 @@ pub(super) fn completion_logprobs_param(logprobs: Option<u32>) -> Result<Option<
 
 /// PR #30 port, owner rule (support it or fall back, never refuse): why THIS server cannot return the log
 /// probabilities a valid request asked for, as (disposition, reason); None = it can. Pure (unit-tested).
-pub(super) fn logprobs_fallback(engine_ok: bool, scrub_on: bool, stream: bool) -> Option<(&'static str, &'static str)> {
+pub(super) fn logprobs_fallback(engine_ok: bool, scrub_on: bool, _stream: bool) -> Option<(&'static str, &'static str)> {
     if !engine_ok {
-        Some(("unsupported", "this serving engine does not compute them (the EXL3 server at TP=1, 2 and 4 does)"))
+        Some(("unsupported", "this serving engine does not compute them"))
     } else if scrub_on {
         Some(("withheld", "--scrub-tool-secrets is on, and per-token bytes could rebuild text the scrubber removed"))
-    } else if stream {
-        Some(("stream", "stream=true is not wired for them yet"))
     } else {
         None
     }
@@ -125,15 +123,24 @@ pub(super) fn chat_logprobs_json(tok: &QwenTokenizer, stop_ids: &[u32], tokens: 
 /// most likely entry when two alternatives print the same string.
 pub(super) fn completion_logprobs_json(tok: &QwenTokenizer, stop_ids: &[u32], tokens: &[u32], lps: &[TokLp],
                             text: &str) -> Option<serde_json::Value> {
+    completion_logprobs_json_ex(tok, stop_ids, tokens, lps, text, false)
+}
+
+/// Companion to `completion_logprobs_json` supporting `as_ids` (`token_id:<id>` labels while
+/// preserving character offsets into the decoded `text`).
+pub(super) fn completion_logprobs_json_ex(tok: &QwenTokenizer, stop_ids: &[u32], tokens: &[u32], lps: &[TokLp],
+                            text: &str, as_ids: bool) -> Option<serde_json::Value> {
+    let label = |id: u32| -> String {
+        if as_ids { format!("token_id:{id}") } else { String::from_utf8_lossy(&tok.token_bytes(id, false)).into_owned() }
+    };
     let (mut ts, mut tl, mut tt, mut to) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (i, off, _) in logprob_token_span(|t| tok.token_bytes(t, true), stop_ids, tokens, 0..usize::MAX) {
         let (lp, top) = lps.get(i)?.as_ref()?;
-        ts.push(String::from_utf8_lossy(&tok.token_bytes(tokens[i], false)).into_owned());
+        ts.push(label(tokens[i]));
         tl.push(*lp);
         let mut m = serde_json::Map::new();
         for &(id, l) in top {
-            let k = String::from_utf8_lossy(&tok.token_bytes(id, false)).into_owned();
-            m.entry(k).or_insert(serde_json::json!(l));
+            m.entry(label(id)).or_insert(serde_json::json!(l));
         }
         tt.push(serde_json::Value::Object(m));
         let mut b = off.min(text.len());

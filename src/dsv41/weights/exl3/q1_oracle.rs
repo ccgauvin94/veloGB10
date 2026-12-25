@@ -109,7 +109,7 @@ fn one_expert_moe(cx: &Cx, ex: &Ex, x: &[f32], rows: usize, path: MoePath, inter
     moe::clear_tables();
     let dim = 5120usize;
     let mw = MoeWeight { layer: 0, n_experts: 1, local: 0..1, top_k: 1, dim, inter, swiglu_limit: 10.0,
-        experts: vec![[ex.l[0].dense("w1", inter, dim, Shard::Whole), ex.l[1].dense("w2", dim, inter, Shard::Whole), ex.l[2].dense("w3", inter, dim, Shard::Whole)]] };
+        experts: vec![[ex.l[0].dense("w1", inter, dim, Shard::Whole), ex.l[1].dense("w2", dim, inter, Shard::Whole), ex.l[2].dense("w3", inter, dim, Shard::Whole)]], tfq5: None };
     let sb = moe::scratch_for(&mw, None, rows, path)?;
     let ds = cx.zeros::<u8>(sb.max(256))?;
     let dx = cx.up(&x[..rows * dim])?;

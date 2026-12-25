@@ -44,9 +44,10 @@ pub const FMT_FP8: u8 = 1;
 pub const FMT_FP8_BLK: u8 = 2;
 pub const FMT_BF16: u8 = 3;
 pub const FMT_MXFP4: u8 = 4;
-pub const N_FMTS: usize = 5;
+pub const FMT_Q2: u8 = 5;
+pub const N_FMTS: usize = 6;
 
-pub const FMT_NAMES: [&str; N_FMTS] = ["nvfp4", "fp8", "fp8blk", "bf16", "mxfp4"];
+pub const FMT_NAMES: [&str; N_FMTS] = ["nvfp4", "fp8", "fp8blk", "bf16", "mxfp4", "q2"];
 
 pub const POSTURE_OFF: u8 = 0;
 pub const POSTURE_COUNT: u8 = 1;

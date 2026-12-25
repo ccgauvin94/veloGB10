@@ -217,12 +217,23 @@ pub fn moe_ex(l: &Launch, w: &MoeWeight, shared: Option<&MoeWeight>, x: &Act, ro
 /// the stream first and accumulates as before.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_ex_ow(l: &Launch, w: &MoeWeight, shared: Option<&MoeWeight>, x: &Act, route: &Route, y: &Act, s: Scratch, path: MoePath, overwrite: bool) -> Result<RowClass> {
+    Ok(moe_ex_ow_dpdl(l, w, shared, x, route, y, s, path, overwrite, 0)?.0)
+}
+
+/// `moe_ex_ow` with optional Decoupled PDL per-128-col ready-flag array (`dpdl_rdy != 0`).
+/// Returns `(row_class, dpdl_published)` where `dpdl_published` is `true` iff the decode kernel
+/// ran and published `dpdl_rdy[0..dim/128) = 1` (guaranteeing exact producer/consumer pairing).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_ex_ow_dpdl(
+    l: &Launch, w: &MoeWeight, shared: Option<&MoeWeight>, x: &Act, route: &Route, y: &Act, s: Scratch,
+    path: MoePath, overwrite: bool, dpdl_rdy: u64,
+) -> Result<(RowClass, bool)> {
     if path == MoePath::Auto && x.rows <= MAX_ROWS {
         let t = prepare_moe(w)?;
         let ts = shared.map(prepare_moe).transpose()?;
         if super::moe_dec::eligible(&t, ts.as_deref(), w, shared) && (!overwrite || shared.is_some()) {
-            super::moe_dec::run_ow(l, &t, ts.as_deref(), w, shared, x, route, y, s, overwrite)?;
-            return Ok(RowClass::of(x.rows));
+            super::moe_dec::run_ow_dpdl(l, &t, ts.as_deref(), w, shared, x, route, y, s, overwrite, dpdl_rdy)?;
+            return Ok((RowClass::of(x.rows), dpdl_rdy != 0));
         }
     }
     if overwrite {
@@ -235,7 +246,7 @@ pub fn moe_ex_ow(l: &Launch, w: &MoeWeight, shared: Option<&MoeWeight>, x: &Act,
         let ts = shared.map(prepare_moe).transpose()?;
         if super::moe_wide::eligible(&t, ts.as_deref(), w, shared) {
             super::moe_wide::run(l, &t, ts.as_deref(), w, shared, x, route, y, s)?;
-            return Ok(RowClass::Wide);
+            return Ok((RowClass::Wide, false));
         }
     }
     let c = moe_generic(l, w, x, route, y, s)?;
@@ -245,7 +256,7 @@ pub fn moe_ex_ow(l: &Launch, w: &MoeWeight, shared: Option<&MoeWeight>, x: &Act,
         moe_generic(l, sh, x, &ones, y, s)?;
     }
     // the served (Auto) call fell back: counted as Generic; an explicit Generic request reports the row class it ran
-    Ok(if path == MoePath::Auto { RowClass::Generic } else { c })
+    Ok((if path == MoePath::Auto { RowClass::Generic } else { c }, false))
 }
 
 /// ids 0 / weights 1.0 for `rows` rows (device constants, grown on demand; uploaded once, never inside a capture).
@@ -335,7 +346,7 @@ mod tests {
          lin("layers.29.ffn.shared_experts.w3", inter, dim, k3, 0x3000_0000, s13)]
     }
     fn table(ex: Vec<[DenseWeight; 3]>) -> MoeWeight {
-        MoeWeight { layer: 29, n_experts: ex.len(), local: 0..ex.len(), top_k: 1, dim: 512, inter: 256, swiglu_limit: 10.0, experts: ex }
+        MoeWeight { layer: 29, n_experts: ex.len(), local: 0..ex.len(), top_k: 1, dim: 512, inter: 256, swiglu_limit: 10.0, experts: ex, tfq5: None }
     }
 
     #[test]

@@ -316,6 +316,10 @@ pub struct Tfq5ExpertsDev {
     pub gate_softcap: f32,
     pub up_softcap: f32,
     pub luts: Arc<Tfq5Luts>,
+    /// Phase 3 tiered MoE layer index into `moe_tier` (`None` = 100% resident VRAM, `0.00%` overhead).
+    pub tier_layer: Option<usize>,
+    /// Shared tiered expert streaming runtime (`None` = resident VRAM).
+    pub moe_tier: Option<Arc<crate::moe_tier::MoeTierManager>>,
 }
 
 impl ExpertsDev {
@@ -451,6 +455,8 @@ impl MoeLayerDev {
             gate_softcap: c.gate_softcap,
             up_softcap: c.up_softcap,
             luts,
+            tier_layer: None,
+            moe_tier: None,
         };
         drop(host);
         if (l + 1) % 8 == 0 {
@@ -474,6 +480,79 @@ impl MoeLayerDev {
             n_experts: ne,
             e0: 0,
             e_local: ne,
+        })
+    }
+
+    /// Phase 3: construct a tiered-streaming TFQ5 MoE layer from pre-extracted pinned metadata
+    /// (~1–2% VRAM: `scales`, `su`, `sv`, `rx2`, `word_offs`) backed by [`crate::moe_tier::MoeTierManager`].
+    /// Zero expert weight bytes are allocated per layer!
+    pub fn from_tfq5_tier(
+        dev: &Arc<CudaDevice>,
+        pack: &Inkling2Pack,
+        l: usize,
+        meta: &crate::moe_tier::MoeTierLayerMeta,
+        luts: Arc<Tfq5Luts>,
+        mgr: Arc<crate::moe_tier::MoeTierManager>,
+    ) -> Result<MoeLayerDev> {
+        let c = &pack.cfg;
+        let (h, inter, ne) = (c.hidden, c.inter, c.n_experts);
+        ensure!(
+            meta.hidden == h
+                && meta.moe_ni == inter
+                && meta.e_local > 0
+                && meta.ep_e0 + meta.e_local <= ne,
+            "inkling2 tiered TFQ5 L{l}: meta mismatch ({},{},[{}..{})) vs ({h},{inter},{ne})",
+            meta.hidden, meta.moe_ni, meta.ep_e0, meta.ep_e0 + meta.e_local
+        );
+        let st = &pack.st;
+        let p = format!("{P}layers.{l}.mlp.");
+        let router_w = dev.htod_sync_copy(&bf16_bits(st, &format!("{p}gate.weight"))?)?;
+        let router_b = dev.htod_sync_copy(&pack.plain(&format!("{p}gate.bias"))?)?;
+        let dummy_u32 = || dev.alloc_zeros::<u32>(1);
+        let tfq5 = Tfq5ExpertsDev {
+            w1_w: dummy_u32()?,
+            w1_word_offs: dev.htod_sync_copy(&meta.gt_word_offs)?,
+            w1_rx2: dev.htod_sync_copy(&meta.gt_rx2)?,
+            w1_scales: dev.htod_sync_copy(&meta.gt_sc)?,
+            w1_su: dev.htod_sync_copy(&meta.gt_su)?,
+            w1_sv: dev.htod_sync_copy(&meta.gt_sv)?,
+            w3_w: dummy_u32()?,
+            w3_word_offs: dev.htod_sync_copy(&meta.up_word_offs)?,
+            w3_rx2: dev.htod_sync_copy(&meta.up_rx2)?,
+            w3_scales: dev.htod_sync_copy(&meta.up_sc)?,
+            w3_su: dev.htod_sync_copy(&meta.up_su)?,
+            w3_sv: dev.htod_sync_copy(&meta.up_sv)?,
+            w2_w: dummy_u32()?,
+            w2_word_offs: dev.htod_sync_copy(&meta.dn_word_offs)?,
+            w2_rx2: dev.htod_sync_copy(&meta.dn_rx2)?,
+            w2_scales: dev.htod_sync_copy(&meta.dn_sc)?,
+            w2_su: dev.htod_sync_copy(&meta.dn_su)?,
+            w2_sv: dev.htod_sync_copy(&meta.dn_sv)?,
+            avg_bpw: meta.avg_bpw,
+            gate_softcap: c.gate_softcap,
+            up_softcap: c.up_softcap,
+            luts,
+            tier_layer: Some(meta.tier_pos),
+            moe_tier: Some(mgr),
+        };
+        let dummy_u8 = || dev.alloc_zeros::<u8>(1);
+        let ex = ExpertsDev {
+            fmt: ExpFmt::Tfq5,
+            w13: dummy_u8()?, s13: dummy_u8()?, w2: dummy_u8()?, s2: dummy_u8()?,
+            gs: dev.alloc_zeros::<f32>(1)?,
+        };
+        Ok(MoeLayerDev {
+            layer: l,
+            router_w,
+            router_b,
+            ex,
+            exl3: None,
+            tfq5: Some(tfq5),
+            inner: inter,
+            hidden: h,
+            n_experts: ne,
+            e0: meta.ep_e0,
+            e_local: meta.e_local,
         })
     }
 
@@ -995,6 +1074,18 @@ impl MoeScratch {
         is_tfq5: bool,
     ) -> Result<MoeScratch> {
         let inter_alloc = if is_exl3 && !is_tfq5 { cfg.inter } else { rk.inner() };
+        Self::new_for_pack_with_inter(dev, cfg, rk, cap_m, is_exl3, is_tfq5, inter_alloc)
+    }
+
+    pub fn new_for_pack_with_inter(
+        dev: &Arc<CudaDevice>,
+        cfg: &Inkling2Config,
+        rk: &Rank,
+        cap_m: usize,
+        is_exl3: bool,
+        is_tfq5: bool,
+        inter_alloc: usize,
+    ) -> Result<MoeScratch> {
         Self::new_with_geom(dev, cap_m, cfg.hidden, inter_alloc, cfg.n_experts, rk.n_local_experts(), is_exl3 && !is_tfq5, is_tfq5)
     }
 
@@ -1169,6 +1260,48 @@ pub fn forward_routed(dev: &Arc<CudaDevice>, lay: &MoeLayerDev, sc: &MoeScratch,
     combine(dev, sc, out, m)
 }
 
+/// Phase 3: fire-and-forget pre-attention lookahead prefetch for tiered Inkling-2 TFQ5 layers.
+/// Runs the layer's tiny router on the pre-attention residual `x_f32` into `sc.ids` (dead until
+/// post-attention `forward`) and publishes predicted experts to Cacheline 2 of `TierDoorbell`.
+/// Zero overhead when resident; 0-ULP exact; 0 CUDA graph recaptures.
+pub fn prefetch_tfq5(
+    dev: &Arc<CudaDevice>,
+    lay: &MoeLayerDev,
+    sc: &MoeScratch,
+    x_f32: u64,
+    m: usize,
+) -> Result<()> {
+    if m == 0 || m > TFQ5_DEC_MAX_M {
+        return Ok(());
+    }
+    let Some(tfq) = lay.tfq5.as_ref() else {
+        return Ok(());
+    };
+    let (Some(tier_pos), Some(mgr)) = (tfq.tier_layer, tfq.moe_tier.as_ref()) else {
+        return Ok(());
+    };
+    if !mgr.lookahead_enabled() {
+        return Ok(());
+    }
+    router(dev, lay, sc, x_f32, m)?;
+    let total_pairs = (m * TOPK) as i32;
+    ink2_launch!(
+        dev,
+        "ink2_tfq5_tier_prefetch",
+        (1, 1, 1),
+        (256, 1, 1),
+        0,
+        (
+            mgr.doorbell_dev_ptr(),
+            dptr(&sc.ids, 0),
+            total_pairs,
+            tier_pos as u32,
+            lay.e0 as i32,
+            lay.e_local as u32,
+        )
+    )
+}
+
 /// Super-batched L2-hot FP8 TC + Q15.16 TFQ5 MoE prefill (`x_is_f16 = false` for `forward()`, `true` for SP `forward_routed()`).
 pub fn experts_tfq5_prefill_sb(
     dev: &Arc<CudaDevice>,
@@ -1189,6 +1322,26 @@ pub fn experts_tfq5_prefill_sb(
     let n_sb = if n_loc >= 256 { 8usize } else if n_loc >= 128 { 4usize } else { 1usize };
     let sb_step = n_loc.div_ceil(n_sb);
     let prep_fn = if x_is_f16 { "ink2_tfq5_moe_prep_w13_fp8_sb_f16" } else { "ink2_tfq5_moe_prep_w13_fp8_sb" };
+
+    // Phase 3 Tideway sequential prefill streaming: bypasses L1 decode cache completely!
+    let cur_stream = super::Ink2Kernels::global(dev)?.stream.get();
+    let tier_grant = if let (Some(tp), Some(mgr)) = (tfq.tier_layer, tfq.moe_tier.as_ref()) {
+        Some((mgr, mgr.acquire_prefill_layer(tp, cur_stream)?))
+    } else {
+        None
+    };
+    let (w1_w_ptr, w1_wo_ptr, w3_w_ptr, w3_wo_ptr, w2_w_ptr, w2_wo_ptr) = match &tier_grant {
+        Some((_, g)) => (
+            g.weights_base_ptr, g.gt_word_offs_ptr,
+            g.weights_base_ptr, g.up_word_offs_ptr,
+            g.weights_base_ptr, g.dn_word_offs_ptr,
+        ),
+        None => (
+            dptr(&tfq.w1_w, 0), dptr(&tfq.w1_word_offs, 0),
+            dptr(&tfq.w3_w, 0), dptr(&tfq.w3_word_offs, 0),
+            dptr(&tfq.w2_w, 0), dptr(&tfq.w2_word_offs, 0),
+        ),
+    };
 
     for sb in 0..n_sb {
         let sb_e0 = e0_eff + (sb * sb_step) as i32;
@@ -1213,15 +1366,15 @@ pub fn experts_tfq5_prefill_sb(
              dptr(&stf.in_h128, 0), dptr(&stf.in_w3_h128, 0), dptr(&stf.in_sc1, 0), dptr(&stf.in_sc3, 0),
              TOPK as i32, h as i32))?;
         ink2_launch!(dev, "ink2_tfq5_moe_w13_narrow_fp8_sb", ((i_eff / 128) as u32, grid_tiles_w13, 2), (256, 1, 1), 0,
-            (dptr(&tfq.w1_w, 0), dptr(&tfq.w1_word_offs, 0), dptr(&tfq.w1_rx2, 0), dptr(&tfq.w1_scales, 0),
-             dptr(&tfq.w3_w, 0), dptr(&tfq.w3_word_offs, 0), dptr(&tfq.w3_rx2, 0), dptr(&tfq.w3_scales, 0),
+            (w1_w_ptr, w1_wo_ptr, dptr(&tfq.w1_rx2, 0), dptr(&tfq.w1_scales, 0),
+             w3_w_ptr, w3_wo_ptr, dptr(&tfq.w3_rx2, 0), dptr(&tfq.w3_scales, 0),
              dptr(&tfq.luts.lut_e4m3, 0),
              dptr(&stf.tile_loc, 0), dptr(&stf.tile_start, 0), dptr(&stf.tile_len, 0), dptr(&stf.ntiles, 0),
              dptr(&stf.in_h128, 0), dptr(&stf.in_sc1, 0), dptr(&stf.in_w3_h128, 0), dptr(&stf.in_sc3, 0),
              dptr(&stf.g_raw, 0), dptr(&stf.u_raw, 0), i_eff as i32, h as i32))?;
         ink2_launch!(dev, "ink2_tfq5_moe_w13_wide_fp8_sb", ((i_eff / 128) as u32, grid_tiles_w13, 2), (256, 1, 1), 0,
-            (dptr(&tfq.w1_w, 0), dptr(&tfq.w1_word_offs, 0), dptr(&tfq.w1_rx2, 0), dptr(&tfq.w1_scales, 0),
-             dptr(&tfq.w3_w, 0), dptr(&tfq.w3_word_offs, 0), dptr(&tfq.w3_rx2, 0), dptr(&tfq.w3_scales, 0),
+            (w1_w_ptr, w1_wo_ptr, dptr(&tfq.w1_rx2, 0), dptr(&tfq.w1_scales, 0),
+             w3_w_ptr, w3_wo_ptr, dptr(&tfq.w3_rx2, 0), dptr(&tfq.w3_scales, 0),
              dptr(&tfq.luts.lut_e4m3, 0),
              dptr(&stf.tile_loc, 0), dptr(&stf.tile_start, 0), dptr(&stf.tile_len, 0), dptr(&stf.ntiles, 0),
              dptr(&stf.in_h128, 0), dptr(&stf.in_sc1, 0), dptr(&stf.in_w3_h128, 0), dptr(&stf.in_sc3, 0),
@@ -1233,14 +1386,14 @@ pub fn experts_tfq5_prefill_sb(
              dptr(&stf.mid_h128, 0), dptr(&stf.mid_sc, 0),
              i_eff as i32, tfq.gate_softcap, tfq.up_softcap))?;
         ink2_launch!(dev, "ink2_tfq5_moe_w2_narrow_fp8_q1516_sb", ((h / 128) as u32, grid_tiles_w2_narrow, 1), (256, 1, 1), 0,
-            (dptr(&tfq.w2_w, 0), dptr(&tfq.w2_word_offs, 0), dptr(&tfq.w2_rx2, 0), dptr(&tfq.w2_scales, 0),
+            (w2_w_ptr, w2_wo_ptr, dptr(&tfq.w2_rx2, 0), dptr(&tfq.w2_scales, 0),
              dptr(&tfq.w2_sv, 0), dptr(&tfq.luts.lut_e4m3, 0),
              dptr(&stf.sorted_pairs, 0), dptr(&sc.wts, 0),
              dptr(&stf.tile_loc, 0), dptr(&stf.tile_start, 0), dptr(&stf.tile_len, 0), dptr(&stf.ntiles, 0),
              dptr(&stf.mid_h128, 0), dptr(&stf.mid_sc, 0), dptr(&stf.out_q1516, 0),
              h as i32, i_eff as i32, TOPK as i32))?;
         ink2_launch!(dev, "ink2_tfq5_moe_w2_wide_fp8_q1516_sb", ((h / 128) as u32, grid_tiles_w2_wide, 1), (256, 1, 1), 0,
-            (dptr(&tfq.w2_w, 0), dptr(&tfq.w2_word_offs, 0), dptr(&tfq.w2_rx2, 0), dptr(&tfq.w2_scales, 0),
+            (w2_w_ptr, w2_wo_ptr, dptr(&tfq.w2_rx2, 0), dptr(&tfq.w2_scales, 0),
              dptr(&tfq.w2_sv, 0), dptr(&tfq.luts.lut_e4m3, 0),
              dptr(&stf.sorted_pairs, 0), dptr(&sc.wts, 0),
              dptr(&stf.tile_loc, 0), dptr(&stf.tile_start, 0), dptr(&stf.tile_len, 0), dptr(&stf.ntiles, 0),
@@ -1250,7 +1403,11 @@ pub fn experts_tfq5_prefill_sb(
 
     let n_elem = m * h;
     ink2_launch!(dev, "ink2_tfq5_moe_q1516_to_f32_zero", ((((n_elem / 4) + 255) / 256) as u32, 1, 1), (256, 1, 1), 0,
-        (dptr(&stf.out_q1516, 0), out, n_elem as i32))
+        (dptr(&stf.out_q1516, 0), out, n_elem as i32))?;
+    if let Some((mgr, g)) = tier_grant {
+        mgr.release_prefill_layer(g.vram_buf_slot, cur_stream)?;
+    }
+    Ok(())
 }
 
 /// Variable-rate Asymmetric TFQ5 routed expert evaluation (`x [m][H] f32 -> out [m][H] f32`, after `router()`).
@@ -1272,10 +1429,51 @@ pub fn experts_tfq5(dev: &Arc<CudaDevice>, lay: &MoeLayerDev, sc: &MoeScratch, x
     let grid_tiles_situ = max_tiles.min(if m <= 2 { 16 } else { 64 }) as u32;
     let grid_tiles_w2 = max_tiles.min(if m <= 2 { 8 } else { 16 }) as u32;
 
+    let cpu_cold_ctx = if m <= crate::moe_tier::CPU_COLD_MAX_TOKENS
+        && h <= crate::moe_tier::CPU_COLD_MAX_HIDDEN
+        && TOPK <= 16
+    {
+        match (tfq.tier_layer, tfq.moe_tier.as_ref()) {
+            (Some(tp), Some(mgr)) if mgr.cpu_cold_dev_ptr() != 0 => Some((tp, mgr, mgr.cpu_cold_dev_ptr())),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    if let Some((tp, mgr, cbuf_ptr)) = cpu_cold_ctx {
+        // Phase 4 discrete AVX-512/AVX2 live cold-expert co-execution: run doorbell BEFORE
+        // `ink2_tfq5_moe_plan_dec` so CPU-assigned cold experts are masked to `-1` in `sc.ids`
+        // and evaluated concurrently on Host DDR5 while GPU runs L1-hot experts!
+        ink2_launch!(dev, "ink2_tfq5_tier_doorbell_cpu", (1, 1, 1), (256, 1, 1), 0,
+            (mgr.doorbell_dev_ptr(), cbuf_ptr, x, dptr(&sc.ids, 0), dptr(&sc.wts, 0),
+             dptr(&tfq.w1_word_offs, 0), dptr(&tfq.w3_word_offs, 0), dptr(&tfq.w2_word_offs, 0),
+             mgr.doorbell_layer_arg_cpu(tp), m as i32, TOPK as i32, h as i32, e0_eff, n_loc as u32,
+             tfq.gate_softcap, tfq.up_softcap))?;
+        let cur_stream = super::Ink2Kernels::global(dev)?.stream.get();
+        mgr.drain_if_eager(cur_stream)?;
+    }
+
     ink2_launch!(dev, "ink2_tfq5_moe_plan_dec", (1, 1, 1), (256, 1, 1), 0,
         (dptr(&sc.ids, 0), dptr(&stf.sorted_pairs, 0), dptr(&stf.tile_loc, 0),
          dptr(&stf.tile_start, 0), dptr(&stf.tile_len, 0), dptr(&stf.ntiles, 0),
          total_pairs as i32, e0_eff, e1_eff, max_tiles as i32))?;
+
+    let (w1_w_ptr, w3_w_ptr, w2_w_ptr) = if let (Some(tp), Some(mgr)) = (tfq.tier_layer, tfq.moe_tier.as_ref()) {
+        if cpu_cold_ctx.is_none() {
+            ink2_launch!(dev, "ink2_tfq5_tier_doorbell", (1, 1, 1), (256, 1, 1), 0,
+                (mgr.doorbell_dev_ptr(), dptr(&stf.tile_loc, 0), dptr(&stf.ntiles, 0),
+                 dptr(&tfq.w1_word_offs, 0), dptr(&tfq.w3_word_offs, 0), dptr(&tfq.w2_word_offs, 0),
+                 mgr.doorbell_layer_arg(tp), n_loc as u32))?;
+            let cur_stream = super::Ink2Kernels::global(dev)?.stream.get();
+            mgr.drain_if_eager(cur_stream)?;
+        }
+        let slab = mgr.l1_base_ptr();
+        (slab, slab, slab)
+    } else {
+        (dptr(&tfq.w1_w, 0), dptr(&tfq.w3_w, 0), dptr(&tfq.w2_w, 0))
+    };
+
     ink2_launch!(dev, "ink2_tfq5_moe_prep_w13", ((h / 128) as u32, grid_tiles_prep, 2), (256, 1, 1), 0,
         (x, dptr(&tfq.w1_su, 0), dptr(&tfq.w3_su, 0),
          dptr(&stf.sorted_pairs, 0), dptr(&stf.tile_loc, 0), dptr(&stf.tile_start, 0),
@@ -1283,8 +1481,8 @@ pub fn experts_tfq5(dev: &Arc<CudaDevice>, lay: &MoeLayerDev, sc: &MoeScratch, x
          dptr(&stf.in_h128, 0), dptr(&stf.in_w3_h128, 0), dptr(&stf.in_sc1, 0), dptr(&stf.in_sc3, 0),
          TOPK as i32, h as i32))?;
     ink2_launch!(dev, "ink2_tfq5_moe_w13_grouped", ((i_eff / 128) as u32, grid_tiles_w13, 2), (256, 1, 1), 0,
-        (dptr(&tfq.w1_w, 0), dptr(&tfq.w1_word_offs, 0), dptr(&tfq.w1_rx2, 0), dptr(&tfq.w1_scales, 0),
-         dptr(&tfq.w3_w, 0), dptr(&tfq.w3_word_offs, 0), dptr(&tfq.w3_rx2, 0), dptr(&tfq.w3_scales, 0),
+        (w1_w_ptr, dptr(&tfq.w1_word_offs, 0), dptr(&tfq.w1_rx2, 0), dptr(&tfq.w1_scales, 0),
+         w3_w_ptr, dptr(&tfq.w3_word_offs, 0), dptr(&tfq.w3_rx2, 0), dptr(&tfq.w3_scales, 0),
          dptr(&tfq.luts.lut_fp16, 0),
          dptr(&stf.sorted_pairs, 0), dptr(&stf.tile_loc, 0), dptr(&stf.tile_start, 0),
          dptr(&stf.tile_len, 0), dptr(&stf.ntiles, 0),
@@ -1297,8 +1495,15 @@ pub fn experts_tfq5(dev: &Arc<CudaDevice>, lay: &MoeLayerDev, sc: &MoeScratch, x
          dptr(&stf.tile_len, 0), dptr(&stf.ntiles, 0),
          dptr(&stf.mid_h128, 0), dptr(&stf.mid_sc, 0),
          i_eff as i32, tfq.gate_softcap, tfq.up_softcap))?;
+    if let (Some(_), Some(mgr)) = (tfq.tier_layer, tfq.moe_tier.as_ref()) {
+        if mgr.split_enabled() {
+            ink2_launch!(dev, "ink2_tfq5_tier_down_wait", (1, 1, 1), (32, 1, 1), 0, (mgr.doorbell_dev_ptr(),))?;
+            let cur_stream = super::Ink2Kernels::global(dev)?.stream.get();
+            mgr.drain_if_eager(cur_stream)?;
+        }
+    }
     ink2_launch!(dev, "ink2_tfq5_moe_w2_grouped", ((h / 128) as u32, grid_tiles_w2, 1), (256, 1, 1), 0,
-        (dptr(&tfq.w2_w, 0), dptr(&tfq.w2_word_offs, 0), dptr(&tfq.w2_rx2, 0), dptr(&tfq.w2_scales, 0),
+        (w2_w_ptr, dptr(&tfq.w2_word_offs, 0), dptr(&tfq.w2_rx2, 0), dptr(&tfq.w2_scales, 0),
          dptr(&tfq.luts.lut_fp16, 0),
          dptr(&stf.sorted_pairs, 0), dptr(&stf.tile_loc, 0), dptr(&stf.tile_start, 0),
          dptr(&stf.tile_len, 0), dptr(&stf.ntiles, 0),
@@ -1306,7 +1511,12 @@ pub fn experts_tfq5(dev: &Arc<CudaDevice>, lay: &MoeLayerDev, sc: &MoeScratch, x
          h as i32, i_eff as i32))?;
     ink2_launch!(dev, "ink2_tfq5_moe_post_reduce", ((h / 128) as u32, m as u32, 1), (32, 1, 1), 0,
         (dptr(&stf.w2_raw, 0), dptr(&sc.ids, 0), dptr(&sc.wts, 0), dptr(&tfq.w2_sv, 0),
-         out, m as i32, TOPK as i32, h as i32, e0_eff, e1_eff))
+         out, m as i32, TOPK as i32, h as i32, e0_eff, e1_eff))?;
+    if let Some((_, mgr, cbuf_ptr)) = cpu_cold_ctx {
+        ink2_launch!(dev, "ink2_tfq5_tier_cpu_add", (1, 1, 1), (256, 1, 1), 0,
+            (mgr.doorbell_dev_ptr(), cbuf_ptr, out, (m * h) as i32))?;
+    }
+    Ok(())
 }
 
 fn experts_exl3_decode(dev: &Arc<CudaDevice>, lay: &MoeLayerDev, sc: &MoeScratch, m: usize, which: u8) -> Result<()> {

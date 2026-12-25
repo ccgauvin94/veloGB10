@@ -325,8 +325,9 @@ impl FwdModel {
                 for &(sparse, p) in &regimes {
                     let (qg, qb) = self.qsa_grid_bucket_key(p);
                     if step_ok {
-                        // decode step: m = 1 (seam steps, control rounds) up to every lane (batched plain lanes)
-                        for m in 1..=lanes {
+                        // decode step: m = 1..=step_lanes (capped at 16; `step_plain` micro-batches > 16 via chunks(16))
+                        let step_lanes = lanes.min(sc.toks.len()).min(16);
+                        for m in 1..=step_lanes {
                             let key = gkey_of(m, sparse, qb) | sk(sc) | self.vp_key_for(sc, m, false);
                             if self.graphs.lock().unwrap().contains_key(&key) { continue; }
                             if over() { note += cap_str; return Ok(()); }
@@ -336,7 +337,8 @@ impl FwdModel {
                     }
                     let Some(h) = head else { continue };
                     let fast_ema = !dds && crate::gpu::spec_profile_cfg(true).fast;
-                    for s in 0..lanes {
+                    let precap_slots = lanes.min(16);
+                    for s in 0..precap_slots {
                         if verify_ok {
                             let widths: Vec<usize> = if dds || fast_ema { (2..=k + 1).collect() } else { vec![k + 1] };
                             for m in widths {

@@ -796,7 +796,7 @@ dependencies = [
 
 [[package]]
 name = "gb10_inference"
-version = "0.8.6"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -815,6 +815,7 @@ dependencies = [
  "minijinja",
  "parking_lot",
  "rand 0.8.6",
+ "regex",
  "safetensors 0.8.0",
  "serde",
  "serde_json",

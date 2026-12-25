@@ -1,5 +1,5 @@
 #!/bin/bash
-# VeloEngine TP head (the serving box). OpenAI-compatible server driven SPMD across all ranks.
+# veloGB10 TP head (the serving box). OpenAI-compatible server driven SPMD across all ranks.
 #
 # Prereq: a node supervisor is running on every peer (./run_tp_node.sh). The head syncs the
 # model + config to the peers (content-addressed cache — a re-run transfers nothing), brings
@@ -21,16 +21,12 @@
 #                     with --node; an explicit N that disagrees with that count is refused, exit 2)
 #   --dry-run         print the exact engine command line and exit
 #   --help            this text
-#   -- <flags>        everything after -- is passed to velo_inference verbatim
+#   -- <flags>        everything after -- is passed to gb10_inference verbatim
 #                     (e.g. -- --prefix-cache off --mtp=off --max-tokens 4096)
 set -euo pipefail
 SDIR="$(cd "$(dirname "$0")" && pwd)"
-# Binary name is velo_inference (v0.8.7+); gb10_inference is the pre-rename name,
-# still accepted so this launcher keeps working beside an older deploy.
-if [ -x "$SDIR/velo_inference" ]; then cd "$SDIR"; BIN="./velo_inference"          # deployed dir
-elif [ -x "$SDIR/gb10_inference" ]; then cd "$SDIR"; BIN="./gb10_inference"        # legacy deployed dir
-elif [ -x "$SDIR/../target/release/velo_inference" ]; then cd "$SDIR/.."; BIN="./target/release/velo_inference"   # repo root
-else cd "$SDIR/.."; BIN="./target/release/gb10_inference"; fi                     # legacy repo root
+if [ -x "$SDIR/gb10_inference" ]; then cd "$SDIR"; BIN="./gb10_inference"          # deployed dir
+else cd "$SDIR/.."; BIN="./target/release/gb10_inference"; fi                     # repo root
 [ -x "$BIN" ] || { echo "ERROR: no binary at $BIN (build or stage it first)" >&2; exit 1; }
 
 MODEL_DIR=""
@@ -106,6 +102,6 @@ if [ "$DRY_RUN" -eq 1 ]; then
   exit 0
 fi
 
-echo "=== VeloEngine TP=$TP HEAD — $MODEL_DIR  port $PORT  nodes:$NODES ==="
+echo "=== veloGB10 TP=$TP HEAD — $MODEL_DIR  port $PORT  nodes:$NODES ==="
 echo "    (first start: model sync to the nodes + RDMA bring-up + SPMD calibration, a few minutes)"
 exec "$BIN" "${ARGS[@]}"

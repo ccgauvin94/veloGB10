@@ -29,11 +29,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
-pub(crate) enum Ev { Tok(u32), Done(Result<End>) }
+pub(crate) enum Ev { Logprob(crate::request_opts::TokenLogprob), Tok(u32), Done(Result<End>) }
 
 pub(crate) struct Req {
     pub(crate) prompt: Vec<u32>,
     pub(crate) max_new: usize,
+    pub(crate) min_tokens: usize,
+    pub(crate) ignore_eos: bool,
     pub(crate) temperature: f32,
     pub(crate) top_p: f32,
     pub(crate) min_p: f32,
@@ -44,6 +46,7 @@ pub(crate) struct Req {
     pub(crate) seed: u64,
     pub(crate) think_budget: Option<crate::think_budget::ThinkBudget>,
     pub(crate) schema: Option<Arc<crate::json_schema::SchemaMask>>,
+    pub(crate) logprobs: Option<u8>,
     pub(crate) arrived: std::time::Instant,
     pub(crate) vision: Option<Arc<VisionReq>>,
     pub(crate) cancel: Arc<AtomicBool>,
@@ -85,9 +88,13 @@ pub(crate) fn apply_verify_penalties(
         }
     }
     if rows.iter().any(|&i| act[i].as_ref().unwrap().schema.as_ref().is_some_and(|s| s.is_armed())) {
+        let lane_refs: Vec<Option<&crate::json_schema::SchemaTracker>> = rows
+            .iter()
+            .map(|&i| act[i].as_ref().unwrap().schema.as_ref())
+            .collect();
+        let lane_bits = crate::json_schema::collect_bitsets_parallel(&lane_refs);
         let mut row_masks: Vec<Option<Arc<Vec<u32>>>> = Vec::new();
-        for (k, &i) in rows.iter().enumerate() {
-            let b = act[i].as_ref().unwrap().schema.as_ref().and_then(|s| s.allowed_bitset());
+        for (k, b) in lane_bits.into_iter().enumerate() {
             for _ in 0..toks_l[k].len() {
                 row_masks.push(b.clone());
             }
@@ -315,7 +322,7 @@ impl GpuForward {
         if kv_vmm::requested_mode() == Some(Mode::Lazy) {
             requested_bytes(Mode::Lazy, kv_vmm::pool_bytes_from_opts())?;
         }
-        let dev = cudarc::driver::CudaDevice::new(0).map_err(|e| anyhow!("CudaDevice::new(0): {e:?}"))?;
+        let dev = cudarc::driver::CudaDevice::new(crate::tp::cuda_device_ordinal()).map_err(|e| anyhow!("CudaDevice::new(crate::tp::cuda_device_ordinal()): {e:?}"))?;
         let g = GpuModel::load(dir, &dev)?;
         Self::start_model(g, None, dir, lanes, max_ctx, decode_tc, prefix_on, attn_single_pass, spec, image_max_tokens, copy_span_on, history_drafts_on)
     }
@@ -344,11 +351,11 @@ impl GpuForward {
         g.decode_tc = decode_tc && spec.is_none();
         g.attn_single_pass = attn_single_pass;
         let ws = g.new_work()?;
-        // Shared KV pool (TP1 FP16 KV only; TP>1 and FP8 KV keep stock per-lane allocation with one notice).
+        // Shared KV pool (TP1 FP16 or inline NVFP4 KV; TP>1 and separate-scale FP8 KV keep stock per-lane allocation with one notice).
         let mode = if g.rank.is_solo() && !g.kv_fp8 { kv_vmm::requested_mode() } else { None };
         if kv_vmm::requested_mode().is_some() && mode.is_none() {
             if g.kv_fp8 {
-                kv_vmm::note_fallback_once(2, "--kv-pool: Inkling-2 with FP8 KV keeps the per-lane KV allocation (the pool backs FP16 KV only); /metrics velogb10_kv_vmm_fallback");
+                kv_vmm::note_fallback_once(2, "--kv-pool: Inkling-2 with FP8 KV keeps the per-lane KV allocation (the pool backs FP16 and NVFP4 KV); /metrics velogb10_kv_vmm_fallback");
             } else {
                 kv_vmm::note_fallback_once(1, "--kv-pool: Inkling-2 on TP>1 keeps the per-lane KV allocation; /metrics velogb10_kv_vmm_fallback");
             }
@@ -364,6 +371,22 @@ impl GpuForward {
             dev.bind_to_thread()?;
             Some(KvVmm::new(mode, dev.ordinal(), bytes)?)
         } else { None };
+        if fit.is_none() {
+            let est_bytes = g.estimate_boot_lanes_bytes(
+                lanes,
+                max_ctx,
+                spec.is_some(),
+                mode == Some(Mode::Lazy),
+                kv_vmm::pool_bytes_from_opts(),
+            );
+            crate::memwatch::check_boot_kv_fit(
+                "inkling2",
+                lanes,
+                max_ctx,
+                est_bytes,
+                crate::memwatch::default_boot_headroom_bytes(g.rank.is_solo()),
+            )?;
+        }
         let mut state = WorkerState { ws, lanes: Vec::with_capacity(lanes), spec: None, vis, pool, g };
         for _ in 0..lanes {
             state.lanes.push(state.g.new_lane_with_pool(max_ctx, state.pool.as_mut())?);
@@ -390,7 +413,7 @@ impl GpuForward {
         };
         let layout = if let Some(fit) = fit {
             let planes = state.lanes.iter().map(|lane| lane.pooled_planes().collect()).collect();
-            let mut kv = LazyKv::new(Layout::new(max_ctx, planes), state.pool.as_mut().unwrap(), &dev);
+            let mut kv = LazyKv::new(Layout::new(max_ctx, planes), state.pool.as_mut().unwrap(), &dev)?;
             kv.boot()?;
             fit.check(None)?;
             Some(kv.layout)
@@ -411,6 +434,13 @@ impl GpuForward {
             pool.seal();
             (pool.mode(), pool.pool_bytes(), pool.mapped_bytes(), pool.reserved_bytes())
         });
+        {
+            let dev_kv: u64 = state.lanes.iter().map(|l| l.kv_device_bytes()).sum();
+            let pool_kv: u64 = pool_stats.map_or(0, |(_, pb, _, _)| pb as u64);
+            crate::metrics::kv_pool_add_bytes(0, dev_kv.saturating_add(pool_kv));
+            crate::metrics::kv_pool_add_bytes(1, 0);
+            crate::metrics::kv_pool_add_bytes(2, 0);
+        }
         crate::uma_mem::trim(&dev);
         let alive = Arc::new(AtomicBool::new(true));
         let alive_t = alive.clone();
@@ -443,14 +473,21 @@ impl Forward for GpuForward {
             let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
             mix(t ^ (std::process::id() as u64) << 32)
         });
-        let req = Req { prompt: job.prompt.to_vec(), max_new: job.max_new, temperature: job.temperature, top_p: job.top_p, min_p: job.min_p, top_k: job.top_k,
+        let req = Req { prompt: job.prompt.to_vec(), max_new: job.max_new, min_tokens: job.min_tokens, ignore_eos: job.ignore_eos, temperature: job.temperature, top_p: job.top_p, min_p: job.min_p, top_k: job.top_k,
                         repetition_penalty: job.repetition_penalty, frequency_penalty: job.frequency_penalty, presence_penalty: job.presence_penalty,
-                        seed, think_budget: job.think_budget.clone(), schema: job.schema.clone(), arrived: std::time::Instant::now(), vision: job.vision.clone(), cancel: cancel.clone(),
+                        seed, think_budget: job.think_budget.clone(), schema: job.schema.clone(), logprobs: job.logprobs, arrived: std::time::Instant::now(), vision: job.vision.clone(), cancel: cancel.clone(),
                         cached_tokens: job.cached_tokens.clone(), out: otx };
         self.tx.lock().map_err(|_| anyhow!("worker lock"))?.send(req).map_err(|_| anyhow!("the inkling2 GPU worker is gone"))?;
         let _ = &self.eos;
         loop {
             match orx.recv() {
+                Ok(Ev::Logprob(tlp)) => {
+                    if !cancel.load(Ordering::Relaxed) {
+                        if let Some(sink) = job.logprobs_sink.as_ref() {
+                            if let Ok(mut q) = sink.lock() { q.push_back(tlp); }
+                        }
+                    }
+                }
                 Ok(Ev::Tok(t)) => { if !cancel.load(Ordering::Relaxed) && !emit(t) { cancel.store(true, Ordering::Relaxed); } }
                 Ok(Ev::Done(r)) => return r,
                 Err(_) => return Err(anyhow!("the inkling2 GPU worker dropped the request")),
@@ -465,21 +502,104 @@ const INTERLEAVE_CHUNK: usize = 512;
 /// Once a request has a free lane but lacks physical pages, bound how long it may wait.
 const POOL_WAIT: Duration = Duration::from_secs(30);
 
-fn retire_prefix(entry: &mut Option<Entry>, spare: &mut Option<(Snap, Option<SpecSnap>)>) {
-    if let Some(e) = entry.take() { *spare = Some((e.snap, e.mtp)); }
+#[allow(clippy::too_many_arguments)]
+fn archive_entry_to_pool(
+    g: &GpuModel, lane: &Lane, li: usize, e: Entry, prefix_on: bool, covered: bool,
+    pfx_pool: &mut crate::prefix_pool::Pool<super::prefix::PoolEntry>,
+    next_pool_id: &mut u64,
+    spare: &mut Option<(Snap, Option<SpecSnap>)>,
+) {
+    if covered && prefix_on && pfx_pool.on() && !e.toks.is_empty() && !pfx_pool.contains(&e.toks) {
+        let tok_len = e.toks.len();
+        let parent_cand: Option<(u64, usize)> = pfx_pool
+            .best_parent_by_prefix(&e.toks, crate::prefix_pool::PFXPOOL2_MAX_DEPTH, |pe| {
+                let n = pe.full.p;
+                !e.img.iter().any(|&(r0, rows, _)| r0 < n && r0 + rows > n)
+                    && pe
+                        .img
+                        .iter()
+                        .copied()
+                        .eq(e.img.iter().copied().filter(|&(r0, rows, _)| r0 + rows <= n))
+            })
+            .and_then(|(pi, plen)| {
+                (plen >= 64 && plen < tok_len).then(|| (pfx_pool.get(pi).unwrap().id, plen))
+            });
+        let row_start = parent_cand.map_or(0, |(_, r)| r);
+        let keep_parent = parent_cand.map(|(pid, _)| pid);
+        if let Ok(full) = g.save_full_kv_from(lane, row_start, tok_len) {
+            let bytes = e.snap.bytes().saturating_add(full.bytes());
+            if let Some(ev) = pfx_pool.make_room_keeping(bytes, tok_len, keep_parent) {
+                let ev_ids: Vec<u64> = ev.iter().map(|x| x.buf.id).collect();
+                drop(ev);
+                let _ = g.mirror_pool_drop(&ev_ids);
+                let id = *next_pool_id;
+                *next_pool_id += 1;
+                let _ = g.mirror_pool_save(li, id, tok_len, row_start);
+                let (_, rep) = pfx_pool.insert_marked(
+                    e.toks,
+                    bytes,
+                    super::prefix::PoolEntry { id, snap: e.snap, full, mtp: e.mtp, img: e.img },
+                    Vec::new(),
+                    parent_cand,
+                    vec![(tok_len, id)],
+                );
+                if !rep.is_empty() {
+                    let rids: Vec<u64> = rep.iter().map(|x| x.buf.id).collect();
+                    drop(rep);
+                    let _ = g.mirror_pool_drop(&rids);
+                }
+                return;
+            }
+        }
+    }
+    *spare = Some((e.snap, e.mtp));
 }
 
-fn ensure_with_eviction(kv: &mut LazyKv<'_>, lane: usize, end: usize, busy: &[bool], cache: &mut [Option<Entry>],
-                        spare: &mut [Option<(Snap, Option<SpecSnap>)>]) -> Result<bool> {
+#[allow(clippy::too_many_arguments)]
+fn ensure_with_eviction(
+    kv: &mut LazyKv<'_>, g: &GpuModel, lanes: &[Lane], lane: usize, end: usize,
+    busy: &[bool], keep: &[usize], prefix_on: bool,
+    cache: &mut [Option<Entry>], spare: &mut [Option<(Snap, Option<SpecSnap>)>],
+    pfx_pool: &mut crate::prefix_pool::Pool<super::prefix::PoolEntry>, next_pool_id: &mut u64,
+) -> Result<bool> {
     if kv.ensure(lane, end)? { return Ok(true); }
-    for i in kv.victims(busy, lane) {
+    for i in kv.victims(busy, keep) {
         if cache[i].as_ref().is_some_and(|e| e.toks.len() > kv.floor()) {
-            retire_prefix(&mut cache[i], &mut spare[i]);
+            if let Some(e) = cache[i].take() {
+                let covered = kv.covers(i, e.toks.len());
+                archive_entry_to_pool(g, &lanes[i], i, e, prefix_on, covered, pfx_pool, next_pool_id, &mut spare[i]);
+            }
         }
         if kv.trim(i, 0)? { kv_vmm::EVICTIONS.fetch_add(1, Ordering::Relaxed); }
         if kv.ensure(lane, end)? { return Ok(true); }
     }
     Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn privatize_with_eviction(
+    kv: &mut LazyKv<'_>, g: &GpuModel, lanes: &[Lane], lane: usize, keep_rows: usize,
+    busy: &[bool], keep: &[usize], prefix_on: bool,
+    cache: &mut [Option<Entry>], spare: &mut [Option<(Snap, Option<SpecSnap>)>],
+    pfx_pool: &mut crate::prefix_pool::Pool<super::prefix::PoolEntry>, next_pool_id: &mut u64,
+) -> Result<usize> {
+    loop {
+        let cow_need = kv.cow_pages_needed(lane, keep_rows);
+        if cow_need <= kv.free_pages() {
+            return kv.privatize_past(lane, keep_rows);
+        }
+        let Some(&victim) = kv.victims(busy, keep).first() else {
+            return Err(anyhow!("kv-vmm: pool exhausted (Inkling-2 COW privatize needs {cow_need} pages, {} free)",
+                               kv.free_pages()));
+        };
+        if cache[victim].as_ref().is_some_and(|e| e.toks.len() > kv.floor()) {
+            if let Some(e) = cache[victim].take() {
+                let covered = kv.covers(victim, e.toks.len());
+                archive_entry_to_pool(g, &lanes[victim], victim, e, prefix_on, covered, pfx_pool, next_pool_id, &mut spare[victim]);
+            }
+        }
+        if kv.trim(victim, 0)? { kv_vmm::EVICTIONS.fetch_add(1, Ordering::Relaxed); }
+    }
 }
 
 /// A KV pool error leaves partially written lane state: stop the worker (its requests see the channel close).
@@ -497,7 +617,10 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
           mut copy_rec: Option<crate::copy_record::CopyRecord>, layout: Option<Layout>) {
     let WorkerState { g, ws, lanes, spec, vis, pool } = &mut state;
     let (mut ws, mut lanes, mut spec, mut vis) = (ws, lanes, spec, vis);
-    let mut lazy = layout.map(|layout| LazyKv::new(layout, pool.as_mut().unwrap(), &g.dev));
+    let mut lazy = match layout {
+        Some(layout) => Some(pool_try!(LazyKv::new(layout, pool.as_mut().unwrap(), &g.dev))),
+        None => None,
+    };
     let g: &GpuModel = g;
     let mut blocked: Option<(Req, Instant)> = None;
     // Pin GPU worker to Cluster 0 Cortex-X925 (core 5): fast launch latency, off hot Cluster 1 & RDMA proxy cores.
@@ -603,25 +726,70 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
                                           && e.toks.len() < req.prompt.len() && req.prompt.starts_with(&e.toks)
                                           && img_sig(req.vision.as_deref(), e.toks.len()) == e.img).map(|e| (e.toks.len(), i))
             }).max();
-            // 2. Otherwise check the cross-lane PFXPOOL3 pool (can restore onto ANY free lane!).
-            let pool_hit = if hit.is_none() && prefix_on && !pfx_pool.is_empty() && req.prompt.len() > 1 {
-                let end = req.prompt.len() - 1;
-                pfx_pool.lookup_matching(&req.prompt, end, |pe| {
-                    (spec.is_none() || pe.mtp.is_some())
+            let free_best = hit.map_or(0, |(p, _)| p);
+            // 2. Active-lane zero-copy page-aliased fork (lazy KV pool only): a still-decoding
+            // lane whose prompt-end snapshot is strictly deeper than any free-lane hit (>= 8192).
+            let fork_hit = if lazy.is_some() && prefix_on && req.prompt.len() > super::lazy::FORK_MIN_REUSE {
+                (0..n).filter_map(|src| {
+                    let a = act[src].as_ref()?;
+                    if a.pf < a.req.prompt.len() { return None; }
+                    let e = cache[src].as_ref()?;
+                    if e.toks.len() >= super::lazy::FORK_MIN_REUSE
+                        && e.toks.len() > free_best
+                        && e.toks.len() < req.prompt.len()
+                        && req.prompt.starts_with(&e.toks)
+                        && (spec.is_none() || e.mtp.is_some())
+                        && img_sig(req.vision.as_deref(), e.toks.len()) == e.img
+                    {
+                        Some((e.toks.len(), src))
+                    } else {
+                        None
+                    }
+                }).max()
+            } else {
+                None
+            };
+            let best_live = free_best.max(fork_hit.map_or(0, |(p, _)| p));
+            // 3. Cross-lane PFXPOOL3 pool (wins iff strictly deeper than both free-lane hit and active fork).
+            let pool_hit = if prefix_on && !pfx_pool.is_empty() && req.prompt.len() > 1 {
+                let pend = req.prompt.len() - 1;
+                pfx_pool.lookup_matching(&req.prompt, pend, |pe| {
+                    pe.full.p > best_live
+                        && (spec.is_none() || pe.mtp.is_some())
                         && img_sig(req.vision.as_deref(), pe.full.p) == pe.img
                 })
             } else {
                 None
             };
-            let li = match hit { Some((_, i)) => i, None => *free.iter().min_by_key(|&&i| (cache[i].is_some(), last_use[i])).unwrap() };
-            if let Some(kv) = lazy.as_mut() {
+            let use_pool = pool_hit.is_some();
+            let use_fork = !use_pool && fork_hit.is_some();
+            let use_hit = !use_pool && !use_fork && hit.is_some();
+            let li = if use_hit {
+                hit.unwrap().1
+            } else {
+                *free.iter().min_by_key(|&&i| (cache[i].is_some(), last_use[i])).unwrap()
+            };
+            let busy_now: Vec<bool> = act.iter().map(Option::is_some).collect();
+            if let Some(kv) = lazy.as_ref() {
                 if !kv.fits_alone(li, end) {
                     let _ = req.out.send(Ev::Done(Err(anyhow!("Inkling-2 KV pool cannot fit {} prompt tokens plus one decode row with the idle lane floors", req.prompt.len()))));
                     continue;
                 }
-                let busy: Vec<_> = act.iter().map(Option::is_some).collect();
-                if !pool_try!(ensure_with_eviction(kv, li, end, &busy, &mut cache, &mut spare)) {
-                    if !busy.iter().any(|&b| b) {
+                // Read-only dry-run gate BEFORE archiving/privatizing/mutating any lane.
+                let (need, keep): (usize, Vec<usize>) = if use_pool {
+                    (pool_try!(kv.slot_net_pages_needed(li, end, 0)), vec![li])
+                } else if use_fork {
+                    let (p, src) = fork_hit.unwrap();
+                    (pool_try!(kv.fork_pages_needed(src, li, p, end)), vec![li, src])
+                } else if use_hit {
+                    let (p, _) = hit.unwrap();
+                    (pool_try!(kv.slot_net_pages_needed(li, end, p)), vec![li])
+                } else {
+                    (pool_try!(kv.slot_net_pages_needed(li, end, 0)), vec![li])
+                };
+                let reclaim = pool_try!(kv.victims_pages_freed(&kv.victims(&busy_now, &keep)));
+                if kv.free_pages().saturating_add(reclaim) < need {
+                    if !busy_now.iter().any(|&b| b) {
                         crate::reprintln!("inkling2 KV pool worker stopped: could not reclaim room with every lane idle");
                         return;
                     }
@@ -634,7 +802,16 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
             last_use[li] = tick;
             let mut pf = 0usize;
             let mut ok = true;
-            if let Some((p, _)) = hit {
+            if use_hit {
+                let (p, _) = hit.unwrap();
+                if let Some(kv) = lazy.as_mut() {
+                    pool_try!(privatize_with_eviction(kv, g, &lanes, li, p, &busy_now, &[li], prefix_on, &mut cache, &mut spare, &mut pfx_pool, &mut next_pool_id));
+                    if !pool_try!(ensure_with_eviction(kv, g, &lanes, li, end, &busy_now, &[li], prefix_on, &mut cache, &mut spare, &mut pfx_pool, &mut next_pool_id)) {
+                        let since = since.unwrap_or_else(|| { kv_vmm::WAITS.fetch_add(1, Ordering::Relaxed); Instant::now() });
+                        blocked = Some((req, since));
+                        break;
+                    }
+                }
                 let e = cache[li].as_ref().unwrap();
                 let r = g.snap_restore(&lanes[li], &e.snap, p).and_then(|_| match (spec.as_ref(), e.mtp.as_ref()) {
                     (Some(s), Some(ms)) => s.snap_restore(&g, li, ms),
@@ -650,52 +827,96 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
                     }
                     Err(err) => { ok = false; let _ = req.out.send(Ev::Done(Err(err))); }
                 }
-            } else if let Some((pidx, p)) = pool_hit {
-                // Archive outgoing lane entry before overwriting `lanes[li]` with the pooled entry.
+            } else if use_fork {
+                let (p, src) = fork_hit.unwrap();
+                // Archive outgoing lane `li` BEFORE aliasing over it.
                 if let Some(e) = cache[li].take() {
                     let covered = lazy.as_ref().is_none_or(|kv| kv.covers(li, e.toks.len()));
-                    let archived = if covered && prefix_on && pfx_pool.on() && !e.toks.is_empty() && !pfx_pool.contains(&e.toks) {
-                        if let Ok(full) = g.save_full_kv(&lanes[li], e.toks.len()) {
-                            let bytes = e.snap.bytes().saturating_add(full.bytes());
-                            if let Some(ev) = pfx_pool.make_room(bytes, e.toks.len()) {
-                                let ev_ids: Vec<u64> = ev.iter().map(|x| x.buf.id).collect();
-                                drop(ev);
-                                let _ = g.mirror_pool_drop(&ev_ids);
-                                let id = next_pool_id;
-                                next_pool_id += 1;
-                                let _ = g.mirror_pool_save(li, id, e.toks.len());
-                                let rep = pfx_pool.insert(e.toks, bytes, super::prefix::PoolEntry { id, snap: e.snap, full, mtp: e.mtp, img: e.img });
-                                if !rep.is_empty() {
-                                    let rids: Vec<u64> = rep.iter().map(|x| x.buf.id).collect();
-                                    drop(rep);
-                                    let _ = g.mirror_pool_drop(&rids);
-                                }
-                                true
-                            } else {
-                                spare[li] = Some((e.snap, e.mtp));
-                                false
-                            }
-                        } else {
-                            spare[li] = Some((e.snap, e.mtp));
-                            false
-                        }
-                    } else {
-                        spare[li] = Some((e.snap, e.mtp));
-                        false
-                    };
-                    let _ = archived;
+                    archive_entry_to_pool(g, &lanes[li], li, e, prefix_on, covered, &mut pfx_pool, &mut next_pool_id, &mut spare[li]);
+                }
+                let kv = lazy.as_mut().unwrap();
+                pool_try!(privatize_with_eviction(kv, g, &lanes, li, 0, &busy_now, &[li, src], prefix_on, &mut cache, &mut spare, &mut pfx_pool, &mut next_pool_id));
+                let plan = pool_try!(kv.alias_fork(src, li, p));
+                if !pool_try!(ensure_with_eviction(kv, g, &lanes, li, end, &busy_now, &[li, src], prefix_on, &mut cache, &mut spare, &mut pfx_pool, &mut next_pool_id)) {
+                    kv.alias_rollback(li, &plan);
+                    pool_try!(kv.trim(li, 0));
+                    let since = since.unwrap_or_else(|| { kv_vmm::WAITS.fetch_add(1, Ordering::Relaxed); Instant::now() });
+                    blocked = Some((req, since));
+                    break;
+                }
+                let r = kv.copy_fork_tail(&plan).and_then(|_| {
+                    let src_e = cache[src].as_ref().ok_or_else(|| anyhow!("active-lane fork: source snapshot missing"))?;
+                    g.snap_copy_local(&lanes[li], &src_e.snap, false, p)?;
+                    match (spec.as_ref(), src_e.mtp.as_ref()) {
+                        (Some(s), Some(ms)) => s.snap_restore(&g, li, ms),
+                        (Some(_), None) => Err(anyhow!("active-lane fork: source entry without drafter state")),
+                        _ => Ok(()),
+                    }
+                });
+                match r {
+                    Ok(()) => {
+                        pf = p;
+                        if let Some(ct) = req.cached_tokens.as_ref() { ct.store(p, Ordering::Relaxed); }
+                        mt::add(&mt::PREFIX_HIT_TOKENS, p as u64);
+                        mt::inc(&mt::PREFIX_HITS);
+                        kv_vmm::FORKS.fetch_add(1, Ordering::Relaxed);
+                        crate::reprintln!(
+                            "[kv-vmm] Inkling-2 active-lane fork (fork-ckpt): lane {src} -> {li}, reuse {p} of {} tokens, \
+                             {} pages aliased, {:.1} MiB tail copied",
+                            req.prompt.len(), plan.shared_pages(), plan.copy_bytes() as f64 / (1024.0 * 1024.0));
+                    }
+                    Err(err) => {
+                        kv.alias_rollback(li, &plan);
+                        let _ = kv.trim(li, 0);
+                        ok = false;
+                        let _ = req.out.send(Ev::Done(Err(err)));
+                    }
+                }
+            } else if use_pool {
+                let (pidx, p) = pool_hit.unwrap();
+                // Touch target entry to MRU BEFORE archiving outgoing lane `li` so `make_room` never evicts it.
+                pfx_pool.touch(pidx);
+                if let Some(e) = cache[li].take() {
+                    let covered = lazy.as_ref().is_none_or(|kv| kv.covers(li, e.toks.len()));
+                    archive_entry_to_pool(g, &lanes[li], li, e, prefix_on, covered, &mut pfx_pool, &mut next_pool_id, &mut spare[li]);
+                }
+                if let Some(kv) = lazy.as_mut() {
+                    pool_try!(privatize_with_eviction(kv, g, &lanes, li, 0, &busy_now, &[li], prefix_on, &mut cache, &mut spare, &mut pfx_pool, &mut next_pool_id));
+                    if !pool_try!(ensure_with_eviction(kv, g, &lanes, li, end, &busy_now, &[li], prefix_on, &mut cache, &mut spare, &mut pfx_pool, &mut next_pool_id)) {
+                        let since = since.unwrap_or_else(|| { kv_vmm::WAITS.fetch_add(1, Ordering::Relaxed); Instant::now() });
+                        blocked = Some((req, since));
+                        break;
+                    }
                 }
                 // Re-resolve by prompt in case `make_room` shifted indices; touch & restore onto `lanes[li]`.
-                let end = req.prompt.len() - 1;
-                if let Some((idx2, p2)) = pfx_pool.lookup_matching(&req.prompt, end, |pe| {
+                let pend = req.prompt.len() - 1;
+                if let Some((idx2, p2)) = pfx_pool.lookup_matching(&req.prompt, pend, |pe| {
                     (spec.is_none() || pe.mtp.is_some())
                         && img_sig(req.vision.as_deref(), pe.full.p) == pe.img
                 }) {
                     pfx_pool.touch(idx2);
+                    let mut raw_parts = pfx_pool
+                        .row_parts(idx2, p2)
+                        .unwrap_or_else(|| vec![(idx2, 0, p2)]);
+                    raw_parts.reverse();
+                    let tp_parts: Vec<(u64, usize, usize)> = raw_parts
+                        .iter()
+                        .map(|&(pi, lo, hi)| (pfx_pool.get(pi).unwrap().buf.id, lo, hi))
+                        .collect();
+                    let pe_id = pfx_pool.get(idx2).unwrap().buf.id;
+                    let mut r = g.mirror_pool_restore(li, pe_id, p2, &tp_parts);
+                    if r.is_ok() {
+                        for &(pi, lo, hi) in &raw_parts {
+                            let part = &pfx_pool.get(pi).unwrap().buf;
+                            if let Err(err) = g.restore_full_kv_rows(&lanes[li], &part.full, lo, hi) {
+                                r = Err(err);
+                                break;
+                            }
+                        }
+                    }
                     let pe = &pfx_pool.get(idx2).unwrap().buf;
-                    let r = g.mirror_pool_restore(li, pe.id, p2)
+                    let r = r
                         .and_then(|_| g.snap_copy_local(&lanes[li], &pe.snap, false, p2))
-                        .and_then(|_| g.restore_full_kv(&lanes[li], &pe.full))
                         .and_then(|_| match (spec.as_ref(), pe.mtp.as_ref()) {
                             (Some(s), Some(ms)) => s.snap_restore(&g, li, ms),
                             (Some(_), None) => Err(anyhow!("prefix pool: entry without drafter state")),
@@ -713,6 +934,20 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
                 } else {
                     let _ = (pidx, p);
                 }
+            } else {
+                // Cold miss: archive outgoing lane `li`, then privatize & ensure before prefilling from 0.
+                if let Some(e) = cache[li].take() {
+                    let covered = lazy.as_ref().is_none_or(|kv| kv.covers(li, e.toks.len()));
+                    archive_entry_to_pool(g, &lanes[li], li, e, prefix_on, covered, &mut pfx_pool, &mut next_pool_id, &mut spare[li]);
+                }
+                if let Some(kv) = lazy.as_mut() {
+                    pool_try!(privatize_with_eviction(kv, g, &lanes, li, 0, &busy_now, &[li], prefix_on, &mut cache, &mut spare, &mut pfx_pool, &mut next_pool_id));
+                    if !pool_try!(ensure_with_eviction(kv, g, &lanes, li, end, &busy_now, &[li], prefix_on, &mut cache, &mut spare, &mut pfx_pool, &mut next_pool_id)) {
+                        let since = since.unwrap_or_else(|| { kv_vmm::WAITS.fetch_add(1, Ordering::Relaxed); Instant::now() });
+                        blocked = Some((req, since));
+                        break;
+                    }
+                }
             }
             if !ok { continue; }
             // the images whose rows are still to prefill (towers run now, features copied to the lane)
@@ -723,37 +958,9 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
                     continue;
                 }
             }
-            // If this lane held another prompt and wasn't archived above, archive it into the cross-lane pool!
+            // Release old `cache[li]` on `use_hit` (`e.snap` was already restored into `lanes[li]`, keep spare).
             if let Some(e) = cache[li].take() {
-                let mut kept_in_pool = false;
-                let covered = lazy.as_ref().is_none_or(|kv| kv.covers(li, e.toks.len()));
-                if covered && hit.is_none() && prefix_on && pfx_pool.on() && !e.toks.is_empty() && !pfx_pool.contains(&e.toks) {
-                    if let Ok(full) = g.save_full_kv(&lanes[li], e.toks.len()) {
-                        let bytes = e.snap.bytes().saturating_add(full.bytes());
-                        if let Some(ev) = pfx_pool.make_room(bytes, e.toks.len()) {
-                            let ev_ids: Vec<u64> = ev.iter().map(|x| x.buf.id).collect();
-                            drop(ev);
-                            let _ = g.mirror_pool_drop(&ev_ids);
-                            let id = next_pool_id;
-                            next_pool_id += 1;
-                            let _ = g.mirror_pool_save(li, id, e.toks.len());
-                            let rep = pfx_pool.insert(e.toks, bytes, super::prefix::PoolEntry { id, snap: e.snap, full, mtp: e.mtp, img: e.img });
-                            if !rep.is_empty() {
-                                let rids: Vec<u64> = rep.iter().map(|x| x.buf.id).collect();
-                                drop(rep);
-                                let _ = g.mirror_pool_drop(&rids);
-                            }
-                            kept_in_pool = true;
-                        } else {
-                            spare[li] = Some((e.snap, e.mtp));
-                        }
-                    } else {
-                        spare[li] = Some((e.snap, e.mtp));
-                    }
-                } else {
-                    spare[li] = Some((e.snap, e.mtp));
-                }
-                let _ = kept_in_pool;
+                spare[li] = Some((e.snap, e.mtp));
             }
             if let Some(kv) = lazy.as_mut() {
                 // Trim any retired suffix pages AFTER cross-lane archive finished reading old KV rows.
@@ -778,7 +985,7 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
             for i in 0..n {
                 if !act[i].as_ref().is_some_and(|a| a.pf == a.req.prompt.len()) { continue; }
                 let next = lanes[i].pos + 1;
-                if !pool_try!(ensure_with_eviction(kv, i, next, &busy, &mut cache, &mut spare)) {
+                if !pool_try!(ensure_with_eviction(kv, g, &lanes, i, next, &busy, &[i], prefix_on, &mut cache, &mut spare, &mut pfx_pool, &mut next_pool_id)) {
                     busy[i] = false;
                     kv_vmm::LENGTH_ENDS.fetch_add(1, Ordering::Relaxed);
                     let a = act[i].take().unwrap();
@@ -871,9 +1078,9 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
                                 }
                             }
                             if reqs.iter().any(|a| a.schema.as_ref().is_some_and(|s| s.is_armed())) {
-                                let row_masks: Vec<Option<Arc<Vec<u32>>>> = reqs.iter().map(|a| a.schema.as_ref().and_then(|s| s.allowed_bitset())).collect();
-                                if let Some((words, flags, nw)) = crate::json_schema::pack_row_bitsets(&row_masks, v) {
-                                    g.apply_schema_mask(&ws, row_masks.len(), &words, nw, &flags)?;
+                                let refs: Vec<Option<&crate::json_schema::SchemaTracker>> = reqs.iter().map(|a| a.schema.as_ref()).collect();
+                                if let Some((words, flags, nw)) = crate::json_schema::pack_tracker_bitsets(&refs, v) {
+                                    g.apply_schema_mask(&ws, reqs.len(), &words, nw, &flags)?;
                                 }
                             }
                             let seeds: Vec<u64> = reqs.iter().enumerate().map(|(k, a)| {
@@ -919,14 +1126,47 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
                             Ok(out)
                         })();
                         match samp_res {
-                            Ok(toks) => {
+                            Ok(mut toks) => {
+                                let any_lp = sample_lanes.iter().any(|&lane_i| act[lane_i].as_ref().unwrap().req.logprobs.is_some());
+                                let mut row_lps: Vec<Option<crate::request_opts::TokenLogprob>> = vec![None; sample_lanes.len()];
+                                if any_lp {
+                                    let mut req_rows: Vec<(usize, u32, usize)> = Vec::new();
+                                    for (k, &lane_i) in sample_lanes.iter().enumerate() {
+                                        let a = act[lane_i].as_mut().unwrap();
+                                        if let Some(top_n) = a.req.logprobs {
+                                            let ft = crate::think_budget::filter_tok(&mut a.think_budget, toks[k]);
+                                            toks[k] = ft;
+                                            req_rows.push((k, ft, top_n as usize));
+                                        }
+                                    }
+                                    match compute_lp_for_rows(&g, &mut ws, sample_lanes.len(), &req_rows, v) {
+                                        Ok(lps) => {
+                                            for ((row_idx, _, _), lp) in req_rows.into_iter().zip(lps) {
+                                                row_lps[row_idx] = Some(lp);
+                                            }
+                                        }
+                                        Err(e) => {
+                                            tp_fatal(&g, &e);
+                                            let msg = format!("{e:#}");
+                                            for &lane_i in &sample_lanes {
+                                                if let Some(a) = act[lane_i].take() { let _ = a.req.out.send(Ev::Done(Err(anyhow!("inkling2 sarathi logprobs: {msg}")))); }
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                }
                                 for (k, &lane_i) in sample_lanes.iter().enumerate() {
                                     let mut a = act[lane_i].take().unwrap();
                                     a.next = toks[k];
                                     if !(last && k == 0) { a.step += 1; }
                                     a.gen_toks.push(toks[k]);
                                     if let Some(cs) = a.copy_span.as_mut() { cs.commit(None, 0, &[toks[k]]); }
-                                    if emit_tok(&mut a, &eos, lanes[lane_i].max_ctx, lanes[lane_i].pos) {
+                                    let keep = if let Some(lp) = row_lps[k].take() {
+                                        emit_tok_resolved(&mut a, toks[k], &eos, lanes[lane_i].max_ctx, lanes[lane_i].pos, Some(lp))
+                                    } else {
+                                        emit_tok(&mut a, &eos, lanes[lane_i].max_ctx, lanes[lane_i].pos)
+                                    };
+                                    if keep {
                                         act[lane_i] = Some(a);
                                     } else if let Some(rec) = copy_rec.as_mut() {
                                         if let Some(cs) = a.copy_span.as_mut() { cs.flush_record(rec); }
@@ -969,25 +1209,51 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
                     a.pf += m;
                     if !last { return Ok(None); }
                     if prefix_on {
-                        let (mut sn, mut ms) = match spare[li].take() { Some(s) => s, None => (g.new_snap(&lanes[li])?, None) };
-                        g.snap_save(&lanes[li], &mut sn)?;
-                        if let Some(s) = spec.as_ref() {
-                            let mut x = match ms.take() { Some(x) => x, None => s.new_snap(&g, li)? };
-                            s.snap_save(&g, li, &mut x)?;
-                            ms = Some(x);
+                        let spare_take = spare[li].take();
+                        let snap_res: Result<()> = (|| {
+                            let (mut sn, mut ms) = match spare_take {
+                                Some(s) => s,
+                                None => (g.new_snap(&lanes[li])?, None),
+                            };
+                            if let Some(s) = spec.as_ref() {
+                                if ms.is_none() {
+                                    ms = Some(s.new_snap(&g, li)?);
+                                }
+                            }
+                            g.snap_save(&lanes[li], &mut sn)?;
+                            if let (Some(s), Some(x)) = (spec.as_ref(), ms.as_mut()) {
+                                s.snap_save(&g, li, x)?;
+                            }
+                            cache[li] = Some(Entry { toks: a.req.prompt.clone(), snap: sn, mtp: ms, img: img_sig(a.req.vision.as_deref(), len) });
+                            Ok(())
+                        })();
+                        if let Err(e) = snap_res {
+                            crate::boot_report::warn(&format!("inkling2 prefix snap skipped: {e:#}"));
                         }
-                        cache[li] = Some(Entry { toks: a.req.prompt.clone(), snap: sn, mtp: ms, img: img_sig(a.req.vision.as_deref(), len) });
                     }
-                    first_token(&g, &mut ws, &a.req, 0, v).map(Some)
+                    let mut t = first_token(&g, &mut ws, &a.req, 0, v)?;
+                    let lp = if let Some(top_n) = a.req.logprobs {
+                        t = crate::think_budget::filter_tok(&mut a.think_budget, t);
+                        let mut lps = compute_lp_for_rows(&g, &mut ws, 1, &[(0, t, top_n as usize)], v)?;
+                        lps.pop()
+                    } else {
+                        None
+                    };
+                    Ok(Some((t, lp)))
                 });
                 match r {
                     Ok(None) => {}
-                    Ok(Some(t)) => {
+                    Ok(Some((t, lp))) => {
                         let mut a = act[li].take().unwrap();
                         a.next = t;
                         a.gen_toks.push(t);
                         if let Some(cs) = a.copy_span.as_mut() { cs.commit(None, 0, &[t]); }
-                        if emit_tok(&mut a, &eos, lanes[li].max_ctx, lanes[li].pos) {
+                        let keep = if lp.is_some() {
+                            emit_tok_resolved(&mut a, t, &eos, lanes[li].max_ctx, lanes[li].pos, lp)
+                        } else {
+                            emit_tok(&mut a, &eos, lanes[li].max_ctx, lanes[li].pos)
+                        };
+                        if keep {
                             act[li] = Some(a);
                         } else if let Some(rec) = copy_rec.as_mut() {
                             if let Some(cs) = a.copy_span.as_mut() { cs.flush_record(rec); }
@@ -1015,7 +1281,7 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
                 let busy: Vec<bool> = act.iter().map(Option::is_some).collect();
                 for &i in &rows {
                     let ahead = (lanes[i].pos + crate::inkling2::mtp::serve::LANE_ROWS).min(lanes[i].max_ctx);
-                    if !pool_try!(ensure_with_eviction(kv, i, ahead, &busy, &mut cache, &mut spare)) { allow_spec = false; }
+                    if !pool_try!(ensure_with_eviction(kv, g, &lanes, i, ahead, &busy, &[i], prefix_on, &mut cache, &mut spare, &mut pfx_pool, &mut next_pool_id)) { allow_spec = false; }
                 }
             }
             if let Err(e) = s.step(&g, &mut ws, &mut lanes, &mut act, &rows, v, &eos, copy_rec.as_mut(), allow_spec) {
@@ -1025,17 +1291,31 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
             }
             continue;
         }
-        // Wave 7 (C6): Inkling-2-Mini Pass-1 Weight-Free Looping Self-Drafting (0 extra VRAM, 100% bit-exact greedy verify!)
-        if lazy.is_none() && g.wfd_active() && !g.decode_tc && rows.len() == 1 {
+        // Wave 7 (C6): Inkling-2-Mini Pass-1 Weight-Free Looping Self-Drafting (0 extra VRAM,
+        // 100% lossless at BOTH `T == 0` AND `T > 0` via exact independent target sampling!).
+        if lazy.is_none() && g.wfd_active() && !g.decode_tc && rows.len() == 1
+            && act[rows[0]].as_ref().unwrap().req.logprobs.is_none()
+        {
             let li = rows[0];
-            let (is_greedy, cur_tok, room) = {
+            let (is_greedy, cur_tok, room, req_temp, req_tp, req_mp, req_tk, req_seed, step0, use_cpu) = {
                 let a = act[li].as_ref().unwrap();
                 let rem_gen = a.req.max_new.saturating_sub(a.gen);
                 let rem_ctx = lanes[li].max_ctx.saturating_sub(lanes[li].pos + 2);
                 let room = if a.schema.is_some() { 0 } else { crate::think_budget::clamp_drafts(rem_gen.saturating_sub(1).min(rem_ctx), a.think_budget.as_ref()) };
-                (a.req.temperature <= 0.0, a.next, room)
+                (
+                    a.req.temperature <= 0.0,
+                    a.next,
+                    room,
+                    a.req.temperature,
+                    a.req.top_p,
+                    a.req.min_p,
+                    a.req.top_k,
+                    a.req.seed,
+                    a.step,
+                    needs_cpu(&a.req),
+                )
             };
-            if is_greedy && room >= 2 {
+            if room >= 2 {
                 let p0 = lanes[li].pos;
                 let wfd_res = (|| -> Result<(Vec<u32>, Vec<u32>)> {
                     const WFD_STEPS: usize = 2;
@@ -1051,14 +1331,44 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
                     vtoks.push(cur_tok);
                     vtoks.extend_from_slice(&drafts);
                     let has_pen = has_penalties(&act[li].as_ref().unwrap().req);
-                    ws.greedy_head = !has_pen && act[li].as_ref().unwrap().schema.is_none();
+                    ws.greedy_head = is_greedy && !has_pen && act[li].as_ref().unwrap().schema.is_none();
                     let vr = g.verify_lanes(&mut ws, &lanes, &[(li, &vtoks[..])], true);
                     ws.greedy_head = false;
                     vr?;
                     if has_pen {
                         apply_verify_penalties(&g, &ws, &[li], &act, &[vtoks])?;
                     }
-                    let verified = g.sample(&mut ws, &[0.0; 1 + WFD_STEPS], &[0; 1 + WFD_STEPS])?;
+                    let nrows = 1 + WFD_STEPS;
+                    let verified = if !use_cpu {
+                        let temps = vec![req_temp; nrows];
+                        let seeds: Vec<u64> = (0..nrows)
+                            .map(|j| if is_greedy { 0 } else { mix(req_seed ^ mix(step0 + j as u64)) })
+                            .collect();
+                        g.sample(&mut ws, &temps, &seeds)?
+                    } else {
+                        let inv_t = vec![if req_temp > 0.0 { 1.0 / req_temp } else { 1.0 }; nrows];
+                        let tkr = g.vp_topk128(&mut ws, nrows, &inv_t)?;
+                        let mut full_host: Option<Vec<f32>> = None;
+                        let mut out = Vec::with_capacity(nrows);
+                        for j in 0..nrows {
+                            let sd = mix(req_seed ^ mix(step0 + j as u64));
+                            if let Some(t) = sample_from_topk128_min_p(&tkr[j], req_temp, req_tp, req_mp, req_tk, sd) {
+                                out.push(t);
+                            } else {
+                                if full_host.is_none() {
+                                    let lfull = g.logits_full(&mut ws, nrows)?;
+                                    g.k.sync()?;
+                                    let mut h = vec![0f32; nrows * v];
+                                    let r = unsafe { cudarc::driver::sys::cuMemcpyDtoH_v2(h.as_mut_ptr() as *mut std::ffi::c_void, lfull, nrows * v * 4) };
+                                    anyhow::ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "wfd logits to host: {r:?}");
+                                    full_host = Some(h);
+                                }
+                                let lh = full_host.as_ref().unwrap();
+                                out.push(cpu_sample_min_p(&lh[j * v..(j + 1) * v], req_temp, req_tp, req_mp, req_tk, sd));
+                            }
+                        }
+                        out
+                    };
                     Ok((drafts, verified))
                 })();
                 match wfd_res {
@@ -1124,7 +1434,8 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
             let rl: Vec<(usize, u32)> = rows.iter().zip(&ids).map(|(&i, &t)| (i, t)).collect();
             let any_pen = rows.iter().any(|&i| has_penalties(&act[i].as_ref().unwrap().req));
             let any_schema = rows.iter().any(|&i| act[i].as_ref().unwrap().schema.is_some());
-            ws.greedy_head = !any_pen && !any_schema && rows.len() <= MAX_OUT && rows.iter().all(|&i| act[i].as_ref().unwrap().req.temperature <= 0.0);
+            let any_lp = rows.iter().any(|&i| act[i].as_ref().unwrap().req.logprobs.is_some());
+            ws.greedy_head = !any_pen && !any_schema && !any_lp && rows.len() <= MAX_OUT && rows.iter().all(|&i| act[i].as_ref().unwrap().req.temperature <= 0.0);
             let r = g.decode_lanes(&mut ws, &lanes, &rl, true);
             ws.greedy_head = false;
             r
@@ -1140,14 +1451,45 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
         for &i in &rows { lanes[i].pos += 1; }
         let toks = sample_rows(&g, &mut ws, &rows, &act, v);
         match toks {
-            Ok(toks) => {
+            Ok(mut toks) => {
+                let any_lp = rows.iter().any(|&i| act[i].as_ref().unwrap().req.logprobs.is_some());
+                let mut row_lps: Vec<Option<crate::request_opts::TokenLogprob>> = vec![None; rows.len()];
+                if any_lp {
+                    let mut req_rows: Vec<(usize, u32, usize)> = Vec::new();
+                    for (j, &i) in rows.iter().enumerate() {
+                        let a = act[i].as_mut().unwrap();
+                        if let Some(top_n) = a.req.logprobs {
+                            let ft = crate::think_budget::filter_tok(&mut a.think_budget, toks[j]);
+                            toks[j] = ft;
+                            req_rows.push((j, ft, top_n as usize));
+                        }
+                    }
+                    match compute_lp_for_rows(&g, &mut ws, rows.len(), &req_rows, v) {
+                        Ok(lps) => {
+                            for ((row_idx, _, _), lp) in req_rows.into_iter().zip(lps) {
+                                row_lps[row_idx] = Some(lp);
+                            }
+                        }
+                        Err(e) => {
+                            tp_fatal(&g, &e);
+                            let msg = format!("{e:#}");
+                            for &i in &rows { if let Some(a) = act[i].take() { let _ = a.req.out.send(Ev::Done(Err(anyhow!("inkling2 logprobs: {msg}")))); } }
+                            continue;
+                        }
+                    }
+                }
                 for (j, &i) in rows.iter().enumerate() {
                     let mut a = act[i].take().unwrap();
                     a.next = toks[j];
                     a.step += 1;
                     a.gen_toks.push(toks[j]);
                     if let Some(cs) = a.copy_span.as_mut() { cs.commit(None, 0, &[toks[j]]); }
-                    if emit_tok(&mut a, &eos, lanes[i].max_ctx, lanes[i].pos) {
+                    let keep = if let Some(lp) = row_lps[j].take() {
+                        emit_tok_resolved(&mut a, toks[j], &eos, lanes[i].max_ctx, lanes[i].pos, Some(lp))
+                    } else {
+                        emit_tok(&mut a, &eos, lanes[i].max_ctx, lanes[i].pos)
+                    };
+                    if keep {
                         act[i] = Some(a);
                     } else if let Some(rec) = copy_rec.as_mut() {
                         if let Some(cs) = a.copy_span.as_mut() { cs.flush_record(rec); }
@@ -1216,9 +1558,9 @@ fn sample_rows(g: &GpuModel, ws: &mut Work, rows: &[usize], act: &[Option<Active
         }
     }
     if reqs.iter().any(|a| a.schema.as_ref().is_some_and(|s| s.is_armed())) {
-        let row_masks: Vec<Option<Arc<Vec<u32>>>> = reqs.iter().map(|a| a.schema.as_ref().and_then(|s| s.allowed_bitset())).collect();
-        if let Some((words, flags, nw)) = crate::json_schema::pack_row_bitsets(&row_masks, v) {
-            g.apply_schema_mask(ws, row_masks.len(), &words, nw, &flags)?;
+        let refs: Vec<Option<&crate::json_schema::SchemaTracker>> = reqs.iter().map(|a| a.schema.as_ref()).collect();
+        if let Some((words, flags, nw)) = crate::json_schema::pack_tracker_bitsets(&refs, v) {
+            g.apply_schema_mask(ws, reqs.len(), &words, nw, &flags)?;
         }
     }
     let seeds: Vec<u64> = reqs.iter().map(|a| mix(a.req.seed ^ mix(a.step))).collect();
@@ -1267,13 +1609,81 @@ fn sample_rows(g: &GpuModel, ws: &mut Work, rows: &[usize], act: &[Option<Active
     Ok(out)
 }
 
+/// Exact full-vocab `T = 1.0` logprobs for selected rows of `ws.logits[0..nrows]` (TP1..8).
+/// Uses vocab-parallel `vp_topk128` (`inv_t = 1.0`) and only gathers full logits if a chosen token falls
+/// outside the top-128 (e.g. tail draw at high temperature or `think_budget`-forced token).
+pub(crate) fn compute_lp_for_rows(
+    g: &GpuModel,
+    ws: &mut Work,
+    nrows: usize,
+    req_rows: &[(usize, u32, usize)], // (row_idx, chosen_id, top_n)
+    v: usize,
+) -> Result<Vec<crate::request_opts::TokenLogprob>> {
+    if req_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let inv_t = vec![1.0f32; nrows];
+    let tk = g.vp_topk128(ws, nrows, &inv_t)?;
+    let mut need_full = false;
+    for &(ridx, cid, _) in req_rows {
+        if !tk[ridx].cands.iter().any(|&(_, id)| id == cid) {
+            need_full = true;
+            break;
+        }
+    }
+    let full_host: Option<Vec<f32>> = if need_full {
+        Some(g.logits_host(ws, nrows)?)
+    } else {
+        None
+    };
+    let mut out = Vec::with_capacity(req_rows.len());
+    for &(ridx, cid, top_n) in req_rows {
+        let row = &tk[ridx];
+        let lse = if row.global_max.is_finite() && row.total_sumexp > 0.0 && row.total_sumexp.is_finite() {
+            row.global_max + row.total_sumexp.ln()
+        } else {
+            f64::NAN
+        };
+        let chosen_logit = row
+            .cands
+            .iter()
+            .find(|&&(_, id)| id == cid)
+            .map(|&(val, _)| val)
+            .or_else(|| full_host.as_ref().and_then(|h| h.get(ridx * v + cid as usize).copied()))
+            .unwrap_or(f32::NEG_INFINITY);
+        out.push(crate::request_opts::build_token_logprob_from_lse(
+            cid,
+            chosen_logit,
+            &row.cands,
+            lse,
+            top_n,
+        ));
+    }
+    Ok(out)
+}
+
 /// Emit `a.next`; false when the request is finished (Done sent).
 pub(crate) fn emit_tok(a: &mut Active, eos: &[u32], max_ctx: usize, pos: usize) -> bool {
-    if a.req.cancel.load(Ordering::Relaxed) { let _ = a.req.out.send(Ev::Done(Ok(End::Stop))); return false; }
     let t = crate::think_budget::filter_tok(&mut a.think_budget, a.next);
+    emit_tok_resolved(a, t, eos, max_ctx, pos, None)
+}
+
+/// Emit already-`think_budget`-filtered token `t` with optional exact `TokenLogprob`.
+pub(crate) fn emit_tok_resolved(
+    a: &mut Active,
+    t: u32,
+    eos: &[u32],
+    max_ctx: usize,
+    pos: usize,
+    lp: Option<crate::request_opts::TokenLogprob>,
+) -> bool {
+    if a.req.cancel.load(Ordering::Relaxed) { let _ = a.req.out.send(Ev::Done(Ok(End::Stop))); return false; }
     if t != a.next {
         a.next = t;
         if let Some(last) = a.gen_toks.last_mut() { *last = t; }
+    }
+    if let Some(tlp) = lp {
+        if a.req.out.send(Ev::Logprob(tlp)).is_err() { return false; }
     }
     if a.req.out.send(Ev::Tok(t)).is_err() { return false; }
     a.gen += 1;
@@ -1286,7 +1696,7 @@ pub(crate) fn emit_tok(a: &mut Active, eos: &[u32], max_ctx: usize, pos: usize) 
             }
         }
     }
-    if eos.contains(&t) { let _ = a.req.out.send(Ev::Done(Ok(End::Stop))); return false; }
+    if eos.contains(&t) && crate::request_opts::eos_stop_allowed(a.gen - 1, a.req.min_tokens, a.req.ignore_eos) { let _ = a.req.out.send(Ev::Done(Ok(End::Stop))); return false; }
     if a.gen >= a.req.max_new || pos + 1 >= max_ctx { let _ = a.req.out.send(Ev::Done(Ok(End::Length))); return false; }
     true
 }

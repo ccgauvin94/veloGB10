@@ -137,6 +137,25 @@ pub const RSAG_COLLECT_STAGE_BF16_Q8_PIPE: &str = "d41x_rsag_collect_stage_bf16_
 pub const RSAGD_COLLECT_STAGE_BF16_Q8_PIPE: &str = "d41x_rsagd_collect_stage_bf16_q8_pipe";
 pub const RSAG_GATHER_BF16_Q8_PIPE: &str = "d41x_rsag_gather_bf16_q8_pipe";
 pub const RSAGD_GATHER_BF16_Q8_PIPE: &str = "d41x_rsagd_gather_bf16_q8_pipe";
+/// Decoupled PDL (`arXiv:2612.16928` §3.3 Fig. 9c): per-slice producer-overlapped stage kernels.
+pub const STAGE_DPDL: &str = "d41x_xc_stage_dpdl";
+pub const STAGE4_DPDL: &str = "d41x_xc4_stage_dpdl";
+pub const STAGE2D_DPDL: &str = "d41x_xcd_stage_dpdl";
+pub const STAGE4D_DPDL: &str = "d41x_xc4d_stage_dpdl";
+pub const STAGE_B16_DPDL: &str = "d41x_xc_stage_b16_dpdl";
+pub const STAGE4_B16_DPDL: &str = "d41x_xc4_stage_b16_dpdl";
+pub const STAGE2D_B16_DPDL: &str = "d41x_xcd_stage_b16_dpdl";
+pub const STAGE4D_B16_DPDL: &str = "d41x_xc4d_stage_b16_dpdl";
+/// Maximum per-slice ready flags in `Xchg::dpdl_rdy` (`512 x 4 B = 2 KiB`).
+pub const DPDL_MAX_SLICES: usize = 512;
+
+/// `--dsv41-dpdl on|off` (default `on`, requires `--dsv41-pdl on`).
+pub fn dpdl_on() -> bool {
+    crate::dsv41::gpu::pdl_on()
+        && crate::opts::lookup("dsv41-dpdl")
+            .and_then(crate::opts::get)
+            .map_or(true, |v| crate::opts::is_on_value(&v))
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -365,6 +384,8 @@ pub fn dual_split_b16(n: usize) -> Option<(usize, usize)> {
 }
 static RSAG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub fn rsag_built() -> u64 { RSAG.load(std::sync::atomic::Ordering::Relaxed) }
+static DPDL_BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub fn dpdl_built() -> u64 { DPDL_BUILT.load(std::sync::atomic::Ordering::Relaxed) }
 static SP_LAYERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SP_IDX_LAYERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SP_LAGA_LAYERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -379,6 +400,7 @@ pub fn append(o: &mut String) {
     let _ = writeln!(o, "# HELP velogb10_dsv41_xchg_rsag_built_total world-4 wide frames built as reduce-scatter + all-gather (leg PX2, --dsv41-tp4-rsag-min-kib)\n# TYPE velogb10_dsv41_xchg_rsag_built_total counter\nvelogb10_dsv41_xchg_rsag_built_total {}", rsag_built());
     let _ = writeln!(o, "# HELP velogb10_dsv41_xchg_dual_rail_built_total exchanges built as two halves on both RDMA rails (leg TX1, --dsv41-dual-rail)\n# TYPE velogb10_dsv41_xchg_dual_rail_built_total counter\nvelogb10_dsv41_xchg_dual_rail_built_total {}", dual_built());
     let _ = writeln!(o, "# HELP velogb10_dsv41_xchg_pdl_built_total exchanges built on the dsv41 PDL pair (graph replays re-run captured ones without counting)\n# TYPE velogb10_dsv41_xchg_pdl_built_total counter\nvelogb10_dsv41_xchg_pdl_built_total {}", built());
+    let _ = writeln!(o, "# HELP velogb10_dsv41_xchg_dpdl_built_total exchanges built with Decoupled PDL per-slice producer overlap (arXiv:2612.16928)\n# TYPE velogb10_dsv41_xchg_dpdl_built_total counter\nvelogb10_dsv41_xchg_dpdl_built_total {}", dpdl_built());
     let _ = writeln!(o, "# HELP velogb10_dsv41_sp_prefill_layers_total prefill layers executed on the sequence-parallel path (leg P7SP, --dsv41-sp-prefill)\n# TYPE velogb10_dsv41_sp_prefill_layers_total counter\nvelogb10_dsv41_sp_prefill_layers_total {}", SP_LAYERS.load(std::sync::atomic::Ordering::Relaxed));
     let _ = writeln!(o, "# HELP velogb10_dsv41_sp_prefill_idx_layers_total prefill indexer layers executed with mirror-zigzag query sharding (leg P7SP, --dsv41-sp-prefill)\n# TYPE velogb10_dsv41_sp_prefill_idx_layers_total counter\nvelogb10_dsv41_sp_prefill_idx_layers_total {}", SP_IDX_LAYERS.load(std::sync::atomic::Ordering::Relaxed));
     let _ = writeln!(o, "# HELP velogb10_dsv41_sp_laga_layers_total prefill layers executed with LAGA BF16 attention-output All-to-All + local whole wo_b (U6a, --dsv41-sp-laga)\n# TYPE velogb10_dsv41_sp_laga_layers_total counter\nvelogb10_dsv41_sp_laga_layers_total {}", SP_LAGA_LAYERS.load(std::sync::atomic::Ordering::Relaxed));
@@ -427,7 +449,8 @@ pub fn calibrate(dev: &Arc<CudaDevice>) -> Result<(i64, u64)> {
 /// The world-2 exchange pair of one rank (`pair`), or only the trace of the shared pair (`--dsv41-xchg legacy` with
 /// `--dsv41-xchg-trace`: the proxy's and the shared collect's stamps are dumped, the dsv41 columns stay 0).
 pub struct Xchg {
-    arrive: CudaSlice<u32>,   // 2 words: [0] the pair's counter, [1] the dual-rail stage's second group
+    arrive: CudaSlice<u32>,   // 4 words: [0] rail-0 counter, [1] rail-1 counter, [2] global dpdl_rdy reset counter, [3] pad
+    dpdl_rdy: CudaSlice<u32>, // Decoupled PDL (`2612.16928`): DPDL_MAX_SLICES per-slice GPU ready flags (zeroed after each stage)
     rel: CudaSlice<u64>,      // Phase 1A+1D+K22: 6 device-L2 release words ([0..2] single-stage r1/r2, [2..4] tree r1/r2, [4..6] arrival-mask r1/r2)
     trace: Option<Arc<Trace>>,
     /// the dsv41 PDL pair serves the exchanges (false = trace only)
@@ -439,6 +462,8 @@ pub struct Xchg {
     pub gpu_recv: bool,
     /// Phase A: opt-in BF16 wire compression (`--dsv41-wire-bf16 on`)
     pub wire_bf16: bool,
+    /// Single-host PCIe BAR1 P2P direct VRAM rings active (each peer receives its own full `slot_cap` slot).
+    pub p2p_active: bool,
 }
 
 impl Xchg {
@@ -455,8 +480,10 @@ impl Xchg {
 
     pub fn new_with_tag(dev: &Arc<CudaDevice>, world: usize, rank: usize, pair: bool, trace_on: bool,
                         gpu_recv: bool, wire_bf16: bool, tag: &str) -> Result<Self> {
-        let mut arrive = dev.alloc_zeros::<u32>(2)?;   // leg TX1: one arrival counter per rail group (the dual-rail stage)
+        let mut arrive = dev.alloc_zeros::<u32>(4)?;   // [0..2] rail counters, [2] global dpdl_rdy reset counter
         dev.memset_zeros(&mut arrive)?;   // AGENTS §2.2
+        let mut dpdl_rdy = dev.alloc_zeros::<u32>(DPDL_MAX_SLICES)?;
+        dev.memset_zeros(&mut dpdl_rdy)?; // AGENTS §2.2
         let mut rel = dev.alloc_zeros::<u64>(6)?;      // Phase 1A+1D+K22: [0..2] single-stage r1/r2, [2..4] tree r1/r2, [4..6] arrival-mask r1/r2
         dev.memset_zeros(&mut rel)?;      // AGENTS §2.2
         let trace = if trace_on {
@@ -465,16 +492,21 @@ impl Xchg {
         dev.synchronize()?;
         if pair {
             ENGAGED.store(true, std::sync::atomic::Ordering::Relaxed);
-            crate::reprintln!("[{tag} xchg] world-{world} exchanges on the velo-fabric PDL pair (receive: {}, wire: {}, PDL: {}, trace: {})",
+            crate::reprintln!("[{tag} xchg] world-{world} exchanges on the velo-fabric PDL pair (receive: {}, wire: {}, PDL: {}, DPDL: {}, trace: {})",
                               if gpu_recv { "GPU-validated direct NIC tail (zero CPU bounce)" } else { "CPU bounce (shared cpu_done)" },
                               if wire_bf16 { "BF16 (--dsv41-wire-bf16 on, FP32 canonical sum)" } else { "FP32 (bit-exact)" },
                               if crate::dsv41::gpu::pdl_on() { "on" } else { "off" },
+                              if dpdl_on() { "on" } else { "off" },
                               if trace_on { "on" } else { "off" });
         } else {
             crate::reprintln!("[{tag} xchg] world-{world} exchanges on the shared pair (--dsv41-xchg legacy); trace {}", if trace_on { "on (proxy + shared collect stamps)" } else { "off" });
         }
-        Ok(Xchg { arrive, rel, trace, pair, world, rank, gpu_recv, wire_bf16 })
+        Ok(Xchg { arrive, dpdl_rdy, rel, trace, pair, world, rank, gpu_recv, wire_bf16, p2p_active: false })
     }
+
+    /// Device pointer to the persistent `DPDL_MAX_SLICES` per-slice ready-flag array (`u32`).
+    #[inline]
+    pub fn dpdl_rdy_ptr(&self) -> u64 { *self.dpdl_rdy.device_ptr() }
 
     /// Stage + collect of `n` floats at `base`, in place, on `stream`. `allow_bf16` permits BF16 wire compression
     /// (for neural residual partials only — NEVER for exact/integer-packed exchanges like `TpXchg` or `head_combine`).
@@ -1528,6 +1560,280 @@ impl Xchg {
         Ok(())
     }
 
+    /// Decoupled PDL (`arXiv:2612.16928` §3.3): stage raw bytes (`FP32` or `BF16`) overlapping
+    /// producer epilogue via `self.dpdl_rdy[0..n_slices)`. `rows <= 1` = contiguous slices of
+    /// `row_bytes`; `rows > 1` = column-block slices across `rows` of stride `row_bytes`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_dpdl_raw_bytes(
+        &self, stream: u64, ctx1: u64, ctx2: Option<u64>, src: u64, nb1: usize, nb2: usize,
+        n_slices: usize, rows: usize, row_bytes: usize,
+    ) -> Result<()> {
+        ensure!(n_slices >= 1 && n_slices <= DPDL_MAX_SLICES, "dpdl: n_slices {n_slices} out of 1..={DPDL_MAX_SLICES}");
+        let pdl = crate::dsv41::gpu::pdl_on();
+        let arr = *self.arrive.device_ptr();
+        let rdy = *self.dpdl_rdy.device_ptr();
+        let tr = self.trace.as_ref().map_or(0u64, |t| t.dev_ptr());
+        let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
+        let blocks = stage_blocks(nb1.max(nb2) / 4).min(n_slices as u32).max(1);
+        if let Some(c2) = ctx2 {
+            let stage_d = if self.world == 2 { STAGE2D_DPDL } else { STAGE4D_DPDL };
+            let (mut ca, mut cb, mut s1, mut s2) = (ctx1, c2, src, src + nb1 as u64);
+            let (mut b1, mut b2, mut a, mut rd) = (nb1 as u32, nb2 as u32, arr, rdy);
+            let (mut ns, mut rr, mut rb, mut trv) = (n_slices as u32, rows as u32, row_bytes as u32, 0u64);
+            let mut p = [
+                ptr(&mut ca), ptr(&mut cb), ptr(&mut s1), ptr(&mut s2),
+                &mut b1 as *mut u32 as *mut _, &mut b2 as *mut u32 as *mut _,
+                ptr(&mut a), ptr(&mut rd), &mut ns as *mut u32 as *mut _,
+                &mut rr as *mut u32 as *mut _, &mut rb as *mut u32 as *mut _, ptr(&mut trv),
+            ];
+            crate::dsv41::gpu::launch_raw(stage_d, (blocks, 2, 1), (256, 1, 1), 0, stream, pdl, &mut p)
+                .context("velo-fabric stage_dpdl dual")?;
+            DUAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            let stage = if self.world == 2 { STAGE_DPDL } else { STAGE4_DPDL };
+            let (mut ca, mut s1, mut b1, mut a, mut rd) = (ctx1, src, nb1 as u32, arr, rdy);
+            let (mut ns, mut rr, mut rb, mut trv) = (n_slices as u32, rows as u32, row_bytes as u32, tr);
+            let mut p = [
+                ptr(&mut ca), ptr(&mut s1), &mut b1 as *mut u32 as *mut _,
+                ptr(&mut a), ptr(&mut rd), &mut ns as *mut u32 as *mut _,
+                &mut rr as *mut u32 as *mut _, &mut rb as *mut u32 as *mut _, ptr(&mut trv),
+            ];
+            crate::dsv41::gpu::launch_raw(stage, (blocks, 1, 1), (256, 1, 1), 0, stream, pdl, &mut p)
+                .context("velo-fabric stage_dpdl")?;
+        }
+        DPDL_BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Decoupled PDL (`arXiv:2612.16928` §3.3): stage-only K1 for FP32 activation frames (honors `self.wire_bf16`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_dpdl_act_f32(
+        &self, stream: u64, ctx1: u64, ctx2: Option<u64>, src: u64, ha: usize, hb: usize,
+        n_slices: usize, rows: usize, row_floats: usize,
+    ) -> Result<()> {
+        if !self.wire_bf16 {
+            return self.stage_dpdl_raw_bytes(stream, ctx1, ctx2, src, ha * 4, hb * 4, n_slices, rows, row_floats * 4);
+        }
+        ensure!(n_slices >= 1 && n_slices <= DPDL_MAX_SLICES, "dpdl b16: n_slices {n_slices} out of 1..={DPDL_MAX_SLICES}");
+        let pdl = crate::dsv41::gpu::pdl_on();
+        let arr = *self.arrive.device_ptr();
+        let rdy = *self.dpdl_rdy.device_ptr();
+        let tr = self.trace.as_ref().map_or(0u64, |t| t.dev_ptr());
+        let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
+        let blocks = stage_blocks(ha.max(hb)).min(n_slices as u32).max(1);
+        if let Some(c2) = ctx2 {
+            let stage_d = if self.world == 2 { STAGE2D_B16_DPDL } else { STAGE4D_B16_DPDL };
+            let (mut ca, mut cb, mut s1, mut s2) = (ctx1, c2, src, src + (ha * 4) as u64);
+            let (mut nf1, mut nf2, mut a, mut rd) = (ha as u32, hb as u32, arr, rdy);
+            let (mut ns, mut rr, mut rb, mut trv) = (n_slices as u32, rows as u32, (row_floats * 4) as u32, 0u64);
+            let mut p = [
+                ptr(&mut ca), ptr(&mut cb), ptr(&mut s1), ptr(&mut s2),
+                &mut nf1 as *mut u32 as *mut _, &mut nf2 as *mut u32 as *mut _,
+                ptr(&mut a), ptr(&mut rd), &mut ns as *mut u32 as *mut _,
+                &mut rr as *mut u32 as *mut _, &mut rb as *mut u32 as *mut _, ptr(&mut trv),
+            ];
+            crate::dsv41::gpu::launch_raw(stage_d, (blocks, 2, 1), (256, 1, 1), 0, stream, pdl, &mut p)
+                .context("velo-fabric stage_dpdl_act dual b16")?;
+            DUAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            let stage = if self.world == 2 { STAGE_B16_DPDL } else { STAGE4_B16_DPDL };
+            let (mut ca, mut s1, mut nf, mut a, mut rd) = (ctx1, src, ha as u32, arr, rdy);
+            let (mut ns, mut rr, mut rb, mut trv) = (n_slices as u32, rows as u32, (row_floats * 4) as u32, tr);
+            let mut p = [
+                ptr(&mut ca), ptr(&mut s1), &mut nf as *mut u32 as *mut _,
+                ptr(&mut a), ptr(&mut rd), &mut ns as *mut u32 as *mut _,
+                &mut rr as *mut u32 as *mut _, &mut rb as *mut u32 as *mut _, ptr(&mut trv),
+            ];
+            crate::dsv41::gpu::launch_raw(stage, (blocks, 1, 1), (256, 1, 1), 0, stream, pdl, &mut p)
+                .context("velo-fabric stage_dpdl_act b16")?;
+        }
+        DPDL_BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Decoupled PDL (`arXiv:2612.16928` §3.3): full native BF16-IO exchange (DPDL stage + standard collect).
+    #[allow(clippy::too_many_arguments)]
+    pub fn exchange_bf16_io_dpdl(
+        &self, stream: u64, ctx1: u64, ctx2: Option<u64>, base_bf16: u64, ha: usize, hb: usize,
+        n_slices: usize, rows: usize, row_bytes: usize,
+    ) -> Result<()> {
+        let pdl = crate::dsv41::gpu::pdl_on();
+        let tr = self.trace.as_ref().map_or(0u64, |t| t.dev_ptr());
+        let rel_base = *self.rel.device_ptr();
+        let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
+        self.stage_dpdl_raw_bytes(stream, ctx1, ctx2, base_bf16, ha * 2, hb * 2, n_slices, rows, row_bytes)?;
+        if let Some(c2) = ctx2 {
+            let cblocks = match self.world {
+                2 => collect_blocks(hb.max(ha)),
+                4 => collect4_blocks(hb.max(ha)),
+                _ => collect8_blocks(hb.max(ha)),
+            };
+            let (mut d1, mut d2, mut b1, mut b2) = (ctx1, c2, base_bf16, base_bf16 + (ha * 2) as u64);
+            let (mut n1, mut n2, mut gr, mut tr2, mut rel2) = (ha as i32, hb as i32, i32::from(self.gpu_recv), 0u64, rel_base);
+            let mut q = [
+                ptr(&mut d1), ptr(&mut d2), ptr(&mut b1), ptr(&mut b2),
+                &mut n1 as *mut i32 as *mut _, &mut n2 as *mut i32 as *mut _,
+                &mut gr as *mut i32 as *mut _, ptr(&mut tr2), ptr(&mut rel2),
+            ];
+            crate::dsv41::gpu::launch_raw(COLLECTD_BF16_IO, (cblocks, 2, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q)
+                .context("velo-fabric dpdl dual bf16_io collect")?;
+        } else {
+            let cblocks = match self.world {
+                2 => collect_blocks(ha),
+                4 => collect4_blocks(ha),
+                _ => collect8_blocks(ha),
+            };
+            let (mut c, mut buf, mut nn, mut gr, mut trv2, mut relp) =
+                (ctx1, base_bf16, ha as i32, i32::from(self.gpu_recv), tr, rel_base);
+            let mut q = [
+                ptr(&mut c), ptr(&mut buf), &mut nn as *mut i32 as *mut _,
+                &mut gr as *mut i32 as *mut _, ptr(&mut trv2), ptr(&mut relp),
+            ];
+            crate::dsv41::gpu::launch_raw(COLLECT_BF16_IO, (cblocks, 1, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q)
+                .context("velo-fabric dpdl bf16_io collect")?;
+        }
+        BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Decoupled PDL (`arXiv:2612.16928` §3.3): full FP32 (or BF16-wire if `use_bf16`) exchange
+    /// using DPDL stage + standard collect (exact 0-ULP match to `exchange` / `exchange_dual`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn exchange_f32_dpdl(
+        &self, stream: u64, ctx1: u64, ctx2: Option<u64>, base: u64, ha: usize, hb: usize,
+        use_bf16: bool, n_slices: usize, rows: usize, row_floats: usize,
+    ) -> Result<()> {
+        let pdl = crate::dsv41::gpu::pdl_on();
+        let tr = self.trace.as_ref().map_or(0u64, |t| t.dev_ptr());
+        let rel_base = *self.rel.device_ptr();
+        let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
+        if use_bf16 {
+            let prev_wire = self.wire_bf16;
+            let _ = prev_wire;
+            // Launch B16 DPDL stage directly
+            let arr = *self.arrive.device_ptr();
+            let rdy = *self.dpdl_rdy.device_ptr();
+            let blocks = stage_blocks(ha.max(hb)).min(n_slices as u32).max(1);
+            if let Some(c2) = ctx2 {
+                let stage_d = if self.world == 2 { STAGE2D_B16_DPDL } else { STAGE4D_B16_DPDL };
+                let (mut ca, mut cb, mut s1, mut s2) = (ctx1, c2, base, base + (ha * 4) as u64);
+                let (mut nf1, mut nf2, mut a, mut rd) = (ha as u32, hb as u32, arr, rdy);
+                let (mut ns, mut rr, mut rb, mut trv) = (n_slices as u32, rows as u32, (row_floats * 4) as u32, 0u64);
+                let mut p = [
+                    ptr(&mut ca), ptr(&mut cb), ptr(&mut s1), ptr(&mut s2),
+                    &mut nf1 as *mut u32 as *mut _, &mut nf2 as *mut u32 as *mut _,
+                    ptr(&mut a), ptr(&mut rd), &mut ns as *mut u32 as *mut _,
+                    &mut rr as *mut u32 as *mut _, &mut rb as *mut u32 as *mut _, ptr(&mut trv),
+                ];
+                crate::dsv41::gpu::launch_raw(stage_d, (blocks, 2, 1), (256, 1, 1), 0, stream, pdl, &mut p)
+                    .context("velo-fabric dpdl dual b16 stage")?;
+                let (collect_d, cblocks) = match self.world {
+                    8 => (COLLECT8D_B16, collect8_blocks(hb.max(ha))),
+                    4 => (COLLECT4D_B16, collect4_blocks(hb.max(ha))),
+                    2 => (COLLECT2D_B16, collect_blocks(hb.max(ha))),
+                    _ => (COLLECTND_B16, collect8_blocks(hb.max(ha))),
+                };
+                let (mut d1, mut d2, mut b1, mut b2) = (ctx1, c2, base, base + (ha * 4) as u64);
+                let (mut n1, mut n2, mut gr, mut tr2, mut rel2) = (ha as i32, hb as i32, i32::from(self.gpu_recv), 0u64, rel_base);
+                let mut q = [
+                    ptr(&mut d1), ptr(&mut d2), ptr(&mut b1), ptr(&mut b2),
+                    &mut n1 as *mut i32 as *mut _, &mut n2 as *mut i32 as *mut _,
+                    &mut gr as *mut i32 as *mut _, ptr(&mut tr2), ptr(&mut rel2),
+                ];
+                crate::dsv41::gpu::launch_raw(collect_d, (cblocks, 2, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q)
+                    .context("velo-fabric dpdl dual b16 collect")?;
+                DUAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                let stage = if self.world == 2 { STAGE_B16_DPDL } else { STAGE4_B16_DPDL };
+                let (mut ca, mut s1, mut nf, mut a, mut rd) = (ctx1, base, ha as u32, arr, rdy);
+                let (mut ns, mut rr, mut rb, mut trv) = (n_slices as u32, rows as u32, (row_floats * 4) as u32, tr);
+                let mut p = [
+                    ptr(&mut ca), ptr(&mut s1), &mut nf as *mut u32 as *mut _,
+                    ptr(&mut a), ptr(&mut rd), &mut ns as *mut u32 as *mut _,
+                    &mut rr as *mut u32 as *mut _, &mut rb as *mut u32 as *mut _, ptr(&mut trv),
+                ];
+                crate::dsv41::gpu::launch_raw(stage, (blocks, 1, 1), (256, 1, 1), 0, stream, pdl, &mut p)
+                    .context("velo-fabric dpdl b16 stage")?;
+                let (collect, cblocks) = match self.world {
+                    8 => (COLLECT8_B16, collect8_blocks(ha)),
+                    4 => (COLLECT4_B16, collect4_blocks(ha)),
+                    2 => (COLLECT_B16, collect_blocks(ha)),
+                    _ => (COLLECTN_B16, collect8_blocks(ha)),
+                };
+                let (mut c2, mut buf, mut nn, mut gr, mut trv2, mut relp) =
+                    (ctx1, base, ha as i32, i32::from(self.gpu_recv), tr, rel_base);
+                let mut q = [
+                    ptr(&mut c2), ptr(&mut buf), &mut nn as *mut i32 as *mut _,
+                    &mut gr as *mut i32 as *mut _, ptr(&mut trv2), ptr(&mut relp),
+                ];
+                crate::dsv41::gpu::launch_raw(collect, (cblocks, 1, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q)
+                    .context("velo-fabric dpdl b16 collect")?;
+            }
+            DPDL_BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(());
+        }
+        self.stage_dpdl_raw_bytes(stream, ctx1, ctx2, base, ha * 4, hb * 4, n_slices, rows, row_floats * 4)?;
+        if let Some(c2) = ctx2 {
+            let (mut d1, mut d2, mut b1, mut b2) = (ctx1, c2, base, base + (ha * 4) as u64);
+            let (mut n1, mut n2, mut tr2, mut rel2) = (ha as i32, hb as i32, 0u64, rel_base);
+            if self.world >= 3 && self.world != 4 && self.world != 8 {
+                let mut gr = i32::from(self.gpu_recv);
+                let mut q = [
+                    ptr(&mut d1), ptr(&mut d2), ptr(&mut b1), ptr(&mut b2),
+                    &mut n1 as *mut i32 as *mut _, &mut n2 as *mut i32 as *mut _,
+                    &mut gr as *mut i32 as *mut _, ptr(&mut tr2), ptr(&mut rel2),
+                ];
+                crate::dsv41::gpu::launch_raw(COLLECTND, (collect8_blocks(hb.max(ha)), 2, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q)
+                    .context("velo-fabric dpdl dual n collect")?;
+            } else {
+                let (collect_d, cblocks) = match (self.world, self.gpu_recv) {
+                    (8, true) => (COLLECT8D_G, collect8_blocks(hb.max(ha))),
+                    (8, false) => (COLLECT8D, collect8_blocks(hb.max(ha))),
+                    (4, true) => (COLLECT4D_G, collect4_blocks(hb.max(ha))),
+                    (4, false) => (COLLECT4D, collect4_blocks(hb.max(ha))),
+                    (_, true) => (COLLECT2D_G, collect_blocks(hb.max(ha))),
+                    (_, false) => (COLLECT2D, collect_blocks(hb.max(ha))),
+                };
+                let mut q = [
+                    ptr(&mut d1), ptr(&mut d2), ptr(&mut b1), ptr(&mut b2),
+                    &mut n1 as *mut i32 as *mut _, &mut n2 as *mut i32 as *mut _,
+                    ptr(&mut tr2), ptr(&mut rel2),
+                ];
+                crate::dsv41::gpu::launch_raw(collect_d, (cblocks, 2, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q)
+                    .context("velo-fabric dpdl dual collect")?;
+            }
+        } else {
+            let (mut c2, mut buf, mut nn, mut trv2, mut relp) = (ctx1, base, ha as i32, tr, rel_base);
+            if self.world != 2 && self.world != 4 && self.world != 8 {
+                let mut gr = i32::from(self.gpu_recv);
+                let mut q = [
+                    ptr(&mut c2), ptr(&mut buf), &mut nn as *mut i32 as *mut _,
+                    &mut gr as *mut i32 as *mut _, ptr(&mut trv2), ptr(&mut relp),
+                ];
+                crate::dsv41::gpu::launch_raw(COLLECTN, (collect8_blocks(ha), 1, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q)
+                    .context("velo-fabric dpdl n collect")?;
+            } else {
+                let (collect, cblocks) = match (self.world, self.gpu_recv) {
+                    (8, true) => (COLLECT8_G, collect8_blocks(ha)),
+                    (8, false) => (COLLECT8, collect8_blocks(ha)),
+                    (4, true) => (COLLECT4_G, collect4_blocks(ha)),
+                    (4, false) => (COLLECT4, collect4_blocks(ha)),
+                    (_, true) => (COLLECT_G, collect_blocks(ha)),
+                    (_, false) => (COLLECT, collect_blocks(ha)),
+                };
+                let mut q = [
+                    ptr(&mut c2), ptr(&mut buf), &mut nn as *mut i32 as *mut _,
+                    ptr(&mut trv2), ptr(&mut relp),
+                ];
+                crate::dsv41::gpu::launch_raw(collect, (cblocks, 1, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q)
+                    .context("velo-fabric dpdl collect")?;
+            }
+        }
+        BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Phase 1d (Tier 2 #9): Consumer-fused DSV4.1 Collect + mHC Post (`d41_hc_post_f32`).
     #[allow(clippy::too_many_arguments)]
     pub fn collect_hc_post(
@@ -1746,8 +2052,10 @@ impl Xchg {
         // World >= 3 (TP3 / TP4 / TP6 / TP8): 1-RTT per-peer RDMA_WRITE via TP_LEN_FLAG_A2A
         // Multi-chunk prefill frames (> 192 KiB/slice) pipeline with lookahead=3 (matching direct_ag_rows_multi),
         // keeping 3 RDMA chunks in flight simultaneously on the 16-slot ring while single-chunk decode/verify
-        // keeps lookahead=1 + PDL zero-bubble execution.
-        let max_ch = ((slot_cap / self.world).saturating_sub(64)) & !15;
+        // keeps lookahead=1 + PDL zero-bubble execution. Under direct BAR1 P2P, each peer receives its own full
+        // `slot_cap` oneshot_recv slot (no N-way send_ring packing), cutting RS/A2A chunk barriers by Wx.
+        let a2a_cap = if self.p2p_active { slot_cap } else { slot_cap / self.world };
+        let max_ch = (a2a_cap.saturating_sub(64)) & !15;
         ensure!(max_ch >= 16, "velo-fabric all_to_all: slot_cap {slot_cap} too small for world {}", self.world);
         struct A2aOp { off: usize, ha: usize, hb: usize, dual: bool }
         let mut ops = Vec::new();
@@ -1863,7 +2171,8 @@ impl Xchg {
         let arr = *self.arrive.device_ptr();
         let rel_base = *self.rel.device_ptr();
         let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
-        let max_ch = ((slot_cap / self.world).saturating_sub(64)) & !15;
+        let a2a_cap = if self.p2p_active { slot_cap } else { slot_cap / self.world };
+        let max_ch = (a2a_cap.saturating_sub(64)) & !15;
         let my_off = spn.off[self.rank];
         let my_len = spn.len[self.rank] as usize;
         let mut sub = 0usize;
@@ -1932,7 +2241,8 @@ impl Xchg {
         let arr = *self.arrive.device_ptr();
         let rel_base = *self.rel.device_ptr();
         let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
-        let max_ch = ((slot_cap / self.world).saturating_sub(64)) & !15;
+        let a2a_cap = if self.p2p_active { slot_cap } else { slot_cap / self.world };
+        let max_ch = (a2a_cap.saturating_sub(64)) & !15;
         let my_off_b16 = spn.off[self.rank];
         let my_len_b16 = spn.len[self.rank] as usize;
 
@@ -2049,7 +2359,8 @@ impl Xchg {
         let arr = *self.arrive.device_ptr();
         let rel_base = *self.rel.device_ptr();
         let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
-        let max_ch = ((slot_cap / self.world).saturating_sub(64)) & !15;
+        let a2a_cap = if self.p2p_active { slot_cap } else { slot_cap / self.world };
+        let max_ch = (a2a_cap.saturating_sub(64)) & !15;
         let my_off = spn.off[self.rank];
         let my_len = spn.len[self.rank] as usize;
 
@@ -2163,7 +2474,8 @@ impl Xchg {
         let arr = *self.arrive.device_ptr();
         let rel_base = *self.rel.device_ptr();
         let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
-        let max_ch_blks = ((slot_cap / self.world).saturating_sub(64)) / Q8_BLK_BYTES;
+        let a2a_cap = if self.p2p_active { slot_cap } else { slot_cap / self.world };
+        let max_ch_blks = (a2a_cap.saturating_sub(64)) / Q8_BLK_BYTES;
         ensure!(max_ch_blks >= 1, "direct_rs_rows_q8: slot_cap {slot_cap} too small for world {}", self.world);
         let my_off_blk = spn.off[self.rank];
         let my_len_blk = spn.len[self.rank] as usize;
@@ -2948,5 +3260,126 @@ mod tests {
         // Verify TpSpan8 layout size/alignment matches CUDA struct TpSpan8 in 07_xchg.cuh.
         assert_eq!(std::mem::size_of::<TpSpan8>(), 8 * 8 + 8 * 4);
         assert_eq!(std::mem::align_of::<TpSpan8>(), 8);
+    }
+
+    #[test]
+    fn dpdl_stage_kernels_bitwise_identical_and_replay_safe_on_gpu() {
+        let Ok(dev) = CudaDevice::new(0) else { return; };
+        crate::dsv41::gpu::load_module(&dev).expect("load gpu_dsv41");
+        let stream = crate::gpu::fork_blocking_stream(&dev);
+        let st_u64 = stream.stream as u64;
+
+        // Build two synthetic `tp_dev_ctx` instances (std vs dpdl) with mapped flags + send_ring + len_local.
+        let slot_stride = 65_536usize;
+        let ring_bytes = 8 * slot_stride;
+        let mk_ctx = || -> (MappedHost, MappedHost, MappedHost, MappedHost, MappedHost) {
+            let ctx = MappedHost::new(&dev, 512).unwrap();
+            let flags = MappedHost::new(&dev, 4096).unwrap();
+            let send = MappedHost::new(&dev, ring_bytes).unwrap();
+            let len_local = MappedHost::new(&dev, 4096 * 8).unwrap();
+            let qp_mask = MappedHost::new(&dev, 128 * 4).unwrap();
+            unsafe {
+                std::ptr::write_bytes(ctx.host_ptr(), 0, 512);
+                std::ptr::write_bytes(flags.host_ptr(), 0, 4096);
+                std::ptr::write_bytes(send.host_ptr(), 0, ring_bytes);
+                std::ptr::write_bytes(len_local.host_ptr(), 0, 4096 * 8);
+                std::ptr::write_bytes(qp_mask.host_ptr(), 0, 128 * 4);
+            }
+            let lay = dev.alloc_zeros::<u32>(32).unwrap();
+            let mut lp = *lay.device_ptr();
+            let mut params = [&mut lp as *mut u64 as *mut std::ffi::c_void];
+            crate::dsv41::gpu::launch_raw("d41x_xc_ctx_layout", (1, 1, 1), (1, 1, 1), 0, st_u64, false, &mut params)
+                .expect("d41x_xc_ctx_layout");
+            dev.synchronize().unwrap();
+            let offs = dev.dtoh_sync_copy(&lay).unwrap();
+            // d41x_xc_ctx_layout: [1]=epoch, [2]=flags, [3]=send_ring, [6]=slot_stride,
+            //                     [8]=rank, [11]=len_local, [12]=world, [14]=nway_flags, [18]=qp_mask
+            let base = ctx.host_ptr();
+            unsafe {
+                *(base.add(offs[1] as usize) as *mut u64) = 0u64;
+                *(base.add(offs[2] as usize) as *mut u64) = flags.dev_ptr();
+                *(base.add(offs[3] as usize) as *mut u64) = send.dev_ptr();
+                *(base.add(offs[6] as usize) as *mut u32) = slot_stride as u32;
+                *(base.add(offs[8] as usize) as *mut u32) = 0u32;
+                *(base.add(offs[11] as usize) as *mut u64) = len_local.dev_ptr();
+                *(base.add(offs[12] as usize) as *mut u32) = 4u32;
+                *(base.add(offs[14] as usize) as *mut u64) = flags.dev_ptr() + 1024;
+                *(base.add(offs[18] as usize) as *mut u64) = qp_mask.dev_ptr();
+            }
+            (ctx, flags, send, len_local, qp_mask)
+        };
+
+        // Test BOTH Mode 0 (rows=1 contiguous 40 slices, 5120 floats = 20480 B) AND Mode 1 (rows=4, 40 col-blocks of 128 floats)
+        // on dual-rail `d41x_xc4d_stage_dpdl` and `d41x_xc4d_stage_b16_dpdl` across 4 replays each!
+        for &(rows, dim, b16) in &[(1usize, 5120usize, false), (4usize, 5120usize, false), (4usize, 5120usize, true)] {
+            let n = rows * dim;
+            let (ha, hb) = dual_split(n).unwrap();
+            let host_src: Vec<f32> = (0..n).map(|i| ((i * 31 % 257) as f32 - 128.0) * 0.03125).collect();
+            let d_src = dev.htod_sync_copy(&host_src).unwrap();
+            let (c1_ref, f1_ref, s1_ref, _l1_ref, _q1_ref) = mk_ctx();
+            let (c2_ref, f2_ref, s2_ref, _l2_ref, _q2_ref) = mk_ctx();
+            let (c1_dp, f1_dp, s1_dp, _l1_dp, _q1_dp) = mk_ctx();
+            let (c2_dp, f2_dp, s2_dp, _l2_dp, _q2_dp) = mk_ctx();
+            let x_ref = Xchg::new(&dev, 4, 0, true, false).unwrap();
+            let x_dp = Xchg::new(&dev, 4, 0, true, false).unwrap();
+            let n_slices = dim / 128;
+
+            for rep in 1..=4u64 {
+                // Pre-mark `dpdl_rdy[0..n_slices) = 1` as producer would before DPDL stage consumes & zeroes them.
+                let ones = vec![1u32; n_slices];
+                let rdy_ptr = x_dp.dpdl_rdy_ptr();
+                unsafe {
+                    cudarc::driver::sys::cuMemcpyHtoDAsync_v2(
+                        rdy_ptr, ones.as_ptr() as *const std::ffi::c_void, n_slices * 4, stream.stream,
+                    );
+                }
+                let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
+                let src1 = *d_src.device_ptr();
+                let src2 = src1 + (ha * 4) as u64;
+                if b16 {
+                    let (mut ca, mut cb, mut p1, mut p2) = (c1_ref.dev_ptr(), c2_ref.dev_ptr(), src1, src2);
+                    let (mut nf1, mut nf2, mut arr, mut tr) = (ha as u32, hb as u32, *x_ref.arrive.device_ptr(), 0u64);
+                    let mut p = [ptr(&mut ca), ptr(&mut cb), ptr(&mut p1), ptr(&mut p2), &mut nf1 as *mut u32 as *mut _, &mut nf2 as *mut u32 as *mut _, ptr(&mut arr), ptr(&mut tr)];
+                    crate::dsv41::gpu::launch_raw(STAGE4D_B16, (stage_blocks(hb.max(ha)), 2, 1), (256, 1, 1), 0, st_u64, true, &mut p).unwrap();
+
+                    let (mut ca2, mut cb2, mut q1, mut q2) = (c1_dp.dev_ptr(), c2_dp.dev_ptr(), src1, src2);
+                    let (mut nf1b, mut nf2b, mut arr2, mut rd) = (ha as u32, hb as u32, *x_dp.arrive.device_ptr(), rdy_ptr);
+                    let (mut ns, mut rr, mut rb, mut tr2) = (n_slices as u32, rows as u32, (dim * 4) as u32, 0u64);
+                    let mut q = [
+                        ptr(&mut ca2), ptr(&mut cb2), ptr(&mut q1), ptr(&mut q2),
+                        &mut nf1b as *mut u32 as *mut _, &mut nf2b as *mut u32 as *mut _,
+                        ptr(&mut arr2), ptr(&mut rd), &mut ns as *mut u32 as *mut _,
+                        &mut rr as *mut u32 as *mut _, &mut rb as *mut u32 as *mut _, ptr(&mut tr2),
+                    ];
+                    crate::dsv41::gpu::launch_raw(STAGE4D_B16_DPDL, (stage_blocks(hb.max(ha)).min(n_slices as u32), 2, 1), (256, 1, 1), 0, st_u64, true, &mut q).unwrap();
+                } else {
+                    x_ref.stage_only_raw_bytes(st_u64, c1_ref.dev_ptr(), Some(c2_ref.dev_ptr()), src1, ha * 4, hb * 4).unwrap();
+                    x_dp.stage_dpdl_raw_bytes(st_u64, c1_dp.dev_ptr(), Some(c2_dp.dev_ptr()), src1, ha * 4, hb * 4, n_slices, rows, dim * 4).unwrap();
+                }
+                dev.synchronize().unwrap();
+
+                // Verify BOTH send_ring slots (rail 0 & rail 1) + tail epoch are 0-ULP bit-identical!
+                let slot_off = (rep as usize & 7) * slot_stride;
+                let wire1 = if b16 { (ha * 2 + 7) & !7 } else { (ha * 4 + 7) & !7 };
+                let wire2 = if b16 { (hb * 2 + 7) & !7 } else { (hb * 4 + 7) & !7 };
+                let r0_ref = unsafe { std::slice::from_raw_parts(s1_ref.host_ptr().add(slot_off), wire1 + 8) };
+                let r0_dp = unsafe { std::slice::from_raw_parts(s1_dp.host_ptr().add(slot_off), wire1 + 8) };
+                assert_eq!(r0_ref, r0_dp, "rail-0 mismatch rows={rows} b16={b16} rep={rep}");
+                let r1_ref = unsafe { std::slice::from_raw_parts(s2_ref.host_ptr().add(slot_off), wire2 + 8) };
+                let r1_dp = unsafe { std::slice::from_raw_parts(s2_dp.host_ptr().add(slot_off), wire2 + 8) };
+                assert_eq!(r1_ref, r1_dp, "rail-1 mismatch rows={rows} b16={b16} rep={rep}");
+
+                // Verify gpu_ready doorbell == rep on both rails, and dpdl_rdy + arrive4 cleanly reset to 0!
+                let g1_ref = unsafe { *(f1_ref.host_ptr() as *const u64) };
+                let g1_dp = unsafe { *(f1_dp.host_ptr() as *const u64) };
+                let g2_ref = unsafe { *(f2_ref.host_ptr() as *const u64) };
+                let g2_dp = unsafe { *(f2_dp.host_ptr() as *const u64) };
+                assert_eq!((g1_ref, g1_dp, g2_ref, g2_dp), (rep, rep, rep, rep));
+                let rdy_after = dev.dtoh_sync_copy(&x_dp.dpdl_rdy).unwrap();
+                assert!(rdy_after[..n_slices].iter().all(|&v| v == 0), "dpdl_rdy not zeroed after rep={rep}");
+                let arr_after = dev.dtoh_sync_copy(&x_dp.arrive).unwrap();
+                assert_eq!(&arr_after[..3], &[0, 0, 0], "arrive4 not zeroed after rep={rep}");
+            }
+        }
     }
 }

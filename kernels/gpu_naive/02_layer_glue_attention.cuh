@@ -167,6 +167,78 @@ extern "C" __global__ void nv_rope_rows(__half* __restrict__ x, const int* __res
     nv_rope_head(x + ((long long)m * heads + h) * hd, pos[m], theta, rd, threadIdx.x & 31);
 }
 
+// ---- Inline block-16 NVFP4 (E2M1 + UE4M3) KV helpers (`--kv-cache nvfp4`):
+// 108 B/row at hd=192 (`54 u16`, 4B-aligned) and 72 B/row at vd=128 (`36 u16`, 8B-aligned) -> 3.556x compression!
+// Native Blackwell sm_121a cvt.e2m1x2 + HMUL2 (ST-PTX-029, 0-ULP exact).
+__device__ __forceinline__ float nv_kv_e4m3_val(uint8_t b) {
+    uint32_t h2;
+    const uint16_t packed = (uint16_t)b;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(packed));
+    return __half2float(*reinterpret_cast<const __half*>(&h2));
+}
+__device__ __forceinline__ __half2 nv_kv_e4m3_bcast_h2(uint8_t b) {
+    uint32_t h2;
+    const uint16_t packed = (uint16_t)((uint32_t)b | ((uint32_t)b << 8));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(packed));
+    return *reinterpret_cast<const __half2*>(&h2);
+}
+__device__ __forceinline__ float nv_kv_e2m1_f(uint32_t c) {
+    uint32_t h2;
+    const uint16_t packed = (uint16_t)(c & 0xFu);
+    asm("{ .reg .b8 b0, b1; mov.b16 {b0, b1}, %1; cvt.rn.f16x2.e2m1x2 %0, b0; }"
+        : "=r"(h2) : "h"(packed));
+    return __half2float(*reinterpret_cast<const __half*>(&h2));
+}
+__device__ __forceinline__ float2 nv_kv_e2m1x2_scaled_f2(uint8_t byte, __half2 sc_h2) {
+    uint32_t r0;
+    const uint16_t packed = (uint16_t)byte;
+    asm("{ .reg .b8 b0, b1; mov.b16 {b0, b1}, %1; cvt.rn.f16x2.e2m1x2 %0, b0; }"
+        : "=r"(r0) : "h"(packed));
+    return __half22float2(__hmul2(*reinterpret_cast<const __half2*>(&r0), sc_h2));
+}
+__device__ __forceinline__ void nv_kv_e2m1x4_scaled_f32(uint16_t nib4, __half2 sc_h2, float* dst) {
+    uint32_t r0, r1;
+    asm("{ .reg .b8 b0, b1; mov.b16 {b0, b1}, %2; "
+        "cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1; }"
+        : "=r"(r0), "=r"(r1) : "h"(nib4));
+    const float2 f01 = __half22float2(__hmul2(*reinterpret_cast<const __half2*>(&r0), sc_h2));
+    const float2 f23 = __half22float2(__hmul2(*reinterpret_cast<const __half2*>(&r1), sc_h2));
+    dst[0] = f01.x; dst[1] = f01.y; dst[2] = f23.x; dst[3] = f23.y;
+}
+__device__ __forceinline__ uint8_t nv_kv_cvt_e2m1x2_canon(float lo, float hi) {
+    uint32_t b;
+    asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; cvt.u32.u8 %0, q; }"
+        : "=r"(b) : "f"(lo), "f"(hi));
+    b &= 0x77u | (((b & 0x77u) + 0x77u) & 0x88u);
+    return (uint8_t)b;
+}
+__device__ __forceinline__ void nv_kv_store_nvfp4_warp(uint8_t* __restrict__ dst, const __half* __restrict__ src, int dim, int lane) {
+    const int half_b = dim >> 1;
+    for (int base = 0; base < dim; base += 32) {
+        const float v = nv_h2f(src[base + lane]);
+        float amax = fabsf(v);
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 8));
+        const uint8_t sc_b = (amax > 0.f)
+            ? (uint8_t)__nv_cvt_float_to_fp8(amax * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3)
+            : (uint8_t)0u;
+        const float s = nv_kv_e4m3_val(sc_b);
+        const float inv = (s > 0.f) ? (1.0f / s) : 0.f;
+        const float vs = v * inv;
+        const float vs_hi = __shfl_xor_sync(0xFFFFFFFFu, vs, 1);
+        if ((lane & 1) == 0) dst[(base + lane) >> 1] = nv_kv_cvt_e2m1x2_canon(vs, vs_hi);
+        if ((lane & 15) == 0) dst[half_b + ((base + lane) >> 4)] = sc_b;
+    }
+}
+__device__ __forceinline__ float nv_kv_load_nvfp4_elem(const uint8_t* __restrict__ row, int dim, int d) {
+    const uint8_t nib = __ldg(&row[d >> 1]);
+    const uint32_t c = (d & 1) ? ((uint32_t)nib >> 4) : ((uint32_t)nib & 0xFu);
+    const float s = nv_kv_e4m3_val(__ldg(&row[(dim >> 1) + (d >> 4)]));
+    return nv_kv_e2m1_f(c) * s;
+}
+
 // ---- KV cache write. k [M][kv*192] f16 (roped), v [M][kv*192] f16 (per-head padded: the first vd of
 // each 192 slice is live). Cache layout: kc [kv][S][hd], vc [kv][S][vd], slot = ring ? pos & (S-1) : pos.
 // grid (M * kv), block 192.
@@ -194,7 +266,8 @@ extern "C" __global__ void nv_rope_kv(__half* __restrict__ q, __half* __restrict
                                       int nhkv, int hdvd, int rd, float theta, int S) {
     NV_PDL_ENTRY();
     const int nh = nhkv & 0xFFFF, kv = nhkv >> 16, hd = hdvd & 0xFFFF, vd = (hdvd >> 16) & 0x3FFF;
-    const int ring = (int)((unsigned)hdvd >> 30);   // packed by the host (cudarc's 12-arg launch cap)
+    const int ring = (int)(((unsigned)hdvd >> 30) & 1u);
+    const int kv_nvfp4 = (int)((unsigned)hdvd >> 31);
     const int per = nh + kv;
     const int m = blockIdx.x / per, h = blockIdx.x % per;
     const int lane = threadIdx.x & 31;
@@ -205,17 +278,25 @@ extern "C" __global__ void nv_rope_kv(__half* __restrict__ q, __half* __restrict
     nv_rope_head(kr, p, theta, rd, lane);
     __syncwarp();
     const int slot = ring ? (p & (S - 1)) : p;
+    const __half* vr = v + ((long long)m * kv + g) * hd;
+    if (kv_nvfp4) {
+        const long long k_rb = ((long long)hd * 9) >> 4;
+        const long long v_rb = ((long long)vd * 9) >> 4;
+        const long long row_idx = (long long)slot_ids[m] * ((long long)kv * S) + (long long)g * S + slot;
+        nv_kv_store_nvfp4_warp(reinterpret_cast<uint8_t*>(kc) + row_idx * k_rb, kr, hd, lane);
+        nv_kv_store_nvfp4_warp(reinterpret_cast<uint8_t*>(vc) + row_idx * v_rb, vr, vd, lane);
+        return;
+    }
     // slot_ids[m] = the request row m writes its cache in: kc [n_slots][kv][S][hd] (vc [n_slots][kv][S][vd])
     __half* kd = kc + (long long)slot_ids[m] * ((long long)kv * S * hd) + ((long long)g * S + slot) * hd;
     __half* vdst = vc + (long long)slot_ids[m] * ((long long)kv * S * vd) + ((long long)g * S + slot) * vd;
-    const __half* vr = v + ((long long)m * kv + g) * hd;
     for (int d = lane; d < hd; d += 32) kd[d] = kr[d];
     for (int d = lane; d < vd; d += 32) vdst[d] = vr[d];
 }
 
 // ---- Wave 1C: strided rope(q) + rope(k) + K/V cache write reading padded K/V directly (eliminates 96x nv_cols_copy).
 // k/v pointers are pre-offset by l.k_off / l.v_off halves; kv_strides = k_stride | (v_stride << 16).
-// hd_vd_rd_ring = hd | (vd << 8) | (rd << 16) | (ring << 24). Bit-identical to nv_cols_copy + nv_rope_kv.
+// hd_vd_rd_ring = hd | (vd << 8) | (rd << 16) | (ring << 24) | (kv_nvfp4 << 25). Bit-identical to nv_cols_copy + nv_rope_kv.
 extern "C" __global__ void nv_rope_kv_strided(__half* __restrict__ q, __half* __restrict__ k, const __half* __restrict__ v,
                                               __half* __restrict__ kc, __half* __restrict__ vc, const int* __restrict__ pos,
                                               const int* __restrict__ slot_ids,
@@ -224,6 +305,7 @@ extern "C" __global__ void nv_rope_kv_strided(__half* __restrict__ q, __half* __
     const int nh = nhkv & 0xFFFF, kv = nhkv >> 16;
     const int hd = hd_vd_rd_ring & 0xFF, vd = (hd_vd_rd_ring >> 8) & 0xFF;
     const int rd = (hd_vd_rd_ring >> 16) & 0xFF, ring = (hd_vd_rd_ring >> 24) & 1;
+    const int kv_nvfp4 = (hd_vd_rd_ring >> 25) & 1;
     const int k_stride = kv_strides & 0xFFFF, v_stride = (int)((unsigned)kv_strides >> 16);
     const int per = nh + kv;
     const int m = blockIdx.x / per, h = blockIdx.x % per;
@@ -235,9 +317,17 @@ extern "C" __global__ void nv_rope_kv_strided(__half* __restrict__ q, __half* __
     nv_rope_head(kr, p, theta, rd, lane);
     __syncwarp();
     const int slot = ring ? (p & (S - 1)) : p;
+    const __half* vr = v + (long long)m * v_stride + (long long)g * hd;
+    if (kv_nvfp4) {
+        const long long k_rb = ((long long)hd * 9) >> 4;
+        const long long v_rb = ((long long)vd * 9) >> 4;
+        const long long row_idx = (long long)slot_ids[m] * ((long long)kv * S) + (long long)g * S + slot;
+        nv_kv_store_nvfp4_warp(reinterpret_cast<uint8_t*>(kc) + row_idx * k_rb, kr, hd, lane);
+        nv_kv_store_nvfp4_warp(reinterpret_cast<uint8_t*>(vc) + row_idx * v_rb, vr, vd, lane);
+        return;
+    }
     __half* kd = kc + (long long)slot_ids[m] * ((long long)kv * S * hd) + ((long long)g * S + slot) * hd;
     __half* vdst = vc + (long long)slot_ids[m] * ((long long)kv * S * vd) + ((long long)g * S + slot) * vd;
-    const __half* vr = v + (long long)m * v_stride + (long long)g * hd;
     for (int d = lane; d < hd; d += 32) kd[d] = kr[d];
     for (int d = lane; d < vd; d += 32) vdst[d] = vr[d];
 }
@@ -254,7 +344,7 @@ extern "C" __global__ void nv_attn_swa(__half* __restrict__ out, const __half* _
                                        int nhkv, int hdvd, int S, int w_sink) {
     NV_PDL_ENTRY();
     const int nh = nhkv & 0xFFFF, kv = nhkv >> 16, hd = hdvd & 0xFFFF, vd = hdvd >> 16;
-    const int W = w_sink & 0xFFFF, has_sink = w_sink >> 16;
+    const int W = w_sink & 0xFFFF, has_sink = (w_sink >> 16) & 1, kv_nvfp4 = (w_sink >> 17) & 1;
     __shared__ float qs[256];        // hd <= 256
     __shared__ float lg[256];        // one logit per key slot in the window
     __shared__ float red[256];
@@ -272,15 +362,33 @@ extern "C" __global__ void nv_attn_swa(__half* __restrict__ out, const __half* _
     float lv = -INFINITY;
     if (tid < nk) {
         const int t = t0 + tid;
-        const __half* kr = kc + skc + ((long long)g * S + (t & (S - 1))) * hd;
         float dot = 0.f;
-        // 8 halves per load (hd % 8 == 0; rows are 16-B aligned), the SAME sequential fp32 accumulation
-        // over d as the scalar loop it replaces: bitwise identical, 8x fewer load instructions.
-        for (int d0 = 0; d0 < hd; d0 += 8) {
-            const uint4 kv4 = *(const uint4*)(kr + d0);
-            const __half* kh = (const __half*)&kv4;
-            #pragma unroll
-            for (int j = 0; j < 8; j++) dot += qs[d0 + j] * nv_h2f(kh[j]);
+        if (kv_nvfp4) {
+            const long long k_rb = ((long long)hd * 9) >> 4;
+            const long long row_idx = (long long)slot_ids[m] * ((long long)kv * S) + (long long)g * S + (t & (S - 1));
+            const uint8_t* kr = reinterpret_cast<const uint8_t*>(kc) + row_idx * k_rb;
+            const int nblk = hd >> 4;
+            const int half_b = hd >> 1;
+            for (int b = 0; b < nblk; ++b) {
+                const __half2 sc_h2 = nv_kv_e4m3_bcast_h2(__ldg(&kr[half_b + b]));
+                const int d0 = b * 16;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float2 kv = nv_kv_e2m1x2_scaled_f2(__ldg(&kr[b * 8 + j]), sc_h2);
+                    dot += qs[d0 + 2 * j]     * kv.x;
+                    dot += qs[d0 + 2 * j + 1] * kv.y;
+                }
+            }
+        } else {
+            const __half* kr = kc + skc + ((long long)g * S + (t & (S - 1))) * hd;
+            // 8 halves per load (hd % 8 == 0; rows are 16-B aligned), the SAME sequential fp32 accumulation
+            // over d as the scalar loop it replaces: bitwise identical, 8x fewer load instructions.
+            for (int d0 = 0; d0 < hd; d0 += 8) {
+                const uint4 kv4 = *(const uint4*)(kr + d0);
+                const __half* kh = (const __half*)&kv4;
+                #pragma unroll
+                for (int j = 0; j < 8; j++) dot += qs[d0 + j] * nv_h2f(kh[j]);
+            }
         }
         lv = dot * scale;
     }
@@ -302,9 +410,20 @@ extern "C" __global__ void nv_attn_swa(__half* __restrict__ out, const __half* _
     // weighted V: thread d < vd sums over keys ascending
     if (tid < vd) {
         float acc = 0.f;
-        for (int i = 0; i < nk; i++) {
-            const int t = t0 + i;
-            acc += lg[i] * nv_h2f(vc[svc + ((long long)g * S + (t & (S - 1))) * vd + tid]);
+        if (kv_nvfp4) {
+            const long long v_rb = ((long long)vd * 9) >> 4;
+            const long long slot_base = (long long)slot_ids[m] * ((long long)kv * S) + (long long)g * S;
+            const uint8_t* vc4 = reinterpret_cast<const uint8_t*>(vc);
+            for (int i = 0; i < nk; i++) {
+                const int t = t0 + i;
+                const uint8_t* vr = vc4 + (slot_base + (t & (S - 1))) * v_rb;
+                acc += lg[i] * nv_kv_load_nvfp4_elem(vr, vd, tid);
+            }
+        } else {
+            for (int i = 0; i < nk; i++) {
+                const int t = t0 + i;
+                acc += lg[i] * nv_h2f(vc[svc + ((long long)g * S + (t & (S - 1))) * vd + tid]);
+            }
         }
         out[((long long)m * nh + h) * vd + tid] = nv_f2h(acc / den);
     }
@@ -321,7 +440,7 @@ extern "C" __global__ void nv_attn_swa_grp(__half* __restrict__ out, const __hal
                                            int nhkv, int hdvd, int S, int w_sink) {
     NV_PDL_ENTRY();
     const int nh = nhkv & 0xFFFF, kv = nhkv >> 16, hd = hdvd & 0xFFFF, vd = hdvd >> 16;
-    const int W = w_sink & 0xFFFF, has_sink = w_sink >> 16;
+    const int W = w_sink & 0xFFFF, has_sink = (w_sink >> 16) & 1, kv_nvfp4 = (w_sink >> 17) & 1;
     __shared__ float qs[8][256];
     __shared__ float lg[8][256];
     __shared__ float red[8][256];
@@ -342,14 +461,37 @@ extern "C" __global__ void nv_attn_swa_grp(__half* __restrict__ out, const __hal
     for (int hh = 0; hh < 8; hh++) lv[hh] = -INFINITY;
     if (tid < nk) {
         const int t = t0 + tid;
-        const __half* kr = kc + skc + ((long long)g * S + (t & (S - 1))) * hd;
         float dot[8];
         #pragma unroll
         for (int hh = 0; hh < 8; hh++) dot[hh] = 0.f;
-        for (int d = 0; d < hd; d++) {
-            const float kd = nv_h2f(kr[d]);
-            #pragma unroll
-            for (int hh = 0; hh < 8; hh++) if (hh < gqa) dot[hh] += qs[hh][d] * kd;
+        if (kv_nvfp4) {
+            const long long k_rb = ((long long)hd * 9) >> 4;
+            const long long row_idx = (long long)slot_ids[m] * ((long long)kv * S) + (long long)g * S + (t & (S - 1));
+            const uint8_t* kr = reinterpret_cast<const uint8_t*>(kc) + row_idx * k_rb;
+            const int nblk = hd >> 4;
+            const int half_b = hd >> 1;
+            for (int b = 0; b < nblk; ++b) {
+                const __half2 sc_h2 = nv_kv_e4m3_bcast_h2(__ldg(&kr[half_b + b]));
+                const int d0 = b * 16;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float2 kv = nv_kv_e2m1x2_scaled_f2(__ldg(&kr[b * 8 + j]), sc_h2);
+                    const float k0 = kv.x;
+                    const float k1 = kv.y;
+                    #pragma unroll
+                    for (int hh = 0; hh < 8; hh++) if (hh < gqa) {
+                        dot[hh] += qs[hh][d0 + 2 * j] * k0;
+                        dot[hh] += qs[hh][d0 + 2 * j + 1] * k1;
+                    }
+                }
+            }
+        } else {
+            const __half* kr = kc + skc + ((long long)g * S + (t & (S - 1))) * hd;
+            for (int d = 0; d < hd; d++) {
+                const float kd = nv_h2f(kr[d]);
+                #pragma unroll
+                for (int hh = 0; hh < 8; hh++) if (hh < gqa) dot[hh] += qs[hh][d] * kd;
+            }
         }
         #pragma unroll
         for (int hh = 0; hh < 8; hh++) lv[hh] = dot[hh] * scale;
@@ -398,11 +540,23 @@ extern "C" __global__ void nv_attn_swa_grp(__half* __restrict__ out, const __hal
         float acc[8];
         #pragma unroll
         for (int hh = 0; hh < 8; hh++) acc[hh] = 0.f;
-        for (int i = 0; i < nk; i++) {
-            const int t = t0 + i;
-            const float v = nv_h2f(vc[svc + ((long long)g * S + (t & (S - 1))) * vd + tid]);
-            #pragma unroll
-            for (int hh = 0; hh < 8; hh++) if (hh < gqa) acc[hh] += lg[hh][i] * v;
+        if (kv_nvfp4) {
+            const long long v_rb = ((long long)vd * 9) >> 4;
+            const long long slot_base = (long long)slot_ids[m] * ((long long)kv * S) + (long long)g * S;
+            const uint8_t* vc4 = reinterpret_cast<const uint8_t*>(vc);
+            for (int i = 0; i < nk; i++) {
+                const int t = t0 + i;
+                const float v = nv_kv_load_nvfp4_elem(vc4 + (slot_base + (t & (S - 1))) * v_rb, vd, tid);
+                #pragma unroll
+                for (int hh = 0; hh < 8; hh++) if (hh < gqa) acc[hh] += lg[hh][i] * v;
+            }
+        } else {
+            for (int i = 0; i < nk; i++) {
+                const int t = t0 + i;
+                const float v = nv_h2f(vc[svc + ((long long)g * S + (t & (S - 1))) * vd + tid]);
+                #pragma unroll
+                for (int hh = 0; hh < 8; hh++) if (hh < gqa) acc[hh] += lg[hh][i] * v;
+            }
         }
         #pragma unroll
         for (int hh = 0; hh < 8; hh++) if (hh < gqa) out[((long long)m * nh + g * gqa + hh) * vd + tid] = nv_f2h(acc[hh] / den[hh]);
@@ -728,7 +882,8 @@ extern "C" __global__ void nv_attn_dsa_split(float* __restrict__ pm, float* __re
                                              const int* __restrict__ nsel, const int* __restrict__ slot_ids,
                                              int nhkv, int hdvd, long long geom) {
     NV_PDL_ENTRY();
-    const int nh = nhkv & 0xFFFF, kv = nhkv >> 16, hd = hdvd & 0xFFFF, vd = hdvd >> 16;
+    const int nh = nhkv & 0xFFFF, kv = nhkv >> 16, hd = hdvd & 0xFFFF, vd = (hdvd >> 16) & 0x7FFF;
+    const int kv_nvfp4 = (int)((unsigned)hdvd >> 31);
     // geom layout, packed host-side at the nv_attn_dsa_split launch in model.rs:
     //     K [0:16) | nsplits [16:24) | split_len [24:40) | S [40:64)
     // S gets 24 bits ON PURPOSE: it is the layer's KV row count (= max_pos for a DSA layer) and is
@@ -759,48 +914,93 @@ extern "C" __global__ void nv_attn_dsa_split(float* __restrict__ pm, float* __re
         float mx = -INFINITY, l = 0.f, acc[4];
         #pragma unroll
         for (int i = 0; i < 4; i++) acc[i] = 0.f;
-        // Software pipeline (bitwise): key r+1's K (dq halves) and V (dv halves) rows are loaded while
-        // key r is reduced. The loads are packed u32 pairs of halves at the lane's 4-B-aligned offset
-        // (dq = 6, dv = 4 halves per lane); the values and the per-key arithmetic order are those of
-        // the scalar loop this replaces. Without this each key cost a full dependent load latency
-        // (~1 us/key, 181 us per launch at the owner's contexts).
-        uint32_t kw[3] = {0u, 0u, 0u}, vw[2] = {0u, 0u};
-        if (begin < end) {
-            const int t0 = srow[begin];
-            const uint32_t* kp = (const uint32_t*)(kc + skc + ((long long)g * S + t0) * hd + lane * dq);
-            const uint32_t* vp = (const uint32_t*)(vc + svc + ((long long)g * S + t0) * vd + lane * dv);
-            #pragma unroll
-            for (int i = 0; i < 3; i++) if (2 * i < dq) kw[i] = kp[i];
-            #pragma unroll
-            for (int i = 0; i < 2; i++) if (2 * i < dv) vw[i] = vp[i];
-        }
-        for (int r = begin; r < end; r++) {
-            uint32_t kn[3] = {0u, 0u, 0u}, vn[2] = {0u, 0u};
-            if (r + 1 < end) {
-                const int tn = srow[r + 1];
-                const uint32_t* kp = (const uint32_t*)(kc + skc + ((long long)g * S + tn) * hd + lane * dq);
-                const uint32_t* vp = (const uint32_t*)(vc + svc + ((long long)g * S + tn) * vd + lane * dv);
+        if (kv_nvfp4) {
+            const long long k_rb = ((long long)hd * 9) >> 4;
+            const long long v_rb = ((long long)vd * 9) >> 4;
+            const long long slot_base = (long long)slot_ids[m] * ((long long)kv * S) + (long long)g * S;
+            const uint8_t* kc4 = reinterpret_cast<const uint8_t*>(kc);
+            const uint8_t* vc4 = reinterpret_cast<const uint8_t*>(vc);
+            for (int r = begin; r < end; r++) {
+                const int t = srow[r];
+                const uint8_t* kr = kc4 + (slot_base + t) * k_rb;
+                const uint8_t* vr = vc4 + (slot_base + t) * v_rb;
+                float dot = 0.f;
+                if ((dq & 1) == 0) {
+                    const int d0 = lane * dq;
+                    const int khb = hd >> 1;
+                    #pragma unroll
+                    for (int p = 0; p < 3; p++) if (2 * p < dq) {
+                        const int dd = d0 + 2 * p;
+                        const float2 kv = nv_kv_e2m1x2_scaled_f2(__ldg(&kr[dd >> 1]), nv_kv_e4m3_bcast_h2(__ldg(&kr[khb + (dd >> 4)])));
+                        dot += qv[2 * p] * kv.x + qv[2 * p + 1] * kv.y;
+                    }
+                } else {
+                    #pragma unroll
+                    for (int i = 0; i < 6; i++) if (i < dq) dot += qv[i] * nv_kv_load_nvfp4_elem(kr, hd, lane * dq + i);
+                }
                 #pragma unroll
-                for (int i = 0; i < 3; i++) if (2 * i < dq) kn[i] = kp[i];
-                #pragma unroll
-                for (int i = 0; i < 2; i++) if (2 * i < dv) vn[i] = vp[i];
+                for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+                const float s = dot * scale;
+                const float mn = fmaxf(mx, s);
+                const float f = __expf(mx - mn), wt = __expf(s - mn);
+                l = l * f + wt;
+                if (dv == 4) {
+                    float vv4[4];
+                    const uint16_t vnb = __ldg(reinterpret_cast<const uint16_t*>(vr + lane * 2));
+                    const __half2 vsc = nv_kv_e4m3_bcast_h2(__ldg(&vr[(vd >> 1) + (lane >> 2)]));
+                    nv_kv_e2m1x4_scaled_f32(vnb, vsc, vv4);
+                    #pragma unroll
+                    for (int i = 0; i < 4; i++) acc[i] = acc[i] * f + wt * vv4[i];
+                } else {
+                    #pragma unroll
+                    for (int i = 0; i < 4; i++) if (i < dv) acc[i] = acc[i] * f + wt * nv_kv_load_nvfp4_elem(vr, vd, lane * dv + i);
+                }
+                mx = mn;
             }
-            float dot = 0.f;
-            #pragma unroll
-            for (int i = 0; i < 6; i++) if (i < dq) dot += qv[i] * nv_h2f(__ushort_as_half((unsigned short)((i & 1) ? (kw[i >> 1] >> 16) : (kw[i >> 1] & 0xFFFFu))));
-            #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
-            const float s = dot * scale;
-            const float mn = fmaxf(mx, s);
-            const float f = __expf(mx - mn), wt = __expf(s - mn);
-            l = l * f + wt;
-            #pragma unroll
-            for (int i = 0; i < 4; i++) if (i < dv) acc[i] = acc[i] * f + wt * nv_h2f(__ushort_as_half((unsigned short)((i & 1) ? (vw[i >> 1] >> 16) : (vw[i >> 1] & 0xFFFFu))));
-            mx = mn;
-            #pragma unroll
-            for (int i = 0; i < 3; i++) kw[i] = kn[i];
-            #pragma unroll
-            for (int i = 0; i < 2; i++) vw[i] = vn[i];
+        } else {
+            // Software pipeline (bitwise): key r+1's K (dq halves) and V (dv halves) rows are loaded while
+            // key r is reduced. The loads are packed u32 pairs of halves at the lane's 4-B-aligned offset
+            // (dq = 6, dv = 4 halves per lane); the values and the per-key arithmetic order are those of
+            // the scalar loop this replaces. Without this each key cost a full dependent load latency
+            // (~1 us/key, 181 us per launch at the owner's contexts).
+            uint32_t kw[3] = {0u, 0u, 0u}, vw[2] = {0u, 0u};
+            if (begin < end) {
+                const int t0 = srow[begin];
+                const uint32_t* kp = (const uint32_t*)(kc + skc + ((long long)g * S + t0) * hd + lane * dq);
+                const uint32_t* vp = (const uint32_t*)(vc + svc + ((long long)g * S + t0) * vd + lane * dv);
+                #pragma unroll
+                for (int i = 0; i < 3; i++) if (2 * i < dq) kw[i] = kp[i];
+                #pragma unroll
+                for (int i = 0; i < 2; i++) if (2 * i < dv) vw[i] = vp[i];
+            }
+            for (int r = begin; r < end; r++) {
+                uint32_t kn[3] = {0u, 0u, 0u}, vn[2] = {0u, 0u};
+                if (r + 1 < end) {
+                    const int tn = srow[r + 1];
+                    const uint32_t* kp = (const uint32_t*)(kc + skc + ((long long)g * S + tn) * hd + lane * dq);
+                    const uint32_t* vp = (const uint32_t*)(vc + svc + ((long long)g * S + tn) * vd + lane * dv);
+                    #pragma unroll
+                    for (int i = 0; i < 3; i++) if (2 * i < dq) kn[i] = kp[i];
+                    #pragma unroll
+                    for (int i = 0; i < 2; i++) if (2 * i < dv) vn[i] = vp[i];
+                }
+                float dot = 0.f;
+                #pragma unroll
+                for (int i = 0; i < 6; i++) if (i < dq) dot += qv[i] * nv_h2f(__ushort_as_half((unsigned short)((i & 1) ? (kw[i >> 1] >> 16) : (kw[i >> 1] & 0xFFFFu))));
+                #pragma unroll
+                for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+                const float s = dot * scale;
+                const float mn = fmaxf(mx, s);
+                const float f = __expf(mx - mn), wt = __expf(s - mn);
+                l = l * f + wt;
+                #pragma unroll
+                for (int i = 0; i < 4; i++) if (i < dv) acc[i] = acc[i] * f + wt * nv_h2f(__ushort_as_half((unsigned short)((i & 1) ? (vw[i >> 1] >> 16) : (vw[i >> 1] & 0xFFFFu))));
+                mx = mn;
+                #pragma unroll
+                for (int i = 0; i < 3; i++) kw[i] = kn[i];
+                #pragma unroll
+                for (int i = 0; i < 2; i++) vw[i] = vn[i];
+            }
         }
         const long long hg = (long long)m * nh + h;
         if (lane == 0) { pm[hg * nsplits + sp] = mx; pl[hg * nsplits + sp] = l; }
@@ -818,7 +1018,8 @@ extern "C" __global__ void nv_attn_dsa_split_grp(float* __restrict__ pm, float* 
                                                  const int* __restrict__ nsel, const int* __restrict__ slot_ids,
                                                  int nhkv, int hdvd, long long geom) {
     NV_PDL_ENTRY();
-    const int nh = nhkv & 0xFFFF, kv = nhkv >> 16, hd = hdvd & 0xFFFF, vd = hdvd >> 16;
+    const int nh = nhkv & 0xFFFF, kv = nhkv >> 16, hd = hdvd & 0xFFFF, vd = (hdvd >> 16) & 0x7FFF;
+    const int kv_nvfp4 = (int)((unsigned)hdvd >> 31);
     // geom layout, packed host-side at the nv_attn_dsa_split launch in model.rs:
     //     K [0:16) | nsplits [16:24) | split_len [24:40) | S [40:64)
     // S gets 24 bits ON PURPOSE: it is the layer's KV row count (= max_pos for a DSA layer) and is
@@ -851,15 +1052,52 @@ extern "C" __global__ void nv_attn_dsa_split_grp(float* __restrict__ pm, float* 
         #pragma unroll
         for (int i = 0; i < 4; i++) acc[j][i] = 0.f;
     }
+    const long long k_rb = ((long long)hd * 9) >> 4;
+    const long long v_rb = ((long long)vd * 9) >> 4;
+    const long long slot_base4 = (long long)slot_ids[m] * ((long long)kv * S) + (long long)g * S;
+    const uint8_t* kc4 = reinterpret_cast<const uint8_t*>(kc);
+    const uint8_t* vc4 = reinterpret_cast<const uint8_t*>(vc);
     for (int r = begin; r < end; r++) {
         const int t = srow[r];
-        const __half* kr = kc + skc + ((long long)g * S + t) * hd + lane * dq;
-        const __half* vr = vc + svc + ((long long)g * S + t) * vd + lane * dv;
         float kk[6], vv[4];
-        #pragma unroll
-        for (int i = 0; i < 6; i++) kk[i] = (i < dq) ? nv_h2f(kr[i]) : 0.f;
-        #pragma unroll
-        for (int i = 0; i < 4; i++) vv[i] = (i < dv) ? nv_h2f(vr[i]) : 0.f;
+        if (kv_nvfp4) {
+            const uint8_t* kr = kc4 + (slot_base4 + t) * k_rb;
+            const uint8_t* vr = vc4 + (slot_base4 + t) * v_rb;
+            if ((dq & 1) == 0) {
+                const int d0 = lane * dq;
+                const int khb = hd >> 1;
+                #pragma unroll
+                for (int p = 0; p < 3; p++) {
+                    if (2 * p < dq) {
+                        const int dd = d0 + 2 * p;
+                        const float2 kv = nv_kv_e2m1x2_scaled_f2(__ldg(&kr[dd >> 1]), nv_kv_e4m3_bcast_h2(__ldg(&kr[khb + (dd >> 4)])));
+                        kk[2 * p] = kv.x;
+                        kk[2 * p + 1] = kv.y;
+                    } else {
+                        kk[2 * p] = 0.f;
+                        kk[2 * p + 1] = 0.f;
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 6; i++) kk[i] = (i < dq) ? nv_kv_load_nvfp4_elem(kr, hd, lane * dq + i) : 0.f;
+            }
+            if (dv == 4) {
+                const uint16_t vnb = __ldg(reinterpret_cast<const uint16_t*>(vr + lane * 2));
+                const __half2 vsc = nv_kv_e4m3_bcast_h2(__ldg(&vr[(vd >> 1) + (lane >> 2)]));
+                nv_kv_e2m1x4_scaled_f32(vnb, vsc, vv);
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 4; i++) vv[i] = (i < dv) ? nv_kv_load_nvfp4_elem(vr, vd, lane * dv + i) : 0.f;
+            }
+        } else {
+            const __half* kr = kc + skc + ((long long)g * S + t) * hd + lane * dq;
+            const __half* vr = vc + svc + ((long long)g * S + t) * vd + lane * dv;
+            #pragma unroll
+            for (int i = 0; i < 6; i++) kk[i] = (i < dq) ? nv_h2f(kr[i]) : 0.f;
+            #pragma unroll
+            for (int i = 0; i < 4; i++) vv[i] = (i < dv) ? nv_h2f(vr[i]) : 0.f;
+        }
         #pragma unroll
         for (int j = 0; j < 2; j++) if (j < nj) {
             float dot = 0.f;
@@ -1385,4 +1623,164 @@ extern "C" __global__ void nv_cols_copy(__half* __restrict__ dst, const __half* 
     const int m = (int)(i / n), c = (int)(i % n);
     dst[i] = src[(long long)m * src_n + off + c];
 }
+
+// =============================================================================
+// Generic Blob-Tiering Doorbell (`src/moe_tier/blob_tier.rs`, EXL3 Naive)
+// Exact ABI match with `TierDoorbell` (`MAX_DOORBELL_EXPERTS = 1024`).
+// =============================================================================
+#define NV_TIER_MAX_EXPERTS 1024u
+
+struct __align__(64) NvTierDoorbell {
+    unsigned long long req_seq;
+    unsigned long long gpu_seq;
+    unsigned int layer_id;
+    unsigned int n_req;
+    unsigned int _pad0[10];
+
+    unsigned long long ack_seq;
+    unsigned int n_patches;
+    unsigned int abort_flag;
+    unsigned long long down_ack_seq;
+    unsigned int _pad1[10];
+
+    unsigned long long prefetch_seq;
+    unsigned long long gpu_pf_seq;
+    unsigned int prefetch_layer_id;
+    unsigned int n_prefetch;
+    unsigned int _pad2[10];
+
+    unsigned int req_experts[NV_TIER_MAX_EXPERTS];
+    unsigned int patch_eid[NV_TIER_MAX_EXPERTS];
+    unsigned long long patch_gt[NV_TIER_MAX_EXPERTS];
+    unsigned long long patch_up[NV_TIER_MAX_EXPERTS];
+    unsigned long long patch_dn[NV_TIER_MAX_EXPERTS];
+    unsigned int prefetch_experts[NV_TIER_MAX_EXPERTS];
+};
+
+// Grid (1, 1, 1), block (256, 1, 1).
+// Invoked inside decode/verify right after `nv_router_topk_route` or `nv_moe_route`:
+// 1. Publishes `idxmap[0..esel[0]]` to `db->req_experts` and waits for `db->ack_seq`.
+// 2. Applies L1 slot patches to persistent `tier_offs_{g,u,d}[eid]` (in u16 word units).
+// 3. Rewrites compacted per-step `step_offs_{g,u,d}[i]` from `tier_offs_{g,u,d}[idxmap[i]]`
+//    so all existing EXL3 grouped GEMMs run unmodified against `l1_base_ptr`.
+extern "C" __global__ void nv_exl3_tier_doorbell(
+    NvTierDoorbell* __restrict__ db,
+    unsigned int layer_id,
+    const int* __restrict__ idxmap,
+    const int* __restrict__ esel,
+    unsigned long long* __restrict__ tier_offs_g,
+    unsigned long long* __restrict__ tier_offs_u,
+    unsigned long long* __restrict__ tier_offs_d,
+    unsigned long long* __restrict__ step_offs_g,
+    unsigned long long* __restrict__ step_offs_u,
+    unsigned long long* __restrict__ step_offs_d,
+    int el
+) {
+    NV_PDL_ENTRY();
+    const int tid = (int)threadIdx.x;
+    const int n_sel = min(*esel, (int)NV_TIER_MAX_EXPERTS);
+    if (n_sel <= 0) return;
+
+    for (int i = tid; i < n_sel; i += (int)blockDim.x) {
+        const int le = idxmap[i];
+        db->req_experts[i] = (unsigned int)((le >= 0 && le < el) ? le : 0);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        const unsigned long long seq = db->gpu_seq + 1ull;
+        db->gpu_seq = seq;
+        db->layer_id = layer_id;
+        db->n_req = (unsigned int)n_sel;
+        asm volatile("st.release.sys.global.u64 [%0], %1;"
+                     :: "l"(&db->req_seq), "l"(seq) : "memory");
+        for (;;) {
+            unsigned long long ack = 0ull;
+            asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
+                         : "=l"(ack) : "l"(&db->ack_seq) : "memory");
+            if (ack >= seq) break;
+            unsigned int ab = 0u;
+            asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
+                         : "=r"(ab) : "l"(&db->abort_flag) : "memory");
+            if (ab != 0u) break;
+        }
+    }
+    __syncthreads();
+
+    const int n_patches = min((int)db->n_patches, (int)NV_TIER_MAX_EXPERTS);
+    for (int i = tid; i < n_patches; i += (int)blockDim.x) {
+        const unsigned int eid = db->patch_eid[i];
+        if ((int)eid < el) {
+            tier_offs_g[eid] = db->patch_gt[i];
+            tier_offs_u[eid] = db->patch_up[i];
+            tier_offs_d[eid] = db->patch_dn[i];
+        }
+    }
+    __syncthreads();
+
+    for (int i = tid; i < n_sel; i += (int)blockDim.x) {
+        const int le = idxmap[i];
+        if (le >= 0 && le < el) {
+            step_offs_g[i] = tier_offs_g[le];
+            step_offs_u[i] = tier_offs_u[le];
+            step_offs_d[i] = tier_offs_d[le];
+        }
+    }
+}
+
+// Fire-and-forget pre-attention lookahead prefetch for Naive EXL3 (`BlobTierManager` Cacheline 2).
+extern "C" __global__ __launch_bounds__(256, 1) void nv_exl3_tier_prefetch(
+    NvTierDoorbell* __restrict__ db,
+    unsigned int layer_id,
+    const int* __restrict__ top_ids,
+    const int* __restrict__ local_of,
+    int total_pairs,
+    int num_experts,
+    int el
+) {
+    NV_PDL_ENTRY();
+    __shared__ unsigned int s_seen[NV_TIER_MAX_EXPERTS / 32u];
+    const unsigned int tid = threadIdx.x;
+    if (tid < (NV_TIER_MAX_EXPERTS / 32u)) {
+        s_seen[tid] = 0u;
+    }
+    __syncthreads();
+
+    const unsigned int cap = (el > 0 && (unsigned int)el <= NV_TIER_MAX_EXPERTS)
+                                 ? (unsigned int)el
+                                 : NV_TIER_MAX_EXPERTS;
+    for (int i = (int)tid; i < total_pairs; i += 256) {
+        const int ge = top_ids[i];
+        if (ge >= 0 && ge < num_experts) {
+            const int le = local_of[ge];
+            if (le >= 0 && (unsigned int)le < cap) {
+                atomicOr(&s_seen[(unsigned int)le >> 5], 1u << ((unsigned int)le & 31u));
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        unsigned int u = 0u;
+        const unsigned int nwords = (cap + 31u) >> 5;
+        for (unsigned int w = 0u; w < nwords && u < NV_TIER_MAX_EXPERTS; ++w) {
+            unsigned int mask = s_seen[w];
+            while (mask != 0u && u < NV_TIER_MAX_EXPERTS) {
+                const unsigned int b = (unsigned int)(__ffs(mask) - 1);
+                mask &= (mask - 1u);
+                db->prefetch_experts[u] = (w << 5) | b;
+                u += 1u;
+            }
+        }
+        if (u > 0u) {
+            db->prefetch_layer_id = layer_id;
+            db->n_prefetch = u;
+            const unsigned long long next_pf = db->gpu_pf_seq + 1ull;
+            db->gpu_pf_seq = next_pf;
+            asm volatile("st.release.sys.global.u64 [%0], %1;"
+                         :: "l"(&db->prefetch_seq), "l"(next_pf) : "memory");
+        }
+    }
+}
+
 

@@ -659,3 +659,89 @@
         assert_eq!(dec.push(248045), ""); // <|im_start|> stays hidden
         assert_eq!(tok.decode_chat(&[248068, 248069, 248058, 248059, 248046]), "<think></think><tool_call></tool_call>");
     }
+
+    /// GLM-5.3 / GLM-5.3-Flash `chat_template.jinja` uses `{%- break -%}` (requires minijinja
+    /// `loop_controls`), `unique(case_sensitive=true)`, `sort(attribute='id', case_sensitive=true)`,
+    /// `namespace`, `capitalize`, and `tool.items()`. Verify compilation and multi-turn tool rendering.
+    #[test]
+    fn glm53_chat_template_compiles_and_renders() {
+        // Always-run check for loop_controls + unique/sort kwargs used by GLM-5.3's template.
+        let mini_tpl = r#"{%- set ns = namespace(found=false, xs=[{'id':'b','i':0},{'id':'a','i':1}]) -%}
+{%- for x in [1, 2, 3] -%}{%- if x == 2 -%}{%- set ns.found = true -%}{%- break -%}{%- endif -%}{%- endfor -%}
+{%- set uniq = ['a', 'A', 'a'] | unique(case_sensitive=true) | list -%}
+{%- set srt = ns.xs | sort(attribute='id', case_sensitive=true) -%}
+{{ ns.found }}|{{ uniq | length }}|{{ srt[0].id }}"#;
+        let mut env = minijinja::Environment::new();
+        register_pycompat(&mut env);
+        env.add_template("glm_mini", mini_tpl).expect("glm_mini compile");
+        let rendered = env.get_template("glm_mini").unwrap().render(minijinja::context! {}).expect("glm_mini render");
+        assert_eq!(rendered, "true|2|a");
+
+        // Full real GLM-5.3-Flash template check when the pack is mounted.
+        let dir = Path::new("/models/GLM-5.3-Flash/GLM-5.3-Flash-VeloQ1-2.25bpw");
+        if dir.join("chat_template.jinja").exists() && dir.join("tokenizer.json").exists() {
+            let tok = QwenTokenizer::from_file(&dir.join("tokenizer.json").to_string_lossy())
+                .expect("GLM-5.3 tokenizer load");
+            assert!(tok.chat_env.is_some(), "GLM-5.3 chat_template.jinja failed to compile!");
+
+            let tools = vec![serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get weather",
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+                }
+            })];
+            let msgs: Vec<ChatMessage> = serde_json::from_value(serde_json::json!([
+                {"role": "user", "content": "Weather in NYC and LA?"},
+                {"role": "assistant", "content": "", "reasoning_content": "Check both.", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"NYC\"}"}},
+                    {"id": "c2", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"LA\"}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c2", "content": "75F"},
+                {"role": "tool", "tool_call_id": "c1", "content": "60F"}
+            ])).unwrap();
+            let out = tok.apply_chat_template(&msgs, Some(&tools), Some("high"), None, ThinkingMode::Auto)
+                .expect("GLM-5.3 multi-turn tool render");
+            assert!(out.starts_with("[gMASK]<sop><|system|>Reasoning Effort: High"), "out={out:?}");
+            assert!(out.contains("<tool_call>get_weather<arg_key>city</arg_key><arg_value>NYC</arg_value></tool_call>"), "out={out:?}");
+            // Bijective tool_call_id reordering must place c1 (60F) before c2 (75F)!
+            assert!(out.contains("<|observation|><tool_response>60F</tool_response><tool_response>75F</tool_response>"), "out={out:?}");
+            assert!(out.ends_with("<|assistant|><think>"), "out={out:?}");
+        }
+    }
+
+    #[test]
+    fn parallel_bpe_chunks_match_sequential_encode_bit_for_bit() {
+        let candidates = [
+            "/models/loyal-6gb-q2/tokenizer.json",
+            "/models/Qwen4-35B-A3B/Qwen4-35B-A3B-NVFP4/tokenizer-compat/tokenizer.json",
+        ];
+        for path in candidates {
+            if !std::path::Path::new(path).exists() {
+                continue;
+            }
+            let tok = QwenTokenizer::from_file(path).expect("load tokenizer");
+            // Build >96 KiB of varied prose, code, JSON, whitespace, Unicode, and chat markers.
+            let mut text = String::with_capacity(110_000);
+            for i in 0..600 {
+                text.push_str(&format!(
+                    "Function block_{i}(x: f32) -> Result<Vec<u32>> {{\n    // Unicode: café naïve 🚀 日本語\n    let payload = {{\"id\": {i}, \"msg\": \"hello\\tworld\"}};\n    \n\nNextParagraph_{i}:   multiple   spaces  !\n}}\n"
+                ));
+            }
+            assert!(text.len() > 96 * 1024);
+            for add_sp in [false, true] {
+                let par = tok.encode(&text, add_sp).expect("parallel encode");
+                let seq = tok.tokenizer.encode(text.as_str(), add_sp).expect("seq encode");
+                assert_eq!(
+                    par.as_slice(),
+                    seq.get_ids(),
+                    "parallel BPE diverged from sequential for {path} (add_special={add_sp})"
+                );
+            }
+            let par_lit = tok.encode_literal_no_added(&text).expect("parallel literal encode");
+            // Verify literal matches plain tokenizer sequentially too.
+            let seq_lit = tok.tokenizer.encode(text.as_str(), false).expect("seq no special");
+            assert_eq!(par_lit.as_slice(), seq_lit.get_ids());
+        }
+    }

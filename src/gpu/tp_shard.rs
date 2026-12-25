@@ -113,6 +113,9 @@ impl GpuModel {
     /// weights whole and its `*_sharded` flags false. No kernel change — a sharded weight is just
     /// smaller, so the proven `gemm_mma_fp4_b` reads fewer bytes.
     fn tp_shard_weights(&mut self, rank: usize, world: usize) {
+        if self.vmm_arena.is_none() {
+            self.vmm_arena = crate::vmm_arena::VmmArena::new(&self.dev).ok();
+        }
         let ffn_factor = self.ffn_shard_factor();
         let attn_factor = self.attn_shard_factor();
         let gdn_factor = self.gdn_shard_factor();
@@ -150,19 +153,21 @@ impl GpuModel {
         ];
         let mut layers = std::mem::take(&mut self.layers);
         for layer in &mut layers {
-            // FFN: gate/up column-parallel, down row-parallel (dense only; supports uneven 128-aligned TP=3/TP=6).
+            // FFN: gate/up column-parallel, down row-parallel (dense only; supports uneven 128-aligned TP=3/TP=6
+            // and QDA Gold-BF16/bf12 fallbacks).
             if ffn_factor > 1 {
                 if let Ffn::Dense(mlp) = &mut layer.mlp {
+                    let inter_full = self.cfg.intermediate_size;
                     let rg = self.take_rotation_marker(&mlp.gate);
-                    let gate = self.shard_mxfp4_col_slices(&mlp.gate, &[(ffn_off, ffn_cnt)]);
+                    let gate = self.shard_any_col_slices(&mlp.gate, h, &[(ffn_off, ffn_cnt)]);
                     self.restore_rotation_marker(rg, &gate);
                     mlp.gate = gate;
                     let ru = self.take_rotation_marker(&mlp.up);
-                    let up = self.shard_mxfp4_col_slices(&mlp.up, &[(ffn_off, ffn_cnt)]);
+                    let up = self.shard_any_col_slices(&mlp.up, h, &[(ffn_off, ffn_cnt)]);
                     self.restore_rotation_marker(ru, &up);
                     mlp.up = up;
                     let rd = self.take_rotation_marker(&mlp.down);
-                    let down = self.shard_mxfp4_row_slice(&mlp.down, ffn_off, ffn_cnt);
+                    let down = self.shard_any_row_slice(&mlp.down, inter_full, ffn_off, ffn_cnt);
                     self.restore_rotation_marker(rd, &down);
                     mlp.down = down;
                 }
@@ -201,7 +206,7 @@ impl GpuModel {
                 let nv4_ok = shared_expert_nvfp4_aligned(&self.cfg, world, self.tp_shard_mixers());
                 let s_can = |w: &W| match w {
                     W::Nvfp4 { .. } => nv4_ok,
-                    W::Fp8 { .. } | W::Bf16(_) => true,
+                    W::Fp8 { .. } | W::Bf16(_) | W::Bf12 { .. } | W::Mx8 { .. } => true,
                     W::Fp8Blk { .. } => blk_ok,
                     _ => false,
                 };
@@ -310,18 +315,29 @@ impl GpuModel {
 
         if vocab_factor > 1 {
             let m = match &self.lm_head {
-                Some(W::Nvfp4 { m, .. }) | Some(W::Fp8 { m, .. }) => *m,
+                Some(W::Nvfp4 { m, .. }) | Some(W::Fp8 { m, .. }) | Some(W::Bf12 { m, .. }) | Some(W::Mx8 { m, .. }) => *m,
                 _ => 0,
             };
             if m > 0 {
                 if crate::opts::var(crate::opt!("df2-tp")).is_ok() && self.df2_full_head.is_none() {
                     let full = match self.lm_head.as_ref().unwrap() {
                         W::Nvfp4 { qweight, scales, gs, m, k } => W::Nvfp4 {
-                            qweight: qweight.clone(), scales: scales.clone(), gs: gs.clone(),
+                            qweight: qweight.try_clone(&self.dev, self.vmm_arena.as_ref()).unwrap(),
+                            scales: scales.try_clone(&self.dev, self.vmm_arena.as_ref()).unwrap(),
+                            gs: gs.clone(),
                             m: *m, k: *k },
                         W::Fp8 { data, row_scale, m, k, k32 } => W::Fp8 {
-                            data: data.clone(), row_scale: row_scale.clone(), m: *m, k: *k, k32: *k32 },
-                        other => panic!("df2 full-head capture: lm_head must be quantized (got a non-quantized weight)"),
+                            data: data.try_clone(&self.dev, self.vmm_arena.as_ref()).unwrap(),
+                            row_scale: row_scale.clone(), m: *m, k: *k, k32: *k32 },
+                        W::Bf12 { buf, esc_off, esc_kv, e_base, m, k, ntiles } => W::Bf12 {
+                            buf: buf.try_clone(&self.dev, self.vmm_arena.as_ref()).unwrap(),
+                            esc_off: esc_off.clone(), esc_kv: esc_kv.clone(),
+                            e_base: *e_base, m: *m, k: *k, ntiles: *ntiles },
+                        W::Mx8 { data, blk_scale, m, k } => W::Mx8 {
+                            data: data.try_clone(&self.dev, self.vmm_arena.as_ref()).unwrap(),
+                            blk_scale: blk_scale.try_clone(&self.dev, self.vmm_arena.as_ref()).unwrap(),
+                            m: *m, k: *k },
+                        _ => panic!("df2 full-head capture: lm_head must be quantized or bf12"),
                     };
                     crate::deprintln!("[tp] rank {rank} — DFlash2 full lm_head kept for the round ({} x {} rows)",
                               m, self.cfg.hidden_size);
@@ -330,14 +346,15 @@ impl GpuModel {
                 let lh = self.lm_head.take().unwrap();
                 let rotated = self.take_rotation_marker(&lh);
                 let full_head_ptr = self.df2_full_head.as_ref().and_then(|w| match w {
-                    W::Nvfp4 { qweight, .. } | W::Nvfp4Raw { qweight, .. } => Some(*qweight.device_ptr() as u64),
+                    W::Nvfp4 { qweight, .. } => Some(*qweight.device_ptr() as u64),
+                    W::Nvfp4Raw { qweight, .. } => Some(*qweight.device_ptr() as u64),
                     _ => None,
                 });
                 if rotated {
                     if let Some(ptr) = full_head_ptr { self.rotated.insert(ptr); }
                 }
                 let (v0, vcnt) = vocab_span_for(&self.cfg, rank, world, self.tp_shard_mixers());
-                let sharded = self.shard_mxfp4_col_slices(&lh, &[(v0, vcnt)]);
+                let sharded = self.shard_any_col_slices(&lh, h, &[(v0, vcnt)]);
                 self.restore_rotation_marker(rotated, &sharded);
                 self.lm_head = Some(sharded);
                 self.lm_head_sharded = true;
@@ -365,7 +382,7 @@ impl GpuModel {
         // The MTP head stays REPLICATED (the pre-F6 shipping behavior, 0.444 GB/rank) until
         // the sharded draft path is fixed AND gated by a TP acceptance probe, not LOSSLESS
         // alone.
-        let quant = |w: &W| matches!(w, W::Nvfp4 { .. } | W::Fp8 { .. });
+        let quant = |w: &W| matches!(w, W::Nvfp4 { .. } | W::Fp8 { .. } | W::Mx8 { .. });
         // TEMP bisect knob (diagnostics only): enable only the named shard part.
         let only = crate::opts::var(crate::opt!("dbg-mtp-only")).ok();
         let want = |p: &str| match only.as_deref() {
@@ -440,7 +457,7 @@ impl GpuModel {
                     let nv4_ok = shared_expert_nvfp4_aligned(&self.cfg, world, self.tp_shard_mixers());
                     let s_can = |w: &W| match w {
                         W::Nvfp4 { .. } => nv4_ok,
-                        W::Fp8 { .. } | W::Bf16(_) => true,
+                        W::Fp8 { .. } | W::Bf16(_) | W::Bf12 { .. } | W::Mx8 { .. } => true,
                         W::Fp8Blk { .. } => blk_ok,
                         _ => false,
                     };
@@ -544,6 +561,9 @@ impl GpuModel {
                 W::Nvfp4 { m, k, .. } => ("nvfp4", *m, *k, w.bytes()),
                 W::Nvfp4Raw { m, k, .. } => ("nvfp4raw", *m, *k, w.bytes()),
                 W::Bf12 { m, k, .. } => ("bf12", *m, *k, w.bytes()),
+                W::Int8Grp { m, k, .. } => ("i8g128", *m, *k, w.bytes()),
+                W::Mx8 { m, k, .. } => ("mxfp8", *m, *k, w.bytes()),
+                W::Q2 { m, k, .. } => ("q2", *m, *k, w.bytes()),
             };
             rows.push((site.to_string(), recipe, m, k, bytes, status));
         }
@@ -731,7 +751,7 @@ impl GpuModel {
 
     /// MXFP4-native twin of `shard_nvfp4_col` (whole-M col shard + repack re-key).
     fn shard_mxfp4_col(&mut self, w: &W, rank: usize, world: usize) -> W {
-        let m = match w { W::Nvfp4 { m, .. } | W::Fp8 { m, .. } | W::Fp8Blk { m, .. } => *m,
+        let m = match w { W::Nvfp4 { m, .. } | W::Fp8 { m, .. } | W::Fp8Blk { m, .. } | W::Mx8 { m, .. } => *m,
                           _ => panic!("tp col-shard: expected NVFP4 or FP8, got another format") };
         self.shard_mxfp4_col_segs(w, &[(0, m, true)], rank, world)
     }
@@ -825,8 +845,8 @@ impl GpuModel {
         let nblk = k / 16;
         let qpt = nblk * 128;
         let spt = nblk * 16;
-        let qh = self.dev.dtoh_sync_copy(qw).unwrap();
-        let sh = self.dev.dtoh_sync_copy(sc).unwrap();
+        let qh = qw.copy_to_host(&self.dev).unwrap();
+        let sh = sc.copy_to_host(&self.dev).unwrap();
         let gh = self.dev.dtoh_sync_copy(gs).unwrap();
         let (mut q_new, mut s_new, mut g_new) = (Vec::new(), Vec::new(), Vec::new());
         let mut m_local = 0usize;
@@ -840,8 +860,8 @@ impl GpuModel {
             m_local += take;
         }
         W::Nvfp4 {
-            qweight: self.dev.htod_sync_copy(&q_new).unwrap(),
-            scales: self.dev.htod_sync_copy(&s_new).unwrap(),
+            qweight: crate::vmm_arena::WeightBuf::upload(&self.dev, self.vmm_arena.as_ref(), &q_new).unwrap(),
+            scales: crate::vmm_arena::WeightBuf::upload(&self.dev, self.vmm_arena.as_ref(), &s_new).unwrap(),
             gs: self.dev.htod_sync_copy(&g_new).unwrap(),
             m: m_local, k,
         }
@@ -857,8 +877,8 @@ impl GpuModel {
         let nblk_local = k_take / 16;
         let tiles = m / 16;
         let kb_lo = k_off / 16;
-        let qh = self.dev.dtoh_sync_copy(qw).unwrap();
-        let sh = self.dev.dtoh_sync_copy(sc).unwrap();
+        let qh = qw.copy_to_host(&self.dev).unwrap();
+        let sh = sc.copy_to_host(&self.dev).unwrap();
         let gh = self.dev.dtoh_sync_copy(gs).unwrap();
         let mut q_new = Vec::with_capacity(tiles * nblk_local * 128);
         let mut s_new = Vec::with_capacity(tiles * nblk_local * 16);
@@ -869,8 +889,8 @@ impl GpuModel {
             s_new.extend_from_slice(&sh[s_src..s_src + nblk_local * 16]);
         }
         W::Nvfp4 {
-            qweight: self.dev.htod_sync_copy(&q_new).unwrap(),
-            scales: self.dev.htod_sync_copy(&s_new).unwrap(),
+            qweight: crate::vmm_arena::WeightBuf::upload(&self.dev, self.vmm_arena.as_ref(), &q_new).unwrap(),
+            scales: crate::vmm_arena::WeightBuf::upload(&self.dev, self.vmm_arena.as_ref(), &s_new).unwrap(),
             gs: self.dev.htod_sync_copy(&gh).unwrap(),
             m, k: k_take,
         }
@@ -885,17 +905,68 @@ impl GpuModel {
         self.dev.htod_sync_copy(&out).expect("htod gdn f32")
     }
     fn shard_any_col_slices(&mut self, w: &W, k_full: usize, slices: &[(usize, usize)]) -> W {
-        if matches!(w, W::Bf16(_)) {
-            self.shard_bf16_col_slices(w, k_full, slices)
-        } else {
-            self.shard_mxfp4_col_slices(w, slices)
+        match w {
+            W::Bf16(_) => self.shard_bf16_col_slices(w, k_full, slices),
+            W::Bf12 { .. } => self.shard_bf12_col_slices(w, slices),
+            W::Q2 { .. } => panic!("TP col-shard is unsupported on q2-ternary-h1024 models; run with TP=1"),
+            _ => self.shard_mxfp4_col_slices(w, slices),
         }
     }
     fn shard_any_row_slice(&mut self, w: &W, k_full: usize, k_off: usize, k_take: usize) -> W {
-        if matches!(w, W::Bf16(_)) {
-            self.shard_bf16_row_slice(w, k_full, k_off, k_take)
+        match w {
+            W::Bf16(_) => self.shard_bf16_row_slice(w, k_full, k_off, k_take),
+            W::Bf12 { .. } => self.shard_bf12_row_slice(w, k_off, k_take),
+            W::Q2 { .. } => panic!("TP row-shard is unsupported on q2-ternary-h1024 models (1024-element Hadamard blocks cannot split at arbitrary K/world); run with TP=1"),
+            _ => self.shard_mxfp4_row_slice(w, k_off, k_take),
+        }
+    }
+    fn shard_bf12_col_slices(&self, w: &W, slices: &[(usize, usize)]) -> W {
+        let (buf, esc_off, esc_kv, e_base, m, k) = match w {
+            W::Bf12 { buf, esc_off, esc_kv, e_base, m, k, .. } => (buf, esc_off, esc_kv, *e_base, *m, *k),
+            _ => panic!("tp bf12 col-slice: expected Bf12"),
+        };
+        let bh = buf.copy_to_host(&self.dev).expect("dtoh bf12 buf");
+        let eo = self.dev.dtoh_sync_copy(esc_off).expect("dtoh bf12 esc_off");
+        let ek = self.dev.dtoh_sync_copy(esc_kv).expect("dtoh bf12 esc_kv");
+        let bits = crate::bf12::b32_unpack_bf12_matrix(&bh, &eo, &ek, e_base, m, k);
+        let host: Vec<half::bf16> = bits.into_iter().map(half::bf16::from_bits).collect();
+        let sliced = shard_bf16_2d(&host, m, k, &LoadShardOp::ColSlices(slices.to_vec()));
+        let m_new: usize = slices.iter().map(|&(_, t)| t).sum();
+        if m_new >= 64 && m_new % 16 == 0 && k >= 32 && k % 32 == 0 {
+            let sb: &[u16] = unsafe { std::slice::from_raw_parts(sliced.as_ptr() as *const u16, sliced.len()) };
+            let packed = crate::bf12::b32_pack_bf12(sb, m_new, k);
+            W::Bf12 {
+                buf: crate::vmm_arena::WeightBuf::upload(&self.dev, self.vmm_arena.as_ref(), &packed.buf).unwrap(),
+                esc_off: self.dev.htod_sync_copy(&packed.esc_off).unwrap(),
+                esc_kv: self.dev.htod_sync_copy(&packed.esc_kv).unwrap(),
+                e_base: packed.e_base, m: m_new, k, ntiles: packed.ntiles,
+            }
         } else {
-            self.shard_mxfp4_row_slice(w, k_off, k_take)
+            W::Bf16(self.dev.htod_sync_copy(&sliced).expect("htod bf12->bf16 col-slice"))
+        }
+    }
+    fn shard_bf12_row_slice(&self, w: &W, k_off: usize, k_take: usize) -> W {
+        let (buf, esc_off, esc_kv, e_base, m, k) = match w {
+            W::Bf12 { buf, esc_off, esc_kv, e_base, m, k, .. } => (buf, esc_off, esc_kv, *e_base, *m, *k),
+            _ => panic!("tp bf12 row-slice: expected Bf12"),
+        };
+        let bh = buf.copy_to_host(&self.dev).expect("dtoh bf12 buf");
+        let eo = self.dev.dtoh_sync_copy(esc_off).expect("dtoh bf12 esc_off");
+        let ek = self.dev.dtoh_sync_copy(esc_kv).expect("dtoh bf12 esc_kv");
+        let bits = crate::bf12::b32_unpack_bf12_matrix(&bh, &eo, &ek, e_base, m, k);
+        let host: Vec<half::bf16> = bits.into_iter().map(half::bf16::from_bits).collect();
+        let sliced = shard_bf16_2d(&host, m, k, &LoadShardOp::RowSlice(k_off, k_take));
+        if m >= 64 && m % 16 == 0 && k_take >= 32 && k_take % 32 == 0 {
+            let sb: &[u16] = unsafe { std::slice::from_raw_parts(sliced.as_ptr() as *const u16, sliced.len()) };
+            let packed = crate::bf12::b32_pack_bf12(sb, m, k_take);
+            W::Bf12 {
+                buf: crate::vmm_arena::WeightBuf::upload(&self.dev, self.vmm_arena.as_ref(), &packed.buf).unwrap(),
+                esc_off: self.dev.htod_sync_copy(&packed.esc_off).unwrap(),
+                esc_kv: self.dev.htod_sync_copy(&packed.esc_kv).unwrap(),
+                e_base: packed.e_base, m, k: k_take, ntiles: packed.ntiles,
+            }
+        } else {
+            W::Bf16(self.dev.htod_sync_copy(&sliced).expect("htod bf12->bf16 row-slice"))
         }
     }
     fn shard_bf16_col_slices(&self, w: &W, k_full: usize, slices: &[(usize, usize)]) -> W {
@@ -927,7 +998,8 @@ impl GpuModel {
             W::Nvfp4 { .. } => self.shard_nvfp4_col_slices(w, slices),
             W::Fp8 { .. } => self.shard_fp8_col_slices(w, slices),
             W::Fp8Blk { .. } => self.shard_fp8blk_col_slices(w, slices),
-            _ => panic!("tp col-slice: expected NVFP4 or FP8, got another format"),
+            W::Mx8 { .. } => self.shard_mx8_col_slices(w, slices),
+            _ => panic!("tp col-slice: expected NVFP4, FP8, or MXFP8, got another format"),
         }
     }
     fn shard_row_slice(&self, w: &W, k_off: usize, k_take: usize) -> W {
@@ -935,7 +1007,60 @@ impl GpuModel {
             W::Nvfp4 { .. } => self.shard_nvfp4_row_slice(w, k_off, k_take),
             W::Fp8 { .. } => self.shard_fp8_row_slice(w, k_off, k_take),
             W::Fp8Blk { .. } => self.shard_fp8blk_row_slice(w, k_off, k_take),
-            _ => panic!("tp row-slice: expected NVFP4 or FP8, got another format"),
+            W::Mx8 { .. } => self.shard_mx8_row_slice(w, k_off, k_take),
+            _ => panic!("tp row-slice: expected NVFP4, FP8, or MXFP8, got another format"),
+        }
+    }
+    fn shard_mx8_col_slices(&self, w: &W, slices: &[(usize, usize)]) -> W {
+        let (we, sc, _m, k) = match w {
+            W::Mx8 { data, blk_scale, m, k } => (data, blk_scale, *m, *k),
+            _ => panic!("tp mx8 col-slice: expected Mx8"),
+        };
+        let nk32 = k / 32;
+        let wpt = nk32 * 512;
+        let spt = nk32 * 16;
+        let wh = we.copy_to_host(&self.dev).unwrap();
+        let sh = sc.copy_to_host(&self.dev).unwrap();
+        let (mut w_new, mut s_new) = (Vec::new(), Vec::new());
+        let mut m_local = 0usize;
+        for &(row_lo, take) in slices {
+            assert!(row_lo % 16 == 0 && take % 16 == 0, "tp mx8 col-slice ({row_lo}, {take}) not 16-row aligned");
+            let tile_lo = row_lo / 16;
+            let ntl = take / 16;
+            w_new.extend_from_slice(&wh[tile_lo * wpt..(tile_lo + ntl) * wpt]);
+            s_new.extend_from_slice(&sh[tile_lo * spt..(tile_lo + ntl) * spt]);
+            m_local += take;
+        }
+        W::Mx8 {
+            data: crate::vmm_arena::WeightBuf::upload(&self.dev, self.vmm_arena.as_ref(), &w_new).unwrap(),
+            blk_scale: crate::vmm_arena::WeightBuf::upload(&self.dev, self.vmm_arena.as_ref(), &s_new).unwrap(),
+            m: m_local, k,
+        }
+    }
+    fn shard_mx8_row_slice(&self, w: &W, k_off: usize, k_take: usize) -> W {
+        let (we, sc, m, k) = match w {
+            W::Mx8 { data, blk_scale, m, k } => (data, blk_scale, *m, *k),
+            _ => panic!("tp mx8 row-slice: expected Mx8"),
+        };
+        assert!(k_off % 32 == 0 && k_take % 32 == 0 && k_off + k_take <= k, "tp mx8 row-slice ({k_off}, {k_take}) invalid for k={k}");
+        let nk_full = k / 32;
+        let nk_local = k_take / 32;
+        let tiles = m / 16;
+        let kb_lo = k_off / 32;
+        let wh = we.copy_to_host(&self.dev).unwrap();
+        let sh = sc.copy_to_host(&self.dev).unwrap();
+        let mut w_new = Vec::with_capacity(tiles * nk_local * 512);
+        let mut s_new = Vec::with_capacity(tiles * nk_local * 16);
+        for mt in 0..tiles {
+            let w_src = (mt * nk_full + kb_lo) * 512;
+            let s_src = (mt * nk_full + kb_lo) * 16;
+            w_new.extend_from_slice(&wh[w_src..w_src + nk_local * 512]);
+            s_new.extend_from_slice(&sh[s_src..s_src + nk_local * 16]);
+        }
+        W::Mx8 {
+            data: crate::vmm_arena::WeightBuf::upload(&self.dev, self.vmm_arena.as_ref(), &w_new).unwrap(),
+            blk_scale: crate::vmm_arena::WeightBuf::upload(&self.dev, self.vmm_arena.as_ref(), &s_new).unwrap(),
+            m, k: k_take,
         }
     }
     fn shard_fp8_col_slices(&self, w: &W, slices: &[(usize, usize)]) -> W {
@@ -946,7 +1071,7 @@ impl GpuModel {
         assert!(!k32, "tp fp8 col-slice must run before unify_fp8_k32_inplace");
         let nblk = k / 16;
         let qpt = nblk * 256;
-        let qh = self.dev.dtoh_sync_copy(qw).unwrap();
+        let qh = qw.copy_to_host(&self.dev).unwrap();
         let rh = self.dev.dtoh_sync_copy(rs).unwrap();
         let (mut q_new, mut r_new) = (Vec::new(), Vec::new());
         let mut m_local = 0usize;
@@ -959,7 +1084,7 @@ impl GpuModel {
             m_local += take;
         }
         W::Fp8 {
-            data: self.dev.htod_sync_copy(&q_new).unwrap(),
+            data: crate::vmm_arena::WeightBuf::from_cuda(self.dev.htod_sync_copy(&q_new).unwrap()),
             row_scale: self.dev.htod_sync_copy(&r_new).unwrap(),
             m: m_local, k, k32: false,
         }
@@ -975,7 +1100,7 @@ impl GpuModel {
         let nblk_local = k_take / 16;
         let tiles = m / 16;
         let kb_lo = k_off / 16;
-        let qh = self.dev.dtoh_sync_copy(qw).unwrap();
+        let qh = qw.copy_to_host(&self.dev).unwrap();
         let rh = self.dev.dtoh_sync_copy(rs).unwrap();
         let mut q_new = Vec::with_capacity(tiles * nblk_local * 256);
         for mt in 0..tiles {
@@ -983,7 +1108,7 @@ impl GpuModel {
             q_new.extend_from_slice(&qh[q_src..q_src + nblk_local * 256]);
         }
         W::Fp8 {
-            data: self.dev.htod_sync_copy(&q_new).unwrap(),
+            data: crate::vmm_arena::WeightBuf::from_cuda(self.dev.htod_sync_copy(&q_new).unwrap()),
             row_scale: self.dev.htod_sync_copy(&rh).unwrap(),
             m, k: k_take, k32: false,
         }
@@ -993,11 +1118,11 @@ impl GpuModel {
             W::Fp8Blk { data, blk_scale, nb_k, m, k } => (data, blk_scale, *m, *k, *nb_k),
             _ => panic!("tp fp8blk col-slice: expected Fp8Blk"),
         };
-        let qh = self.dev.dtoh_sync_copy(data).unwrap();
+        let qh = data.copy_to_host(&self.dev).unwrap();
         let sh = self.dev.dtoh_sync_copy(sc).unwrap();
         let (q, s, mo, ko, nb) = shard_raw_fp8_blk(&qh, &sh, m, k, nb_k, &LoadShardOp::ColSlices(slices.to_vec()), 0, 1);
         W::Fp8Blk {
-            data: self.dev.htod_sync_copy(&q).unwrap(),
+            data: crate::vmm_arena::WeightBuf::upload(&self.dev, self.vmm_arena.as_ref(), &q).unwrap(),
             blk_scale: self.dev.htod_sync_copy(&s).unwrap(),
             nb_k: nb, m: mo, k: ko,
         }
@@ -1007,11 +1132,11 @@ impl GpuModel {
             W::Fp8Blk { data, blk_scale, nb_k, m, k } => (data, blk_scale, *m, *k, *nb_k),
             _ => panic!("tp fp8blk row-slice: expected Fp8Blk"),
         };
-        let qh = self.dev.dtoh_sync_copy(data).unwrap();
+        let qh = data.copy_to_host(&self.dev).unwrap();
         let sh = self.dev.dtoh_sync_copy(sc).unwrap();
         let (q, s, mo, ko, nb) = shard_raw_fp8_blk(&qh, &sh, m, k, nb_k, &LoadShardOp::RowSlice(k_off, k_take), 0, 1);
         W::Fp8Blk {
-            data: self.dev.htod_sync_copy(&q).unwrap(),
+            data: crate::vmm_arena::WeightBuf::upload(&self.dev, self.vmm_arena.as_ref(), &q).unwrap(),
             blk_scale: self.dev.htod_sync_copy(&s).unwrap(),
             nb_k: nb, m: mo, k: ko,
         }
@@ -1115,8 +1240,8 @@ impl GpuModel {
         let nblk = k / 16;
         let qpt = nblk * 128;            // qweight bytes per output tile (nblk k-blocks × 32 u32)
         let spt = nblk * 16;             // scale bytes per output tile
-        let qh = self.dev.dtoh_sync_copy(qw).unwrap();
-        let sh = self.dev.dtoh_sync_copy(sc).unwrap();
+        let qh = qw.copy_to_host(&self.dev).unwrap();
+        let sh = sc.copy_to_host(&self.dev).unwrap();
         let gh = self.dev.dtoh_sync_copy(gs).unwrap();
         let (mut q_new, mut s_new, mut g_new) = (Vec::new(), Vec::new(), Vec::new());
         let mut m_local = 0usize;
@@ -1133,8 +1258,8 @@ impl GpuModel {
             m_local += take;
         }
         W::Nvfp4 {
-            qweight: self.dev.htod_sync_copy(&q_new).unwrap(),
-            scales: self.dev.htod_sync_copy(&s_new).unwrap(),
+            qweight: crate::vmm_arena::WeightBuf::upload(&self.dev, self.vmm_arena.as_ref(), &q_new).unwrap(),
+            scales: crate::vmm_arena::WeightBuf::upload(&self.dev, self.vmm_arena.as_ref(), &s_new).unwrap(),
             gs: self.dev.htod_sync_copy(&g_new).unwrap(),
             m: m_local, k,
         }
@@ -1228,8 +1353,8 @@ impl GpuModel {
         let nblk_local = k_local / 16;
         let tiles = m / 16;
         let kb_lo = rank * nblk_local;
-        let qh = self.dev.dtoh_sync_copy(qw).unwrap();
-        let sh = self.dev.dtoh_sync_copy(sc).unwrap();
+        let qh = qw.copy_to_host(&self.dev).unwrap();
+        let sh = sc.copy_to_host(&self.dev).unwrap();
         let gh = self.dev.dtoh_sync_copy(gs).unwrap();
         let mut q_new = Vec::with_capacity(tiles * nblk_local * 128);
         let mut s_new = Vec::with_capacity(tiles * nblk_local * 16);
@@ -1240,8 +1365,8 @@ impl GpuModel {
             s_new.extend_from_slice(&sh[s_src..s_src + nblk_local * 16]);
         }
         W::Nvfp4 {
-            qweight: self.dev.htod_sync_copy(&q_new).unwrap(),
-            scales: self.dev.htod_sync_copy(&s_new).unwrap(),
+            qweight: crate::vmm_arena::WeightBuf::upload(&self.dev, self.vmm_arena.as_ref(), &q_new).unwrap(),
+            scales: crate::vmm_arena::WeightBuf::upload(&self.dev, self.vmm_arena.as_ref(), &s_new).unwrap(),
             gs: self.dev.htod_sync_copy(&gh).unwrap(),
             m, k: k_local,
         }
@@ -1255,7 +1380,16 @@ impl GpuModel {
             W::Nvfp4 { .. } => self.shard_nvfp4_col_segs(w, segs, rank, world),
             W::Fp8 { .. }   => self.shard_fp8_col_segs(w, segs, rank, world),
             W::Fp8Blk { .. } => self.shard_fp8blk_col_segs(w, segs, rank, world),
-            _ => panic!("tp col-shard: expected NVFP4 or FP8, got another format"),
+            W::Mx8 { .. } => {
+                let mut slices = Vec::with_capacity(segs.len());
+                for &(off, cnt, split) in segs {
+                    let take = if split { cnt / world } else { cnt };
+                    let lo = off + if split { rank * take } else { 0 };
+                    slices.push((lo, take));
+                }
+                self.shard_mx8_col_slices(w, &slices)
+            }
+            _ => panic!("tp col-shard: expected NVFP4, FP8, or MXFP8, got another format"),
         }
     }
     fn shard_row(&self, w: &W, rank: usize, world: usize) -> W {
@@ -1263,7 +1397,11 @@ impl GpuModel {
             W::Nvfp4 { .. } => self.shard_nvfp4_row(w, rank, world),
             W::Fp8 { .. }   => self.shard_fp8_row(w, rank, world),
             W::Fp8Blk { .. } => self.shard_fp8blk_row(w, rank, world),
-            _ => panic!("tp row-shard: expected NVFP4 or FP8, got another format"),
+            W::Mx8 { k, .. } => {
+                let k_local = *k / world;
+                self.shard_mx8_row_slice(w, rank * k_local, k_local)
+            }
+            _ => panic!("tp row-shard: expected NVFP4, FP8, or MXFP8, got another format"),
         }
     }
 
@@ -1281,12 +1419,12 @@ impl GpuModel {
             W::Fp8Blk { data, blk_scale, nb_k, m, k } => (data, blk_scale, *m, *k, *nb_k),
             _ => panic!("tp fp8blk col-shard: expected Fp8Blk, got another format"),
         };
-        let qh = self.dev.dtoh_sync_copy(data).unwrap();
+        let qh = data.copy_to_host(&self.dev).unwrap();
         let sh = self.dev.dtoh_sync_copy(sc).unwrap();
         let (q, s, mo, ko, nb) = shard_raw_fp8_blk(&qh, &sh, m, k, nb_k,
                                                    &LoadShardOp::ColSegs(segs.to_vec()), rank, world);
         W::Fp8Blk {
-            data: self.dev.htod_sync_copy(&q).unwrap(),
+            data: crate::vmm_arena::WeightBuf::upload(&self.dev, self.vmm_arena.as_ref(), &q).unwrap(),
             blk_scale: self.dev.htod_sync_copy(&s).unwrap(),
             nb_k: nb, m: mo, k: ko,
         }
@@ -1301,12 +1439,12 @@ impl GpuModel {
             W::Fp8Blk { data, blk_scale, nb_k, m, k } => (data, blk_scale, *m, *k, *nb_k),
             _ => panic!("tp fp8blk row-shard: expected Fp8Blk, got another format"),
         };
-        let qh = self.dev.dtoh_sync_copy(data).unwrap();
+        let qh = data.copy_to_host(&self.dev).unwrap();
         let sh = self.dev.dtoh_sync_copy(sc).unwrap();
         let (q, s, mo, ko, nb) = shard_raw_fp8_blk(&qh, &sh, m, k, nb_k,
                                                    &LoadShardOp::Row, rank, world);
         W::Fp8Blk {
-            data: self.dev.htod_sync_copy(&q).unwrap(),
+            data: crate::vmm_arena::WeightBuf::upload(&self.dev, self.vmm_arena.as_ref(), &q).unwrap(),
             blk_scale: self.dev.htod_sync_copy(&s).unwrap(),
             nb_k: nb, m: mo, k: ko,
         }
@@ -1327,7 +1465,7 @@ impl GpuModel {
         assert!(!k32, "tp fp8 col-shard must run before unify_fp8_k32_inplace");
         let nblk = k / 16;
         let qpt = nblk * 256;            // fp8 bytes per output tile (nblk k-blocks × 16×16 B)
-        let qh = self.dev.dtoh_sync_copy(qw).unwrap();
+        let qh = qw.copy_to_host(&self.dev).unwrap();
         let rh = self.dev.dtoh_sync_copy(rs).unwrap();
         let (mut q_new, mut r_new) = (Vec::new(), Vec::new());
         let mut m_local = 0usize;
@@ -1344,7 +1482,7 @@ impl GpuModel {
             m_local += take;
         }
         W::Fp8 {
-            data: self.dev.htod_sync_copy(&q_new).unwrap(),
+            data: crate::vmm_arena::WeightBuf::from_cuda(self.dev.htod_sync_copy(&q_new).unwrap()),
             row_scale: self.dev.htod_sync_copy(&r_new).unwrap(),
             m: m_local, k, k32: false,
         }
@@ -1368,7 +1506,7 @@ impl GpuModel {
         let nblk_local = k_local / 16;
         let tiles = m / 16;
         let kb_lo = rank * nblk_local;
-        let qh = self.dev.dtoh_sync_copy(qw).unwrap();
+        let qh = qw.copy_to_host(&self.dev).unwrap();
         let rh = self.dev.dtoh_sync_copy(rs).unwrap();
         let mut q_new = Vec::with_capacity(tiles * nblk_local * 256);
         for mt in 0..tiles {
@@ -1376,7 +1514,7 @@ impl GpuModel {
             q_new.extend_from_slice(&qh[q_src..q_src + nblk_local * 256]);
         }
         W::Fp8 {
-            data: self.dev.htod_sync_copy(&q_new).unwrap(),
+            data: crate::vmm_arena::WeightBuf::from_cuda(self.dev.htod_sync_copy(&q_new).unwrap()),
             row_scale: self.dev.htod_sync_copy(&rh).unwrap(),   // whole: per-row, K-independent
             m, k: k_local, k32: false,
         }
@@ -1548,6 +1686,9 @@ pub(super) fn shard_tfq5_moe_on_stream(
     copy_vec(&dn_su, &full.dn_su, full.moe_ni, ni0, ni_local);
     copy_vec(&dn_sv, &full.dn_sv, full.hidden, 0, full.hidden);
 
+    if full.tier_layer.is_some() {
+        panic!("shard_tfq5_moe: 2D TP/EP sharding of tiered MoE layers is scheduled for Phase 4; pass --expert-tier vram for TP>1");
+    }
     let out = GpuTfq5Moe {
         e_local,
         hidden: full.hidden,
@@ -1576,6 +1717,7 @@ pub(super) fn shard_tfq5_moe_on_stream(
         up_sv,
         dn_su,
         dn_sv,
+        tier_layer: None,
     };
     unsafe {
         let r = cudarc::driver::sys::cuStreamSynchronize(stream.stream);

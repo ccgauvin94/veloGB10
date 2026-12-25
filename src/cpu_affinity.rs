@@ -164,6 +164,7 @@ pub fn resolve(mode: AffinityMode) -> Result<(Option<Vec<usize>>, String)> {
                           cpuinfo_max_freq) — host threads left to the OS scheduler".into()));
     };
     let allowed = current_thread_affinity().context("reading the launch cpu mask")?;
+    let _ = LAUNCH_MASK.set(allowed.clone());
     let cpus: Vec<usize> = bc.cpus.iter().copied().filter(|c| allowed.contains(c)).collect();
     if cpus.is_empty() {
         return Ok((None, format!("cpu affinity auto: big cores {} are outside the launch mask {} — \
@@ -236,6 +237,26 @@ mod tests {
         pin_current_thread(&cur).unwrap();
         assert_eq!(current_thread_affinity().unwrap(), cur);
     }
+
+    #[test]
+    fn little_background_cores_survive_single_big_core_pin() {
+        // Record full launch mask first, then verify a spawned thread narrowed to a single big
+        // core can still resolve non-proxy little background cores via LAUNCH_MASK.
+        let (cpus, _) = resolve(AffinityMode::Auto).unwrap();
+        let Some(big) = cpus else {
+            return; // homogeneous host
+        };
+        let single_big = big[0];
+        let little = std::thread::spawn(move || {
+            pin_current_thread(&[single_big]).unwrap();
+            detect_little_background_cores()
+        })
+        .join()
+        .unwrap();
+        let little = little.expect("GB10/heterogeneous host must find non-proxy little cores");
+        assert!(little.iter().all(|c| !big.contains(c)));
+        assert!(little.iter().all(|c| !matches!(c, 3 | 4 | 13 | 14)));
+    }
 }
 
 /// TP-D: the mask host worker threads re-pin to when their creator is pinned to ONE core (the TP
@@ -243,10 +264,21 @@ mod tests {
 /// prefill PLE row workers of a TP rank would all serialize on the launch core. Unset (TP=1) =
 /// `pin_worker` is a no-op and workers keep the inherited mask, exactly as before.
 static WORKER_MASK: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+static LAUNCH_MASK: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+static WORKER_MASK_GEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static AFFINITY_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_worker_mask(cpus: Vec<usize>) {
-    let _ = WORKER_MASK.set(cpus);
+    if WORKER_MASK.set(cpus).is_ok() {
+        WORKER_MASK_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Monotonic generation bumped when `WORKER_MASK` is initialized so lazily-spawned pools can
+/// re-pin if they started before `apply_for_serve`.
+#[inline]
+pub fn worker_mask_gen() -> usize {
+    WORKER_MASK_GEN.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Called at the top of a spawned host worker: re-pin to the worker mask when one is set.
@@ -256,9 +288,114 @@ pub fn pin_worker() {
     }
 }
 
+/// The resolved big-core worker mask (if `apply_for_serve` / `set_worker_mask` was called).
+pub fn worker_mask() -> Option<&'static [usize]> {
+    WORKER_MASK.get().map(Vec::as_slice)
+}
+
+/// Recommended big-core concurrency for host worker pools (respects `WORKER_MASK`, detected big
+/// cores on heterogeneous hosts, and `available_parallelism` on homogeneous hosts).
+pub fn worker_concurrency() -> usize {
+    if let Some(m) = WORKER_MASK.get() {
+        return m.len().max(1);
+    }
+    if !is_disabled() {
+        if let Some(bc) = detect_big_cores() {
+            if let Ok(allowed) = current_thread_affinity() {
+                let n = bc.cpus.iter().filter(|c| allowed.contains(c)).count();
+                if n > 0 {
+                    return n;
+                }
+            }
+            if !bc.cpus.is_empty() {
+                return bc.cpus.len();
+            }
+        }
+    }
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).max(1)
+}
+
+#[inline]
+fn is_reserved_little_core(c: usize) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // GB10 dedicated split-cluster Cortex-A725 RDMA proxy cores.
+        matches!(c, 3 | 4 | 13 | 14)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = c;
+        false
+    }
+}
+
+/// Detect non-big ("little" / efficiency) cores on heterogeneous ARM big.LITTLE hosts, excluding
+/// dedicated A725 RDMA proxy cores (`3, 4, 13, 14`) on `aarch64` so low-frequency background
+/// threads never contend with RDMA proxies or wake idle 3.9 GHz Cortex-X925 cores.
+pub fn detect_little_background_cores() -> Option<Vec<usize>> {
+    let bc = detect_big_cores()?;
+    let online = parse_cpu_list(&std::fs::read_to_string("/sys/devices/system/cpu/online").ok()?)?;
+    // Prefer the process launch mask captured before `apply_for_serve` / per-core pinning narrowed
+    // individual threads (otherwise a thread spawned from a single-core GPU launch thread would
+    // see only `[9]` and find zero little cores).
+    let allowed: Vec<usize> = match LAUNCH_MASK.get() {
+        Some(m) => m.clone(),
+        None => current_thread_affinity().ok()?,
+    };
+    let little: Vec<usize> = online
+        .into_iter()
+        .filter(|&c| !bc.cpus.contains(&c) && allowed.contains(&c) && !is_reserved_little_core(c))
+        .collect();
+    if little.is_empty() { None } else { Some(little) }
+}
+
+/// Pin a single-box (TP=1) GPU launch / scheduler thread to its dedicated big core on
+/// heterogeneous `aarch64` hosts (e.g., GB10 Cluster-0 Cortex-X925 core `5` or `9`).
+///
+/// On non-`aarch64` (`x86_64` RTX workstations), single-GPU TP=1 leaves launch-thread placement
+/// to the OS scheduler (avoiding GB10 core-ID assumptions and small-CPU `EINVAL`), while multi-GPU
+/// TP paths continue calling `crate::net::pin_thread` directly so single-host IPC rank spreading
+/// remains unaffected.
+pub fn pin_tp1_launch_core(core: i32) -> bool {
+    if is_disabled() {
+        return true;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::net::pin_thread(core)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = core;
+        true
+    }
+}
+
+/// Pin a low-frequency background housekeeping thread (e.g., 4 Hz thermal sampler) to efficiency
+/// cores on heterogeneous hosts so it never wakes an idle big Cortex-X925 core. No-op when
+/// `--cpu-affinity off` or on homogeneous CPUs.
+pub fn pin_little_background() {
+    if is_disabled() {
+        return;
+    }
+    if let Some(cpus) = detect_little_background_cores() {
+        let _ = pin_current_thread(&cpus);
+    }
+}
+
 fn filter_excluded(cpus: Vec<usize>, exclude: &[usize]) -> Vec<usize> {
-    let kept: Vec<usize> = cpus.iter().copied().filter(|c| !exclude.contains(c)).collect();
-    if kept.is_empty() { cpus } else { kept }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        // Hard-coded GB10 launch-core IDs (e.g. &[5], &[9]) are ARM64-only; keep all big/P-cores
+        // available on hybrid x86_64 hosts.
+        let _ = exclude;
+        return cpus;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let kept: Vec<usize> = cpus.iter().copied().filter(|c| !exclude.contains(c)).collect();
+        if kept.is_empty() { cpus } else { kept }
+    }
 }
 
 /// Cross-family serving helper: resolve `--cpu-affinity <auto|off>`, record the worker mask
@@ -283,10 +420,19 @@ pub fn apply_for_serve(args: &[String], exclude: &[usize], tag: &str) -> Result<
     Ok(Some(mask))
 }
 
+/// True when `--cpu-affinity off` was requested (either recorded via `apply_for_serve` or present
+/// in the global option store). Used by `net::pin_thread` so every family honors `--cpu-affinity off`.
+pub fn is_disabled() -> bool {
+    AFFINITY_DISABLED.load(std::sync::atomic::Ordering::Relaxed)
+        || crate::opts::lookup("cpu-affinity")
+            .and_then(crate::opts::get)
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("off"))
+}
+
 /// Populate `WORKER_MASK` on worker nodes / boot paths where `apply_for_serve` was not already
 /// called (no-op if `--cpu-affinity off` was requested or the mask is already set).
 pub fn ensure_worker_mask(exclude: &[usize]) {
-    if AFFINITY_DISABLED.load(std::sync::atomic::Ordering::Relaxed) || WORKER_MASK.get().is_some() {
+    if is_disabled() || WORKER_MASK.get().is_some() {
         return;
     }
     if let Ok((Some(raw), _)) = resolve(AffinityMode::Auto) {

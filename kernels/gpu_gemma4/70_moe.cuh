@@ -327,8 +327,8 @@ extern "C" __global__ void __launch_bounds__(256) g4_moe_quant_gu(
 // Grid: (M_out / 16, max_grps, 1), block: 128 (4 warps/tile, fixed k-order -> 100% bit-invariant!).
 template <bool IS_GU>
 __device__ __forceinline__ void g4_moe_dec_gemv_body(
-    const uint8_t* __restrict__ Aimg,       // [e_loc, M_out/16, nks, 512 B]
-    const uint8_t* __restrict__ SFA,        // [e_loc, M_out/16, nks, 64 B]
+    const uint8_t* __restrict__ Aimg,       // [e_loc, M_out/16, nks, 512 B] or L1 slab base
+    const uint8_t* __restrict__ SFA,        // [e_loc, M_out/16, nks, 64 B] or L1 slab + sub_off
     const float* __restrict__ out_scale,    // [e_loc * 2] if IS_GU else [e_loc]
     const uint32_t* __restrict__ Bp,        // [max_grps, nks, 64] u32
     const uint32_t* __restrict__ SFB,       // [max_grps, nks, 8] u32
@@ -338,7 +338,8 @@ __device__ __forceinline__ void g4_moe_dec_gemv_body(
     const int* __restrict__ grp_lg,         // [max_grps]
     const int* __restrict__ total_grps,     // [1]
     float* __restrict__ Out,                // [ppad, M_out] f32
-    int M_out, int nks
+    int M_out, int nks,
+    const unsigned long long* __restrict__ exp_byte_offs
 ) {
     const int grp = blockIdx.y;
     if (grp >= total_grps[0]) return;
@@ -354,10 +355,12 @@ __device__ __forceinline__ void g4_moe_dec_gemv_body(
     const int g = lane >> 2, t = lane & 3;
     const int n_tiles_m = M_out >> 4;
 
-    const uint32_t* wt = reinterpret_cast<const uint32_t*>(Aimg)
-        + ((size_t)el * n_tiles_m + mt) * nks * 128;
-    const uint32_t* sfa_base = reinterpret_cast<const uint32_t*>(SFA)
-        + ((size_t)el * n_tiles_m + mt) * nks * 16;
+    const uint32_t* wt = reinterpret_cast<const uint32_t*>(
+        exp_byte_offs ? (Aimg + exp_byte_offs[el]) : (Aimg + (size_t)el * n_tiles_m * nks * 512)
+    ) + (size_t)mt * nks * 128;
+    const uint32_t* sfa_base = reinterpret_cast<const uint32_t*>(
+        exp_byte_offs ? (SFA + exp_byte_offs[el]) : (SFA + (size_t)el * n_tiles_m * nks * 64)
+    ) + (size_t)mt * nks * 16;
     const uint32_t* bp_g = Bp + (size_t)grp * nks * 64;
     const uint32_t* sfb_g = SFB + (size_t)grp * nks * 8;
 
@@ -396,10 +399,11 @@ extern "C" __global__ void __launch_bounds__(128, 6) g4_moe_dec_gemv_gu(
     const uint32_t* __restrict__ Bp, const uint32_t* __restrict__ SFB,
     const int* __restrict__ ecnt, const int* __restrict__ poff,
     const int* __restrict__ grp_el, const int* __restrict__ grp_lg, const int* __restrict__ total_grps,
-    float* __restrict__ Out, int M_out, int nks
+    float* __restrict__ Out, int M_out, int nks,
+    const unsigned long long* __restrict__ exp_byte_offs
 ) {
     G4_PDL_ENTRY();
-    g4_moe_dec_gemv_body<true>(Aimg, SFA, out_scale, Bp, SFB, ecnt, poff, grp_el, grp_lg, total_grps, Out, M_out, nks);
+    g4_moe_dec_gemv_body<true>(Aimg, SFA, out_scale, Bp, SFB, ecnt, poff, grp_el, grp_lg, total_grps, Out, M_out, nks, exp_byte_offs);
 }
 
 extern "C" __global__ void __launch_bounds__(128, 6) g4_moe_dec_gemv_dn(
@@ -407,10 +411,11 @@ extern "C" __global__ void __launch_bounds__(128, 6) g4_moe_dec_gemv_dn(
     const uint32_t* __restrict__ Bp, const uint32_t* __restrict__ SFB,
     const int* __restrict__ ecnt, const int* __restrict__ poff,
     const int* __restrict__ grp_el, const int* __restrict__ grp_lg, const int* __restrict__ total_grps,
-    float* __restrict__ Out, int M_out, int nks
+    float* __restrict__ Out, int M_out, int nks,
+    const unsigned long long* __restrict__ exp_byte_offs
 ) {
     G4_PDL_ENTRY();
-    g4_moe_dec_gemv_body<false>(Aimg, SFA, out_scale, Bp, SFB, ecnt, poff, grp_el, grp_lg, total_grps, Out, M_out, nks);
+    g4_moe_dec_gemv_body<false>(Aimg, SFA, out_scale, Bp, SFB, ecnt, poff, grp_el, grp_lg, total_grps, Out, M_out, nks, exp_byte_offs);
 }
 
 // Fused GeGLU(gate, up) + per-expert NVFP4 quant+pack into `(Bp_dn, SFB_dn)`.
@@ -617,8 +622,8 @@ extern "C" __global__ void __launch_bounds__(256) g4_moe_pf_scatter(
 // Grid: (max_tiles, M_out.div_ceil(128), 1), block: 256, smem: 36,864 B (2 CTAs/SM!).
 template <bool IS_GU, bool OUT_BF16>
 __device__ __forceinline__ void g4_moe_pf_gemm_body(
-    const uint8_t* __restrict__ Aimg,       // [e_loc, M_out/16, nks, 512 B]
-    const uint8_t* __restrict__ SFA,        // [e_loc, M_out/16, nks, 64 B]
+    const uint8_t* __restrict__ Aimg,       // [e_loc, M_out/16, nks, 512 B] or Tideway base
+    const uint8_t* __restrict__ SFA,        // [e_loc, M_out/16, nks, 64 B] or Tideway + sub_off
     const float* __restrict__ out_scale,    // [e_loc * 2] if IS_GU else [e_loc]
     const uint32_t* __restrict__ Bp,        // [total_grps, nks, 64] u32
     const uint32_t* __restrict__ SFB,       // [total_grps, nks, 8] u32
@@ -628,7 +633,8 @@ __device__ __forceinline__ void g4_moe_pf_gemm_body(
     const int* __restrict__ tmap_bn,        // [max_tiles]
     const int* __restrict__ total_tiles,    // [1]
     void* __restrict__ OutVoid,             // [ppad, M_out] bf16 or f32
-    int M_out, int K
+    int M_out, int K,
+    const unsigned long long* __restrict__ exp_byte_offs
 ) {
     const int tidx = blockIdx.x;
     if (tidx >= total_tiles[0]) return;
@@ -643,8 +649,12 @@ __device__ __forceinline__ void g4_moe_pf_gemm_body(
     const int nks = K >> 6;
     const int n_tiles_m = M_out >> 4;
 
-    const uint32_t* Wt = reinterpret_cast<const uint32_t*>(Aimg) + (size_t)el * n_tiles_m * nks * 128;
-    const uint32_t* SFAw = reinterpret_cast<const uint32_t*>(SFA) + (size_t)el * n_tiles_m * nks * 16;
+    const uint32_t* Wt = reinterpret_cast<const uint32_t*>(
+        exp_byte_offs ? (Aimg + exp_byte_offs[el]) : (Aimg + (size_t)el * n_tiles_m * nks * 512)
+    );
+    const uint32_t* SFAw = reinterpret_cast<const uint32_t*>(
+        exp_byte_offs ? (SFA + exp_byte_offs[el]) : (SFA + (size_t)el * n_tiles_m * nks * 64)
+    );
     const uint32_t* Bp_e = Bp + (size_t)g_base * nks * 64;
     const uint32_t* SFBw_e = SFB + (size_t)g_base * nks * 8;
 
@@ -841,10 +851,11 @@ extern "C" __global__ void __launch_bounds__(256, 2) g4_moe_pf_gemm_gu_bf16(
     const uint32_t* __restrict__ Bp, const uint32_t* __restrict__ SFB,
     const int* __restrict__ ecnt, const int* __restrict__ poff,
     const int* __restrict__ tmap_e, const int* __restrict__ tmap_bn, const int* __restrict__ total_tiles,
-    __nv_bfloat16* __restrict__ Out, int M_out, int K
+    __nv_bfloat16* __restrict__ Out, int M_out, int K,
+    const unsigned long long* __restrict__ exp_byte_offs
 ) {
     G4_PDL_ENTRY();
-    g4_moe_pf_gemm_body<true, true>(Aimg, SFA, out_scale, Bp, SFB, ecnt, poff, tmap_e, tmap_bn, total_tiles, Out, M_out, K);
+    g4_moe_pf_gemm_body<true, true>(Aimg, SFA, out_scale, Bp, SFB, ecnt, poff, tmap_e, tmap_bn, total_tiles, Out, M_out, K, exp_byte_offs);
 }
 
 extern "C" __global__ void __launch_bounds__(256, 2) g4_moe_pf_gemm_dn(
@@ -852,10 +863,11 @@ extern "C" __global__ void __launch_bounds__(256, 2) g4_moe_pf_gemm_dn(
     const uint32_t* __restrict__ Bp, const uint32_t* __restrict__ SFB,
     const int* __restrict__ ecnt, const int* __restrict__ poff,
     const int* __restrict__ tmap_e, const int* __restrict__ tmap_bn, const int* __restrict__ total_tiles,
-    float* __restrict__ Out, int M_out, int K
+    float* __restrict__ Out, int M_out, int K,
+    const unsigned long long* __restrict__ exp_byte_offs
 ) {
     G4_PDL_ENTRY();
-    g4_moe_pf_gemm_body<false, false>(Aimg, SFA, out_scale, Bp, SFB, ecnt, poff, tmap_e, tmap_bn, total_tiles, Out, M_out, K);
+    g4_moe_pf_gemm_body<false, false>(Aimg, SFA, out_scale, Bp, SFB, ecnt, poff, tmap_e, tmap_bn, total_tiles, Out, M_out, K, exp_byte_offs);
 }
 
 // =============================================================================
@@ -951,6 +963,88 @@ extern "C" __global__ void __launch_bounds__(256) g4_moe_combine_post_norm_scala
                 __fmul_rn(__fadd_rn(rv.z, __fmul_rn(__fmul_rn(s.z, inv_p), gp_23.x)), layer_scalar),
                 __fmul_rn(__fadd_rn(rv.w, __fmul_rn(__fmul_rn(s.w, inv_p), gp_23.y)), layer_scalar)
             );
+        }
+    }
+}
+
+// =============================================================================
+// 5. Generic Blob-Tiering Doorbell (`src/moe_tier/blob_tier.rs`, NVFP4 OMMA)
+//    Exact ABI match with `TierDoorbell` (`MAX_DOORBELL_EXPERTS = 1024`).
+// =============================================================================
+#define G4_TIER_MAX_EXPERTS 1024u
+
+struct __align__(64) G4TierDoorbell {
+    unsigned long long req_seq;
+    unsigned long long gpu_seq;
+    unsigned int layer_id;
+    unsigned int n_req;
+    unsigned int _pad0[10];
+
+    unsigned long long ack_seq;
+    unsigned int n_patches;
+    unsigned int abort_flag;
+    unsigned long long down_ack_seq;
+    unsigned int _pad1[10];
+
+    unsigned long long prefetch_seq;
+    unsigned long long gpu_pf_seq;
+    unsigned int prefetch_layer_id;
+    unsigned int n_prefetch;
+    unsigned int _pad2[10];
+
+    unsigned int req_experts[G4_TIER_MAX_EXPERTS];
+    unsigned int patch_eid[G4_TIER_MAX_EXPERTS];
+    unsigned long long patch_gt[G4_TIER_MAX_EXPERTS];
+    unsigned long long patch_up[G4_TIER_MAX_EXPERTS];
+    unsigned long long patch_dn[G4_TIER_MAX_EXPERTS];
+    unsigned int prefetch_experts[G4_TIER_MAX_EXPERTS];
+};
+
+// Grid (1, 1, 1), block (256, 1, 1).
+extern "C" __global__ void __launch_bounds__(256) g4_nv4_tier_doorbell(
+    G4TierDoorbell* __restrict__ db,
+    unsigned int layer_id,
+    const int* __restrict__ grp_el,
+    const int* __restrict__ total_grps,
+    unsigned long long* __restrict__ exp_byte_offs,
+    int e_loc
+) {
+    G4_PDL_ENTRY();
+    const int tid = (int)threadIdx.x;
+    const int n_grps = min(*total_grps, (int)G4_TIER_MAX_EXPERTS);
+    if (n_grps <= 0) return;
+
+    for (int i = tid; i < n_grps; i += (int)blockDim.x) {
+        const int el = grp_el[i];
+        db->req_experts[i] = (unsigned int)((el >= 0 && el < e_loc) ? el : 0);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        const unsigned long long seq = db->gpu_seq + 1ull;
+        db->gpu_seq = seq;
+        db->layer_id = layer_id;
+        db->n_req = (unsigned int)n_grps;
+        asm volatile("st.release.sys.global.u64 [%0], %1;"
+                     :: "l"(&db->req_seq), "l"(seq) : "memory");
+        for (;;) {
+            unsigned long long ack = 0ull;
+            asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
+                         : "=l"(ack) : "l"(&db->ack_seq) : "memory");
+            if (ack >= seq) break;
+            unsigned int ab = 0u;
+            asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
+                         : "=r"(ab) : "l"(&db->abort_flag) : "memory");
+            if (ab != 0u) break;
+        }
+    }
+    __syncthreads();
+
+    const int n_patches = min((int)db->n_patches, (int)G4_TIER_MAX_EXPERTS);
+    for (int i = tid; i < n_patches; i += (int)blockDim.x) {
+        const unsigned int eid = db->patch_eid[i];
+        if ((int)eid < e_loc) {
+            exp_byte_offs[eid] = db->patch_gt[i];
         }
     }
 }

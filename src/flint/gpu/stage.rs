@@ -391,6 +391,7 @@ pub fn try_load(
         q_to_kvh,
         uses_f16_act: meta.uses_f16_act,
         device_bytes: meta.device_bytes,
+        moe_tier: None,
     }))
 }
 

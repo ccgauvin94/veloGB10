@@ -51,3 +51,6 @@ __device__ __forceinline__ __nv_bfloat16 f2b(float x) { return __float2bfloat16(
 #include "gpu_batch/17_kv_sealkv.cuh"
 #include "gpu_batch/18_moe_bf16_fp8.cuh"
 #include "gpu_batch/19_bf12.cuh"
+#include "gpu_batch/20_draft_head_2bit.cuh"
+#include "gpu_batch/21_hidraft.cuh"
+#include "gpu_batch/22_ternary_q2.cuh"

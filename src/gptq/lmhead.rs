@@ -38,7 +38,7 @@ pub fn lmhead(source: &Path, base: &Path, out: &Path, calib: &Path, opts: GptqOp
     let mut hess = gpu.gptq_hess_new(h);
     let normed = gpu.gptq_dev().alloc_zeros::<bf16>(h * opts.seqlen)?;
     let mut pool = Pool::new(gpu.gptq_dev().clone());
-    let mut state = gpu.new_batch_state(1, 1, opts.seqlen);
+    let mut state = gpu.new_batch_state(1, 1, opts.seqlen)?;
     println!("[gptq-lmhead] {} samples × {} tokens; H {}x{}, damp {}, clip {}, rotate {}",
              ns, opts.seqlen, h, h, opts.damp, opts.nclip, opts.rotate);
     for (s, toks) in samples.iter().enumerate() {

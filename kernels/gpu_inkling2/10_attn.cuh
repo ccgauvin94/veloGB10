@@ -105,6 +105,8 @@ __device__ __forceinline__ void ika_attn_prep_body(const InkPrepArgs& a, const i
             __half* cache = (kv ? a.vc : a.kc) + (size_t)(p & a.cap_mask) * 1024 + g * IKA_HD + 4 * lane;
             *reinterpret_cast<__half2*>(cache) = __floats2half2_rn(v0, v1);
             *reinterpret_cast<__half2*>(cache + 2) = __floats2half2_rn(v2, v3);
+        } else if ((uintptr_t)sc_buf == IKA_NVFP4_SENTINEL) {
+            ika_write_kv_nvfp4(kv ? a.vc : a.kc, (unsigned)(p & a.cap_mask), 1024 / IKA_HD, g, lane, v0, v1, v2, v3);
         } else {
             const float amax = ika_wmax(fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))));
             const float sc = fmaxf(amax * (1.0f / 448.0f), 1e-12f);
@@ -179,7 +181,8 @@ __device__ __forceinline__ void ika_attn_body(const InkAttnArgs& a, const int ns
     const int lo = (int)max((long long)kmin, cs);
     const int hi = (int)min((long long)P1 + 1, cs + a.chunk);       // exclusive
     const float scale = rsqrtf((float)IKA_HD);
-    const bool fp8_kv = a.ks != nullptr;
+    const bool fp16_kv = a.ks == nullptr;
+    const bool nvfp4_kv = (uintptr_t)a.ks == IKA_NVFP4_SENTINEL;
 
     float m_run[IKA_QPW], l_run[IKA_QPW], acc[IKA_QPW][4];
     #pragma unroll
@@ -232,14 +235,16 @@ __device__ __forceinline__ void ika_attn_body(const InkAttnArgs& a, const int ns
             *reinterpret_cast<__half2*>(dstV + r * IKA_HD + 4 * w4 + 2) = v23;
         }
     };
-    if (!fp8_kv && kb0 < hi) stage_kv_fp16(kb0, 0);
+    if (fp16_kv && kb0 < hi) stage_kv_fp16(kb0, 0);
     int stage = 0;
     for (int kb = kb0; kb < hi; kb += IKA_SUB, stage ^= 1) {
         const bool has_next = (kb + IKA_SUB) < hi;
-        if (!fp8_kv) {
+        if (fp16_kv) {
             if (has_next) stage_kv_fp16(kb + IKA_SUB, stage ^ 1);
             if (has_next) asm volatile("cp.async.wait_group 1;" ::: "memory");
             else asm volatile("cp.async.wait_group 0;" ::: "memory");
+        } else if (nvfp4_kv) {
+            ika_stage_kv_nvfp4<IKA_KSTR, IKA_HD, 256>(stage ? sK1 : sK0, stage ? sV1 : sV0, a.kc, a.vc, a.cap_mask, 1024 / IKA_HD, kvh, kb, lo, hi);
         } else {
             stage_kv_fp8(kb, stage);
         }

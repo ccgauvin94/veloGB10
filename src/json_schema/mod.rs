@@ -72,6 +72,16 @@ const MAX_DEPTH: usize = 12;
 
 const SUPPORTED_LIST: &str = "type/properties/required/enum/items/minItems/maxItems/minLength/maxLength/minimum/maximum/exclusiveMinimum/exclusiveMaximum/additionalProperties";
 
+/// Non-constraining JSON Schema metadata annotations emitted by Pydantic, Zod, and OpenAI SDKs.
+/// Safe to accept and ignore across every schema type without weakening validation.
+const META_KEYWORDS: &[&str] = &[
+    "title",
+    "description",
+    "default",
+    "$schema",
+    "examples",
+];
+
 /// Every keyword V1 knows about. Anything else (including the explicitly-unsupported list in the
 /// module docs) is refused by name.
 const KNOWN_KEYWORDS: &[&str] = &[
@@ -244,6 +254,8 @@ fn build_mask(schema: &Value, depth: usize, via: &str) -> Result<SchemaMask, Str
         vocab_size: 0,
         words: 0,
         defer_until: None,
+        optional_open: None,
+        defer_start_union: Mutex::new(None),
         source_rf: None,
         max_ws: max_ws_run(),
     };

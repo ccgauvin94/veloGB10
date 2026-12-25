@@ -307,7 +307,11 @@ impl StreamParser {
                             if let Some(call) = parse_one_call(&body, &self.cat) {
                                 self.calls_emitted += 1;
                                 out.push(Event::Call(call));
+                            } else if !body.trim().is_empty() {
+                                out.push(Event::Content(format!("{CALL_OPEN}{body}{CALL_CLOSE}")));
                             }
+                        } else if !body.trim().is_empty() {
+                            out.push(Event::Content(format!("{CALL_OPEN}{body}{CALL_CLOSE}")));
                         }
                     } else {
                         break;
@@ -338,7 +342,11 @@ impl StreamParser {
                     if let Some(call) = parse_one_call(&rem, &self.cat) {
                         self.calls_emitted += 1;
                         out.push(Event::Call(call));
+                    } else if !rem.trim().is_empty() {
+                        out.push(Event::Content(format!("{CALL_OPEN}{rem}")));
                     }
+                } else if !rem.trim().is_empty() {
+                    out.push(Event::Content(format!("{CALL_OPEN}{rem}")));
                 }
             }
         }

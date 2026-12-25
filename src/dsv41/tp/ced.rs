@@ -842,14 +842,16 @@ struct CandRows { row0: usize, n: usize, bm: crate::dsv41::fwd::dev::Buf, pos: c
 /// the memory pool instead of ~100 small ones scattered between transient allocations, and `bytes` is what it holds.
 pub struct TpSnap {
     pub pos: usize,
+    /// `PFXPOOL2`: when `Some(pid)`, compressed KV groups `[0..g_start)` live in `pid`'s ancestor chain.
+    pub parent_id: Option<u32>,
     pub kind: crate::dsv41::ced::schedule::StateKind,
     pub hist: Vec<u32>,
     pub vl_types: Vec<i8>,
     mem: crate::dsv41::fwd::dev::Buf,
     /// per layer: (ring q offset, ring s offset)
     rings: Vec<(usize, usize)>,
-    /// per KV source: (layer, groups, kv offset, index-K q offset, index-K s offset, frontier (a, b) offsets)
-    srcs: Vec<(usize, usize, usize, usize, usize, Option<(usize, usize)>)>,
+    /// per KV source: (layer, g_start, total_groups, kv offset, index-K q offset, index-K s offset, frontier (a, b) offsets)
+    srcs: Vec<(usize, usize, usize, usize, usize, usize, Option<(usize, usize)>)>,
     pub bytes: usize,
     /// leg CE3: a prompt-end state's DSpark taps (the prompt's last `min(pos, TAP_ROWS)` rows, as the taps buffer holds them),
     /// set by the serve program when it takes the state right after the prompt's last prefill call
@@ -866,6 +868,12 @@ impl TpSnap {
 impl TpModel<'_> {
     /// Snapshot lane `lane` (device copies on the stream into one allocation).
     pub fn snapshot(&mut self, lane: usize) -> Result<TpSnap> {
+        self.snapshot_from(lane, None)
+    }
+
+    /// `PFXPOOL2` snapshot: shares compressed KV groups `[0..parent_ng)` from `parent` (if provided)
+    /// while capturing leaf SWA rings, compressor frontiers, and delta compressed groups `[parent_ng..n_groups)`.
+    pub fn snapshot_from(&mut self, lane: usize, parent: Option<(u32, &TpSnap)>) -> Result<TpSnap> {
         let g = self.f.g;
         let ln = &self.lanes[lane];
         let a256 = |n: usize| (n + 255) / 256 * 256;
@@ -874,25 +882,34 @@ impl TpModel<'_> {
         let rings: Vec<(usize, usize)> = ln.win.iter().map(|w| (at(w.ring_q.bytes), at(w.ring_s.bytes))).collect();
         let mut keys: Vec<usize> = ln.src.keys().copied().collect();
         keys.sort_unstable();
+        let parent_id = parent.map(|(pid, _)| pid);
         let mut srcs = Vec::with_capacity(keys.len());
         for s in keys {
             let st = &ln.src[&s];
             let n = st.n_groups;
-            let (kv, iq, is_) = (at(n * 288), at(n * 64), at(n * 4));
+            let g_start = parent
+                .and_then(|(_, ps)| ps.srcs.iter().find(|&&(pl, ..)| pl == s).map(|&(_, _, pn, ..)| pn))
+                .unwrap_or(0)
+                .min(n);
+            let dn = n - g_start;
+            let (kv, iq, is_) = (at(dn * 288), at(dn * 64), at(dn * 4));
             let front = st.front.as_ref().map(|(a, b)| (at(a.bytes), at(b.bytes)));
-            srcs.push((s, n, kv, iq, is_, front));
+            srcs.push((s, g_start, n, kv, iq, is_, front));
         }
-        let mem = g.buf(off)?;
+        let mem = g.buf(off.max(256))?;
         let base = mem.ptr();
         for (w, &(q, sc)) in ln.win.iter().zip(&rings) {
             g.d2d(base + q as u64, w.ring_q.ptr(), w.ring_q.bytes)?;
             g.d2d(base + sc as u64, w.ring_s.ptr(), w.ring_s.bytes)?;
         }
-        for &(s, n, kv, iq, is_, front) in &srcs {
+        for &(s, g_start, n, kv, iq, is_, front) in &srcs {
             let st = &ln.src[&s];
-            g.d2d(base + kv as u64, st.kv_main.ptr(), n * 288)?;
-            g.d2d(base + iq as u64, st.iq.ptr(), n * 64)?;
-            g.d2d(base + is_ as u64, st.is.ptr(), n * 4)?;
+            let dn = n - g_start;
+            if dn > 0 {
+                g.d2d(base + kv as u64, st.kv_main.ptr() + (g_start * 288) as u64, dn * 288)?;
+                g.d2d(base + iq as u64, st.iq.ptr() + (g_start * 64) as u64, dn * 64)?;
+                g.d2d(base + is_ as u64, st.is.ptr() + (g_start * 4) as u64, dn * 4)?;
+            }
             if let (Some((a, b)), Some((x, y))) = (&st.front, front) {
                 g.d2d(base + x as u64, a.ptr(), a.bytes)?;
                 g.d2d(base + y as u64, b.ptr(), b.bytes)?;
@@ -900,16 +917,42 @@ impl TpModel<'_> {
         }
         g.sync()?;
         let bytes = mem.bytes;
-        let vl_types = if ln.vl_types.is_empty() {
-            Vec::new()
-        } else {
-            ln.vl_types[..ln.vl_types.len().min(ln.pos)].to_vec()
-        };
-        Ok(TpSnap { pos: ln.pos, kind: ln.kind, hist: ln.hist.clone(), vl_types, mem, rings, srcs, bytes, tail: None })
+        let vl_types = snapshot_vl_types(&ln.vl_types, ln.pos);
+        Ok(TpSnap { pos: ln.pos, parent_id, kind: ln.kind, hist: ln.hist.clone(), vl_types, mem, rings, srcs, bytes, tail: None })
+    }
+
+    /// Restore ONLY compressed KV/indexer delta groups `[g_start..n)` from `s` into `lane` (no sync).
+    fn restore_kv_groups(&mut self, lane: usize, s: &TpSnap) -> Result<()> {
+        let g = self.f.g;
+        let ln = &mut self.lanes[lane];
+        let base = s.mem.ptr();
+        for &(l, g_start, n, kv, iq, is_, _) in &s.srcs {
+            let dn = n.saturating_sub(g_start);
+            if dn == 0 { continue; }
+            let st = ln.src.get_mut(&l).context("snapshot source not in the lane")?;
+            g.d2d(st.kv_main.ptr() + (g_start * 288) as u64, base + kv as u64, dn * 288)?;
+            g.d2d(st.iq.ptr() + (g_start * 64) as u64, base + iq as u64, dn * 64)?;
+            g.d2d(st.is.ptr() + (g_start * 4) as u64, base + is_ as u64, dn * 4)?;
+        }
+        Ok(())
+    }
+
+    /// Restore a `PFXPOOL2` ancestor-to-leaf chain of compressed KV groups + leaf SWA rings/frontiers/hash into `lane`.
+    pub fn restore_chain(&mut self, lane: usize, chain: &[&TpSnap], leaf: &TpSnap) -> Result<()> {
+        for &s in chain {
+            self.restore_kv_groups(lane, s)?;
+        }
+        self.restore_non_kv(lane, leaf)
     }
 
     /// Restore a snapshot into lane `lane` (its state becomes the snapshot's; the Engram hash state from the tokens).
     pub fn restore(&mut self, lane: usize, s: &TpSnap) -> Result<()> {
+        self.restore_chain(lane, &[s], s)
+    }
+
+    /// Restore ONLY non-KV-source state (40 SWA rings, frontier rings, `n_groups`, token/VL history, Engram hash)
+    /// from `s` into `lane`, leaving `kv_main`/`iq`/`is` untouched (used by `--kv-pool lazy` active-lane zero-copy forks!).
+    pub fn restore_non_kv(&mut self, lane: usize, s: &TpSnap) -> Result<()> {
         let g = self.f.g;
         let ln = &mut self.lanes[lane];
         let base = s.mem.ptr();
@@ -917,12 +960,12 @@ impl TpModel<'_> {
             g.d2d(w.ring_q.ptr(), base + q as u64, w.ring_q.bytes)?;
             g.d2d(w.ring_s.ptr(), base + sc as u64, w.ring_s.bytes)?;
         }
-        for &(l, n, kv, iq, is_, front) in &s.srcs {
+        for &(l, _g_start, n, _kv, _iq, _is_, front) in &s.srcs {
             let st = ln.src.get_mut(&l).context("snapshot source not in the lane")?;
-            g.d2d(st.kv_main.ptr(), base + kv as u64, n * 288)?;
-            g.d2d(st.iq.ptr(), base + iq as u64, n * 64)?;
-            g.d2d(st.is.ptr(), base + is_ as u64, n * 4)?;
-            if let (Some((a, b)), Some((x, y))) = (&st.front, front) { g.d2d(a.ptr(), base + x as u64, a.bytes)?; g.d2d(b.ptr(), base + y as u64, b.bytes)?; }
+            if let (Some((a, b)), Some((x, y))) = (&st.front, front) {
+                g.d2d(a.ptr(), base + x as u64, a.bytes)?;
+                g.d2d(b.ptr(), base + y as u64, b.bytes)?;
+            }
             st.n_groups = n;
         }
         ln.pos = s.pos;
@@ -948,9 +991,30 @@ impl TpModel<'_> {
     }
 }
 
+/// Slice `vl_types` to `pos`, collapsing all-text (`< 0`) prefixes to `Vec::new()` so
+/// text-only requests restoring a prefix taken before an image never inherit non-empty `vl_types`.
+pub(super) fn snapshot_vl_types(vl_types: &[i8], pos: usize) -> Vec<i8> {
+    let slice = &vl_types[..vl_types.len().min(pos)];
+    if slice.iter().any(|&t| t >= 0) {
+        slice.to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod sp_tests {
     use super::*;
+
+    #[test]
+    fn snapshot_vl_types_collapses_text_only_prefix_before_image() {
+        assert!(snapshot_vl_types(&[], 10).is_empty());
+        // Image starts at position 4; snapshot at position 4 has only text (-1) tokens.
+        let vl = vec![-1, -1, -1, -1, 0, 0, -1];
+        assert!(snapshot_vl_types(&vl, 4).is_empty());
+        // Snapshot at position 6 includes image tokens and preserves the prefix slice.
+        assert_eq!(snapshot_vl_types(&vl, 6), vec![-1, -1, -1, -1, 0, 0]);
+    }
 
     #[test]
     fn sp_row_blocks_align_to_128_and_cover_every_row() {

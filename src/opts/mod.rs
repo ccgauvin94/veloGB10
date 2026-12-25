@@ -254,6 +254,9 @@ fn canon(o: &Opt, v: Option<&str>) -> Result<Option<String>, String> {
         // --draft-vocab is free-form (off|on|N|P%|0.F) but the loader reads it long after the boot:
         // a bad spelling is refused HERE, never silently read as "off" at load time.
         Ty::Text if f == "draft-vocab" => crate::quant::DraftVocab::canonical_text(&need(v)?).map(Some),
+        Ty::Text if f == "cognitive-max-think" => {
+            crate::think_budget::CognitiveMaxThink::canonical_text(&need(v)?).map(Some)
+        }
         Ty::Text | Ty::Path => Ok(Some(need(v)?)),
         Ty::Choice(list) => {
             let v = need(v)?;
@@ -483,6 +486,8 @@ pub const HAND_FLAGS: &[(&str, bool, Vis)] = &[
     ("cached-stage-list", false, Vis::Adv),
     ("cached-stage-remove", false, Vis::Adv),
     ("cached-stage-remove-all", false, Vis::Adv),
+    ("calib-count", true, Vis::Adv),
+    ("calib-start", true, Vis::Adv),
     ("capture-layers", false, Vis::Adv),
     ("chat", false, Vis::Adv),
     ("chat-template", true, Vis::Adv),
@@ -508,16 +513,23 @@ pub const HAND_FLAGS: &[(&str, bool, Vis)] = &[
     ("df2-bake-fp8", false, Vis::Adv),
     ("df2-bake-nvfp4", false, Vis::Adv),
     ("df2-block", true, Vis::Adv),
+    ("df2-cand-sel", true, Vis::Adv),
     ("df2-carry", true, Vis::Adv),
+    ("df2-dtype", true, Vis::Adv),
     ("df2-dual-block", true, Vis::Adv),
+    ("df2-dump-calib", true, Vis::Adv),
     ("df2-edit", true, Vis::Adv),
+    ("df2-full-head", false, Vis::Adv),
     ("df2-k", true, Vis::Adv),
     ("df2-mask-override", true, Vis::Adv),
+    ("df2-norm-tap", true, Vis::Adv),
     ("df2-prose-lane", true, Vis::Adv),
     ("df2-quant-fidelity", false, Vis::Adv),
     ("df2-round-shard", true, Vis::Adv),
     ("df2-step-dump", true, Vis::Adv),
+    ("df2-tap-mode", true, Vis::Adv),
     ("df2-trace", false, Vis::Adv),
+    ("df2-tree", true, Vis::Adv),
     ("df2-tree-adapt", true, Vis::Adv),
     ("df2-tree-pass2", true, Vis::Adv),
     ("dflash-dir", true, Vis::Adv),
@@ -543,6 +555,7 @@ pub const HAND_FLAGS: &[(&str, bool, Vis)] = &[
     ("dump-weights", true, Vis::Adv),
     ("embed", true, Vis::Adv),
     ("embed-from", true, Vis::Adv),
+    ("engram-cache-mib", true, Vis::Adv),
     ("engram-dir", true, Vis::Adv),
     ("engram-force", false, Vis::Adv),
     ("engram-heads", true, Vis::Adv),
@@ -587,6 +600,7 @@ pub const HAND_FLAGS: &[(&str, bool, Vis)] = &[
     ("gen-dflash2-synth", true, Vis::Adv),
     ("gen-dspark-synth", true, Vis::Adv),
     ("gid", true, Vis::Adv),
+    ("glm53-core-view", true, Vis::Adv),
     ("golden", true, Vis::Adv),
     ("gpu", false, Vis::Adv),
     ("gpu-only", false, Vis::Adv),
@@ -598,7 +612,9 @@ pub const HAND_FLAGS: &[(&str, bool, Vis)] = &[
     ("help-advanced", false, Vis::Adv),
     ("help-diag", false, Vis::Adv),
     ("hf-cache", true, Vis::Adv),
+    ("hy4-gen-synth", false, Vis::Adv),
     ("ids", true, Vis::Adv),
+    ("image", true, Vis::Adv),
     ("imatrix", true, Vis::Adv),
     ("in-x", true, Vis::Adv),
     ("inject-delay-us-max", false, Vis::Adv),
@@ -667,6 +683,8 @@ pub const HAND_FLAGS: &[(&str, bool, Vis)] = &[
     ("model-name", true, Vis::Adv),
     ("module", true, Vis::Adv),
     ("mtp-depth", true, Vis::Adv),
+    ("muse-df2-weights", true, Vis::Adv),
+    ("muse-stock-weights", true, Vis::Adv),
     ("net-test", false, Vis::Adv),
     ("ngram", true, Vis::Adv),
     ("ngram-draft", true, Vis::Adv),
@@ -676,8 +694,12 @@ pub const HAND_FLAGS: &[(&str, bool, Vis)] = &[
     ("nll-rows", true, Vis::Adv),
     ("nll-tokens", true, Vis::Adv),
     ("no-chat", false, Vis::Adv),
+    ("no-mtp", false, Vis::Adv),
+    ("no-pdl", false, Vis::Adv),
     ("no-shard-mixers", false, Vis::Adv),
+    ("no-spec", false, Vis::Adv),
     ("no-update-check", false, Vis::Adv),
+    ("no-vision", false, Vis::Adv),
     ("node", false, Vis::Day),
     ("nodes", true, Vis::Adv),
     ("nvfp4-dir", true, Vis::Adv),
@@ -782,6 +804,13 @@ pub const HAND_FLAGS: &[(&str, bool, Vis)] = &[
     ("probe-gemm", false, Vis::Adv),
     ("probe-gemma4-binv", false, Vis::Adv),
     ("probe-gemma4-pack", false, Vis::Adv),
+    ("probe-glm53-cpu", false, Vis::Adv),
+    ("probe-glm53-pack", false, Vis::Adv),
+    ("probe-glm53-shard-plan", false, Vis::Adv),
+    ("probe-hy4-cpu", false, Vis::Adv),
+    ("probe-hy4-gpu", false, Vis::Adv),
+    ("probe-hy4-pack", false, Vis::Adv),
+    ("probe-hy4-shard-plan", false, Vis::Adv),
     ("probe-inkling2-actq", false, Vis::Adv),
     ("probe-inkling2-cpu", false, Vis::Adv),
     ("probe-inkling2-full", false, Vis::Adv),
@@ -799,6 +828,12 @@ pub const HAND_FLAGS: &[(&str, bool, Vis)] = &[
     ("probe-minicpm5-gpu", false, Vis::Adv),
     ("probe-moe", false, Vis::Adv),
     ("probe-moe-gemm", false, Vis::Adv),
+    ("probe-muse-binv", false, Vis::Adv),
+    ("probe-muse-df2", false, Vis::Adv),
+    ("probe-muse-pack", false, Vis::Adv),
+    ("probe-muse-shard-plan", false, Vis::Adv),
+    ("probe-muse-tp-loopback", false, Vis::Adv),
+    ("probe-muse-vision", false, Vis::Adv),
     ("probe-mxfp4", false, Vis::Adv),
     ("probe-mxfp4-fused", false, Vis::Adv),
     ("probe-mxfp4-xchain", false, Vis::Adv),
@@ -840,6 +875,7 @@ pub const HAND_FLAGS: &[(&str, bool, Vis)] = &[
     ("probe-spec-sampling", false, Vis::Adv),
     ("probe-splitk", false, Vis::Adv),
     ("probe-state", false, Vis::Adv),
+    ("probe-tier-io", false, Vis::Adv),
     ("probe-tp-gemv", false, Vis::Adv),
     ("probe-tq", true, Vis::Adv),
     ("probe-verify-m8", false, Vis::Adv),
@@ -918,6 +954,10 @@ pub const HAND_FLAGS: &[(&str, bool, Vis)] = &[
     ("temperature", true, Vis::Adv),
     ("thinking", true, Vis::Day),
     ("thinking-on", false, Vis::Adv),
+    ("tier-io-dir", true, Vis::Adv),
+    ("tier-io-experts", true, Vis::Adv),
+    ("tier-io-mb", true, Vis::Adv),
+    ("tier-io-sec", true, Vis::Adv),
     ("time-widths", true, Vis::Adv),
     ("tmp", true, Vis::Adv),
     ("tokenizer", true, Vis::Adv),
@@ -1017,6 +1057,10 @@ pub const OPTIONAL_VALUE_FLAGS: &[(&str, &str)] = &[
     ("output-prompts", "help --output-prompts [n]; n optional; marked no-value in HAND_FLAGS; listed for the help test"),
     ("probe-bandwidth-sustained", "help --probe-bandwidth-sustained [--seconds N]; the flag itself is no-value (--seconds carries the option)"),
     ("splitk-gemm", "help --splitk-gemm [N]; a REGISTRY IntFlag (bare = on, =N selects); listed for the help test"),
+    ("df2-cand-sel", "help --df2-cand-sel [on|off]; optional arg read via opt_or_arg in nemochonk::serve"),
+    ("df2-norm-tap", "help --df2-norm-tap [on|off]; optional arg read via opt_or_arg in nemochonk::serve"),
+    ("df2-full-head", "help --df2-full-head [on|off]; boolean or optional arg read via opt_or_arg in nemochonk::serve"),
+    ("df2-tree", "help --df2-tree [auto|on|off]; optional arg read via opt_or_arg in nemochonk::serve"),
 ];
 
 /// F9b: the ONE info line for a bare --tp (printed on stderr by main, once, at startup; never on
@@ -1057,8 +1101,12 @@ pub fn unknown_warnings(args: &[String]) -> Vec<String> {
         if after_sep { continue; } // everything after a bare "--" is positional, not an option
         if prev_takes_value { prev_takes_value = false; continue; }
         if a == "--" { after_sep = true; continue; }
-        let Some(body) = a.strip_prefix("--") else { continue };
-        if body.is_empty() || body.contains('=') { continue; }
+        let Some(raw_body) = a.strip_prefix("--") else { continue };
+        let (body, has_eq) = match raw_body.split_once('=') {
+            Some((k, _)) => (k, true),
+            None => (raw_body, false),
+        };
+        if body.is_empty() { continue; }
         let known = lookup(body).is_some() || HAND_FLAGS.iter().any(|(f, _, _)| *f == body);
         if !known {
             if seen.insert(body.to_string()) {
@@ -1073,7 +1121,9 @@ pub fn unknown_warnings(args: &[String]) -> Vec<String> {
             // judged on its own (worst case both warn — every line names a real token).
             continue;
         }
-        prev_takes_value = if let Some(id) = lookup(body) {
+        prev_takes_value = if has_eq {
+            false
+        } else if let Some(id) = lookup(body) {
             !matches!(id.def().ty, Ty::Flag | Ty::Bool)
         } else {
             HAND_FLAGS.iter().any(|(f, v, _)| *f == body && *v)

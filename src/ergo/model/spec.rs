@@ -245,6 +245,8 @@ pub struct ErgoDsparkGpu {
     pub scratch_xq: CudaSlice<u8>,      // [commit_cap * max_k]
     pub scratch_xs: CudaSlice<u8>,      // [commit_cap * (max_k/32 + 4)]
     pub dense_sk_f32: CudaSlice<f32>,   // [DENSE_SK_SCRATCH_FLOATS] (1.0 MiB)
+    /// Optional UMA-HiDraft pre-RoPE FP8 archive (active when `max_seq_len > sliding_window = 32K`).
+    pub hidraft: std::sync::Mutex<Option<crate::hidraft::HidraftRingArchive>>,
 }
 
 impl ErgoDsparkGpu {
@@ -275,6 +277,17 @@ impl ErgoDsparkGpu {
         for r in 0..world {
             fc_splits.push(split_aligned(h, world, r, 16)?);
         }
+
+        let hidraft = crate::hidraft::HidraftRingArchive::new(
+            dev,
+            max_lanes.max(1),
+            nl,
+            dspark_dev.rank.kv_nh,
+            hd,
+            max_seq_len,
+            dspark_dev.cfg.sliding_window.max(32768),
+            crate::hidraft::window_plan(4096),
+        )?;
 
         Ok(Self {
             dev: dspark_dev,
@@ -310,7 +323,64 @@ impl ErgoDsparkGpu {
             scratch_xq: dev.alloc_zeros::<u8>(commit_cap * max_k)?,
             scratch_xs: dev.alloc_zeros::<u8>(commit_cap * (max_k / 32).next_multiple_of(4))?,
             dense_sk_f32: dev.alloc_zeros::<f32>(DENSE_SK_SCRATCH_FLOATS)?,
+            hidraft: std::sync::Mutex::new(hidraft),
         })
+    }
+
+    #[inline]
+    pub fn has_hidraft(&self) -> bool {
+        self.hidraft.lock().unwrap().is_some()
+    }
+
+    pub fn reset_hidraft_lane(&self, lane_id: usize) {
+        if let Some(ref mut hd) = *self.hidraft.lock().unwrap() {
+            hd.reset_lane(lane_id);
+        }
+    }
+
+    pub fn mark_hidraft_incomplete(&self, lane_id: usize) {
+        if let Some(ref mut hd) = *self.hidraft.lock().unwrap() {
+            hd.mark_incomplete(lane_id);
+        }
+    }
+
+    pub fn commit_hidraft_scores(
+        &self,
+        k: &ErgoKernels,
+        s: &crate::ergo::model::forward::ErgoScratch,
+        lane_id: usize,
+        m: usize,
+    ) -> Result<()> {
+        let row_lanes: Vec<(usize, usize)> = (0..m).map(|r| (r, lane_id)).collect();
+        self.commit_hidraft_scores_rows(k, s, &row_lanes)
+    }
+
+    /// Commit decoded/verified HiDraft page scores for explicit `(row, lane_id)` pairs (up to 32 active lanes).
+    pub fn commit_hidraft_scores_rows(
+        &self,
+        k: &ErgoKernels,
+        s: &crate::ergo::model::forward::ErgoScratch,
+        row_lanes: &[(usize, usize)],
+    ) -> Result<()> {
+        let scored = s.hidraft_scored_rows.load(std::sync::atomic::Ordering::Relaxed);
+        if row_lanes.is_empty() || scored == 0 {
+            return Ok(());
+        }
+        if let Some(ref trk) = s.hidraft {
+            let mut guard = self.hidraft.lock().unwrap();
+            if let Some(ref mut hd) = *guard {
+                let commits: Vec<(i32, usize)> = row_lanes
+                    .iter()
+                    .copied()
+                    .filter(|&(row, _)| row < scored)
+                    .map(|(row, lid)| (row as i32, lid))
+                    .collect();
+                if !commits.is_empty() {
+                    hd.commit_scores(&k.dev, k.stream.get(), trk.stage_ptr(), trk.page_stride, &commits)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Lever 2: Project newly committed target taps `[m, 5*H]` via output-row-sharded `fc`
@@ -429,6 +499,23 @@ impl ErgoDsparkGpu {
                 k, st, &self.dev.all_kv_proj, dp(&self.th_bf16), dp(&self.all_kv_f32),
                 all_kv_rows, step, step > 16, dp(&self.scratch_xq), dp(&self.scratch_xs), dp(&self.dense_sk_f32),
             )?;
+            {
+                let guard = self.hidraft.lock().unwrap();
+                if let Some(ref hd_arch) = *guard {
+                    let kv_base = dp(&self.all_kv_f32);
+                    let kn_base = dp(&self.dev.k_norm_all);
+                    for li in 0..nl {
+                        let k_ptr = kv_base + ((li * 2 * kvd) * 4) as u64;
+                        let v_ptr = k_ptr + (kvd * 4) as u64;
+                        let kn_ptr = kn_base + ((li * self.dev.cfg.head_dim) * 4) as u64;
+                        hd_arch.archive_layer_kv(
+                            &k.dev, st, li, step, k_ptr, v_ptr, all_kv_rows, all_kv_rows,
+                            crate::hidraft::HidraftDtype::F32, kn_ptr,
+                            crate::hidraft::HidraftNormDtype::F32, sub_pos, sub_lanes, 0, 0, eps,
+                        )?;
+                    }
+                }
+            }
             k.launch_on(
                 st,
                 "ergo_dspark_ctx_kv_write_all5",
@@ -524,14 +611,39 @@ impl ErgoDsparkGpu {
         let scale = 1.0f32 / (hd as f32).sqrt();
         let st = k.stream.get();
 
+        let eff_ctx_len = {
+            let mut guard = self.hidraft.lock().unwrap();
+            if let Some(ref mut hd_arch) = *guard {
+                let nl = self.kv.num_layers;
+                let kvd_l = rk.kv_nh * hd;
+                let lane_off_elems = lane_id * self.kv.kv_cap * kvd_l;
+                let k_base = dp(&self.kv.k_all);
+                let v_base = dp(&self.kv.v_all);
+                let mut rk_ptrs = Vec::with_capacity(nl);
+                let mut rv_ptrs = Vec::with_capacity(nl);
+                for li in 0..nl {
+                    let off_b = ((li * self.kv.layer_elems + lane_off_elems) * 2) as u64;
+                    rk_ptrs.push(k_base + off_b);
+                    rv_ptrs.push(v_base + off_b);
+                }
+                hd_arch.repack_or_restore_lane(
+                    &k.dev, st, lane_id, ctx_len, &rk_ptrs, &rv_ptrs, None, None,
+                    self.kv.kv_cap, dp(&self.dev.inv_freq), 0.0,
+                    crate::hidraft::HidraftRingOut::Bf16, false,
+                )?.unwrap_or(ctx_len)
+            } else {
+                ctx_len
+            }
+        };
+
         let ml = self.kv.max_lanes.max(1);
         let mut meta = vec![0i32; 3 * blk + 3 * ml + 3];
         for b in 0..blk {
             meta[b] = if b == 0 { anchor_tok as i32 } else { cfg.mask_token_id as i32 };
-            meta[blk + b] = (ctx_len + b) as i32;
+            meta[blk + b] = (eff_ctx_len + b) as i32;
             meta[2 * blk + b] = lane_id as i32;
         }
-        meta[3 * blk + lane_id] = ctx_len as i32;
+        meta[3 * blk + lane_id] = eff_ctx_len as i32;
         meta[3 * blk + ml + lane_id] = 0;
         meta[3 * blk + 2 * ml + lane_id] = blk as i32;
         meta[3 * blk + 3 * ml + 0] = penalties.rep.to_bits() as i32;
@@ -547,11 +659,11 @@ impl ErgoDsparkGpu {
         let lane_blk_len_ptr = lane_ctx_len_ptr + (2 * ml * 4) as u64;
         let pen_bits_ptr = lane_ctx_len_ptr + (3 * ml * 4) as u64;
 
-        let n_splits = if ctx_len >= 8192 {
+        let n_splits = if eff_ctx_len >= 8192 {
             16
-        } else if ctx_len >= 2048 {
+        } else if eff_ctx_len >= 2048 {
             8
-        } else if ctx_len >= 512 {
+        } else if eff_ctx_len >= 512 {
             4
         } else {
             1
@@ -1115,17 +1227,47 @@ impl ErgoDsparkGpu {
     }
 }
 
+/// BudgetSpec (`arXiv:2612.17739`): discrete CUDA-graph / MMA-tile verify buckets for `ergo`.
+#[inline]
+pub fn ergo_ceil_bucket(m: usize) -> usize {
+    const BUCKETS: [usize; 6] = [1, 2, 4, 8, 12, 16];
+    for &b in &BUCKETS {
+        if m <= b {
+            return b;
+        }
+    }
+    m
+}
+
+/// Per-lane n-gram suffix copy table, `SpecGuard` rolling acceptance, and BudgetSpec per-depth
+/// empirical calibration `cal_j[0..8]` (`F`-measurable from prior rounds).
+#[derive(Clone, Debug)]
+struct ErgoLaneSpecState {
+    ngram_index: HashMap<[u32; 4], (usize, Option<usize>)>,
+    history: Vec<u32>,
+    ema_accept: f32,
+    ema_cal_j: [f32; 8],
+    cooldown: usize,
+}
+
+impl Default for ErgoLaneSpecState {
+    fn default() -> Self {
+        Self {
+            ngram_index: HashMap::new(),
+            history: Vec::new(),
+            ema_accept: 0.65,
+            ema_cal_j: [1.0; 8],
+            cooldown: 0,
+        }
+    }
+}
+
 /// Fast CPU Suffix-Draft + Copy-Span / Copy-Record engine (Wave B cross-family parity + Lever 5A
 /// `M=16` hybrid copy-span bypass before DSpark!) plus `SpecGuard` adaptive acceptance governor.
 pub struct ErgoSpecController {
     pub dspark: Option<ErgoDsparkGpu>,
     pub suffix_enabled: bool,
-    /// Rolling 4-gram index mapping key -> (most_recent_next_pos, prior_next_pos).
-    ngram_index: HashMap<[u32; 4], (usize, Option<usize>)>,
-    history: Vec<u32>,
-    /// SpecGuard rolling acceptance EMA (pauses drafting for `cooldown` rounds if EMA < 0.12).
-    ema_accept: f32,
-    cooldown: usize,
+    lanes: Vec<ErgoLaneSpecState>,
 }
 
 impl ErgoSpecController {
@@ -1133,35 +1275,50 @@ impl ErgoSpecController {
         Self {
             dspark,
             suffix_enabled,
-            ngram_index: HashMap::new(),
-            history: Vec::new(),
-            ema_accept: 0.65,
-            cooldown: 0,
+            lanes: vec![ErgoLaneSpecState::default()],
         }
     }
 
+    fn lane_mut(&mut self, lane_id: usize) -> &mut ErgoLaneSpecState {
+        if lane_id >= self.lanes.len() {
+            self.lanes.resize_with(lane_id + 1, ErgoLaneSpecState::default);
+        }
+        &mut self.lanes[lane_id]
+    }
+
     pub fn reset_sequence(&mut self, prompt: &[u32]) {
-        self.ngram_index.clear();
-        self.history.clear();
-        self.ema_accept = 0.65;
-        self.cooldown = 0;
-        self.record_tokens(prompt);
+        self.reset_lane_sequence(0, prompt);
+    }
+
+    pub fn reset_lane_sequence(&mut self, lane_id: usize, prompt: &[u32]) {
+        let st = self.lane_mut(lane_id);
+        st.ngram_index.clear();
+        st.history.clear();
+        st.ema_accept = 0.65;
+        st.ema_cal_j = [1.0; 8];
+        st.cooldown = 0;
+        self.record_lane_tokens(lane_id, prompt);
     }
 
     pub fn record_tokens(&mut self, toks: &[u32]) {
+        self.record_lane_tokens(0, toks);
+    }
+
+    pub fn record_lane_tokens(&mut self, lane_id: usize, toks: &[u32]) {
+        let st = self.lane_mut(lane_id);
         for &t in toks {
-            let idx = self.history.len();
-            self.history.push(t);
+            let idx = st.history.len();
+            st.history.push(t);
             if idx >= 3 {
                 let key = [
-                    self.history[idx - 3],
-                    self.history[idx - 2],
-                    self.history[idx - 1],
-                    self.history[idx],
+                    st.history[idx - 3],
+                    st.history[idx - 2],
+                    st.history[idx - 1],
+                    st.history[idx],
                 ];
                 let next_pos = idx + 1;
-                let prev = self.ngram_index.get(&key).map(|&(latest, _)| latest);
-                self.ngram_index.insert(key, (next_pos, prev));
+                let prev = st.ngram_index.get(&key).map(|&(latest, _)| latest);
+                st.ngram_index.insert(key, (next_pos, prev));
             }
         }
     }
@@ -1170,24 +1327,34 @@ impl ErgoSpecController {
     /// `6` when bypassing DSpark so only genuine verbatim repeats skip neural drafting!), requiring
     /// at least `min_k` contiguous tokens.
     pub fn propose_suffix_copy_min(&self, max_k: usize, min_k: usize, ngram_len: usize) -> Option<Vec<u32>> {
+        self.propose_lane_suffix_copy_min(0, max_k, min_k, ngram_len)
+    }
+
+    pub fn propose_lane_suffix_copy_min(
+        &self,
+        lane_id: usize,
+        max_k: usize,
+        min_k: usize,
+        ngram_len: usize,
+    ) -> Option<Vec<u32>> {
+        let st = self.lanes.get(lane_id)?;
         let ng = ngram_len.max(4);
-        if !self.suffix_enabled || self.history.len() < ng + 4 || max_k == 0 {
+        if !self.suffix_enabled || st.history.len() < ng + 4 || max_k == 0 {
             return None;
         }
-        let n = self.history.len();
+        let n = st.history.len();
         let key = [
-            self.history[n - 4],
-            self.history[n - 3],
-            self.history[n - 2],
-            self.history[n - 1],
+            st.history[n - 4],
+            st.history[n - 3],
+            st.history[n - 2],
+            st.history[n - 1],
         ];
-        let &(latest, prior) = self.ngram_index.get(&key)?;
+        let &(latest, prior) = st.ngram_index.get(&key)?;
         let pos = if latest < n { latest } else { prior? };
         if pos < ng || pos >= n - 1 {
             return None;
         }
-        // Verify full `ngram_len` prefix match (`pos` is the index immediately AFTER the matched 4-gram).
-        if ng > 4 && self.history[pos - ng..pos] != self.history[n - ng..n] {
+        if ng > 4 && st.history[pos - ng..pos] != st.history[n - ng..n] {
             return None;
         }
         let avail = (n - 1 - pos).min(max_k);
@@ -1195,7 +1362,7 @@ impl ErgoSpecController {
             return None;
         }
         SPEC_COPY_HITS.fetch_add(1, Ordering::Relaxed);
-        Some(self.history[pos..pos + avail].to_vec())
+        Some(st.history[pos..pos + avail].to_vec())
     }
 
     /// Propose up to `max_k` copy-span tokens (minimum 2 tokens, 4-gram match).
@@ -1203,10 +1370,19 @@ impl ErgoSpecController {
         self.propose_suffix_copy_min(max_k, 2, 4)
     }
 
+    pub fn propose_lane_suffix_copy(&self, lane_id: usize, max_k: usize) -> Option<Vec<u32>> {
+        self.propose_lane_suffix_copy_min(lane_id, max_k, 2, 4)
+    }
+
     /// SpecGuard check: returns `false` if rolling acceptance dropped too low (cooldown active).
     pub fn allow_spec(&mut self) -> bool {
-        if self.cooldown > 0 {
-            self.cooldown -= 1;
+        self.allow_lane_spec(0)
+    }
+
+    pub fn allow_lane_spec(&mut self, lane_id: usize) -> bool {
+        let st = self.lane_mut(lane_id);
+        if st.cooldown > 0 {
+            st.cooldown -= 1;
             SPEC_GATED_ROUNDS.fetch_add(1, Ordering::Relaxed);
             return false;
         }
@@ -1215,16 +1391,100 @@ impl ErgoSpecController {
 
     /// Record round outcome and update SpecGuard EMA.
     pub fn observe_round(&mut self, drafted: usize, accepted: usize) {
+        self.observe_lane_round(0, drafted, accepted);
+    }
+
+    pub fn observe_lane_round(&mut self, lane_id: usize, drafted: usize, accepted: usize) {
         SPEC_ROUNDS.fetch_add(1, Ordering::Relaxed);
         SPEC_DRAFTED.fetch_add(drafted as u64, Ordering::Relaxed);
         SPEC_ACCEPTED.fetch_add(accepted as u64, Ordering::Relaxed);
         if drafted > 0 {
+            let st = self.lane_mut(lane_id);
             let rate = (accepted as f32 / drafted as f32).min(1.0);
-            self.ema_accept = 0.85 * self.ema_accept + 0.15 * rate;
-            if self.ema_accept < 0.12 {
-                self.cooldown = 4;
-                self.ema_accept = 0.35;
+            st.ema_accept = 0.85 * st.ema_accept + 0.15 * rate;
+            // BudgetSpec per-depth empirical acceptance EMA (updates only observed slots `0..=accepted.min(drafted-1)`).
+            let obs_end = (accepted + 1).min(drafted).min(st.ema_cal_j.len());
+            for j in 0..obs_end {
+                let hit = if j < accepted { 1.0f32 } else { 0.0f32 };
+                st.ema_cal_j[j] = (0.85 * st.ema_cal_j[j] + 0.15 * hit).clamp(0.20, 1.25);
+            }
+            if st.ema_accept < 0.12 {
+                st.cooldown = 4;
+                st.ema_accept = 0.35;
             }
         }
+    }
+
+    /// BudgetSpec (`arXiv:2612.17739`): select verify draft count `k <= max_k` for `lane_id`
+    /// using per-depth calibrated survival and snapping free padding slots inside the active
+    /// CUDA-graph bucket `G = ergo_ceil_bucket(1 + k)` at 0 ms extra verify cost.
+    pub fn choose_budgetspec_draft_k(
+        &self,
+        lane_id: usize,
+        conf_probs: &[f32],
+        max_k: usize,
+        min_marginal_p: f32,
+    ) -> usize {
+        let lim = conf_probs.len().min(max_k).min(8);
+        if lim == 0 {
+            return 0;
+        }
+        let cals = self
+            .lanes
+            .get(lane_id)
+            .map(|s| s.ema_cal_j)
+            .unwrap_or([1.0; 8]);
+        let mut surv = 1.0f32;
+        let mut k = 0usize;
+        let mut env = 1.25f32;
+        for j in 0..lim {
+            env = env.min(cals[j]);
+            let p_hat = (conf_probs[j].clamp(0.0, 1.0) * env).clamp(0.0, 0.995);
+            let next_s = surv * p_hat;
+            if next_s >= min_marginal_p {
+                surv = next_s;
+                k += 1;
+            } else {
+                break;
+            }
+        }
+        // Fill free padding slots inside the executed CUDA-graph bucket `G = ergo_ceil_bucket(1 + k)`.
+        let bucket_k = ergo_ceil_bucket(1 + k).saturating_sub(1).min(lim);
+        while k < bucket_k {
+            env = env.min(cals[k]);
+            let p_hat = (conf_probs[k].clamp(0.0, 1.0) * env).clamp(0.0, 0.995);
+            let next_s = surv * p_hat;
+            if next_s >= 0.05 {
+                surv = next_s;
+                k += 1;
+            } else {
+                break;
+            }
+        }
+        k
+    }
+}
+
+#[cfg(test)]
+mod budgetspec_tests {
+    use super::*;
+
+    #[test]
+    fn ergo_budgetspec_bucket_padding_and_per_depth_cal() {
+        assert_eq!(ergo_ceil_bucket(1), 1);
+        assert_eq!(ergo_ceil_bucket(3), 4);
+        assert_eq!(ergo_ceil_bucket(5), 8);
+        assert_eq!(ergo_ceil_bucket(9), 12);
+        let mut ctrl = ErgoSpecController::new(None, false);
+        // 4 drafts above 0.40 -> 1 + 4 = 5 rows sits in M=8 bucket -> fills free padding to k=7 (8 rows)!
+        let probs = [0.90f32, 0.85, 0.80, 0.75, 0.40, 0.60, 0.60, 0.50];
+        let k_fresh = ctrl.choose_budgetspec_draft_k(0, &probs, 8, 0.40);
+        assert_eq!(k_fresh, 7, "expected free padding fill into M=8 bucket, got {k_fresh}");
+        // Observe repeated rejection at depth 1 -> per-depth cal_j tightens k cleanly.
+        for _ in 0..20 {
+            ctrl.observe_lane_round(0, 7, 1);
+        }
+        let k_tight = ctrl.choose_budgetspec_draft_k(0, &probs, 8, 0.40);
+        assert!(k_tight < k_fresh, "degraded per-depth cal_j must tighten k: {k_tight} vs {k_fresh}");
     }
 }

@@ -96,7 +96,7 @@ impl GpuModel {
         // needs 4 GDN state slots, state has 3" (B25). Size for the WIDEST verify this harness can
         // issue: ckpt_slot + MAX_VERIFY - 1 slots, plus one spare. (An earlier 1-slot state made
         // the rollback memcpy read past the allocation -> CUDA_ERROR_INVALID_VALUE, since 8ec059b.)
-        let mut state = self.new_batch_state(1, 2 + MAX_VERIFY, kv_stride);
+        let mut state = self.new_batch_state(1, 2 + MAX_VERIFY, kv_stride).expect("alloc batch state");
         // best-of-runs per phase (each run re-times every phase in the same order)
         let mut agg: Vec<(String, f64)> = Vec::new();
         for _ in 0..runs {
@@ -122,7 +122,7 @@ impl GpuModel {
         let _spin = crate::host_wait::SpinScope::new(); // CPUIDLE: policy timings see the exact (spin) path
         let h = self.mtp_hidden_width();
         let _nkv = self.cfg.num_kv_heads; let hd = self.cfg.head_dim;
-        let mut bufs = self.new_decode_buffers(3);
+        let mut bufs = self.new_decode_buffers(3).expect("alloc decode buffers");
         let mut mtp_kc = self.dev.alloc_zeros::<half::bf16>(self.mtp_kc_elems(kv_stride)).unwrap();
         let mut mtp_vc = self.dev.alloc_zeros::<half::bf16>(self.mtp_kv_heads() * kv_stride * hd).unwrap();
         self.dev.memset_zeros(&mut mtp_kc).unwrap();
@@ -222,7 +222,7 @@ impl GpuModel {
         let h = self.mtp_hidden_width();
         let plen = prompt.len();
         let _nkv = self.cfg.num_kv_heads; let hd = self.cfg.head_dim;
-        let mut bufs = self.new_decode_buffers(3);
+        let mut bufs = self.new_decode_buffers(3).expect("alloc decode buffers");
 
         let mut mtp_kc = self.dev.alloc_zeros::<half::bf16>(self.mtp_kc_elems(kv_stride)).unwrap();
         let mut mtp_vc = self.dev.alloc_zeros::<half::bf16>(self.mtp_kv_heads() * kv_stride * hd).unwrap();
@@ -699,7 +699,7 @@ impl GpuModel {
                 "bench_mtp_steps: plen {} + max_new {} + depth {} + 8 exceeds kv_stride {} — \
                  raise the stride (see run_bench_tau's floor) or shrink the cell",
                 plen, max_new, depth, kv_stride);
-        let bufs = self.new_decode_buffers(3);
+        let bufs = self.new_decode_buffers(3).expect("alloc decode buffers");
         let nkv = self.cfg.num_kv_heads; let hd = self.cfg.head_dim;
         let mut mtp_kc = self.dev.alloc_zeros::<half::bf16>(self.mtp_kc_elems(kv_stride)).unwrap();
         let mut mtp_vc = self.dev.alloc_zeros::<half::bf16>(self.mtp_kv_heads() * kv_stride * hd).unwrap();
@@ -769,7 +769,7 @@ impl GpuModel {
 
         // Lockstep greedy ground-truth on slot 1: advanced in parallel with the MTP loop so the
         // emitted MTP token stream can be compared against clean sequential greedy (the lossless gate).
-        let mut bufs2 = self.new_decode_buffers(2);
+        let mut bufs2 = self.new_decode_buffers(2).expect("alloc decode buffers");
         self.dev.htod_sync_copy_into(&[1i32, 0], &mut bufs2.slot_ids_dev).unwrap();
         self.dev.synchronize().unwrap();
         let mut seq_tokens = vec![a0];
@@ -952,7 +952,7 @@ impl GpuModel {
                        M: usize, max_new: usize, max_seq_len: usize) -> (Vec<u32>, f32) {
         let v = self.cfg.vocab_size;
         let plen = prompt.len();
-        let mut bufs = self.new_decode_buffers(M);
+        let mut bufs = self.new_decode_buffers(M).expect("alloc decode buffers");
         // ---- prefill (uniform batched; all M slots identical) ----
         let mut last = vec![0u32; M];
         for (t, &tok) in prompt.iter().enumerate() {

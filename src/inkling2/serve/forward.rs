@@ -14,6 +14,8 @@ pub struct Job<'a> {
     /// The preprocessed images and their spans in `prompt` (None: text only, or a forward without vision).
     pub vision: Option<std::sync::Arc<crate::inkling2::vision::serve::VisionReq>>,
     pub max_new: usize,
+    pub min_tokens: usize,
+    pub ignore_eos: bool,
     pub temperature: f32,
     pub top_p: f32,
     pub min_p: f32,
@@ -26,6 +28,10 @@ pub struct Job<'a> {
     pub schema: Option<std::sync::Arc<crate::json_schema::SchemaMask>>,
     /// Populated by the forward on prefix-cache hit (for `usage.prompt_tokens_details.cached_tokens`).
     pub cached_tokens: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    /// Requested exact full-vocab `T=1.0` logprobs (`Some(top_n)` with `0..=20`, `None` = zero overhead).
+    pub logprobs: Option<u8>,
+    /// Sidecar queue populated by the forward immediately before emitting each token when `logprobs.is_some()`.
+    pub logprobs_sink: Option<std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<crate::request_opts::TokenLogprob>>>>,
 }
 
 impl<'a> Job<'a> {
@@ -35,6 +41,8 @@ impl<'a> Job<'a> {
             image_splices: &r.image_splices,
             vision: r.vision.clone(),
             max_new,
+            min_tokens: 0,
+            ignore_eos: false,
             temperature,
             top_p,
             min_p: 0.0,
@@ -46,6 +54,8 @@ impl<'a> Job<'a> {
             think_budget: None,
             schema: None,
             cached_tokens: None,
+            logprobs: None,
+            logprobs_sink: None,
         }
     }
 }

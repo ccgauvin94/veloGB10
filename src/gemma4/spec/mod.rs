@@ -414,6 +414,8 @@ pub struct DFlashKvPool {
     pub ctx_len: Vec<usize>,
     pub ctx_k: Vec<CudaSlice<u16>>,
     pub ctx_v: Vec<CudaSlice<u16>>,
+    /// Optional UMA-HiDraft pre-RoPE FP8 archive + rolling Q=8 score ring (allocated when `max_seq_len > sliding_window`).
+    pub hidraft: Option<crate::hidraft::HidraftRingArchive>,
 }
 
 /// GPU-resident prefix snapshot of one DFlash / DFlash2 lane's context KV ring (async D2D copy, ~0.1 ms).
@@ -468,6 +470,55 @@ impl DFlashKvPool {
             }
         }
         self.ctx_len[lane] = snap.ctx_len;
+        if let Some(ref mut hd) = self.hidraft {
+            if snap.ctx_len == 0 {
+                hd.reset_lane(lane);
+            } else {
+                hd.mark_incomplete(lane);
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy `src`'s live sliding context ring to `dst` at `reuse` (used by active-lane `/btw` forks).
+    pub fn copy_lane(&mut self, dev: &Arc<CudaDevice>, src: usize, dst: usize, reuse: usize) -> Result<()> {
+        ensure!(src < self.max_lanes && dst < self.max_lanes && src != dst);
+        let st = G4Kernels::global(dev)?.stream.get();
+        let bytes = self.ctx_cap * self.kv_dim * 2;
+        let (soff, doff) = ((src * bytes) as u64, (dst * bytes) as u64);
+        for i in 0..self.ctx_k.len() {
+            let rk = unsafe { sys::cuMemcpyDtoDAsync_v2(dp(&self.ctx_k[i]) + doff, dp(&self.ctx_k[i]) + soff, bytes, st) };
+            ensure!(rk == sys::CUresult::CUDA_SUCCESS, "dflash fork copy K: {rk:?}");
+            let rv = unsafe { sys::cuMemcpyDtoDAsync_v2(dp(&self.ctx_v[i]) + doff, dp(&self.ctx_v[i]) + soff, bytes, st) };
+            ensure!(rv == sys::CUresult::CUDA_SUCCESS, "dflash fork copy V: {rv:?}");
+        }
+        if let Some(ref mut hd) = self.hidraft {
+            hd.copy_lane(st, src, dst, reuse)?;
+        }
+        self.ctx_len[dst] = reuse;
+        Ok(())
+    }
+
+    /// Initialize UMA-HiDraft pre-RoPE FP8 archive when `max_seq_len > sliding_window` (zero overhead otherwise).
+    pub fn init_hidraft(
+        &mut self,
+        dev: &Arc<CudaDevice>,
+        max_seq_len: usize,
+        sliding_window: usize,
+        nkv: usize,
+        hd: usize,
+    ) -> Result<()> {
+        let plan = crate::hidraft::window_plan(sliding_window);
+        self.hidraft = crate::hidraft::HidraftRingArchive::new(
+            dev,
+            self.max_lanes,
+            self.ctx_k.len(),
+            nkv,
+            hd,
+            max_seq_len,
+            sliding_window,
+            plan,
+        )?;
         Ok(())
     }
 }
@@ -687,7 +738,9 @@ impl DFlashDrafter {
     }
 
     pub fn new_kv_pool(&self, max_lanes: usize) -> Result<DFlashKvPool> {
-        let cap = self.cfg.sliding_window.max(2048);
+        // Reserve +512 headroom past `sliding_window` (matching target `sliding_cap`) so active-lane
+        // `/btw` forks can copy `src`'s DFlash ring unmodified while `src` decodes ahead.
+        let cap = self.cfg.sliding_window.max(2048) + 512;
         let kv_dim = self.rank.heads.kv_dim();
         let mut ctx_k = Vec::with_capacity(self.cfg.num_hidden_layers);
         let mut ctx_v = Vec::with_capacity(self.cfg.num_hidden_layers);
@@ -699,7 +752,7 @@ impl DFlashDrafter {
             ctx_k.push(bk);
             ctx_v.push(bv);
         }
-        Ok(DFlashKvPool { max_lanes, ctx_cap: cap, kv_dim, ctx_len: vec![0; max_lanes], ctx_k, ctx_v })
+        Ok(DFlashKvPool { max_lanes, ctx_cap: cap, kv_dim, ctx_len: vec![0; max_lanes], ctx_k, ctx_v, hidraft: None })
     }
 
     pub fn new_work(&self, max_ctx_rows: usize) -> Result<DFlashWork> {
@@ -754,8 +807,8 @@ impl DFlashDrafter {
             row_pos: self.dev.alloc_zeros::<i32>(meta_rows)?,
             row_lane: self.dev.alloc_zeros::<i32>(meta_rows)?,
             src_row_idx: self.dev.alloc_zeros::<i32>(meta_rows)?,
-            lane_ctx_lo: self.dev.alloc_zeros::<i32>(16)?,
-            lane_ctx_len: self.dev.alloc_zeros::<i32>(16)?,
+            lane_ctx_lo: self.dev.alloc_zeros::<i32>(32)?,
+            lane_ctx_len: self.dev.alloc_zeros::<i32>(32)?,
             nv4_scratch,
             graphs: DFlashGraphs::default(),
         })
@@ -856,6 +909,15 @@ impl DFlashDrafter {
                 self.k.bf16_gemm_auto(dp(&dws.normed), layer.wk.bf16_ptr()?, dp(&dws.k_buf), total_rows, hs.kv_dim(), h, false)?;
                 self.k.bf16_gemm_auto(dp(&dws.normed), layer.wv.bf16_ptr()?, dp(&dws.v_buf), total_rows, hs.kv_dim(), h, false)?;
             }
+            if let Some(ref hd) = dkv.hidraft {
+                hd.archive_layer_kv(
+                    &self.dev, self.k.stream.get(), li, total_rows,
+                    dp(&dws.k_buf), dp(&dws.v_buf), hs.kv_dim(), hs.kv_dim(),
+                    crate::hidraft::HidraftDtype::F32, dp(&layer.k_norm),
+                    crate::hidraft::HidraftNormDtype::Bf16,
+                    dp(&dws.row_pos), dp(&dws.row_lane), 0, 0, eps,
+                )?;
+            }
             self.k.launch(
                 qk_kern,
                 (hs.nkv as u32, total_rows as u32, 1), (32, 1, 1), 0,
@@ -867,6 +929,22 @@ impl DFlashDrafter {
                     .v(total_rows as i32).v(0i32).v(hs.nkv as i32)
                     .v(dkv.ctx_cap as i32).v(1i32).v(eps),
             )?;
+        }
+        if tws.hidraft_scored_rows > 0 {
+            if let (Some(ref trk), Some(ref mut hd)) = (tws.hidraft.as_ref(), dkv.hidraft.as_mut()) {
+                let mut commits: Vec<(i32, usize)> = Vec::with_capacity(total_rows);
+                for &(lane, src_r0, n_rows, _) in spans {
+                    for i in 0..n_rows {
+                        let col = src_r0 + i;
+                        if col < tws.hidraft_scored_rows {
+                            commits.push((col as i32, lane));
+                        }
+                    }
+                }
+                if !commits.is_empty() {
+                    hd.commit_scores(&self.dev, self.k.stream.get(), trk.stage_ptr(), trk.page_stride, &commits)?;
+                }
+            }
         }
         for &(lane, _, n_rows, pos0) in spans {
             dkv.ctx_len[lane] = pos0 + n_rows;
@@ -912,7 +990,7 @@ impl DFlashDrafter {
             "g4_embed_scale",
             (h.div_ceil(256) as u32, total_rows as u32, 1), (256, 1, 1), 0,
             KArgs::new()
-                .v(dp(&target.embed_tokens)).v(dp(&dws.tok_ids)).v(dp(&dws.blk_h))
+                .v(target.embed_tokens.device_ptr_u64()).v(dp(&dws.tok_ids)).v(dp(&dws.blk_h))
                 .v(total_rows as i32).v(h as i32).v(target.cfg.text.embed_scale()),
         )?;
 
@@ -962,7 +1040,7 @@ impl DFlashDrafter {
                 let g = hs.nq / hs.nkv;
                 let tile_rows = (1..=(64 / g).min(b)).rev().find(|&tr| b % tr == 0).unwrap_or(1);
                 let n_x = total_rows.div_ceil(tile_rows);
-                let n_splits = 48usize.div_ceil(n_x * hs.nkv).clamp(1, tc_max_sp);
+                let n_splits = crate::gpu::device_sm_count().div_ceil(n_x * hs.nkv).clamp(1, tc_max_sp);
                 self.k.launch(
                     "g4_dflash_attn_tc_hd128",
                     (n_x as u32, hs.nkv as u32, n_splits as u32), (128, 1, 1), 16_384,
@@ -1122,7 +1200,7 @@ impl DFlashDrafter {
         target: &G4Model,
         tws: &mut G4Work,
         dws: &mut DFlashWork,
-        dkv: &DFlashKvPool,
+        dkv: &mut DFlashKvPool,
         specs: &[(usize, u32, usize, SampleParams)],
         block_size: usize,
     ) -> Result<Vec<Vec<u32>>> {
@@ -1132,24 +1210,52 @@ impl DFlashDrafter {
         let total_rows = n_lanes * b;
         ensure!(n_lanes >= 1 && total_rows <= 32, "gemma4 draft_lanes: {n_lanes} x {b} = {total_rows} > 32");
 
+        let st = self.k.stream.get();
         let mut h_ids = Vec::with_capacity(total_rows);
         let mut h_pos = Vec::with_capacity(total_rows);
         let mut h_lane = Vec::with_capacity(total_rows);
         let mut h_lo = vec![0i32; dkv.max_lanes];
         let mut h_len = vec![0i32; dkv.max_lanes];
+        let mut hd_eff_for_lane: Vec<Option<usize>> = vec![None; dkv.max_lanes];
         for l in 0..dkv.max_lanes {
             h_len[l] = dkv.ctx_len[l] as i32;
             h_lo[l] = dkv.ctx_len[l].saturating_sub(self.cfg.sliding_window) as i32;
         }
+        if let Some(ref mut hd) = dkv.hidraft {
+            let nl = dkv.ctx_k.len();
+            let lane_bytes = (dkv.ctx_cap * dkv.kv_dim * 2) as u64;
+            let mut rk = vec![0u64; nl];
+            let mut rv = vec![0u64; nl];
+            for &(lane, _, _, _) in specs {
+                if lane < dkv.max_lanes && hd_eff_for_lane[lane].is_none() {
+                    let loff = (lane as u64) * lane_bytes;
+                    for li in 0..nl {
+                        rk[li] = dp(&dkv.ctx_k[li]) + loff;
+                        rv[li] = dp(&dkv.ctx_v[li]) + loff;
+                    }
+                    if let Some(eff) = hd.repack_or_restore_lane(
+                        &self.dev, st, lane, dkv.ctx_len[lane],
+                        &rk, &rv, None, None, dkv.ctx_cap,
+                        dp(&self.inv_freq), self.cfg.rope_theta as f32,
+                        crate::hidraft::HidraftRingOut::Bf16, false,
+                    )? {
+                        h_lo[lane] = 0;
+                        h_len[lane] = eff as i32;
+                        hd_eff_for_lane[lane] = Some(eff);
+                    }
+                }
+            }
+        }
         let mut all_params = Vec::with_capacity(n_lanes * (b - 1));
         for &(lane, anchor, pos0, samp) in specs {
             ensure!(lane < dkv.max_lanes);
+            let eff_pos0 = hd_eff_for_lane[lane].unwrap_or(pos0);
             h_ids.push(anchor);
-            h_pos.push(pos0 as i32);
+            h_pos.push(eff_pos0 as i32);
             h_lane.push(lane as i32);
             for j in 1..b {
                 h_ids.push(self.cfg.mask_token_id);
-                h_pos.push((pos0 + j) as i32);
+                h_pos.push((eff_pos0 + j) as i32);
                 h_lane.push(lane as i32);
                 all_params.push(SampleParams {
                     temperature: samp.temperature,
@@ -1168,7 +1274,6 @@ impl DFlashDrafter {
         tws.pacer.upload_dflash_ctx(self.k, &h_lo, &h_len, dp(&dws.lane_ctx_lo), dp(&dws.lane_ctx_len))?;
 
         let key = (n_lanes, b);
-        let st = self.k.stream.get();
         let mut launched_graph = false;
         if dws.graphs.failed.is_none() {
             if let Some((exec, _)) = dws.graphs.map.get_for_replay(&key) {
@@ -1222,7 +1327,7 @@ impl DFlashDrafter {
         target: &G4Model,
         tws: &mut G4Work,
         dws: &mut DFlashWork,
-        dkv: &DFlashKvPool,
+        dkv: &mut DFlashKvPool,
         lane: usize,
         anchor_tok: u32,
         pos0: usize,

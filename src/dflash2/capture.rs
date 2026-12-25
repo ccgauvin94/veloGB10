@@ -81,13 +81,23 @@ impl Df2TapSink {
 /// every column the prime reads must have been written by a prefill window first.
 pub struct Df2PrimeSink {
     pub taps: CudaSlice<half::bf16>,
+    /// Optional post-final-norm hidden capture (`[hidden, cols]` bf16 col-major) used ONLY by
+    /// offline `--df2-dump-calib` calibration export (`None` during all serving paths).
+    pub hfinal: Option<CudaSlice<half::bf16>>,
 }
 
 impl Df2PrimeSink {
     pub fn new(dev: &Arc<CudaDevice>, cols: usize) -> Self {
         let n = tap_concat_dim() * cols;
         let zero = dev.htod_sync_copy(&vec![half::bf16::default(); n]).expect("df2 prime sink alloc");
-        Df2PrimeSink { taps: zero }
+        Df2PrimeSink { taps: zero, hfinal: None }
+    }
+
+    pub fn new_with_hfinal(dev: &Arc<CudaDevice>, cols: usize, h: usize) -> Self {
+        let n = tap_concat_dim() * cols;
+        let zero = dev.htod_sync_copy(&vec![half::bf16::default(); n]).expect("df2 prime sink alloc");
+        let hf = dev.htod_sync_copy(&vec![half::bf16::default(); h * cols]).expect("df2 prime hfinal alloc");
+        Df2PrimeSink { taps: zero, hfinal: Some(hf) }
     }
 }
 

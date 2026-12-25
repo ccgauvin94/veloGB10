@@ -40,6 +40,8 @@ pub const GRAPH_EST: u64 = 4 * MIB;
 pub const PROCESS_EST: u64 = 1280 * MIB;
 /// The DSpark round's buffers and the penalty counts (the fit's estimate; the ledger has the real figure).
 pub const SPEC_EST: u64 = 48 * MIB;
+/// DSpark per-lane buffer estimate scaled above 4 lanes (`TpSpec`: `tlog`, `dlog`, `taps`, `cut_recv`).
+pub fn spec_bytes(lanes: usize) -> u64 { SPEC_EST + lanes.saturating_sub(4) as u64 * (12 * MIB) }
 /// What the governor keeps free above the memwatch floor besides one prefix state.
 pub const RESERVE: u64 = 3 * GIB / 2;
 /// The Engram row cache's smallest size the fit caps it to.
@@ -145,6 +147,7 @@ pub fn scratch_need(layers: &[Option<TpLayer>], head: Option<&(DenseWeight, Back
             match tl.w.moe.as_ref() {
                 Some((mw, BackendKind::Exl3)) => need = need.max(scratch_for(mw, Some(&tl.shared), r, MoePath::Auto)?),
                 Some((mw, BackendKind::Native)) => need = need.max(crate::dsv41::weights::native::moe::scratch_bytes(mw, r)),
+                Some((mw, BackendKind::Tfq5)) => need = need.max(crate::dsv41::weights::tfq5::scratch_bytes(mw, r)),
                 _ => {}
             }
             for w in tl.w.lin.values() { need = need.max(lin_need(w, r)); }

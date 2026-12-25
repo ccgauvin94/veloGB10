@@ -185,6 +185,7 @@ mod tests {
         let defs = request::Defaults {
             max_seq_len: 32_768,
             thinking_mode: Some(crate::tokenizer::ThinkingMode::On),
+            reasoning_defaults: Default::default(),
         };
 
         // Test chat template rendering with thinking on vs off

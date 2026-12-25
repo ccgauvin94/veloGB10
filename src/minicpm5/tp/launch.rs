@@ -82,10 +82,35 @@ pub enum MiniCpm5TpOp {
         key: u64,
         alt_hash: u64,
         seq_len: usize,
+        #[serde(default)]
+        parent_key: Option<u64>,
     },
     PrefixRestore {
         lane_id: usize,
         key: u64,
+    },
+    PrefixClear,
+    SchemaMask {
+        row_masks: Vec<Option<Vec<u32>>>,
+    },
+    /// Shared CUDA VMM KV pool lockstep ops (`--kv-pool lazy|full`).
+    VmmBootAgree {
+        digest: u64,
+    },
+    VmmPrepare {
+        lane_id: usize,
+        keep: usize,
+        want: usize,
+        victims: Vec<usize>,
+    },
+    VmmFork {
+        src: usize,
+        dst: usize,
+        reuse: usize,
+        want: usize,
+        victims: Vec<usize>,
+        prompt_toks: Vec<u32>,
+        copy_dwarp: bool,
     },
     IdleNop,
     Shutdown,
@@ -155,6 +180,7 @@ pub fn boot_head(
         tpc.df2_draft_dir.clear();
     }
     crate::tp::set_tp_config(tpc.clone());
+    crate::kv_vmm::note_tp_role();
 
     crate::boot_report::notice(&format!(
         "minicpm5 TP={world}: shipping {} shards from {} via RoCEv2",
@@ -170,7 +196,7 @@ pub fn boot_head(
     ));
 
     let watch = crate::cluster::watch_nodes_during_bring_up(&streams)?;
-    let dev = cudarc::driver::CudaDevice::new(0).context("CUDA device 0")?;
+    let dev = cudarc::driver::CudaDevice::new(crate::tp::cuda_device_ordinal()).context("CUDA device 0")?;
     let _ = crate::l2_pin::init_persisting_l2(&dev);
 
     // Preload gpu_minicpm5 PTX BEFORE RDMA handshake so cold-JIT never stalls Velo-Fabric!
@@ -195,7 +221,8 @@ pub fn boot_head(
                 &dev, dd, &drk, &model.lm_head_local_bf16, opts.draft_dtype, opts.draft_head_dtype,
             )?;
             let taps = dc.target_layer_ids.clone();
-            let dgpu = MiniCpm5DwarpGpu::new(&dev, ddev, opts.max_lanes, opts.top_s_loc, world)?;
+            let mut dgpu = MiniCpm5DwarpGpu::new(&dev, ddev, opts.max_lanes, opts.top_s_loc, world)?;
+            dgpu.init_hidraft(opts.max_seq_len)?;
             (Some(dgpu), Some(dc), taps)
         }
         _ => (None, None, MINICPM5_DWARP_DEFAULT_TAPS.to_vec()),
@@ -204,7 +231,11 @@ pub fn boot_head(
     model.lm_head_local_bf16.shrink_to_fit();
     crate::uma_mem::trim(&dev);
 
-    let engine = MiniCpm5GpuEngine::new(&dev, model, xport, opts.clone(), tap_layers)?;
+    crate::kv_vmm::note_tp_shards(MiniCpm5Rank::kv_heads_uniform(&cfg, world));
+    let mut engine = MiniCpm5GpuEngine::new_with_vmm(&dev, model, xport, opts.clone(), tap_layers, true)?;
+    if dwarp_gpu.as_ref().is_some_and(|d| d.hidraft.is_some()) {
+        engine.ensure_hidraft()?;
+    }
     let spec = MiniCpm5SpecController::new(dwarp_gpu, opts.suffix_draft, opts.max_lanes);
 
     for (i, st) in streams.iter_mut().enumerate() {
@@ -213,6 +244,9 @@ pub fn boot_head(
         ensure!(matches!(msg, crate::tp_serve::ServingMsg::Ready), "minicpm5 peer {} failed: {msg:?}", i + 1);
         let _ = st.set_nodelay(true);
     }
+
+    let digest = engine.kv.vmm_boot_digest();
+    broadcast_tp_op(&mut streams, &MiniCpm5TpOp::VmmBootAgree { digest })?;
 
     Ok(MiniCpm5HeadBoot { engine, spec, dwarp_cfg, streams, world, describe })
 }
@@ -237,14 +271,13 @@ pub fn run_node(
         Ok(c) => c,
         Err(e) => return Err(fail(&mut stream, e)),
     };
-    let dev = match cudarc::driver::CudaDevice::new(0).context("CUDA device 0") {
+    let dev = match cudarc::driver::CudaDevice::new(crate::tp::cuda_device_ordinal()).context("CUDA device 0") {
         Ok(d) => d,
         Err(e) => return Err(fail(&mut stream, e)),
     };
     let _ = crate::thermal::start();
     let _ = crate::l2_pin::init_persisting_l2(&dev);
-    crate::cpu_affinity::ensure_worker_mask(&[]);
-    crate::cpu_affinity::pin_worker();
+    crate::kv_vmm::note_tp_role();
     if let Err(e) = MiniCpm5Kernels::preload(&dev) {
         return Err(fail(&mut stream, e));
     }
@@ -266,7 +299,8 @@ pub fn run_node(
                 &dev, dd, &drk, &model.lm_head_local_bf16, opts.draft_dtype, opts.draft_head_dtype,
             )?;
             let taps = dc.target_layer_ids.clone();
-            let dgpu = MiniCpm5DwarpGpu::new(&dev, ddev, opts.max_lanes, opts.top_s_loc, rank.world)?;
+            let mut dgpu = MiniCpm5DwarpGpu::new(&dev, ddev, opts.max_lanes, opts.top_s_loc, rank.world)?;
+            dgpu.init_hidraft(opts.max_seq_len)?;
             (Some(dgpu), taps)
         } else {
             (None, MINICPM5_DWARP_DEFAULT_TAPS.to_vec())
@@ -274,7 +308,11 @@ pub fn run_node(
         model.lm_head_local_bf16.clear();
         model.lm_head_local_bf16.shrink_to_fit();
         crate::uma_mem::trim(&dev);
-        let engine = MiniCpm5GpuEngine::new(&dev, model, xport, opts.clone(), tap_layers)?;
+        crate::kv_vmm::note_tp_shards(MiniCpm5Rank::kv_heads_uniform(&cfg, rank.world));
+        let mut engine = MiniCpm5GpuEngine::new_with_vmm(&dev, model, xport, opts.clone(), tap_layers, true)?;
+        if dwarp_gpu.as_ref().is_some_and(|d| d.hidraft.is_some()) {
+            engine.ensure_hidraft()?;
+        }
         let spec = MiniCpm5SpecController::new(dwarp_gpu, opts.suffix_draft, opts.max_lanes);
         Ok((engine, spec))
     })();
@@ -284,6 +322,10 @@ pub fn run_node(
         Err(e) => return Err(fail(&mut stream, e)),
     };
 
+    crate::cpu_affinity::ensure_worker_mask(&[5]);
+    if !crate::net::pin_thread(5) {
+        crate::cpu_affinity::pin_worker();
+    }
     crate::tp_serve::send_serving(&mut stream, &crate::tp_serve::ServingMsg::Ready)?;
     let _ = stream.set_nodelay(true);
 
@@ -308,6 +350,7 @@ pub fn run_node(
                         dw.commit_taps(*engine.d_taps_bf16.device_ptr(), &pos, &lns)?;
                     }
                 }
+                crate::thermal::work_done();
             }
             MiniCpm5TpOp::DecodeVerifyVpTopS {
                 tokens, positions, lanes, capture_taps, row_inv_temps, penalties, tree_mask, kv_positions,
@@ -317,6 +360,7 @@ pub fn run_node(
                     &tokens, &positions, &lanes, capture_taps, &row_inv_temps, &penalties,
                     tree_mask.as_deref(), kv_positions.as_deref(),
                 )?;
+                crate::thermal::work_done();
             }
             MiniCpm5TpOp::GatherFullLogits { row } => {
                 let _ = engine.gather_full_logits_row(row)?;
@@ -326,6 +370,7 @@ pub fn run_node(
                     let h = engine.model.cfg.hidden_size;
                     let tap_ptr = *engine.d_taps_bf16.device_ptr() + (row_offset * 5 * h * 2) as u64;
                     dw.commit_taps(tap_ptr, &positions, &lanes)?;
+                    dw.commit_hidraft_scores(&engine, &[(row_offset, positions, lanes)])?;
                 }
             }
             MiniCpm5TpOp::DwarpDraftBatch { reqs, conf_bias_offset } => {
@@ -354,6 +399,7 @@ pub fn run_node(
             MiniCpm5TpOp::PostVerifyBatch { commits, hist_bumps, seal_kvs } => {
                 if let Some(ref mut dw) = spec.dwarp {
                     dw.commit_taps_multi(*engine.d_taps_bf16.device_ptr(), &commits)?;
+                    dw.commit_hidraft_scores(&engine, &commits)?;
                 }
                 for (lane_id, toks) in hist_bumps {
                     engine.hist_bump_lane(lane_id, &toks)?;
@@ -368,15 +414,49 @@ pub fn run_node(
             MiniCpm5TpOp::RelocateBranchB { lane_id, dst_pos0, src_pos0, count } => {
                 engine.kv.relocate_slots(engine.kernels, lane_id, dst_pos0, src_pos0, count)?;
             }
-            MiniCpm5TpOp::PrefixSave { lane_id, key, alt_hash, seq_len } => {
-                let _ = engine.prefix_cache.save_lane(
-                    &engine.dev, engine.kernels, &engine.kv, spec.dwarp.as_ref(), lane_id, key, alt_hash, seq_len,
+            MiniCpm5TpOp::PrefixSave { lane_id, key, alt_hash, seq_len, parent_key } => {
+                let _ = engine.prefix_cache.save_lane_with_parent(
+                    &engine.dev, engine.kernels, &engine.kv, spec.dwarp.as_ref(), lane_id, key, alt_hash, seq_len, parent_key,
                 )?;
             }
             MiniCpm5TpOp::PrefixRestore { lane_id, key } => {
                 let _ = engine.prefix_cache.restore_lane(
                     engine.kernels, &mut engine.kv, spec.dwarp.as_mut(), lane_id, key,
                 )?;
+            }
+            MiniCpm5TpOp::PrefixClear => {
+                let _ = engine.prefix_cache.clear_synced(engine.kernels)?;
+            }
+            MiniCpm5TpOp::SchemaMask { row_masks } => {
+                engine.stage_schema_mask(&row_masks)?;
+            }
+            MiniCpm5TpOp::VmmBootAgree { digest } => {
+                let local = engine.kv.vmm_boot_digest();
+                ensure!(
+                    local == digest,
+                    "FATAL: minicpm5 TP --kv-pool boot mismatch on rank {}: local=0x{local:016x} head=0x{digest:016x}",
+                    engine.model.rank.rank
+                );
+            }
+            MiniCpm5TpOp::VmmPrepare { lane_id, keep, want, victims } => {
+                engine.kv.vmm_prepare(lane_id, keep, want, &victims, engine.kernels.stream)?;
+            }
+            MiniCpm5TpOp::VmmFork { src, dst, reuse, want, victims, prompt_toks, copy_dwarp } => {
+                let (reuse_eff, _, _) =
+                    engine.kv.vmm_fork_from(engine.kernels, src, dst, reuse, want, &victims)?;
+                engine.hist_reset_lane(dst, &prompt_toks)?;
+                spec.reset_lane_state_only(dst);
+                if let Some(ref mut dw) = spec.dwarp {
+                    if copy_dwarp {
+                        dw.copy_lane(src, dst, reuse_eff)?;
+                    } else {
+                        dw.reset_lane(dst)?;
+                    }
+                    dw.hist_reset_lane(dst, &prompt_toks)?;
+                }
+                if let Some(ref trk) = engine.hidraft {
+                    trk.copy_lane_means(engine.kernels.stream, src, dst)?;
+                }
             }
             MiniCpm5TpOp::IdleNop => {}
             MiniCpm5TpOp::Shutdown => break,

@@ -329,17 +329,42 @@ impl GpuModel {
         if !pre_normed {
             self.l("nv_rmsnorm", g1(m), (hbuf, x, &l.in_norm, h as i32, c.rms_eps))?;
         }
+        // Phase 4 pre-attention lookahead prefetch for tiered EXL3 (`BlobTierManager` Cacheline 2):
+        // overlap predicted cold L2->L1 (or L3->L1) expert transfers with the full attention sublayer!
+        if m <= MAX_ROWS {
+            if let (Some(mgr), GpuMlp::Moe(mo)) = (self.blob_tier.as_deref(), &l.mlp) {
+                if mgr.lookahead_enabled() {
+                    if let Some(tp) = mo.tier_layer {
+                        let pf_mark = ws.mark();
+                        let e = c.num_experts;
+                        let k_top = c.num_experts_per_tok;
+                        let logits = ws.alloc::<f32>(m * e)?;
+                        let pf_ids = ws.alloc::<i32>(m * k_top)?;
+                        let pf_wts = ws.alloc::<f32>(m * k_top)?;
+                        let rgrid_y = if (h & 7) == 0 { 1u32 } else { m as u32 };
+                        self.l("nv_router_logits", LaunchConfig { grid_dim: (((e + 3) / 4) as u32, rgrid_y, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 },
+                               (logits, hbuf, &mo.router, m as i32, e as i32, h as i32))?;
+                        self.l("nv_router_topk", LaunchConfig { grid_dim: (m as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: (e * 4) as u32 },
+                               (pf_ids, pf_wts, logits, &mo.bias, e as i32, k_top as i32, c.norm_topk_prob as i32, mo.scale))?;
+                        self.l("nv_exl3_tier_prefetch", LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                               (mgr.doorbell_dev_ptr(), tp as u32, pf_ids, &self.local_of, (m * k_top) as i32, e as i32, mo.el as i32))?;
+                        ws.release(pf_mark);
+                    }
+                }
+            }
+        }
         let (q, mut k, mut v) = self.chain_tri_ws(&l.q, &l.k, &l.v, hbuf, m, ws)?;
         let theta = c.rope_theta_of(li);
         let ring = (l.kind == AttnKind::Swa) as usize;
+        let nv4 = self.kv_nvfp4 as usize;
         debug_assert!(sids != 0, "a layer needs its rows' slot ids");
         if hd < 256 && vd < 256 && c.rotary_dim < 256 && l.k.n < 65536 && l.v.n < 65536 {
             let k_ptr = k + (l.k_off * 2) as u64;
             let v_ptr = v + (l.v_off * 2) as u64;
-            let hd_vd_rd_ring = (hd | (vd << 8) | (c.rotary_dim << 16) | (ring << 24)) as i32;
+            let hd_vd_rd_ring = (hd | (vd << 8) | (c.rotary_dim << 16) | (ring << 24) | (nv4 << 25)) as i32;
             let kv_strides = (l.k.n | (l.v.n << 16)) as i32;
             self.l("nv_rope_kv_strided", b32(m * (nh + kv)),
-                   (q, k_ptr, v_ptr, &l.kc, &l.vc, pos, sids, (nh | (kv << 16)) as i32, hd_vd_rd_ring, kv_strides, theta, l.slots as i32))?;
+                   (q, k_ptr, v_ptr, dptr(&l.kc), dptr(&l.vc), pos, sids, (nh | (kv << 16)) as i32, hd_vd_rd_ring, kv_strides, theta, l.slots as i32))?;
         } else {
             if l.k.n != kv * hd {
                 let k2 = ws.alloc::<u16>(m * kv * hd)?;
@@ -351,7 +376,7 @@ impl GpuModel {
                 self.l("nv_cols_copy", b1(m * kv * hd), (v2, v, m as i32, l.v.n as i32, l.v_off as i32, (kv * hd) as i32))?;
                 v = v2;
             }
-            self.l("nv_rope_kv", b32(m * (nh + kv)), (q, k, v, &l.kc, &l.vc, pos, sids, (nh | (kv << 16)) as i32, (hd | (vd << 16) | (ring << 30)) as i32, c.rotary_dim as i32, theta, l.slots as i32))?;
+            self.l("nv_rope_kv", b32(m * (nh + kv)), (q, k, v, dptr(&l.kc), dptr(&l.vc), pos, sids, (nh | (kv << 16)) as i32, (hd | (vd << 16) | (ring << 30) | (nv4 << 31)) as i32, c.rotary_dim as i32, theta, l.slots as i32))?;
         }
         let attn = ws.alloc::<u16>(m * nh * vd)?;
         match l.kind {
@@ -361,7 +386,7 @@ impl GpuModel {
                 // prefill (m > 16): one block per (kv group, row), K/V shared by the group's heads (bitwise the same)
                 let (swa_fn, swa_grid) = if m > 16 && nh / kv <= 8 && nh % kv == 0 { ("nv_attn_swa_grp", (kv as u32, m as u32, 1)) } else { ("nv_attn_swa", (nh as u32, m as u32, 1)) };
                 self.l(swa_fn, LaunchConfig { grid_dim: swa_grid, block_dim: (256, 1, 1), shared_mem_bytes: 0 },
-                       (attn, q, &l.kc, &l.vc, sink_ref, pos, sids, (nh | (kv << 16)) as i32, (hd | (vd << 16)) as i32, l.slots as i32, (c.sliding_window as i32) | (has_sink << 16)))?;
+                       (attn, q, dptr(&l.kc), dptr(&l.vc), sink_ref, pos, sids, (nh | (kv << 16)) as i32, (hd | (vd << 16)) as i32, l.slots as i32, (c.sliding_window as i32) | (has_sink << 16) | ((nv4 as i32) << 17)))?;
             }
             AttnKind::Dsa => {
                 let ix = l.idx.as_ref().context("DSA layer without indexer")?;
@@ -371,7 +396,7 @@ impl GpuModel {
                 self.l("nv_idx_q", LaunchConfig { grid_dim: ((m * ih) as u32, 1, 1), block_dim: (ihd as u32, 1, 1), shared_mem_bytes: 0 },
                        (iq, iq_raw, pos, ih as i32, ihd as i32, c.rotary_dim as i32, theta, c.indexer_fp8 as i32))?;
                 self.l("nv_idx_k", LaunchConfig { grid_dim: (m as u32, 1, 1), block_dim: (ihd as u32, 1, 1), shared_mem_bytes: 0 },
-                       (&ix.kq, &ix.ks, ik_raw, &ix.kn_w, &ix.kn_b, pos, sids, ihd as i32, c.rotary_dim as i32, theta, 1e-5f32, self.max_pos as i32))?;
+                       (dptr(&ix.kq), &ix.ks, ik_raw, &ix.kn_w, &ix.kn_b, pos, sids, ihd as i32, c.rotary_dim as i32, theta, 1e-5f32, self.max_pos as i32))?;
                 // scores over the WHOLE position range (stride max_pos): a fixed grid that strides over
                 // the keys <= pos[m] (graph-capturable; entries past pos are never written or read)
                 let stride = self.max_pos as i64;
@@ -379,10 +404,15 @@ impl GpuModel {
                 if m > 16 && ih == 16 && ihd == 128 {
                     // prefill: tensor-core scorer (grid over key tiles x row groups; nkeys = whole plane)
                     self.l("nv_idx_score_wide", LaunchConfig { grid_dim: (((self.max_pos + 127) / 128) as u32, ((m + 31) / 32) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
-                           (scores, iq, wgt, &ix.kq, &ix.ks, pos, sids, m as i32, self.max_pos as i32, ix.wp.n as i32, stride))?;
+                           (scores, iq, wgt, dptr(&ix.kq), &ix.ks, pos, sids, m as i32, self.max_pos as i32, ix.wp.n as i32, stride))?;
                 } else {
                     self.l("nv_idx_score", LaunchConfig { grid_dim: (IDX_SCORE_BLOCKS, m as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
-                           (scores, iq, wgt, &ix.kq, &ix.ks, pos, sids, ih as i32, ihd as i32, ix.wp.n as i32, stride, self.max_pos as i32))?;
+                           (scores, iq, wgt, dptr(&ix.kq), &ix.ks, pos, sids, ih as i32, ihd as i32, ix.wp.n as i32, stride, self.max_pos as i32))?;
+                }
+                if let Some(ref hd) = self.hidraft {
+                    if li == hd.mid_layer && m <= MAX_ROWS {
+                        hd.reduce_tok_scores(&self.dev, self.stream.stream, m, scores, self.max_pos, pos)?;
+                    }
                 }
                 let kk = c.index_top_k;
                 let sel = ws.alloc::<i32>(m * kk)?;
@@ -398,7 +428,7 @@ impl GpuModel {
                 let pacc = ws.alloc::<f32>(m * nh * nsplits * vd)?;
                 let dsa_fn = if m > 16 && (nh / kv) % 8 == 0 && nh / kv <= 16 && nh % kv == 0 { "nv_attn_dsa_split_grp" } else { "nv_attn_dsa_split" };
                 self.l(dsa_fn, LaunchConfig { grid_dim: ((m * kv * nsplits) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
-                       (pm, pl, pacc, q, &l.kc, &l.vc, sel, nsel, sids, (nh | (kv << 16)) as i32, (hd | (vd << 16)) as i32,
+                       (pm, pl, pacc, q, dptr(&l.kc), dptr(&l.vc), sel, nsel, sids, (nh | (kv << 16)) as i32, (hd | (vd << 16) | (nv4 << 31)) as i32,
                         pack_geom(kk, nsplits, split_len, l.slots)))?;
                 self.l("nv_attn_combine", LaunchConfig { grid_dim: ((m * nh) as u32, 1, 1), block_dim: (vd as u32, 1, 1), shared_mem_bytes: 0 },
                        (attn, pm, pl, pacc, nsplits as i32, vd as i32))?;

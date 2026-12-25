@@ -151,7 +151,39 @@ pub(super) fn node_handle(mut s: TcpStream) -> Result<(PathBuf, Option<PathBuf>,
     }
     send_msg(&mut s, &Msg::Hello { version: binary_version(), role: "node".into(), hostname: hostname() })?;
 
-    let (model_id, artifacts, draft_offer) = match recv_msg(&mut s)? {
+    let first_msg = recv_msg(&mut s)?;
+    if let Msg::LocalModel { model_dir, draft_dir } = first_msg {
+        let dir = PathBuf::from(&model_dir);
+        if !dir.is_dir() {
+            let why = format!("single-host IPC local model dir not found on node: {}", dir.display());
+            send_msg(&mut s, &Msg::Error { msg: why.clone() })?;
+            bail!(why);
+        }
+        let ddir: Option<PathBuf> = if draft_dir.is_empty() {
+            None
+        } else {
+            let p = PathBuf::from(&draft_dir);
+            if !p.is_dir() {
+                let why = format!("single-host IPC local draft dir not found on node: {}", p.display());
+                send_msg(&mut s, &Msg::Error { msg: why.clone() })?;
+                bail!(why);
+            }
+            Some(p)
+        };
+        eprintln!("  [node] single-host IPC shortcut: reading directly from {}{} (0 bytes copied)",
+                  dir.display(),
+                  ddir.as_ref().map(|d| format!(" + drafter {}", d.display())).unwrap_or_default());
+        send_msg(&mut s, &Msg::Ready { model_dir: dir.to_string_lossy().to_string() })?;
+        let cfg = match recv_msg(&mut s)? {
+            Msg::Config(c) => c,
+            Msg::Error { msg } => bail!("the head stopped the sync: {msg}"),
+            _ => bail!("expected Config"),
+        };
+        crate::deprintln!("  [node] config from head (local IPC): shard_mixers={} graph={} fp32_partials={} mtp={} depth={:?} mode_serve={}",
+                  cfg.shard_mixers, cfg.graph, cfg.fp32_partials, cfg.mtp, cfg.mtp_depth, cfg.mode_serve);
+        return Ok((dir, ddir, cfg, s));
+    }
+    let (model_id, artifacts, draft_offer) = match first_msg {
         Msg::Manifest { model_id, artifacts, draft } => (model_id, artifacts, draft),
         _ => bail!("expected Manifest"),
     };
@@ -266,12 +298,17 @@ pub(super) fn node_handle(mut s: TcpStream) -> Result<(PathBuf, Option<PathBuf>,
 /// + the retained control stream (dropped by bench sessions, kept by serving ones).
 pub fn run_node(tcp_port: u16, udp_port: u16)
     -> Result<(PathBuf, Option<PathBuf>, IpAddr, crate::tp::TpConfig, TcpStream)> {
-    let _ = crate::tp::rdma_devs();   // resolve + print the RDMA rails now (an ambiguous box exits here, not mid-boot)
-    spawn_discovery_responder(tcp_port, udp_port)?;
+    let ipc_mode = crate::tp::is_ipc_transport();
+    if !ipc_mode {
+        let _ = crate::tp::rdma_devs();   // resolve + print the RDMA rails now (an ambiguous box exits here, not mid-boot)
+        spawn_discovery_responder(tcp_port, udp_port)?;
+    }
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, tcp_port))
         .with_context(|| format!("bind TCP {tcp_port}"))?;
-    eprintln!("[node] {} ready: discovery on UDP {udp_port}, control on TCP {tcp_port}, cache {}",
-              hostname(), cache_root().display());
+    eprintln!("[node] {} ready: {}, control on TCP {tcp_port}, cache {}",
+              hostname(),
+              if ipc_mode { "IPC mode (UDP discovery skipped)".to_string() } else { format!("discovery on UDP {udp_port}") },
+              cache_root().display());
     // TP-4D (C4/C9): hardened stream + stray connections dropped (see `accept_head`)
     let (s, from) = accept_head(&listener, NODE_FIRST_FRAME_WAIT)?;
     crate::deprintln!("[node] head connected from {from}");

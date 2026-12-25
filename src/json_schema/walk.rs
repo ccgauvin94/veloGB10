@@ -47,14 +47,61 @@ impl SchemaMask {
         if stored.is_dead() {
             return;
         }
-        let mut m = stored.clone();
-        self.trie_walk(&mut m, 0, bits);
+        let vocab = &*self.vocab;
+        let root_children = &vocab.nodes[0].children;
+        // Small vocabs or narrow states stay inline; for wide full-vocab cold misses (e.g., free
+        // JSON strings / arbitrary values over 152K-248K token tries), fan root-byte subtrees out
+        // across the persistent zero-idle-CPU big-core pool. Bitwise OR is commutative -> bit-exact.
+        if self.vocab_size < 4096
+            || root_children.len() < 16
+            || crate::host_pool::concurrency() <= 1
+        {
+            let mut m = stored.clone();
+            self.trie_walk(&mut m, 0, bits);
+            return;
+        }
+
+        let mut alive_roots: Vec<(usize, Machine)> = Vec::new();
+        for &(b, child) in root_children {
+            let mut m = stored.clone();
+            if self.feed(&mut m, b, None) {
+                if let Some(tok) = vocab.nodes[child].token {
+                    let t = tok as usize;
+                    if t < self.vocab_size {
+                        bits[t >> 5] |= 1u32 << (t & 31);
+                    }
+                }
+                if !vocab.nodes[child].children.is_empty() {
+                    alive_roots.push((child, m));
+                }
+            }
+        }
+        if alive_roots.len() < 8 {
+            for (child, mut m) in alive_roots {
+                self.trie_walk(&mut m, child, bits);
+            }
+            return;
+        }
+
+        let words = self.words;
+        let merged = parking_lot::Mutex::new(&mut bits[..]);
+        crate::host_pool::parallel_for(alive_roots.len(), 2, |s, e| {
+            let mut local = vec![0u32; words];
+            for (child, base_m) in &alive_roots[s..e] {
+                let mut m = base_m.clone();
+                self.trie_walk(&mut m, *child, &mut local);
+            }
+            let mut dst = merged.lock();
+            for (d, &v) in dst.iter_mut().zip(local.iter()) {
+                *d |= v;
+            }
+        });
     }
 
     /// DFS the vocabulary trie from `node`, pruning the moment the machine refuses a byte.
     /// One machine is reused and rolled back per byte (see [`Roll`]) — no per-node clones and no
     /// full-vocab rescan.
-    fn trie_walk(&self, m: &mut Machine, node: usize, out: &mut Vec<u32>) {
+    pub(super) fn trie_walk(&self, m: &mut Machine, node: usize, out: &mut Vec<u32>) {
         // Iterate the shared trie by reference: cloning the child list at every node cost one
         // allocation per visited node (~1M on a 248K vocabulary inside a free string).
         let vocab = &*self.vocab;

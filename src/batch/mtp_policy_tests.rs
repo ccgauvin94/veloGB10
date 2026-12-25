@@ -160,3 +160,56 @@ fn curvek_depth2_never_decays_deeper_hazards_into_d8_explosion() {
         assert!(pol.depth() <= 4, "CurveK exploded to depth={} after shallow @1 burst!", pol.depth());
     }
 }
+
+#[test]
+fn budgetspec_fills_free_padding_inside_same_graph_bucket() {
+    use super::mtp_ceil_bucket;
+    assert_eq!(mtp_ceil_bucket(3), 4);
+    assert_eq!(mtp_ceil_bucket(5), 8);
+    assert_eq!(mtp_ceil_bucket(8), 8);
+    // Flat cost inside the M=8 graph bucket (`d=5..=8` all cost ~1.40x because they execute the
+    // exact same M=8 CUDA graph / MMA tile): once at d=5, positive deep acceptance gaining <5%
+    // (below MTP_DEPTH_MARGIN=1.05) should still fill free padding slots inside the M=8 bucket.
+    let r = vec![(2048usize, vec![(2, 1.15), (4, 1.30), (5, 1.40), (6, 1.405), (7, 1.41), (8, 1.415)])];
+    let mut pol = MtpPolicy::new(true, None, None, r);
+    // Feed high-accept @1..@4 and ~18% conditional accept on @5..@7 -> +3.2% gain inside M=8 bucket.
+    for s in 0..450 {
+        let acc = if s % 25 == 0 { 7 } else if s % 5 == 0 { 5 } else { 4 };
+        pol.record_step(7, acc, acc + 1);
+        pol.tick(1024);
+    }
+    assert!(
+        pol.depth() >= 6,
+        "BudgetSpec must fill free padding slots inside the M=8 graph bucket, got d={}",
+        pol.depth()
+    );
+}
+
+#[test]
+fn ext_active_enables_external_drafters_without_mtp_head() {
+    use crate::batch::SpecSource;
+    // Built-in MTP remains inactive when head_present is false, while external drafters
+    // (`dflash`, `dflash2*`, `dspark`) remain active unless explicitly disabled (`force = Some(false)`).
+    for src in [
+        SpecSource::DFlash,
+        SpecSource::DFlash2,
+        SpecSource::DFlash2Auto,
+        SpecSource::DFlash2Rq,
+        SpecSource::DFlash2Tree,
+        SpecSource::Dwarp,
+        SpecSource::Dspark,
+    ] {
+        let pol = MtpPolicy::with_source(false, None, None, vec![], src);
+        assert!(!pol.active(), "built-in MTP must stay inactive without head for {src:?}");
+        assert!(pol.ext_active(), "ext_active must engage without MTP head for {src:?}");
+
+        let off = MtpPolicy::with_source(false, Some(false), None, vec![], src);
+        assert!(!off.active());
+        assert!(!off.ext_active(), "--no-mtp must disable {src:?}");
+    }
+    for src in [SpecSource::Mtp, SpecSource::Plain] {
+        let pol = MtpPolicy::with_source(false, None, None, vec![], src);
+        assert!(!pol.active());
+        assert!(!pol.ext_active(), "non-external source {src:?} must stay inactive without MTP head");
+    }
+}

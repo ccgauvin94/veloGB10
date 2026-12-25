@@ -289,7 +289,7 @@ pub(crate) fn run_probe_tq(args: &[String]) {
     let slots32 = vec![0i32; N_TOK];
     let pos32_dev = dev.htod_sync_copy(&pos32).unwrap();
     let slots32_dev = dev.htod_sync_copy(&slots32).unwrap();
-    let bs_packed = (32u64 << 25) | (1u64 << 19) | (NROWS as u64);   // batch 32, ns_grid 1, stride 10240 (q_pitch 0)
+    let bs_packed = ((N_TOK as u64) << 52) | (1u64 << 20) | (NROWS as u64); // batch 32, ns_grid 1, stride 10240 (q_pitch 0)
     let nh_packed = (1i32 << 20) | ((D as i32) << 10) | 1i32;        // nh 1, hd 128, nkv 1
     let scores_dev = dev.alloc_zeros::<f32>(N_TOK * N_TOK).unwrap();
     let pm = dev.alloc_zeros::<f32>(N_TOK).unwrap();

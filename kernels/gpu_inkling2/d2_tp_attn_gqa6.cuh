@@ -85,6 +85,8 @@ __device__ __forceinline__ void ikp6_attn_prep_body(const InkPrepArgs& a, const 
                 __half* cache = (kv ? a.vc : a.kc) + (size_t)(p & a.cap_mask) * IKP6_KVW(NQ) + g * IKA_HD + 4 * lane;
                 *reinterpret_cast<__half2*>(cache) = __floats2half2_rn(v0, v1);
                 *reinterpret_cast<__half2*>(cache + 2) = __floats2half2_rn(v2, v3);
+            } else if ((uintptr_t)sc_buf == IKA_NVFP4_SENTINEL) {
+                ika_write_kv_nvfp4(kv ? a.vc : a.kc, (unsigned)(p & a.cap_mask), NKV, g, lane, v0, v1, v2, v3);
             } else {
                 const float amax = ika_wmax(fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))));
                 const float sc = fmaxf(amax * (1.0f / 448.0f), 1e-12f);
@@ -142,7 +144,8 @@ __device__ __forceinline__ void ikp6_attn_body(const InkAttnArgs& a, const int n
     const int lo = (int)max((long long)kmin, cs);
     const int hi = (int)min((long long)P1 + 1, cs + a.chunk);       // exclusive
     const float scale = rsqrtf((float)IKA_HD);
-    const bool fp8_kv = a.ks != nullptr;
+    const bool fp16_kv = a.ks == nullptr;
+    const bool nvfp4_kv = (uintptr_t)a.ks == IKA_NVFP4_SENTINEL;
 
     float m_run[IKA_QPW], l_run[IKA_QPW], acc[IKA_QPW][4];
     #pragma unroll
@@ -195,14 +198,16 @@ __device__ __forceinline__ void ikp6_attn_body(const InkAttnArgs& a, const int n
             *reinterpret_cast<__half2*>(dstV + r * IKA_HD + 4 * w4 + 2) = v23;
         }
     };
-    if (!fp8_kv && kb0 < hi) stage_kv_fp16(kb0, 0);
+    if (fp16_kv && kb0 < hi) stage_kv_fp16(kb0, 0);
     int stage = 0;
     for (int kb = kb0; kb < hi; kb += IKA_SUB, stage ^= 1) {
         const bool has_next = (kb + IKA_SUB) < hi;
-        if (!fp8_kv) {
+        if (fp16_kv) {
             if (has_next) stage_kv_fp16(kb + IKA_SUB, stage ^ 1);
             if (has_next) asm volatile("cp.async.wait_group 1;" ::: "memory");
             else asm volatile("cp.async.wait_group 0;" ::: "memory");
+        } else if (nvfp4_kv) {
+            ika_stage_kv_nvfp4<IKA_KSTR, IKA_HD, 0>(stage ? sK1 : sK0, stage ? sV1 : sV0, a.kc, a.vc, a.cap_mask, IKP6_KVW(NQ) / IKA_HD, kvh, kb, lo, hi);
         } else {
             stage_kv_fp8(kb, stage);
         }
@@ -408,6 +413,8 @@ __device__ __forceinline__ void ikp6_attn_tc2_body(const InkAttnArgs& a) {
                 ika_cp16(sV + r * IKT_KS + 8 * ch, a.vc + g, ok);
             }
             asm volatile("cp.async.commit_group;" ::: "memory");
+        } else if ((uintptr_t)a.ks == IKA_NVFP4_SENTINEL) {
+            ika_stage_kv_nvfp4<IKT_KS, IKT_KS, 192>(sK, sV, a.kc, a.vc, a.cap_mask, IKP6_KVW(NQ) / IKA_HD, kvh, kb, lo, hi);
         } else {
             const uint8_t* kc8 = reinterpret_cast<const uint8_t*>(a.kc);
             const uint8_t* vc8 = reinterpret_cast<const uint8_t*>(a.vc);
@@ -619,7 +626,8 @@ __device__ __forceinline__ void ikp6_attn_body_6q(const InkAttnArgs& a, const in
     const int lo = (int)max((long long)kmin, cs);
     const int hi = (int)min((long long)P0 + 1, cs + a.chunk);
     const float scale = rsqrtf((float)IKA_HD);
-    const bool fp8_kv = a.ks != nullptr;
+    const bool fp16_kv = a.ks == nullptr;
+    const bool nvfp4_kv = (uintptr_t)a.ks == IKA_NVFP4_SENTINEL;
 
     float m_run = -INFINITY, l_run = 0.f;
     float acc[4] = {0.f, 0.f, 0.f, 0.f};
@@ -667,14 +675,16 @@ __device__ __forceinline__ void ikp6_attn_body_6q(const InkAttnArgs& a, const in
             *reinterpret_cast<__half2*>(dstV + r * IKA_HD + 4 * w4 + 2) = v23;
         }
     };
-    if (!fp8_kv && kb0 < hi) stage_kv_fp16(kb0, 0);
+    if (fp16_kv && kb0 < hi) stage_kv_fp16(kb0, 0);
     int stage = 0;
     for (int kb = kb0; kb < hi; kb += IKA_SUB, stage ^= 1) {
         const bool has_next = (kb + IKA_SUB) < hi;
-        if (!fp8_kv) {
+        if (fp16_kv) {
             if (has_next) stage_kv_fp16(kb + IKA_SUB, stage ^ 1);
             if (has_next) asm volatile("cp.async.wait_group 1;" ::: "memory");
             else asm volatile("cp.async.wait_group 0;" ::: "memory");
+        } else if (nvfp4_kv) {
+            ika_stage_kv_nvfp4<IKA_KSTR, IKA_HD, 0>(stage ? sK1 : sK0, stage ? sV1 : sV0, a.kc, a.vc, a.cap_mask, IKP6_KVW(NQ) / IKA_HD, kvh, kb, lo, hi);
         } else {
             stage_kv_fp8(kb, stage);
         }
@@ -778,7 +788,8 @@ __device__ __forceinline__ void ikp6_attn_mr_body(const InkAttnArgs& a, const in
     __half* sV0 = sK1 + IKA_SUB * IKA_KSTR;                          // [2][64][128]
     __half* sV1 = sV0 + IKA_SUB * IKA_HD;
     const float scale = rsqrtf((float)IKA_HD);
-    const bool fp8_kv = a.ks != nullptr;
+    const bool fp16_kv = a.ks == nullptr;
+    const bool nvfp4_kv = (uintptr_t)a.ks == IKA_NVFP4_SENTINEL;
 
     for (int t0 = 0; t0 < a.M; t0 += 8) {
         if (t0 > 0) __syncthreads();
@@ -851,14 +862,16 @@ __device__ __forceinline__ void ikp6_attn_mr_body(const InkAttnArgs& a, const in
                 *reinterpret_cast<__half2*>(dstV + r * IKA_HD + 4 * w4 + 2) = v23;
             }
         };
-        if (!fp8_kv && kb0 < hi) stage_kv_fp16(kb0, 0);
+        if (fp16_kv && kb0 < hi) stage_kv_fp16(kb0, 0);
         int stage = 0;
         for (int kb = kb0; kb < hi; kb += IKA_SUB, stage ^= 1) {
             const bool has_next = (kb + IKA_SUB) < hi;
-            if (!fp8_kv) {
+            if (fp16_kv) {
                 if (has_next) stage_kv_fp16(kb + IKA_SUB, stage ^ 1);
                 if (has_next) asm volatile("cp.async.wait_group 1;" ::: "memory");
                 else asm volatile("cp.async.wait_group 0;" ::: "memory");
+            } else if (nvfp4_kv) {
+                ika_stage_kv_nvfp4<IKA_KSTR, IKA_HD, 0>(stage ? sK1 : sK0, stage ? sV1 : sV0, a.kc, a.vc, a.cap_mask, IKP6_KVW(NQ) / IKA_HD, kvh, kb, lo, hi);
             } else {
                 stage_kv_fp8(kb, stage);
             }
@@ -1062,7 +1075,8 @@ __device__ __forceinline__ void ikp6_attn_mr_tc_body(const InkAttnArgs& a, const
     const int max_s = (a.c0 >> 18) & 0x3FFF;
     const int c0_base = a.c0 & 0x3FFFF;
     const float scale = rsqrtf((float)IKA_HD);
-    const bool fp8_kv = a.ks != nullptr;
+    const bool fp16_kv = a.ks == nullptr;
+    const bool nvfp4_kv = (uintptr_t)a.ks == IKA_NVFP4_SENTINEL;
 
     // 101,120 B dynamic smem layout: sK[2][64][136] + sV[2][64][136] + sPJ[80][24] + sB[3][16][80] + sQl[3][16][128]
     __half* sK0 = reinterpret_cast<__half*>(smraw);
@@ -1174,14 +1188,16 @@ __device__ __forceinline__ void ikp6_attn_mr_tc_body(const InkAttnArgs& a, const
             }
         };
 
-        if (!fp8_kv && kb0 < hi) stage_kv_fp16(kb0, 0);
+        if (fp16_kv && kb0 < hi) stage_kv_fp16(kb0, 0);
         int stage = 0;
         for (int kb = kb0; kb < hi; kb += IKA_SUB, stage ^= 1) {
             const bool has_next = (kb + IKA_SUB) < hi;
-            if (!fp8_kv) {
+            if (fp16_kv) {
                 if (has_next) stage_kv_fp16(kb + IKA_SUB, stage ^ 1);
                 if (has_next) asm volatile("cp.async.wait_group 1;" ::: "memory");
                 else asm volatile("cp.async.wait_group 0;" ::: "memory");
+            } else if (nvfp4_kv) {
+                ika_stage_kv_nvfp4<IKT_KS, IKT_KS, 96>(stage ? sK1 : sK0, stage ? sV1 : sV0, a.kc, a.vc, a.cap_mask, IKP6_KVW(NQ) / IKA_HD, kvh, kb, lo, hi);
             } else {
                 stage_kv_fp8(kb, stage);
             }

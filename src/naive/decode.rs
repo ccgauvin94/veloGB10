@@ -63,7 +63,17 @@ impl LaneTab {
         dev.synchronize()?;
         Ok(t)
     }
-    fn ptrs(&self) -> (u64, u64, u64, u64, usize) { (dptr(&self.sp), dptr(&self.counts), dptr(&self.seen), dptr(&self.rng), self.lanes) }
+    fn ptrs(&self) -> (u64, u64, u64, u64, usize) { self.ptrs_at(0) }
+    fn ptrs_at(&self, lane_off: usize) -> (u64, u64, u64, u64, usize) {
+        let v = self.v;
+        (
+            dptr(&self.sp) + (32 * lane_off) as u64,
+            dptr(&self.counts) + (4 * v * lane_off) as u64,
+            dptr(&self.seen) + (v * lane_off) as u64,
+            dptr(&self.rng) + (16 * lane_off) as u64,
+            self.lanes.saturating_sub(lane_off).max(1),
+        )
+    }
     /// Compaction: lane `from`'s whole state into lane `to` (device copies on the model's stream, AGENTS §2.3).
     pub fn copy_lane(&self, model: &GpuModel, from: usize, to: usize) -> Result<()> {
         if from == to { return Ok(()); }
@@ -210,7 +220,9 @@ impl DecodeStep {
         match self.ext { Some((_, _, _, r, n)) => r + 16 * l.min(n - 1) as u64, None => dptr(&self.rng) + 8 * 2 * l.min(self.m - 1) as u64 }
     }
     /// G1: sample from the shared lane table (call before `capture`: the graph bakes the lane addresses).
-    pub fn use_lane_tab(&mut self, t: &LaneTab) { self.ext = Some(t.ptrs()); }
+    pub fn use_lane_tab(&mut self, t: &LaneTab) { self.use_lane_tab_at(t, 0); }
+    /// G1: sample from the shared lane table starting at `lane_off` (used for micro-batch chunk 2: lanes 16..31).
+    pub fn use_lane_tab_at(&mut self, t: &LaneTab, lane_off: usize) { self.ext = Some(t.ptrs_at(lane_off)); }
     /// G1: make this m-row step a multi-request step (row j = lane j). Before `capture`.
     pub fn set_multilane(&mut self, on: bool) { self.multilane = on && self.m > 1; }
 }
@@ -245,15 +257,36 @@ impl DecodeStep {
 
     /// A step whose graph also copies the residual after `tap_layers` (the drafter's context taps).
     pub fn new_with_taps(model: &GpuModel, m: usize, head: bool, tap_layers: Vec<usize>) -> Result<DecodeStep> {
+        Self::new_with_taps_ws(model, m, head, tap_layers, None, true)
+    }
+
+    /// Build a `DecodeStep`, optionally borrowing an existing `Ws` slab and skipping private penalty
+    /// tables when `LaneTab` (`use_lane_tab_at`) supplies them.
+    pub fn new_with_taps_ws(
+        model: &GpuModel,
+        m: usize,
+        head: bool,
+        tap_layers: Vec<usize>,
+        shared_ws: Option<&Ws>,
+        alloc_own_tables: bool,
+    ) -> Result<DecodeStep> {
         ensure!(m >= 1 && m <= MAX_ROWS, "decode rows {m}");
         let dev = &model.dev;
         let v = model.cfg.vocab_size;
         let vl = model.vl;
         let h = model.cfg.hidden_size;
-        let ws = Ws::new(dev, ws_bytes(&model.cfg, m, model.max_pos, 0))?;
+        let need_ws = ws_bytes(&model.cfg, m, model.max_pos, 0);
+        let ws = match shared_ws {
+            Some(s) => {
+                ensure!(s.cap() >= need_ws, "shared DecodeStep Ws too small: cap {} < need {need_ws}", s.cap());
+                s.fork_reset()
+            }
+            None => Ws::new(dev, need_ws)?,
+        };
         let mut pin_raw: *mut std::ffi::c_void = std::ptr::null_mut();
         let r_pin = unsafe { sys::cuMemHostAlloc(&mut pin_raw, STEP_PIN_SLOTS * STEP_PIN_STRIDE, 0) };
         ensure!(r_pin == sys::CUresult::CUDA_SUCCESS && !pin_raw.is_null(), "DecodeStep cuMemHostAlloc: {r_pin:?}");
+        let tab_m = if alloc_own_tables { m } else { 0 };
         let mut d = DecodeStep {
             m, head, v, cur_lane: 0,
             ws,
@@ -263,9 +296,9 @@ impl DecodeStep {
             // kernels index them by GLOBAL token id, so a TP=2 rank needs all 152576 columns even
             // though its logits slice is 76288). The remaining sampler scratch (`posv`, `scaled`,
             // `bval`, `bidx`) is logits-side and stays at the local slice width `vl`.
-            sp: dev.alloc_zeros::<f32>(8 * m)?, counts: dev.alloc_zeros::<i32>(v * m)?, seen: dev.alloc_zeros::<u8>(v * m)?,
+            sp: dev.alloc_zeros::<f32>((8 * tab_m).max(1))?, counts: dev.alloc_zeros::<i32>((v * tab_m).max(1))?, seen: dev.alloc_zeros::<u8>((v * tab_m).max(1))?,
             posv: dev.htod_sync_copy(&[(vl - 1) as i32])?, stats: dev.alloc_zeros::<f32>(2)?, scaled: dev.alloc_zeros::<f32>(vl)?,
-            sel: dev.alloc_zeros::<i32>(CAND)?, nsel: dev.alloc_zeros::<i32>(1)?, rng: dev.alloc_zeros::<u64>(2 * m)?, tok: dev.alloc_zeros::<i32>(1)?,
+            sel: dev.alloc_zeros::<i32>(CAND)?, nsel: dev.alloc_zeros::<i32>(1)?, rng: dev.alloc_zeros::<u64>((2 * tab_m).max(1))?, tok: dev.alloc_zeros::<i32>(1)?,
             bval: dev.alloc_zeros::<f32>(3 * ((vl + 1023) / 1024))?, bidx: dev.alloc_zeros::<i32>(3 * ((vl + 1023) / 1024))?,
             lmax: dev.alloc_zeros::<f32>(1)?, acc: dev.alloc_zeros::<i32>(1)?,
             xb: dev.alloc_zeros::<f32>(XB_FLOATS)?, cancel: dev.alloc_zeros::<i32>(1)?, flags: dev.alloc_zeros::<i32>(1)?,
@@ -810,6 +843,82 @@ impl DecodeStep {
         let f = model.dev.dtoh_sync_copy(&self.flags)?[0];
         Ok((t, f != 0))
     }
+
+    /// Device pointer to row `row_idx`'s local f16 logits slice `[vl]` produced by the last step.
+    pub fn logits_row(&self, model: &GpuModel, row_idx: usize) -> u64 {
+        self.logits + (row_idx * model.vl * 2) as u64
+    }
+
+    /// Wave D4: Exact T=1.0 full-vocab logprob + top-N (<= 20) over one post-schema-mask local f16
+    /// logits row (`row_ptr`). Runs in SPMD lockstep across TP ranks via `self.xb` all-reduce.
+    /// Zero overhead when unrequested (only invoked for lanes with `logprobs.is_some()`).
+    pub fn compute_row_logprob(
+        &self,
+        model: &GpuModel,
+        row_ptr: u64,
+        lane: usize,
+        sampled_tok: u32,
+        probe_tok: u32,
+        top_n: u8,
+    ) -> Result<crate::request_opts::TokenLogprob> {
+        let w = model.shard.world;
+        let r = model.shard.rank as i32;
+        let k_req = (top_n as i32).min(crate::request_opts::MAX_TOP_LOGPROBS as i32);
+        model.l(
+            "nv_log_softmax_top21",
+            LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+            (
+                row_ptr,
+                self.counts_lane(lane),
+                self.seen_lane(lane),
+                self.sp_lane(lane),
+                &self.xb,
+                model.vl as i32,
+                model.v0 as i32,
+                sampled_tok as i32,
+                probe_tok as i32,
+                k_req,
+                r,
+                w as i32,
+            ),
+        )?;
+        if let Some(tp) = &model.tp {
+            tp.all_reduce_at(&model.stream, &self.xb, 0, 48 * w)?;
+        }
+        model.sync()?;
+        if !self.head {
+            return Ok(crate::request_opts::TokenLogprob {
+                token_id: probe_tok,
+                logprob: f32::NEG_INFINITY,
+                top: Vec::new(),
+            });
+        }
+        let xbh = model.dev.dtoh_sync_copy(&self.xb)?;
+        let mut shards: Vec<(f32, f32)> = Vec::with_capacity(w);
+        let mut probe_logit = f32::NEG_INFINITY;
+        let mut cands: Vec<(f32, u32)> = Vec::with_capacity(w * (k_req as usize));
+        for rk in 0..w {
+            let b = 48 * rk;
+            shards.push((xbh[b], xbh[b + 1]));
+            if xbh[b + 3] > 0.5 {
+                probe_logit = xbh[b + 2];
+            }
+            let nf = (xbh[b + 4].round().max(0.0) as usize).min(21);
+            for k in 0..nf {
+                let v = xbh[b + 6 + 2 * k];
+                let id = xbh[b + 7 + 2 * k].round().max(0.0) as u32;
+                cands.push((v, id));
+            }
+        }
+        let global_lse = crate::request_opts::merge_lse_shards(&shards);
+        Ok(crate::request_opts::build_token_logprob_from_lse(
+            probe_tok,
+            probe_logit,
+            &cands,
+            global_lse,
+            k_req as usize,
+        ))
+    }
 }
 
 /// `--probe-naive-graph --model-dir <pack> [--layers N]`: on one GPU, the graphed step vs the eager
@@ -1092,7 +1201,7 @@ pub fn probe_slots(dir: &str) -> Result<()> {
     let zero_cache = |mo: &mut GpuModel| -> Result<()> {
         let n = mo.dev.dtoh_sync_copy(&mo.layers[0].kc)?.len();
         let z = vec![0u16; n];
-        mo.dev.htod_sync_copy_into(&z, &mut mo.layers[0].kc)?;
+        mo.dev.htod_sync_copy_into(&z, mo.layers[0].kc.as_slice_mut())?;
         Ok(())
     };
     fn row<'x>(lg: &'x [f32], r: usize, v: usize) -> &'x [f32] { &lg[r * v..(r + 1) * v] }

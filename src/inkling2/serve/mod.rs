@@ -31,7 +31,7 @@ use crate::tokenizer::QwenTokenizer;
 
 /// Default concurrent lanes when `--max-batch` is omitted (THE POSTURE: 4 users), and the ceiling this shell accepts.
 pub const DEFAULT_LANES: usize = 4;
-pub const MAX_LANES: usize = 16;
+pub const MAX_LANES: usize = 32;
 /// The context served when `--max-seq-len` is omitted (THE POSTURE), capped by the model's trained window.
 pub const DEFAULT_CTX: usize = 262_144;
 
@@ -54,9 +54,7 @@ pub fn trained_window(dir: &Path) -> Option<usize> {
 
 /// Sampler defaults from the pack's `generation_config.json` (temperature 1.0 on the stock pack; top_p 1.0 / top_k 0 when absent).
 pub fn default_sampling(dir: &Path) -> (f32, f32, usize) {
-    let v: Option<serde_json::Value> = std::fs::read_to_string(dir.join("generation_config.json")).ok().and_then(|t| serde_json::from_str(&t).ok());
-    let g = |k: &str| v.as_ref().and_then(|v| v.get(k)).and_then(|x| x.as_f64());
-    (g("temperature").unwrap_or(1.0) as f32, g("top_p").unwrap_or(1.0) as f32, g("top_k").unwrap_or(0.0) as usize)
+    crate::request_opts::load_gen_sampling_defaults(dir, 1.0, 1.0, 0)
 }
 
 pub struct Setup {
@@ -68,12 +66,28 @@ pub struct Setup {
     pub mtp: String,
     pub draft_dir: Option<std::path::PathBuf>,
     pub kv_fp8: bool,
+    pub kv_fmt: crate::inkling2::model::KvFmt,
     pub attn_dtype: crate::inkling2::gpu::k1::AttnDtype,
     pub copy_span_on: bool,
     pub history_drafts_on: bool,
     pub tp: usize,
     /// one line per option that was mapped to something that works (printed by `run` as notices)
     pub notices: Vec<String>,
+}
+
+/// Resolve KV cache format from `--kv-cache`: explicit `nvfp4` selects inline block-16 E2M1+UE4M3
+/// (`72 B/head`, ~3.56x savings vs FP16, compatible with `--kv-pool lazy`); explicit `fp8` turns FP8 ON;
+/// `bf16`/`fp16` keeps FP16; omitted/`auto` auto-selects FP8 when FP16 KV + weights exceed box RAM.
+pub fn resolve_kv_fmt(args: &[String], dir: &Path, tp: usize, lanes: usize, max_seq_len: usize, notices: &mut Vec<String>) -> crate::inkling2::model::KvFmt {
+    use crate::inkling2::model::KvFmt;
+    let raw = crate::opt_or_arg(args, "--kv-cache").map(|s| s.trim().to_ascii_lowercase());
+    match raw.as_deref() {
+        Some("nvfp4" | "fp4") => KvFmt::Nvfp4,
+        Some("fp8" | "fp8_e4m3" | "e4m3") => KvFmt::Fp8,
+        Some("bf16" | "fp16" | "f16") => KvFmt::Fp16,
+        _ if resolve_kv_fp8(args, dir, tp, lanes, max_seq_len, notices) => KvFmt::Fp8,
+        _ => KvFmt::Fp16,
+    }
 }
 
 /// Resolve FP8 KV cache mode from `--kv-cache`: explicit `fp8` turns it ON; `bf16`/`fp16` keeps FP16;
@@ -127,14 +141,13 @@ pub fn setup(args: &[String], model_dir: &str) -> Result<Setup> {
     let asked_ctx: usize = arg("--max-seq-len").map(|s| s.parse()).transpose().context("--max-seq-len")?.unwrap_or(DEFAULT_CTX);
     let max_seq_len = asked_ctx.min(window);
     if max_seq_len != asked_ctx { notices.push(format!("--max-seq-len {asked_ctx}: the model's trained window is {window}; serving {max_seq_len}")); }
-    let tp_asked: usize = arg("--tp").and_then(|s| s.parse().ok()).unwrap_or(1);
+    let tp_asked: usize = crate::parse_tp_world(args).unwrap_or(1);
     // S-INK2-TP2 + Velo-Fabric TP3/TP6/TP8: TP1 / TP2 / TP3 / TP4 / TP6 / TP8; another count boots on the nearest one below it (AGENTS 1b-bis item 8)
     let tp = match tp_asked { 0 | 1 => 1, 2 => 2, 3 => 3, 4 | 5 => 4, 6 | 7 => 6, _ => 8 };
     if tp != tp_asked.max(1) { notices.push(format!("--tp {tp_asked}: the Inkling-2 model splits over 1, 2, 3, 4, 6 or 8 GB10s; serving TP={tp}")); }
-    let lane_limit = if tp == 1 && crate::kv_vmm::requested_mode() == Some(crate::kv_vmm::Mode::Lazy) { 8 } else { MAX_LANES };
-    let lanes = lanes_requested.clamp(1, lane_limit);
+    let lanes = lanes_requested.clamp(1, MAX_LANES);
     if lanes != lanes_requested {
-        notices.push(format!("--max-batch {lanes_requested}: the Inkling-2 server runs at most {lane_limit} requests at once; booting with {lanes} lanes, further requests wait in the queue (none is rejected)"));
+        notices.push(format!("--max-batch {lanes_requested}: the Inkling-2 server runs at most {MAX_LANES} requests at once; booting with {lanes} lanes, further requests wait in the queue (none is rejected)"));
     }
     let mtp = crate::opts::lookup("mtp").and_then(crate::opts::get).or_else(|| arg("--mtp")).unwrap_or_else(|| "auto".into());
     let spec_src = crate::arg_value(args, "--spec-source").map(|s| s.trim().to_ascii_lowercase());
@@ -160,7 +173,8 @@ pub fn setup(args: &[String], model_dir: &str) -> Result<Setup> {
             notices.push("--inkling2-dwarp-tree: Phase-3 Pass-2 pivot-tree target verify is held pending Phase 1/2 checkpoint benchmarks; running Pass-1 linear chain with pivot_p telemetry".into());
         }
     }
-    let kv_fp8 = resolve_kv_fp8(args, dir, tp, lanes, max_seq_len, &mut notices);
+    let kv_fmt = resolve_kv_fmt(args, dir, tp, lanes, max_seq_len, &mut notices);
+    let kv_fp8 = kv_fmt == crate::inkling2::model::KvFmt::Fp8;
     let attn_dtype = if args.iter().any(|a| a == "--inkling2-attn-fp8") {
         crate::inkling2::gpu::k1::AttnDtype::Fp8
     } else {
@@ -184,20 +198,25 @@ pub fn setup(args: &[String], model_dir: &str) -> Result<Setup> {
         Some("off" | "0" | "false" | "no")
     );
     let (temperature, top_p, top_k) = default_sampling(dir);
+    let srv_reasoning = crate::reasoning_opts::ServerReasoningDefaults::from_args(args);
+    let effort = srv_reasoning
+        .effort
+        .clone()
+        .or_else(|| (srv_reasoning.thinking == Some(false)).then(|| "none".to_string()));
     let loop_detect = crate::ling32::serve::parse_loop_detect(args)?;
     let settings = http::Settings {
         model_name: crate::server::resolve_model_name(arg("--model-name").as_deref(), arg("--served-model-name").as_deref(), model_dir),
         max_seq_len,
         default_max_tokens: arg("--max-tokens").and_then(|s| s.parse().ok()),
         temperature, top_p, top_k,
-        effort: arg("--reasoning-effort"),
+        effort,
         image_max_tokens: arg("--image-max-tokens").and_then(|s| s.parse().ok()).filter(|&n: &usize| n > 0).unwrap_or(crate::inkling2::vision::preproc::DEFAULT_MAX_TOKENS),
         loop_detect,
     };
     if arg("--image-max-edge").is_some() {
         notices.push("--image-max-edge: the Inkling-2 server does not resize by edge (its reference preprocessing has no resize); it caps the LM tokens per image with --image-max-tokens instead".into());
     }
-    Ok(Setup { settings, lanes, lanes_requested, prefix_on: prefix_cache_on(arg("--prefix-cache").as_deref()), port: arg("--port").and_then(|s| s.parse().ok()).unwrap_or(9000), mtp, draft_dir, kv_fp8, attn_dtype, copy_span_on, history_drafts_on, tp, notices })
+    Ok(Setup { settings, lanes, lanes_requested, prefix_on: prefix_cache_on(arg("--prefix-cache").as_deref()), port: arg("--port").and_then(|s| s.parse().ok()).unwrap_or(9000), mtp, draft_dir, kv_fp8, kv_fmt, attn_dtype, copy_span_on, history_drafts_on, tp, notices })
 }
 
 /// Serve `app` on `listener` until the server stops. (Tests call this with their own listener.)
@@ -213,7 +232,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     debug_assert!(crate::elastic_pool::supports_family("inkling2"));
     crate::family_defaults::record_family("inkling2", su.tp, vec![
         crate::family_defaults::resolved("max-batch", su.lanes.to_string()),
-        crate::family_defaults::resolved("kv-cache", if su.kv_fp8 { "fp8" } else { "f16" }),
+        crate::family_defaults::resolved("kv-cache", su.kv_fmt.label()),
         crate::family_defaults::resolved("prefix-cache", if su.prefix_on { "on" } else { "off" }),
     ]);
     let pack_probe = super::pack::Inkling2Pack::open(Path::new(model_dir));
@@ -225,7 +244,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     let is_tfq5 = pack_info.is_tfq5();
     let is_small_nvfp4 = !is_exl3 && !is_tfq5 && pack_info.cfg.hidden >= 4096;
     drop(pack_info);
-    crate::inkling2::model::set_kv_fp8(su.kv_fp8);
+    crate::inkling2::model::set_kv_fmt(su.kv_fmt);
     crate::inkling2::model::set_attn_dtype(su.attn_dtype);
     let head_bf12 = crate::inkling2::gpu::head::set_lm_head_dtype_from_args(args)?;
     let mr_tc_mode = crate::inkling2::tp::kern::set_mr_tc_from_args(args)?;
@@ -278,8 +297,14 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     if suffix_draft {
         crate::boot_report::notice("--suffix-drafter on: C5 free Grace-CPU suffix extension on greedy neural drafts inside 16-row MMA tile (100% lossless)");
     }
-    if su.kv_fp8 {
-        crate::boot_report::notice("--kv-cache fp8: Inkling-2 target + drafter KV caches stored in per-(head, slot) FP8 E4M3 (~48% KV memory savings)");
+    match su.kv_fmt {
+        crate::inkling2::model::KvFmt::Fp8 => {
+            crate::boot_report::notice("--kv-cache fp8: Inkling-2 target + drafter KV caches stored in per-(head, slot) FP8 E4M3 (~48% KV memory savings)");
+        }
+        crate::inkling2::model::KvFmt::Nvfp4 => {
+            crate::boot_report::notice("--kv-cache nvfp4: Inkling-2 target KV cache stored in inline block-16 E2M1+UE4M3 NVFP4 (72 B/head, ~3.56x KV memory savings vs FP16; compatible with --kv-pool lazy)");
+        }
+        crate::inkling2::model::KvFmt::Fp16 => {}
     }
     let tc = args.iter().any(|a| a == "--inkling2-decode-attn-tc");
     let act = crate::inkling2::actq::set_mode_from_args_for_pack(args, is_small_nvfp4)?;
@@ -445,7 +470,7 @@ pub fn serve_with(args: &[String], model_dir: &str, forward: Arc<dyn Forward>) -
     debug_assert!(crate::elastic_pool::supports_family("inkling2"));
     crate::family_defaults::record_family("inkling2", su.tp, vec![
         crate::family_defaults::resolved("max-batch", su.lanes.to_string()),
-        crate::family_defaults::resolved("kv-cache", if su.kv_fp8 { "fp8" } else { "f16" }),
+        crate::family_defaults::resolved("kv-cache", su.kv_fmt.label()),
         crate::family_defaults::resolved("prefix-cache", if su.prefix_on { "on" } else { "off" }),
     ]);
     for n in &su.notices { crate::boot_report::notice(n); }
@@ -464,12 +489,12 @@ pub fn serve_with(args: &[String], model_dir: &str, forward: Arc<dyn Forward>) -
     crate::metrics::set_max_batch_requested(su.lanes_requested);
     crate::tool_scrub::boot_notice();
     let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-    let (lanes, ctx, model, port, prefix_on, mtp, tp, kv_fp8) = (su.lanes, su.settings.max_seq_len, su.settings.model_name.clone(), su.port, su.prefix_on, su.mtp.clone(), su.tp, su.kv_fp8);
+    let (lanes, ctx, model, port, prefix_on, mtp, tp, kv_fmt) = (su.lanes, su.settings.max_seq_len, su.settings.model_name.clone(), su.port, su.prefix_on, su.mtp.clone(), su.tp, su.kv_fmt);
     let otel_sink = crate::otel::sink_from_args(args, &model, Some(tp.max(1) as u32))?;
     let app = Arc::new(http::App { settings: su.settings, tok, forward, created, otel: otel_sink.clone() });
     crate::thermal::start();
-    let _ = crate::cpu_affinity::apply_for_serve(args, &[5, 18, 19], "inkling2")?;
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().context("tokio runtime")?;
+    let _ = crate::cpu_affinity::apply_for_serve(args, &[5], "inkling2")?;
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().context("tokio runtime")?;
     rt.block_on(async move {
         if let Some(sink) = otel_sink {
             tokio::spawn(crate::otel::run_sender(sink));
@@ -494,7 +519,11 @@ pub fn serve_with(args: &[String], model_dir: &str, forward: Arc<dyn Forward>) -
         };
         crate::boot_report::serving(&crate::boot_report::ServingLine {
             family: "inkling2", model: &model, tp: tp.max(1) as u32, ctx, batch: lanes,
-            kv: if kv_fp8 { "fp8" } else { "fp16" },
+            kv: match kv_fmt {
+                crate::inkling2::model::KvFmt::Fp16 => "fp16",
+                crate::inkling2::model::KvFmt::Fp8 => "fp8",
+                crate::inkling2::model::KvFmt::Nvfp4 => "nvfp4",
+            },
             prefix: if prefix_on { "on" } else { "off" },
             mtp: if sp.is_some() { "on" } else if mtp == "off" { "off" } else { "none" },
             spec: spec_label, port, url,

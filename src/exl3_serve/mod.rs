@@ -137,7 +137,7 @@ pub(crate) fn exl3_kv_cache_value(v: &str) -> anyhow::Result<&str> {
         });
         return Ok("f16");
     }
-    anyhow::ensure!(matches!(v, "f32" | "f16" | "fp8" | "q8" | "q4k"), "--kv-cache must be f32, f16, fp8, q8 or q4k (bf16 is served as f16)");
+    anyhow::ensure!(matches!(v, "f32" | "f16" | "fp8" | "q8" | "q4k" | "nvfp4"), "--kv-cache must be f32, f16, fp8, q8, q4k or nvfp4 (bf16 is served as f16)");
     Ok(v)
 }
 
@@ -751,11 +751,18 @@ impl Exl3Scheduler {
     fn tp_round_with(t: &mut TpSync, model: &crate::exl3_forward::FwdModel, dsc: Option<&crate::exl3_forward::Scratch>,
                      what: &str, a: usize, m: usize, words: &[u32], ms: f64, plain_ms: f64, captured: bool)
                      -> Result<(f64, f64, bool)> {
-        // KVPOOL under TP: include free pool pages in every round's lockstep digest when lazy pool
-        // is active, catching any cross-rank page-table/eviction drift immediately (no-op when off).
+        // KVPOOL under TP: include free pool pages + active shared-page alias count in every
+        // round's lockstep digest when lazy pool is active, catching any cross-rank drift immediately.
         let words_buf;
         let words = if model.vmm_lazy() {
-            words_buf = [words, &[0x4B56_4650, model.vmm_free_pages().unwrap_or(0) as u32]].concat();
+            words_buf = [
+                words,
+                &[
+                    0x4B56_4650,
+                    model.vmm_free_pages().unwrap_or(0) as u32,
+                    model.vmm_shared_mappings() as u32,
+                ],
+            ].concat();
             &words_buf[..]
         } else {
             words

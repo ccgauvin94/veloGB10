@@ -721,6 +721,20 @@ impl FwdModel {
                     // PQ8 item 1: row-parallel K/V append (bit-identical; --pq8-kvw=0 = serial)
                     self.kv_prefill_write(&l, psc, &self.k_cache[att_i], &a.qnkn, slot, pos0, c,
                                           &format!("layer {att_i}"))?;
+                    if let Some(ht) = self.ensure_hidraft() {
+                        if att_i == ht.mid_att_i {
+                            if let Some(km) = &ht.k_page_mean {
+                                let p0 = pos0 >> 6;
+                                let p1 = (pos0 + c - 1) >> 6;
+                                let n_pg = p1 - p0 + 1;
+                                xqlaunch!(l, "xq_hidraft_k_page_mean_prefill",
+                                          ((n_pg * nkv) as u32, 1, 1), (256, 1, 1), 0,
+                                          ((*self.k_cache[att_i].device_ptr()) as u64, km,
+                                           slot as i32, pos0 as i32, c as i32, nkv as i32, hd as i32,
+                                           self.mpf(), ht.page_stride as i32))?;
+                            }
+                        }
+                    }
                     // S-A3-i: QSA straddle. Rows whose visible position exceeds
                     // qsa_limit() ride the selection path (the model spec past the
                     // threshold — the seam contract needs prefill and decode to agree);

@@ -378,12 +378,12 @@ impl FwdModel {
                     }
                     let nchunk = vd / 32;
                     let smem = (kd * 33 + kd + 32 * 3 + kd * 2) * 4;
-                    if wp12_on(WP12_STEP) && kd == 128 && vd == 128 {
-                        // WP12 step: the verify chunk's register-resident device body at C = 1
-                        // (AGENTS §2.8), grid m*nh x 128 threads; bitwise == xq_gdn_step.
+                        if wp12_on(WP12_STEP) && kd == 128 && vd == 128 {
+                        // WP12 + ST-ATTN-069 step: single-warp 32-col tiled register-resident decode
+                        // (1 KiB SMEM, 0 __syncthreads(), 4x CTA count across TP1..8; bitwise == xq_gdn_step).
                         // XCHECK: snapshot the live plane first, replay the old kernel on it after.
                         let twin = if wp12_xchk { Some(self.wp12_state_twin(&l, gdn_i)?) } else { None };
-                        xqlaunch!(l, "xq_gdn_step_r", ((m * nh) as u32, 1, 1), (128, 1, 1), 0,
+                        xqlaunch!(l, "xq_gdn_step_r_w32", ((m * nh * 4) as u32, 1, 1), (32, 1, 1), 0,
                                  (&mut sc.core, &sc.qkv, (*self.s_state[gdn_i].device_ptr()) as u64,
                                   &sc.b_out, &sc.a_out, nh as i32, nk as i32, kd as i32, vd as i32,
                                   &g.a_log, &g.dt_bias, &sc.slots))?;

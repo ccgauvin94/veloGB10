@@ -21,9 +21,9 @@ pub fn set_lm_head_bf12(on: bool) { LM_HEAD_BF12.store(on, Ordering::Relaxed); }
 pub fn set_lm_head_dtype_from_args(args: &[String]) -> Result<bool> {
     let raw = crate::opt_or_arg(args, "--lm-head-dtype").map(|s| s.trim().to_ascii_lowercase());
     let bf12 = match raw.as_deref() {
-        None | Some("bf12") => true,
+        None | Some("auto") | Some("bf12") => true,
         Some("bf16") => false,
-        Some(other) => bail!("--lm-head-dtype {other}: expected bf12 (default, lossless 0-ULP) or bf16"),
+        Some(other) => bail!("--lm-head-dtype {other}: Inkling-2 supports auto, bf12 (lossless 0-ULP), or bf16"),
     };
     LM_HEAD_BF12.store(bf12, Ordering::Relaxed);
     Ok(bf12)

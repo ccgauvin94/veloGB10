@@ -225,7 +225,7 @@ __device__ __forceinline__ const unsigned long long* tp_peer_committed_ptr(tp_de
 // write and the peer can find the tail. A fixed length per call site is capture-safe — it is the EPOCH
 // and the slot address that must never be kernel arguments, not the payload size.
 extern "C" __global__ void tp_gate_copy_signal(tp_dev_ctx* c, const unsigned int* src, unsigned int nbytes) {
-    if (threadIdx.x == 0) c->epoch += 1;      // single block on a single stream: no race
+    if (threadIdx.x == 0) tp_ctx_set_epoch(c, c->epoch + 1); // single block on a single stream: no race
     __syncthreads();
     const unsigned long long e = c->epoch;
     const unsigned s = (unsigned)(e & (TP_RING_SLOTS - 1));
@@ -756,7 +756,7 @@ extern "C" __global__ void tp_gate_copy_signal_os_mb(tp_dev_ctx* c, const void* 
         if (prev == gridDim.x - 1) {
             __threadfence_system();                     // acquire side of the last-block pattern
             *arrive = 0u;                               // the next launch is stream-ordered behind us
-            c->epoch = e;                               // advances even on abort, like K1 (I9 no-op)
+            tp_ctx_set_epoch(c, e);                     // advances even on abort, like K1 (I9 no-op)
             if (c->world > 2 && c->qp_mask)             // a one-shot epoch: posted to ALL peers' QPs
                 c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = ((1u << c->world) - 1u) & ~(1u << c->rank);
             if (!tp_ld_relaxed(tp_flag(c, TP_F_ABORT))) {

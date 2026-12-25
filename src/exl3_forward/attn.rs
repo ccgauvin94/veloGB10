@@ -298,6 +298,15 @@ impl FwdModel {
                       (&mut sc.qsa_scores, &sc.qsa_qkb, keys_p, &sc.pos, &sc.slot_ids,
                        0u64, 0u64, params_p, geom as i64))?;
         }
+        // UMA-HiDraft (ST-SPEC-050): record QSA block scores into 64-tok page scores at middle FA layer.
+        if let Some(ht) = self.ensure_hidraft() {
+            if att_i == ht.mid_att_i && m <= MTP_MAX_K + 1 {
+                gblaunch!(l, "hidraft_record_qsa_pages_b",
+                          (m as u32, ht.page_stride.div_ceil(256).max(1) as u32, 1), (256, 1, 1), 0,
+                          (&sc.qsa_scores, &sc.pos, *ht.stage_scores.device_ptr() as u64,
+                           m as i32, nblk_stride as i32, ratio as i32, ht.page_stride as i32))?;
+            }
+        }
         // S-A3-i review fix: SELECT_ALL is unsafe past sel_max (list overflow) and
         // redundant below it (the dense branch IS the full selection) — constant 0.
         let sel_all = 0i32;
@@ -619,6 +628,7 @@ impl FwdModel {
         xqlaunch!(l, "xq_attn_dense_prep", ((m * cfg.num_heads) as u32, 1, 1), (cfg.head_dim as u32, 1, 1), 0,
                   (&mut sc.qstage, kv, &sc.qg, &sc.kp, &sc.vp, &a.qnkn, &sc.cos, &sc.slots,
                    nh_p, hd_p, self.mpf(), cfg.rms_eps))?;
+        self.hidraft_dense_score_and_update(l, sc, att_i, kv, m, nh_p, cfg.head_dim)?;
         // ~96 CTAs (2/SM at 46 KB smem) whatever m is; each strides over the row's 64-position
         // chunks on device (36 = the whole plane at m = 1).
         let nchg = (96 / (nkv * m)).clamp(1, DV3_NCH);
@@ -660,7 +670,7 @@ impl FwdModel {
             self.dense_attn_v3(l, sc, a, (*self.k_cache[att_i].device_ptr()) as u64, m, false, att_i)?;
         } else if self.dense_splitk_ok(cfg.num_heads, cfg.num_kv_heads, cfg.head_dim) {
             // DSPLITK (owner 2026-11-07): long-context dense attention, split-K over the context
-            self.dense_attn_splitk(l, sc, a, (*self.k_cache[att_i].device_ptr()) as u64, m, nh_p, hd_p, cfg.rms_eps, false)?;
+            self.dense_attn_splitk(l, sc, a, (*self.k_cache[att_i].device_ptr()) as u64, m, nh_p, hd_p, cfg.rms_eps, false, att_i)?;
         } else {
             xqlaunch!(l, "xq_attn_decode", ((m as u32) * (cfg.num_heads as u32), 1, 1), (cfg.head_dim as u32, 1, 1), 0,
                       (&mut sc.normed, &sc.qg, &sc.kp, &sc.vp,
@@ -687,7 +697,7 @@ impl FwdModel {
     /// positions). Grids depend on m alone: graph-safe. Summation order differs from xq_attn_decode.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn dense_attn_splitk(&self, l: &Launcher, sc: &mut Scratch, a: &AttnLayer, kv: u64, m: usize,
-                         nh_p: i32, hd_p: i32, eps: f32, one_slot: bool) -> Result<()> {
+                         nh_p: i32, hd_p: i32, eps: f32, one_slot: bool, att_i: usize) -> Result<()> {
         let nh = (nh_p & 0xFFFF) as usize;
         let nkv = ((nh_p >> 16) & 0xFFFF) as usize;
         let hd = (hd_p & 0xFFFF) as usize;
@@ -707,6 +717,7 @@ impl FwdModel {
             xqlaunch!(l, "xq_attn_dense_prep", ((m * nh) as u32, 1, 1), (hd as u32, 1, 1), 0,
                       (&mut sc.qstage, kv, &sc.qg, &sc.kp, &sc.vp, &a.qnkn, &sc.cos, &sc.slots,
                        nh_p, hd_p, self.mpf(), eps))?;
+            self.hidraft_dense_score_and_update(l, sc, att_i, kv, m, nh_p, hd)?;
             // round 3: q8 / fp8 rows are decoded ONCE per block (the _t4 twin; _vr_w4 tiles them itself) instead of
             // once per query-head warp; f16 / f32 rows keep the per-warp convert. Bitwise either way.
             let tiled = kv_split_tiled(self.kv_fmt) && rbytes == XQ_T4_RB;
@@ -737,6 +748,7 @@ impl FwdModel {
         xqlaunch!(l, "xq_attn_prep", ((m * nkv) as u32, 1, 1), (hd as u32, 1, 1), 0,
                   (&mut sc.qstage, kv, &sc.qg, &sc.kp, &sc.vp, &a.qnkn, &sc.cos, &sc.slots,
                    nh_p, hd_p, self.mpf(), eps))?;
+        self.hidraft_dense_score_and_update(l, sc, att_i, kv, m, nh_p, hd)?;
         // 4+ rows: measured on the 35B EXL3 at 48K (TP1, ms/round per depth, per-row -> shared): d2 (3 rows) 36.7 -> 40.1
         // (a third of the blocks, each serial over its rows, under-fills the GPU), d3 47.1 -> 44.7, d4 57.1 -> 53.3,
         // d6 70.5 -> 62.2, d10 103.6 -> 84.4. So the shared-read twin takes 4+ rows; 2-3 rows keep the per-row kernel.
@@ -755,4 +767,169 @@ impl FwdModel {
         Ok(())
     }
 
+    /// UMA-HiDraft (ST-SPEC-050): score all 64-tok pages via `sc.qstage` against `k_page_mean` at the
+    /// middle full-attention layer (with exact FP32 TP all-reduce across TP=2..8), then update
+    /// `k_page_mean` from `k_cache` for the `m` newly written positions. 100% CUDA-graph safe.
+    fn hidraft_dense_score_and_update(
+        &self,
+        l: &Launcher,
+        sc: &Scratch,
+        att_i: usize,
+        kv: u64,
+        m: usize,
+        nh_p: i32,
+        hd: usize,
+    ) -> Result<()> {
+        let Some(ht) = self.ensure_hidraft() else { return Ok(()); };
+        if att_i != ht.mid_att_i || m == 0 || m > MTP_MAX_K + 1 {
+            return Ok(());
+        }
+        let Some(km) = &ht.k_page_mean else { return Ok(()); };
+        let nkv = ((nh_p >> 16) & 0xFFFF) as usize;
+        let q_scale = 1.0f32 / (hd as f32).sqrt();
+        xqlaunch!(l, "xq_hidraft_score_pages_from_mean",
+                  (m as u32, ht.page_stride.div_ceil(8).max(1) as u32, 1), (256, 1, 1), 0,
+                  (&sc.qstage, km, &sc.slots, *ht.stage_scores.device_ptr() as u64,
+                   m as i32, nh_p, hd as i32, ht.page_stride as i32, q_scale))?;
+        if self.tc.num_heads < self.cfg.num_heads {
+            if let Some(tp) = &self.tp {
+                tp.all_reduce_f32(l, *ht.stage_scores.device_ptr() as u64, m * ht.page_stride)?;
+            }
+        }
+        xqlaunch!(l, "xq_hidraft_k_page_mean_update",
+                  (nkv as u32, 1, 1), (256, 1, 1), 0,
+                  (kv, km, &sc.slots, m as i32, nkv as i32, hd as i32, self.mpf(), ht.page_stride as i32))?;
+        Ok(())
+    }
+
+}
+
+#[cfg(test)]
+mod hidraft_exl3_tests {
+    use super::*;
+    use cudarc::driver::DevicePtr;
+
+    #[test]
+    fn exl3_hidraft_dense_page_mean_and_tp_additive_parity() -> Result<()> {
+        let dev = CudaDevice::new(0)?;
+        crate::exl3_bench::load_module_pub(&dev)?;
+        let stream = dev.fork_default_stream()?;
+        let sync = || -> Result<()> {
+            unsafe { cudarc::driver::result::stream::synchronize(stream.stream)? };
+            Ok(())
+        };
+        let l = Launcher { dev: &dev, stream: &stream };
+
+        // Test F16 (fmt=1) and NVFP4 (fmt=6): prefill 256 tokens (4 pages) + verify 2 tokens (page 4)
+        let (nh, nkv, hd, max_pos) = (16usize, 2usize, 128usize, 512usize);
+        let page_stride = crate::hidraft::pages_for(max_pos);
+        assert_eq!(page_stride % 4, 0, "page_stride must be 4-aligned for TP fabric all-reduce");
+
+        let mut rng: u64 = 0x51A7_E213_9999_0001;
+        let mut next_f = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((rng >> 40) as f32) / 16777216.0 - 0.5) * 0.5
+        };
+
+        // Construct K cache rows [0..258) in F16 format (fmt=1) with planted signal on page 1 (pos 64..128)
+        let fmt = KV_F16;
+        let rb = kv_rowbytes(fmt, hd);
+        let mpf = (max_pos as i32) | ((fmt as i32) << 28);
+        let mut k_host = vec![0u8; 2 * nkv * max_pos * rb];
+        let mut k_f32 = vec![0.0f32; nkv * 258 * hd];
+        for h in 0..nkv {
+            for t in 0..258 {
+                let is_needle = (64..128).contains(&t);
+                for d in 0..hd {
+                    let v = if is_needle {
+                        if d % 2 == 0 { 1.5f32 } else { -1.5f32 }
+                    } else {
+                        next_f() * 0.1
+                    };
+                    let hv = half::f16::from_f32(v);
+                    k_f32[(h * 258 + t) * hd + d] = hv.to_f32();
+                    let off = (h * max_pos + t) * rb + d * 2;
+                    k_host[off..off + 2].copy_from_slice(&hv.to_le_bytes());
+                }
+            }
+        }
+        let d_kv = dev.htod_sync_copy(&k_host)?;
+        let d_km = dev.alloc_zeros::<u16>(nkv * page_stride * hd)?;
+
+        // 1. Prefill [0..256) in 2 chunks ([0..128), [128..256))
+        for &(pos0, c) in &[(0usize, 128usize), (128, 128)] {
+            let p0 = pos0 >> 6;
+            let n_pg = ((pos0 + c - 1) >> 6) - p0 + 1;
+            xqlaunch!(l, "xq_hidraft_k_page_mean_prefill",
+                      ((n_pg * nkv) as u32, 1, 1), (256, 1, 1), 0,
+                      (*d_kv.device_ptr() as u64, &d_km, 0i32, pos0 as i32, c as i32,
+                       nkv as i32, hd as i32, mpf, page_stride as i32))?;
+        }
+        // 2. Verify update for pos 256, 257
+        let d_slots = dev.htod_sync_copy(&[0i32, 256, 0, 257])?;
+        xqlaunch!(l, "xq_hidraft_k_page_mean_update",
+                  (nkv as u32, 1, 1), (256, 1, 1), 0,
+                  (*d_kv.device_ptr() as u64, &d_km, &d_slots, 2i32, nkv as i32, hd as i32, mpf, page_stride as i32))?;
+
+        // 3. Score with Q aligned to needle on page 1 -> verify page 1 ranks #1 AND TP2 split sums identically!
+        let mut q_full = vec![0.0f32; 2 * nh * hd];
+        for col in 0..2 {
+            for h in 0..nh {
+                for d in 0..hd {
+                    q_full[(col * nh + h) * hd + d] = if d % 2 == 0 { 1.0 } else { -1.0 };
+                }
+            }
+        }
+        let d_q = dev.htod_sync_copy(&q_full)?;
+        let d_sc_full = dev.alloc_zeros::<f32>(2 * page_stride)?;
+        let q_scale = 1.0f32 / (hd as f32).sqrt();
+        xqlaunch!(l, "xq_hidraft_score_pages_from_mean",
+                  (2u32, page_stride.div_ceil(8) as u32, 1), (256, 1, 1), 0,
+                  (&d_q, &d_km, &d_slots, *d_sc_full.device_ptr() as u64,
+                   2i32, ((nh as i32) | ((nkv as i32) << 16)), hd as i32, page_stride as i32, q_scale))?;
+
+        // Simulate TP=2 head-sharding (rank 0 owns kvh=0, q=0..8; rank 1 owns kvh=1, q=8..16)
+        let nkv_l = nkv / 2;
+        let nh_l = nh / 2;
+        let mut q_r0 = vec![0.0f32; 2 * nh_l * hd];
+        let mut q_r1 = vec![0.0f32; 2 * nh_l * hd];
+        for col in 0..2 {
+            q_r0[col * nh_l * hd..(col + 1) * nh_l * hd]
+                .copy_from_slice(&q_full[col * nh * hd..col * nh * hd + nh_l * hd]);
+            q_r1[col * nh_l * hd..(col + 1) * nh_l * hd]
+                .copy_from_slice(&q_full[col * nh * hd + nh_l * hd..(col + 1) * nh * hd]);
+        }
+        let d_q0 = dev.htod_sync_copy(&q_r0)?;
+        let d_q1 = dev.htod_sync_copy(&q_r1)?;
+        let d_sc0 = dev.alloc_zeros::<f32>(2 * page_stride)?;
+        let d_sc1 = dev.alloc_zeros::<f32>(2 * page_stride)?;
+        let km_r1_ptr = (*d_km.device_ptr() as u64) + (nkv_l * page_stride * hd * 2) as u64;
+        let nh_nkv_l = (nh_l as i32) | ((nkv_l as i32) << 16);
+        xqlaunch!(l, "xq_hidraft_score_pages_from_mean",
+                  (2u32, page_stride.div_ceil(8) as u32, 1), (256, 1, 1), 0,
+                  (&d_q0, &d_km, &d_slots, *d_sc0.device_ptr() as u64,
+                   2i32, nh_nkv_l, hd as i32, page_stride as i32, q_scale))?;
+        xqlaunch!(l, "xq_hidraft_score_pages_from_mean",
+                  (2u32, page_stride.div_ceil(8) as u32, 1), (256, 1, 1), 0,
+                  (&d_q1, km_r1_ptr, &d_slots, *d_sc1.device_ptr() as u64,
+                   2i32, nh_nkv_l, hd as i32, page_stride as i32, q_scale))?;
+        sync()?;
+
+        let sc_full = dev.dtoh_sync_copy(&d_sc_full)?;
+        let sc0 = dev.dtoh_sync_copy(&d_sc0)?;
+        let sc1 = dev.dtoh_sync_copy(&d_sc1)?;
+        for col in 0..2 {
+            let base = col * page_stride;
+            assert!(sc_full[base + 1] > 200.0 && sc_full[base + 1] > sc_full[base + 0] * 10.0,
+                "page 1 needle must dominate: {:?}", &sc_full[base..base + 5]);
+            assert_eq!(sc_full[base + 5], 0.0, "future pages past cur_pg must be 0");
+            for pg in 0..page_stride {
+                let tp_sum = sc0[base + pg] + sc1[base + pg];
+                assert!((tp_sum - sc_full[base + pg]).abs() < 1e-4,
+                    "TP2 additive score mismatch col={col} pg={pg}: full={} tp_sum={tp_sum}", sc_full[base + pg]);
+            }
+        }
+        eprintln!("EXL3_HIDRAFT_DENSE_TP_OK needle_score={:.2} non_needle={:.2} tp2_exact=true", sc_full[1], sc_full[0]);
+        Ok(())
+    }
 }

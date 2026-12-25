@@ -114,12 +114,15 @@ impl StopEnd {
 
 struct GenConfig {
     max_tokens: usize,
+    min_tokens: usize,
+    ignore_eos: bool,
     sample: SampleParams,
     stop_seqs: Vec<String>,
     enable_thinking: bool,
     think_budget: Option<crate::think_budget::ThinkBudget>,
     schema: Option<Arc<SchemaMask>>,
     loop_detect: Option<(usize, usize)>,
+    logprobs: Option<u8>,
 }
 
 struct GenStats {
@@ -187,9 +190,27 @@ impl GenStats {
 }
 
 enum EngineEvent {
+    Logprob(crate::request_opts::TokenLogprob),
     Piece(String),
     Done(GenStats),
     Err(String),
+}
+
+pub(super) fn build_kimi_logprob(
+    cands: &[(u32, f32)],
+    lse: f64,
+    probe_logit: Option<f32>,
+    chosen_id: u32,
+    top_n: usize,
+) -> crate::request_opts::TokenLogprob {
+    let swapped: Vec<(f32, u32)> = cands.iter().map(|&(id, v)| (v, id)).collect();
+    let chosen_logit = cands
+        .iter()
+        .find(|&&(id, _)| id == chosen_id)
+        .map(|&(_, v)| v)
+        .or(probe_logit)
+        .unwrap_or(f32::NEG_INFINITY);
+    crate::request_opts::build_token_logprob_from_lse(chosen_id, chosen_logit, &swapped, lse, top_n)
 }
 
 struct InflightPermit;
@@ -299,6 +320,7 @@ struct Engine {
     dspark_survival_thresh: f32,
     reprobe_cfg: crate::mtp_reprobe::ReProbeCfg,
     alive: Arc<AtomicBool>,
+    vmm_pool: Option<crate::kv_vmm::planes::PlanePool>,
 }
 
 struct AppState {
@@ -311,6 +333,9 @@ struct AppState {
     max_inflight: usize,
     created: i64,
     default_max_tokens: Option<usize>,
+    default_temp: f32,
+    default_top_p: f32,
+    default_top_k: usize,
     default_thinking: Option<bool>,
     default_thinking_effort: Option<String>,
     default_loop_detect: Option<(usize, usize)>,
@@ -366,11 +391,12 @@ fn kimi_think_markers(tok: &Kimi31Tokenizer) -> Option<crate::think_budget::Mark
         }
         None => force_default,
     };
-    Some(crate::think_budget::Markers {
-        start: start_final,
-        end,
-        force,
-    })
+    Some(
+        crate::think_budget::Markers::new(start_final, end, force).with_cognitive_tokens(|s| {
+            let mut v = Vec::new();
+            tok.encode_plain(s, &mut v).ok().map(|_| v)
+        }),
+    )
 }
 
 fn build_think_budget(
@@ -426,6 +452,16 @@ impl Engine {
         schema_bits: Option<(Vec<u32>, Vec<i32>, usize)>,
     ) -> Result<Vec<(u32, f32)>> {
         self.run_step_vision(tokens, topk_k, penalties, schema_bits, &[], None)
+    }
+
+    fn run_log_softmax_stats(&mut self, rows: usize, probe_ids: &[i32]) -> Result<Vec<(f64, Option<f32>)>> {
+        if let Some(ref mut tp) = self.model.tp {
+            tp.broadcast_op(&Op::LogSoftmaxStats {
+                rows,
+                probe_ids: probe_ids.to_vec(),
+            })?;
+        }
+        self.model.gather_log_softmax_stats(rows, probe_ids)
     }
 
     fn run_step_vision(
@@ -578,6 +614,34 @@ impl Engine {
             vision.as_deref().map_or(img_digest, |v| v.digest_up_to(len))
         };
 
+        // 0. Under `--kv-pool lazy`, ensure lane 0 has mapped private pages for the prompt before restore/prefill.
+        if let Some(pool) = self.vmm_pool.as_ref().filter(|p| p.is_lazy()) {
+            let want = (prompt_ids.len() + 64).min(self.state.max_seq_len);
+            let st = self.model.k.stream;
+            let need_grow = pool.mapped_rows(0) < pool.extent_rows(want);
+            let need_cow = pool.needs_privatize(0, 0).unwrap_or(false);
+            if need_grow || need_cow {
+                let need = pool.net_pages_needed(0, want, 0).unwrap_or(0);
+                if need > pool.free_pages() {
+                    anyhow::bail!(
+                        "kv-vmm: pool too small for kimi31 prompt of {} tokens (need {need} pages, {} free) — raise --kv-pool-gb",
+                        prompt_ids.len(),
+                        pool.free_pages()
+                    );
+                }
+                if let Some(ref mut tp) = self.model.tp {
+                    tp.broadcast_op(&Op::VmmPrepare {
+                        lane: 0,
+                        keep: 0,
+                        want,
+                        victims: Vec::new(),
+                    })?;
+                }
+                pool.privatize_past(0, 0, st)?;
+                pool.ensure(0, want)?;
+            }
+        }
+
         // 1. Multi-turn KDA + DSA + DSpark PrefixCache lookup/restore or clean reset
         let mut prefix_hit = 0usize;
         let mut prefix_hit_pinned = false;
@@ -586,11 +650,11 @@ impl Engine {
                 if let Some(ref mut tp) = self.model.tp {
                     tp.broadcast_op(&Op::RestorePrefix { slot })?;
                 }
-                if let Some(snap) = self.prefix_cache.get(slot) {
-                    snap.restore(self.model.k, &mut self.state)?;
+                if self.prefix_cache.restore_slot(slot, self.model.k, &mut self.state)? {
                     prefix_hit = pos;
                     prefix_hit_pinned = pinned;
                     PREFIX_HITS.fetch_add(1, Relaxed);
+                    crate::metrics::record_prompt_tokens_cached(pos as u64);
                     if pinned {
                         PREFIX_PINNED_HITS.fetch_add(1, Relaxed);
                     }
@@ -605,7 +669,11 @@ impl Engine {
             self.state.reset(self.model.k)?;
         }
 
-        let topk_k = cfg.sample.required_rank_topk();
+        let topk_k = if cfg.logprobs.is_some() {
+            cfg.sample.required_rank_topk().max(64)
+        } else {
+            cfg.sample.required_rank_topk()
+        };
         let gpu_pen_active = cfg.sample.has_penalties();
         let cpu_sample_after_gpu = if gpu_pen_active {
             cfg.sample.without_penalties()
@@ -621,6 +689,15 @@ impl Engine {
         //    + K6 Shared System Prompt Pinning (2612.00909): if a >=64-tok system/tool
         //    preamble is not yet cached, checkpoint & pin it at `sys_end` before prefilling
         //    the user tail so every subsequent request sharing that preamble hits immediately.
+        // Overlap CopySpan prompt n-gram indexing behind GPU prefill for long prompts (>= 8K tok).
+        let copy_span_bg = if self.mtp_on && self.suffix_drafter_on && prompt_ids.len() >= 8192 && crate::host_pool::concurrency() > 1 {
+            Some(CopySpan::spawn_new(
+                prompt_ids.to_vec(),
+                CopySpanCfg::new(crate::copy_span::DEFAULT_MIN_N),
+            ))
+        } else {
+            None
+        };
         let chunk_mode = crate::kelly_sched::chunked_prefill_mode();
         let pf_chunk = crate::kelly_sched::prefill_chunk_size(
             chunk_mode,
@@ -641,11 +718,28 @@ impl Engine {
             }
             let sys_slice = &prompt_ids[..sys_end];
             let sys_dig = digest_at(sys_end);
-            if let Some(slot) = self.prefix_cache.pick_slot_with_pin(sys_slice, sys_dig, true) {
-                if let Some(ref mut tp) = self.model.tp {
-                    tp.broadcast_op(&Op::SavePrefix { slot })?;
+            let p_cand = self.prefix_cache.best_parent_prefix_digest(sys_slice, &digest_at, self.state.kv_mode);
+            let keep_p = p_cand.map(|(ps, _, _)| ps);
+            let (row_start, depth) = p_cand.map_or((0usize, 0usize), |(_, r, d)| (r, d));
+            if let Some((slot, cascaded)) = self.prefix_cache.pick_slot_keeping(sys_slice, sys_dig, true, keep_p) {
+                if !cascaded.is_empty() {
+                    if let Some(ref mut tp) = self.model.tp {
+                        tp.broadcast_op(&Op::EvictPrefix { slots: cascaded })?;
+                    }
                 }
-                if let Ok(snap) = Snap::capture(&self.model.dev, self.model.k, &self.state, sys_slice.to_vec(), sys_dig) {
+                if let Some(ref mut tp) = self.model.tp {
+                    tp.broadcast_op(&Op::SavePrefix { slot, row_start, parent_slot: keep_p })?;
+                }
+                if let Ok(snap) = Snap::capture_from(
+                    &self.model.dev,
+                    self.model.k,
+                    &self.state,
+                    sys_slice.to_vec(),
+                    sys_dig,
+                    row_start,
+                    keep_p,
+                    depth,
+                ) {
                     self.prefix_cache.store_slot_pinned(slot, snap, true);
                     PREFIX_PINNED_SLOTS.store(self.prefix_cache.pinned_count() as u64, Relaxed);
                 }
@@ -669,11 +763,28 @@ impl Engine {
             }
             let f_slice = &prompt_ids[..f_end];
             let f_dig = digest_at(f_end);
-            if let Some(slot) = self.prefix_cache.pick_slot(f_slice, f_dig) {
-                if let Some(ref mut tp) = self.model.tp {
-                    tp.broadcast_op(&Op::SavePrefix { slot })?;
+            let p_cand = self.prefix_cache.best_parent_prefix_digest(f_slice, &digest_at, self.state.kv_mode);
+            let keep_p = p_cand.map(|(ps, _, _)| ps);
+            let (row_start, depth) = p_cand.map_or((0usize, 0usize), |(_, r, d)| (r, d));
+            if let Some((slot, cascaded)) = self.prefix_cache.pick_slot_keeping(f_slice, f_dig, false, keep_p) {
+                if !cascaded.is_empty() {
+                    if let Some(ref mut tp) = self.model.tp {
+                        tp.broadcast_op(&Op::EvictPrefix { slots: cascaded })?;
+                    }
                 }
-                if let Ok(snap) = Snap::capture(&self.model.dev, self.model.k, &self.state, f_slice.to_vec(), f_dig) {
+                if let Some(ref mut tp) = self.model.tp {
+                    tp.broadcast_op(&Op::SavePrefix { slot, row_start, parent_slot: keep_p })?;
+                }
+                if let Ok(snap) = Snap::capture_from(
+                    &self.model.dev,
+                    self.model.k,
+                    &self.state,
+                    f_slice.to_vec(),
+                    f_dig,
+                    row_start,
+                    keep_p,
+                    depth,
+                ) {
                     self.prefix_cache.store_slot(slot, snap);
                     PREFIX_PINNED_SLOTS.store(self.prefix_cache.pinned_count() as u64, Relaxed);
                 }
@@ -701,17 +812,39 @@ impl Engine {
             cands = self.run_step_vision(chunk, k, None, sm_pack, &vp, ve_opt)?;
             cur += chunk.len();
         }
+        let p_cand = if self.prefix_on && prompt_ids.len() >= 64 && prefix_hit < prompt_ids.len() {
+            self.prefix_cache
+                .best_parent_prefix_digest(prompt_ids, &digest_at, self.state.kv_mode)
+        } else {
+            None
+        };
         // Release decoded image patches / temp references immediately after prefill finishes
         encoded_imgs.clear();
         drop(vision);
 
-        // Save prompt checkpoint into multi-turn PrefixCache (PFXPOOL3 cost-weighted retention)
+        // Save prompt checkpoint into multi-turn PrefixCache (PFXPOOL2 delta + PFXPOOL3 cost-weighted retention)
         if self.prefix_on && prompt_ids.len() >= 64 && prefix_hit < prompt_ids.len() {
-            if let Some(slot) = self.prefix_cache.pick_slot(prompt_ids, img_digest) {
-                if let Some(ref mut tp) = self.model.tp {
-                    tp.broadcast_op(&Op::SavePrefix { slot })?;
+            let keep_p = p_cand.map(|(ps, _, _)| ps);
+            let (row_start, depth) = p_cand.map_or((0usize, 0usize), |(_, r, d)| (r, d));
+            if let Some((slot, cascaded)) = self.prefix_cache.pick_slot_keeping(prompt_ids, img_digest, false, keep_p) {
+                if !cascaded.is_empty() {
+                    if let Some(ref mut tp) = self.model.tp {
+                        tp.broadcast_op(&Op::EvictPrefix { slots: cascaded })?;
+                    }
                 }
-                if let Ok(snap) = Snap::capture(&self.model.dev, self.model.k, &self.state, prompt_ids.to_vec(), img_digest) {
+                if let Some(ref mut tp) = self.model.tp {
+                    tp.broadcast_op(&Op::SavePrefix { slot, row_start, parent_slot: keep_p })?;
+                }
+                if let Ok(snap) = Snap::capture_from(
+                    &self.model.dev,
+                    self.model.k,
+                    &self.state,
+                    prompt_ids.to_vec(),
+                    img_digest,
+                    row_start,
+                    keep_p,
+                    depth,
+                ) {
                     self.prefix_cache.store_slot(slot, snap);
                     PREFIX_PINNED_SLOTS.store(self.prefix_cache.pinned_count() as u64, Relaxed);
                 }
@@ -731,7 +864,9 @@ impl Engine {
             .loop_detect
             .map(|(w, r)| crate::loop_detect::LoopDetector::for_stop_on_loop(w, r));
         let mut stop_matcher = StopMatcher::new(cfg.stop_seqs.clone());
-        let mut copy_span = if self.mtp_on && self.suffix_drafter_on {
+        let mut copy_span = if let Some(bg) = copy_span_bg {
+            Some(bg.join())
+        } else if self.mtp_on && self.suffix_drafter_on {
             Some(CopySpan::new(
                 prompt_ids,
                 CopySpanCfg::new(crate::copy_span::DEFAULT_MIN_N),
@@ -755,6 +890,12 @@ impl Engine {
 
         let raw_first = sample_from_candidates(&cands, &cpu_sample_after_gpu, &HashMap::new(), &mut rng);
         let mut next_tok = crate::think_budget::filter_tok(&mut cfg.think_budget, raw_first);
+        let mut next_lp: Option<crate::request_opts::TokenLogprob> = if let Some(top_n) = cfg.logprobs {
+            let st = self.run_log_softmax_stats(1, &[next_tok as i32])?;
+            Some(build_kimi_logprob(&cands, st[0].0, st[0].1, next_tok, top_n as usize))
+        } else {
+            None
+        };
         let mut generated = 0usize;
         let mut end = StopEnd::Length;
         let mut copy_rounds = 0usize;
@@ -791,9 +932,43 @@ impl Engine {
         let mut pending_commit: Option<(usize, usize)> = None;
 
         while generated < limit {
-            if self.tok.is_stop(next_tok) {
+            crate::metrics::kv_publish(std::iter::once((self.state.seq_len, 0)));
+            if let Some(pool) = self.vmm_pool.as_ref().filter(|p| p.is_lazy()) {
+                let cur_pos = self.state.seq_len;
+                let want = (cur_pos + 64).min(self.state.max_seq_len);
+                let need_grow = pool.mapped_rows(0) < pool.extent_rows(want);
+                let need_cow = pool.needs_privatize(0, cur_pos).unwrap_or(false);
+                if need_grow || need_cow {
+                    let need = pool.net_pages_needed(0, want, cur_pos).unwrap_or(0);
+                    if need > pool.free_pages() {
+                        crate::kv_vmm::LENGTH_ENDS.fetch_add(1, Relaxed);
+                        end = StopEnd::Length;
+                        break;
+                    }
+                    let st = self.model.k.stream;
+                    if let Some(ref mut tp) = self.model.tp {
+                        tp.broadcast_op(&Op::VmmPrepare {
+                            lane: 0,
+                            keep: cur_pos,
+                            want,
+                            victims: Vec::new(),
+                        })?;
+                    }
+                    pool.privatize_past(0, cur_pos, st)?;
+                    pool.ensure(0, want)?;
+                }
+            }
+            if self.tok.is_stop(next_tok)
+                && crate::request_opts::eos_stop_allowed(generated, cfg.min_tokens, cfg.ignore_eos)
+            {
                 end = StopEnd::Eos;
                 break;
+            }
+            if let Some(lp) = next_lp.take() {
+                if tx.send(EngineEvent::Logprob(lp)).is_err() {
+                    end = StopEnd::Eos;
+                    break;
+                }
             }
             let piece = self.tok.decode(&[next_tok], false).unwrap_or_default();
             ctx_tokens.push(next_tok);
@@ -848,6 +1023,7 @@ impl Engine {
             //     zero-cost CopySpan vs DSpark on expected tok/ms.
             let schema_armed = schema_guard.as_ref().is_some_and(|g| g.is_armed());
             let spec_allowed = self.mtp_on
+                && cfg.logprobs.is_none()
                 && (schema_armed || reprobe.phase != crate::mtp_reprobe::Phase::Off);
 
             let rem_gen = limit.saturating_sub(generated);
@@ -1191,7 +1367,9 @@ impl Engine {
                                 next_from_verify = Some(d_tok);
                                 break;
                             }
-                            if self.tok.is_stop(d_tok) {
+                            if self.tok.is_stop(d_tok)
+                                && crate::request_opts::eos_stop_allowed(generated, cfg.min_tokens, cfg.ignore_eos)
+                            {
                                 next_from_verify = Some(d_tok);
                                 break;
                             }
@@ -1430,6 +1608,10 @@ impl Engine {
                 }
                 let raw = sample_from_candidates(&cands, &cpu_sample_after_gpu, &HashMap::new(), &mut rng);
                 next_tok = crate::think_budget::filter_tok(&mut cfg.think_budget, raw);
+                if let Some(top_n) = cfg.logprobs {
+                    let st = self.run_log_softmax_stats(1, &[next_tok as i32])?;
+                    next_lp = Some(build_kimi_logprob(&cands, st[0].0, st[0].1, next_tok, top_n as usize));
+                }
             }
         }
 
@@ -1490,10 +1672,13 @@ fn spawn_engine_worker(mut eng: Engine, mut rx: mpsc::UnboundedReceiver<PendingJ
     std::thread::Builder::new()
         .name("kimi31-engine".into())
         .spawn(move || {
-            crate::cpu_affinity::pin_worker();
+            if !crate::cpu_affinity::pin_tp1_launch_core(5) {
+                crate::cpu_affinity::pin_worker();
+            }
             crate::kv_vmm::note_tp_role();
             let mut queue: Vec<PendingJob> = Vec::new();
             loop {
+                crate::metrics::kv_publish(std::iter::once((0, 0)));
                 if queue.is_empty() {
                     match rx.blocking_recv() {
                         Some(j) => queue.push(j),
@@ -1553,86 +1738,42 @@ fn err_resp(status: u16, msg: impl Into<String>) -> Response {
     )
 }
 
-async fn arm_tier3_probe_ep() -> Response {
-    crate::kimi31::model::arm_tier3_probe();
-    json_resp(200, json!({ "armed": true }))
+fn parse_stop_seqs(v: &Value) -> Result<Vec<String>, String> {
+    crate::request_opts::parse_stops(v.get("stop"))
 }
 
-fn parse_stop_seqs(v: &Value) -> Vec<String> {
-    match v.get("stop") {
-        Some(Value::String(s)) if !s.is_empty() => vec![s.clone()],
-        Some(Value::Array(arr)) => arr
-            .iter()
-            .filter_map(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-/// Normalize thinking / reasoning_effort across OpenAI, OpenRouter, vLLM, and Kimi XTML spellings.
+/// Normalize thinking / reasoning_effort across OpenAI, OpenRouter, and Kimi XTML spellings
+/// via the universal `crate::reasoning_opts` resolver (including numeric `0`, `"0"`, `"none"`, etc.).
 fn resolve_thinking_opts(
     v: &Value,
     server_thinking: Option<bool>,
     server_effort: Option<&str>,
-) -> (bool, Option<String>) {
-    let raw_effort = v
-        .pointer("/chat_template_kwargs/thinking_effort")
-        .or_else(|| v.pointer("/chat_template_kwargs/reasoning_effort"))
-        .or_else(|| v.get("thinking_effort"))
-        .or_else(|| v.get("reasoning_effort"))
-        .or_else(|| v.pointer("/reasoning/effort"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .or(server_effort);
-
-    let mut effort_disables = false;
-    let norm_effort = raw_effort.and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
-        "none" | "off" | "no_think" | "nothink" | "disabled" | "false" | "0" => {
-            effort_disables = true;
-            None
-        }
-        "minimal" => Some("low".to_string()),
-        "low" => Some("low".to_string()),
-        "medium" => Some("medium".to_string()),
-        "high" => Some("high".to_string()),
-        "max" | "xhigh" | "very_high" => Some("max".to_string()),
-        _ => None,
-    });
-
-    let explicit_bool = v
-        .pointer("/chat_template_kwargs/enable_thinking")
-        .or_else(|| v.pointer("/chat_template_kwargs/thinking"))
-        .or_else(|| v.get("enable_thinking"))
-        .or_else(|| v.get("thinking"))
-        .or_else(|| v.pointer("/reasoning/enabled"))
-        .and_then(Value::as_bool);
-
-    let enable_thinking = if let Some(b) = explicit_bool {
-        b
-    } else if effort_disables {
-        false
-    } else {
-        server_thinking.unwrap_or(true)
+) -> Result<(bool, Option<String>, crate::request_opts::BudgetChoice), String> {
+    let srv = crate::reasoning_opts::ServerReasoningDefaults {
+        effort: server_effort.map(str::to_string),
+        thinking: server_thinking,
     };
-
-    let thinking_effort = if enable_thinking { norm_effort } else { None };
-    (enable_thinking, thinking_effort)
+    let res = crate::reasoning_opts::resolve_request(v, &srv, true)?;
+    Ok((
+        res.enable_thinking,
+        crate::reasoning_opts::EffortLevel::as_kimi31_effort(res.effort, res.enable_thinking)
+            .map(str::to_string),
+        res.budget_choice,
+    ))
 }
 
-fn parse_sample_params(v: &Value) -> Result<SampleParams, String> {
-    let (min_p, repetition_penalty, frequency_penalty, presence_penalty) =
-        crate::sampler::parse_min_p_and_penalties(v)?;
+fn parse_sample_params(v: &Value, def_temp: f32, def_top_p: f32, def_top_k: usize) -> Result<SampleParams, String> {
+    let samp = crate::request_opts::parse_sampling(v, def_temp, def_top_p, def_top_k)?;
+    crate::request_opts::note_top_k_shortlist(samp.top_k, 64, "Kimi-K3.1");
     Ok(SampleParams {
-        temperature: v.get("temperature").and_then(Value::as_f64).map_or(0.0, |x| x as f32),
-        top_p: v.get("top_p").and_then(Value::as_f64).map_or(1.0, |x| x as f32),
-        top_k: v.get("top_k").and_then(Value::as_u64).map_or(0, |x| x as usize),
-        min_p,
-        repetition_penalty,
-        frequency_penalty,
-        presence_penalty,
-        seed: v.get("seed").and_then(Value::as_u64),
+        temperature: samp.temperature,
+        top_p: samp.top_p,
+        top_k: samp.top_k,
+        min_p: samp.min_p,
+        repetition_penalty: samp.repetition_penalty,
+        frequency_penalty: samp.frequency_penalty,
+        presence_penalty: samp.presence_penalty,
+        seed: samp.seed,
     })
 }
 
@@ -1830,25 +1971,60 @@ async fn tokenize_ep(State(st): State<Arc<AppState>>, body: String) -> Response 
     };
     let tok = st.tok_ro.clone();
     let max_len = st.max_seq_len;
+    let trunc = match crate::request_opts::parse_truncate_prompt_tokens(&v) {
+        Ok(t) => t,
+        Err(e) => return err_resp(400, e),
+    };
     if let Some(msgs_val) = v.get("messages") {
         let msgs: Vec<ChatMessage> = match serde_json::from_value(msgs_val.clone()) {
             Ok(m) => m,
             Err(e) => return err_resp(400, format!("invalid messages: {e}")),
         };
-        let enable_thinking = v
-            .pointer("/chat_template_kwargs/enable_thinking")
-            .or_else(|| v.get("enable_thinking"))
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
+        let (enable_thinking, thinking_effort, _) = match resolve_thinking_opts(
+            &v,
+            st.default_thinking,
+            st.default_thinking_effort.as_deref(),
+        ) {
+            Ok(t) => t,
+            Err(e) => return err_resp(400, e),
+        };
+        let tc_act = match crate::request_opts::parse_tool_choice(v.get("tool_choice")) {
+            Ok(a) => a,
+            Err(e) => return err_resp(400, e),
+        };
+        let keep_none = crate::request_opts::keep_tools_when_none_enabled();
+        let raw_tools = v.get("tools").and_then(Value::as_array).cloned().unwrap_or_default();
+        let tools = if tc_act.is_none() && !keep_none {
+            Vec::new()
+        } else if let Some(name) = tc_act.named() {
+            let f: Vec<Value> = raw_tools.iter().filter(|t| crate::request_opts::tool_def_name(t) == Some(name)).cloned().collect();
+            if f.is_empty() { raw_tools } else { f }
+        } else {
+            raw_tools
+        };
+        let tool_choice = match tc_act {
+            crate::request_opts::ToolChoiceAction::Auto => None,
+            crate::request_opts::ToolChoiceAction::None => Some("none".to_string()),
+            crate::request_opts::ToolChoiceAction::Required => Some("required".to_string()),
+            crate::request_opts::ToolChoiceAction::Named(n) => Some(n),
+        };
         let segs = render_chat_segments(
             &msgs,
             &RenderOpts {
                 enable_thinking,
+                thinking_effort,
+                tools,
+                tool_choice,
                 ..Default::default()
             },
         );
         match tok.encode_segments(&segs) {
-            Ok(ids) => json_resp(200, json!({ "tokens": ids, "count": ids.len(), "max_model_len": max_len })),
+            Ok(mut ids) => {
+                if let Err(e) = crate::request_opts::apply_truncate_prompt_tokens(&mut ids, trunc, false) {
+                    return err_resp(400, e);
+                }
+                json_resp(200, json!({ "tokens": ids, "count": ids.len(), "max_model_len": max_len }))
+            }
             Err(e) => err_resp(400, format!("tokenize: {e:#}")),
         }
     } else if let Some(prompt) = v
@@ -1863,7 +2039,12 @@ async fn tokenize_ep(State(st): State<Arc<AppState>>, body: String) -> Response 
             EncodeSegment::plain(prompt)
         };
         match tok.encode_segments(&[seg]) {
-            Ok(ids) => json_resp(200, json!({ "tokens": ids, "count": ids.len(), "max_model_len": max_len })),
+            Ok(mut ids) => {
+                if let Err(e) = crate::request_opts::apply_truncate_prompt_tokens(&mut ids, trunc, false) {
+                    return err_resp(400, e);
+                }
+                json_resp(200, json!({ "tokens": ids, "count": ids.len(), "max_model_len": max_len }))
+            }
             Err(e) => err_resp(400, format!("tokenize: {e:#}")),
         }
     } else {
@@ -1922,62 +2103,125 @@ async fn chat_completions(
             return err_resp(400, "'messages' is required");
         }
     };
+    if messages.is_empty() {
+        REQ_ERRORS.fetch_add(1, Relaxed);
+        return err_resp(400, "'messages' must not be empty");
+    }
+    for msg in &messages {
+        if let Value::Array(arr) = &msg.content {
+            for part in arr {
+                if let Some(ty) = part.get("type").and_then(Value::as_str) {
+                    if !matches!(ty, "text" | "input_text" | "output_text" | "image_url" | "image" | "input_image") {
+                        REQ_ERRORS.fetch_add(1, Relaxed);
+                        return err_resp(400, format!("content part type '{ty}' is not supported (text and images only)"));
+                    }
+                }
+            }
+        }
+    }
 
-    let sample = match parse_sample_params(&v) {
+    if let Err(e) = crate::request_opts::validate_n(&v) {
+        REQ_ERRORS.fetch_add(1, Relaxed);
+        return err_resp(400, e);
+    }
+    let sample = match parse_sample_params(&v, st.default_temp, st.default_top_p, st.default_top_k) {
         Ok(s) => s,
         Err(e) => {
             REQ_ERRORS.fetch_add(1, Relaxed);
             return err_resp(400, e);
         }
     };
-    let think_budget_cap = match crate::think_budget::parse_value(
-        v.get("thinking_token_budget")
-            .or_else(|| v.get("thinking_budget"))
-            .or_else(|| v.get("max_thinking_tokens")),
+    let (enable_thinking, thinking_effort, budget_choice) = match resolve_thinking_opts(
+        &v,
+        st.default_thinking,
+        st.default_thinking_effort.as_deref(),
     ) {
-        Ok(b) => b.or(st.default_thinking_budget),
+        Ok(t) => t,
         Err(e) => {
             REQ_ERRORS.fetch_add(1, Relaxed);
             return err_resp(400, e);
         }
     };
+    let think_budget_cap = budget_choice.resolve(st.default_thinking_budget);
 
     let stream = v.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let include_usage = v
         .pointer("/stream_options/include_usage")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let parse_max_tok = |val: Option<&Value>| -> Option<usize> {
-        match val {
-            Some(Value::Number(n)) => {
-                if let Some(u) = n.as_u64() {
-                    Some(u as usize)
-                } else if n.as_i64() == Some(-1) {
-                    Some(usize::MAX)
-                } else {
-                    None
-                }
-            }
-            _ => None,
+    let max_tokens = match crate::request_opts::parse_max_tokens(&v, st.default_max_tokens, false) {
+        Ok(m) => m.unwrap_or(usize::MAX),
+        Err(e) => {
+            REQ_ERRORS.fetch_add(1, Relaxed);
+            return err_resp(400, e);
         }
     };
-    let max_tokens = parse_max_tok(v.get("max_completion_tokens"))
-        .or_else(|| parse_max_tok(v.get("max_tokens")))
-        .or(st.default_max_tokens)
-        .unwrap_or(usize::MAX);
-    let (enable_thinking, thinking_effort) = resolve_thinking_opts(
-        &v,
-        st.default_thinking,
-        st.default_thinking_effort.as_deref(),
-    );
-    let tools = v
+    let min_tokens = match crate::request_opts::parse_min_tokens(&v) {
+        Ok(m) => m,
+        Err(e) => {
+            REQ_ERRORS.fetch_add(1, Relaxed);
+            return err_resp(400, e);
+        }
+    };
+    let ignore_eos = match crate::request_opts::parse_ignore_eos(&v) {
+        Ok(b) => b,
+        Err(e) => {
+            REQ_ERRORS.fetch_add(1, Relaxed);
+            return err_resp(400, e);
+        }
+    };
+    let trunc_limit = match crate::request_opts::parse_truncate_prompt_tokens(&v) {
+        Ok(t) => t,
+        Err(e) => {
+            REQ_ERRORS.fetch_add(1, Relaxed);
+            return err_resp(400, e);
+        }
+    };
+    let tc_act = match crate::request_opts::parse_tool_choice(v.get("tool_choice")) {
+        Ok(a) => a,
+        Err(e) => {
+            REQ_ERRORS.fetch_add(1, Relaxed);
+            return err_resp(400, e);
+        }
+    };
+    let keep_none = crate::request_opts::keep_tools_when_none_enabled();
+    let disable_tools = tc_act.is_none();
+    let raw_tools = v
         .get("tools")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let tool_choice = v.get("tool_choice").and_then(Value::as_str).map(str::to_string);
-    let response_format = v.get("response_format").cloned();
-    let stop_seqs = parse_stop_seqs(&v);
+    let tools = if tc_act.is_none() && !keep_none {
+        Vec::new()
+    } else if let Some(name) = tc_act.named() {
+        let f: Vec<Value> = raw_tools
+            .iter()
+            .filter(|t| crate::request_opts::tool_def_name(t) == Some(name))
+            .cloned()
+            .collect();
+        if f.is_empty() { raw_tools } else { f }
+    } else {
+        raw_tools
+    };
+    let tool_choice = match tc_act {
+        crate::request_opts::ToolChoiceAction::Auto => None,
+        crate::request_opts::ToolChoiceAction::None => Some("none".to_string()),
+        crate::request_opts::ToolChoiceAction::Required => Some("required".to_string()),
+        crate::request_opts::ToolChoiceAction::Named(n) => Some(n),
+    };
+    let max_calls = if v.get("parallel_tool_calls").and_then(Value::as_bool) == Some(false) {
+        Some(1usize)
+    } else {
+        None
+    };
+    let response_format = crate::request_opts::resolve_schema_input(&v);
+    let stop_seqs = match parse_stop_seqs(&v) {
+        Ok(s) => s,
+        Err(e) => {
+            REQ_ERRORS.fetch_add(1, Relaxed);
+            return err_resp(400, e);
+        }
+    };
     let model_id = v
         .get("model")
         .and_then(Value::as_str)
@@ -2052,6 +2296,17 @@ async fn chat_completions(
     } else {
         None
     };
+    let truncated_n = match crate::request_opts::apply_truncate_prompt_tokens(&mut prompt_ids, trunc_limit, vision.is_some()) {
+        Ok(d) => d,
+        Err(e) => {
+            REQ_ERRORS.fetch_add(1, Relaxed);
+            return err_resp(400, e);
+        }
+    };
+    if truncated_n > 0 {
+        sys_tok_end = 0;
+        turn_tok_ends.clear();
+    }
     let sys_prefix_end = (sys_tok_end >= 64 && sys_tok_end < prompt_ids.len()).then_some(sys_tok_end);
     // K16 FrontierReplay: deepest completed prior-turn `<|close|>message` boundary before the final turn
     let frontier_end = if turn_tok_ends.len() >= 2 {
@@ -2095,16 +2350,34 @@ async fn chat_completions(
         None
     };
 
-    let think_budget = build_think_budget(&st.tok_ro, think_budget_cap, &prompt_ids);
+    let lp_req = match crate::request_opts::parse_chat_logprobs(&v) {
+        Ok(l) => l,
+        Err(e) => {
+            REQ_ERRORS.fetch_add(1, Relaxed);
+            return err_resp(400, e);
+        }
+    };
+    let logprobs = crate::request_opts::gate_logprobs_with_scrub(lp_req);
+    let want_lp = logprobs.is_some();
+    let eff_max_tokens = max_tokens.min(st.max_seq_len.saturating_sub(prompt_ids.len()).max(1));
+    let eff_think_cap = crate::think_budget::resolve_request_budget(
+        eff_max_tokens,
+        think_budget_cap,
+        enable_thinking,
+    );
+    let think_budget = build_think_budget(&st.tok_ro, eff_think_cap, &prompt_ids);
     let img_digest = vision.as_deref().map_or(0, VisionReq::full_digest);
     let gen_cfg = GenConfig {
         max_tokens,
+        min_tokens,
+        ignore_eos,
         sample,
         stop_seqs,
         enable_thinking,
         think_budget,
         schema: req_schema.mask,
         loop_detect: st.default_loop_detect,
+        logprobs,
     };
 
     let Some(permit) = try_acquire_inflight(st.max_inflight) else {
@@ -2135,10 +2408,46 @@ async fn chat_completions(
     if !stream {
         let mut raw = String::new();
         let mut stats_opt: Option<GenStats> = None;
+        let mut lp_parser = want_lp.then(|| XtmlStreamParser::new(enable_thinking));
+        let mut pending_lps: Vec<crate::request_opts::TokenLogprob> = Vec::new();
+        let mut content_lps: Vec<crate::request_opts::TokenLogprob> = Vec::new();
         while let Some(ev) = ev_rx.recv().await {
             match ev {
-                EngineEvent::Piece(p) => raw.push_str(&p),
+                EngineEvent::Logprob(lp) => {
+                    if want_lp {
+                        if lp.token_id >= crate::kimi31::tok::TOK_BOS {
+                            pending_lps.clear();
+                        } else {
+                            pending_lps.push(lp);
+                        }
+                    }
+                }
+                EngineEvent::Piece(p) => {
+                    if let Some(ref mut pr) = lp_parser {
+                        for d in pr.push(&p) {
+                            match d {
+                                StreamDelta::Content(_) if !pending_lps.is_empty() => {
+                                    content_lps.append(&mut pending_lps);
+                                }
+                                StreamDelta::Reasoning(_) | StreamDelta::ToolCall { .. } => {
+                                    pending_lps.clear();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    raw.push_str(&p);
+                }
                 EngineEvent::Done(s) => {
+                    if let Some(ref mut pr) = lp_parser {
+                        for d in pr.finish() {
+                            if matches!(d, StreamDelta::Content(_)) && !pending_lps.is_empty() {
+                                content_lps.append(&mut pending_lps);
+                            } else if matches!(d, StreamDelta::Reasoning(_) | StreamDelta::ToolCall { .. }) {
+                                pending_lps.clear();
+                            }
+                        }
+                    }
                     stats_opt = Some(s);
                     break;
                 }
@@ -2177,6 +2486,11 @@ async fn chat_completions(
                 parsed.content = sc.scrub_full(&parsed.content).into_owned();
             }
         }
+        if disable_tools {
+            parsed.tool_calls.clear();
+        } else if let Some(mc) = max_calls {
+            parsed.tool_calls.truncate(mc);
+        }
         parsed.tool_calls = scrub_tool_calls(parsed.tool_calls);
         let has_tc = !parsed.tool_calls.is_empty();
         let finish = stats.end.finish_reason(has_tc);
@@ -2185,9 +2499,14 @@ async fn chat_completions(
             crate::tool_trace::log(turn, &raw, &raw, Some(&parsed.content), &tcs, finish);
         }
 
+        let content_json = if parsed.content.is_empty() && has_tc {
+            Value::Null
+        } else {
+            json!(parsed.content)
+        };
         let mut msg = json!({
             "role": "assistant",
-            "content": parsed.content,
+            "content": content_json,
         });
         if !parsed.reasoning.is_empty() {
             msg["reasoning_content"] = json!(parsed.reasoning);
@@ -2206,9 +2525,15 @@ async fn chat_completions(
                 .collect();
             msg["tool_calls"] = json!(tcs);
         }
+        let lp_field = if want_lp {
+            crate::request_opts::chat_logprobs_json(&content_lps, |tid| st.tok_ro.token_bytes(tid))
+        } else {
+            Value::Null
+        };
         let mut choice = json!({
             "index": 0,
             "message": msg,
+            "logprobs": lp_field,
             "finish_reason": finish
         });
         if let Some(sr) = stats.end.stop_reason() {
@@ -2223,7 +2548,8 @@ async fn chat_completions(
             "usage": {
                 "prompt_tokens": stats.prompt_tokens,
                 "completion_tokens": stats.completion_tokens,
-                "total_tokens": stats.prompt_tokens + stats.completion_tokens
+                "total_tokens": stats.prompt_tokens + stats.completion_tokens,
+                "prompt_tokens_details": { "cached_tokens": stats.prefix_hit }
             }
         });
         if let Some(ot) = otel_req {
@@ -2237,6 +2563,7 @@ async fn chat_completions(
     } else {
         let req_id2 = req_id.clone();
         let model_id2 = model_id.clone();
+        let tok_lp = st.tok_ro.clone();
         let stream_body = async_stream::stream! {
             let mut ot = otel_req;
             let mut scrubber = scrub_msgs.as_ref().map(|m| crate::tool_scrub::Scrubber::new(scrub_mode, m));
@@ -2245,6 +2572,7 @@ async fn chat_completions(
             let mut raw_acc = String::new();
             let mut content_acc = String::new();
             let mut calls_acc: Vec<ParsedToolCall> = Vec::new();
+            let mut pending_lps: Vec<crate::request_opts::TokenLogprob> = Vec::new();
 
             let role_frame = sse_frame(&json!({
                 "id": req_id2,
@@ -2260,14 +2588,25 @@ async fn chat_completions(
 
             while let Some(ev) = ev_rx.recv().await {
                 match ev {
+                    EngineEvent::Logprob(lp) => {
+                        if want_lp {
+                            if lp.token_id >= crate::kimi31::tok::TOK_BOS {
+                                pending_lps.clear();
+                            } else {
+                                pending_lps.push(lp);
+                            }
+                        }
+                    }
                     EngineEvent::Piece(piece) => {
                         if trace_turn.is_some() {
                             raw_acc.push_str(&piece);
                         }
                         let ds = parser.push(&piece);
                         for d in ds {
+                            let mut chunk_lp: Option<Value> = None;
                             let delta_obj = match d {
                                 StreamDelta::Reasoning(s) => {
+                                    pending_lps.clear();
                                     let out_s = match scrubber.as_mut() {
                                         Some(sc) => sc.push_reasoning(&s).into_owned(),
                                         None => s,
@@ -2281,17 +2620,27 @@ async fn chat_completions(
                                         None => s,
                                     };
                                     if out_s.is_empty() { continue; }
+                                    if want_lp && !pending_lps.is_empty() {
+                                        let items = std::mem::take(&mut pending_lps);
+                                        chunk_lp = Some(crate::request_opts::chat_logprobs_json(&items, |tid| tok_lp.token_bytes(tid)));
+                                    }
                                     if trace_turn.is_some() { content_acc.push_str(&out_s); }
                                     json!({ "content": out_s })
                                 }
                                 StreamDelta::ToolCall { index, call } => {
+                                    pending_lps.clear();
+                                    if disable_tools || max_calls.is_some_and(|mc| calls_acc.len() >= mc) {
+                                        continue;
+                                    }
                                     has_tc = true;
                                     let mut calls = scrub_tool_calls(vec![call]);
                                     let tc = calls.remove(0);
-                                    if trace_turn.is_some() { calls_acc.push(tc.clone()); }
+                                    let out_idx = calls_acc.len();
+                                    calls_acc.push(tc.clone());
+                                    let _ = index;
                                     json!({
                                         "tool_calls": [{
-                                            "index": index,
+                                            "index": out_idx,
                                             "id": tc.id,
                                             "type": "function",
                                             "function": { "name": tc.name, "arguments": tc.arguments }
@@ -2299,12 +2648,16 @@ async fn chat_completions(
                                     })
                                 }
                             };
+                            let mut choice = json!({ "index": 0, "delta": delta_obj, "finish_reason": Value::Null });
+                            if let Some(lpv) = chunk_lp {
+                                choice["logprobs"] = lpv;
+                            }
                             let chunk = sse_frame(&json!({
                                 "id": req_id2,
                                 "object": "chat.completion.chunk",
                                 "created": created,
                                 "model": model_id2,
-                                "choices": [{ "index": 0, "delta": delta_obj, "finish_reason": Value::Null }]
+                                "choices": [choice]
                             }));
                             if let Some(ref o) = ot {
                                 o.delta(crate::otel::sse_json(&chunk));
@@ -2315,8 +2668,10 @@ async fn chat_completions(
                     EngineEvent::Done(stats) => {
                         let tail = parser.finish();
                         for d in tail {
+                            let mut chunk_lp: Option<Value> = None;
                             let delta_obj = match d {
                                 StreamDelta::Reasoning(s) => {
+                                    pending_lps.clear();
                                     let out_s = match scrubber.as_mut() {
                                         Some(sc) => sc.finish_reasoning(&s),
                                         None => s,
@@ -2330,17 +2685,27 @@ async fn chat_completions(
                                         None => s,
                                     };
                                     if out_s.is_empty() { continue; }
+                                    if want_lp && !pending_lps.is_empty() {
+                                        let items = std::mem::take(&mut pending_lps);
+                                        chunk_lp = Some(crate::request_opts::chat_logprobs_json(&items, |tid| tok_lp.token_bytes(tid)));
+                                    }
                                     if trace_turn.is_some() { content_acc.push_str(&out_s); }
                                     json!({ "content": out_s })
                                 }
                                 StreamDelta::ToolCall { index, call } => {
+                                    pending_lps.clear();
+                                    if disable_tools || max_calls.is_some_and(|mc| calls_acc.len() >= mc) {
+                                        continue;
+                                    }
                                     has_tc = true;
                                     let mut calls = scrub_tool_calls(vec![call]);
                                     let tc = calls.remove(0);
-                                    if trace_turn.is_some() { calls_acc.push(tc.clone()); }
+                                    let out_idx = calls_acc.len();
+                                    calls_acc.push(tc.clone());
+                                    let _ = index;
                                     json!({
                                         "tool_calls": [{
-                                            "index": index,
+                                            "index": out_idx,
                                             "id": tc.id,
                                             "type": "function",
                                             "function": { "name": tc.name, "arguments": tc.arguments }
@@ -2348,17 +2713,49 @@ async fn chat_completions(
                                     })
                                 }
                             };
+                            let mut choice = json!({ "index": 0, "delta": delta_obj, "finish_reason": Value::Null });
+                            if let Some(lpv) = chunk_lp {
+                                choice["logprobs"] = lpv;
+                            }
                             let chunk = sse_frame(&json!({
                                 "id": req_id2,
                                 "object": "chat.completion.chunk",
                                 "created": created,
                                 "model": model_id2,
-                                "choices": [{ "index": 0, "delta": delta_obj, "finish_reason": Value::Null }]
+                                "choices": [choice]
                             }));
                             if let Some(ref o) = ot {
                                 o.delta(crate::otel::sse_json(&chunk));
                             }
                             yield Ok::<String, Infallible>(chunk);
+                        }
+                        // Unconditionally flush buffered scrubber tails even when `parser.finish()` is empty!
+                        if let Some(sc) = scrubber.as_mut() {
+                            let r_tail = sc.finish_reasoning("");
+                            if !r_tail.is_empty() {
+                                let chunk = sse_frame(&json!({
+                                    "id": req_id2,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": model_id2,
+                                    "choices": [{ "index": 0, "delta": { "reasoning_content": r_tail }, "finish_reason": Value::Null }]
+                                }));
+                                if let Some(ref o) = ot { o.delta(crate::otel::sse_json(&chunk)); }
+                                yield Ok::<String, Infallible>(chunk);
+                            }
+                            let c_tail = sc.finish_content("");
+                            if !c_tail.is_empty() {
+                                if trace_turn.is_some() { content_acc.push_str(&c_tail); }
+                                let chunk = sse_frame(&json!({
+                                    "id": req_id2,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": model_id2,
+                                    "choices": [{ "index": 0, "delta": { "content": c_tail }, "finish_reason": Value::Null }]
+                                }));
+                                if let Some(ref o) = ot { o.delta(crate::otel::sse_json(&chunk)); }
+                                yield Ok::<String, Infallible>(chunk);
+                            }
                         }
                         let dec_tps = if stats.decode_s > 1e-6 && stats.completion_tokens > 1 {
                             (stats.completion_tokens - 1) as f64 / stats.decode_s
@@ -2409,7 +2806,8 @@ async fn chat_completions(
                                 "usage": {
                                     "prompt_tokens": stats.prompt_tokens,
                                     "completion_tokens": stats.completion_tokens,
-                                    "total_tokens": stats.prompt_tokens + stats.completion_tokens
+                                    "total_tokens": stats.prompt_tokens + stats.completion_tokens,
+                                    "prompt_tokens_details": { "cached_tokens": stats.prefix_hit }
                                 }
                             })));
                         }
@@ -2430,6 +2828,8 @@ async fn chat_completions(
             .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
         r.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        r.headers_mut()
+            .insert(header::HeaderName::from_static("x-accel-buffering"), HeaderValue::from_static("no"));
         crate::json_schema::attach_schema_header(&mut r, schema_enforced, schema_unenforced);
         r
     }
@@ -2455,15 +2855,21 @@ async fn completions_ep(
             return err_resp(400, "'prompt' string is required");
         }
     };
-    let sample = match parse_sample_params(&v) {
+    if let Err(e) = crate::request_opts::validate_n(&v) {
+        REQ_ERRORS.fetch_add(1, Relaxed);
+        return err_resp(400, e);
+    }
+    let sample = match parse_sample_params(&v, st.default_temp, st.default_top_p, st.default_top_k) {
         Ok(s) => s,
         Err(e) => {
             REQ_ERRORS.fetch_add(1, Relaxed);
             return err_resp(400, e);
         }
     };
-    let think_budget_cap = match crate::think_budget::parse_value(v.get("thinking_token_budget")) {
-        Ok(b) => b.or(st.default_thinking_budget),
+    let think_budget_cap = match crate::request_opts::parse_budget_choice(v.get("thinking_token_budget"), "thinking_token_budget", true)
+        .and_then(|c| Ok(c.or_else_choice(crate::request_opts::parse_budget_choice(v.get("think_budget"), "think_budget", true)?)))
+    {
+        Ok(c) => c.resolve(st.default_thinking_budget),
         Err(e) => {
             REQ_ERRORS.fetch_add(1, Relaxed);
             return err_resp(400, e);
@@ -2471,13 +2877,41 @@ async fn completions_ep(
     };
     let stream = v.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let echo = v.get("echo").and_then(Value::as_bool).unwrap_or(false);
-    let max_tokens = v
-        .get("max_tokens")
-        .and_then(Value::as_u64)
-        .map(|x| x as usize)
-        .or(st.default_max_tokens)
-        .unwrap_or(256);
-    let stop_seqs = parse_stop_seqs(&v);
+    let max_tokens = match crate::request_opts::parse_max_tokens(&v, st.default_max_tokens.or(Some(256)), false) {
+        Ok(m) => m.unwrap_or(usize::MAX),
+        Err(e) => {
+            REQ_ERRORS.fetch_add(1, Relaxed);
+            return err_resp(400, e);
+        }
+    };
+    let min_tokens = match crate::request_opts::parse_min_tokens(&v) {
+        Ok(m) => m,
+        Err(e) => {
+            REQ_ERRORS.fetch_add(1, Relaxed);
+            return err_resp(400, e);
+        }
+    };
+    let ignore_eos = match crate::request_opts::parse_ignore_eos(&v) {
+        Ok(b) => b,
+        Err(e) => {
+            REQ_ERRORS.fetch_add(1, Relaxed);
+            return err_resp(400, e);
+        }
+    };
+    let trunc_limit = match crate::request_opts::parse_truncate_prompt_tokens(&v) {
+        Ok(t) => t,
+        Err(e) => {
+            REQ_ERRORS.fetch_add(1, Relaxed);
+            return err_resp(400, e);
+        }
+    };
+    let stop_seqs = match parse_stop_seqs(&v) {
+        Ok(s) => s,
+        Err(e) => {
+            REQ_ERRORS.fetch_add(1, Relaxed);
+            return err_resp(400, e);
+        }
+    };
     let model_id = v
         .get("model")
         .and_then(Value::as_str)
@@ -2485,8 +2919,9 @@ async fn completions_ep(
         .unwrap_or_else(|| st.model_name.clone());
 
     let vt = st.tok_ro.vocab_table();
+    let schema_in = crate::request_opts::resolve_schema_input(&v);
     let req_schema = crate::json_schema::compile_request_schema_for_vocab(
-        v.get("response_format"),
+        schema_in.as_ref(),
         &vt,
         false,
         None,
@@ -2494,13 +2929,26 @@ async fn completions_ep(
     let schema_enforced = req_schema.mask.is_some();
     let schema_unenforced = req_schema.unenforced.is_some();
 
-    let prompt_ids = match st.tok_ro.encode_segments(&[EncodeSegment::plain(&prompt)]) {
+    let mut prompt_ids = match st.tok_ro.encode_segments(&[EncodeSegment::plain(&prompt)]) {
         Ok(ids) => ids,
         Err(e) => {
             REQ_ERRORS.fetch_add(1, Relaxed);
             return err_resp(400, format!("tokenize: {e:#}"));
         }
     };
+    let mut prompt = prompt;
+    match crate::request_opts::apply_truncate_prompt_tokens(&mut prompt_ids, trunc_limit, false) {
+        Ok(0) => {}
+        Ok(_) => {
+            if echo {
+                prompt = st.tok_ro.decode(&prompt_ids, false).unwrap_or_default();
+            }
+        }
+        Err(e) => {
+            REQ_ERRORS.fetch_add(1, Relaxed);
+            return err_resp(400, e);
+        }
+    }
     if prompt_ids.is_empty() || prompt_ids.len() >= st.max_seq_len {
         REQ_ERRORS.fetch_add(1, Relaxed);
         return err_resp(400, format!("prompt length {} exceeds max_seq_len", prompt_ids.len()));
@@ -2514,15 +2962,40 @@ async fn completions_ep(
         .otel
         .as_ref()
         .map(|sink| sink.open_from_json(session_hdr(&headers), &v, &req_id).1);
-    let think_budget = build_think_budget(&st.tok_ro, think_budget_cap, &prompt_ids);
+    let lp_req = match crate::request_opts::parse_completion_logprobs(&v) {
+        Ok(l) => l,
+        Err(e) => {
+            REQ_ERRORS.fetch_add(1, Relaxed);
+            return err_resp(400, e);
+        }
+    };
+    let as_token_ids = match crate::request_opts::parse_return_tokens_as_token_ids(&v) {
+        Ok(b) => b,
+        Err(e) => {
+            REQ_ERRORS.fetch_add(1, Relaxed);
+            return err_resp(400, e);
+        }
+    };
+    let logprobs = crate::request_opts::gate_logprobs_with_scrub(lp_req);
+    let want_lp = logprobs.is_some();
+    let eff_max_tokens = max_tokens.min(st.max_seq_len.saturating_sub(prompt_ids.len()).max(1));
+    let eff_think_cap = crate::think_budget::resolve_request_budget(
+        eff_max_tokens,
+        think_budget_cap,
+        true,
+    );
+    let think_budget = build_think_budget(&st.tok_ro, eff_think_cap, &prompt_ids);
     let gen_cfg = GenConfig {
         max_tokens,
+        min_tokens,
+        ignore_eos,
         sample,
         stop_seqs,
         enable_thinking: false,
         think_budget,
         schema: req_schema.mask,
         loop_detect: st.default_loop_detect,
+        logprobs,
     };
 
     let Some(permit) = try_acquire_inflight(st.max_inflight) else {
@@ -2552,9 +3025,16 @@ async fn completions_ep(
 
     if !stream {
         let mut text = if echo { prompt.clone() } else { String::new() };
+        let start_char_off = text.chars().count();
         let mut stats_opt: Option<GenStats> = None;
+        let mut all_lps: Vec<crate::request_opts::TokenLogprob> = Vec::new();
         while let Some(ev) = ev_rx.recv().await {
             match ev {
+                EngineEvent::Logprob(lp) => {
+                    if want_lp {
+                        all_lps.push(lp);
+                    }
+                }
                 EngineEvent::Piece(p) => text.push_str(&p),
                 EngineEvent::Done(s) => {
                     stats_opt = Some(s);
@@ -2570,6 +3050,11 @@ async fn completions_ep(
             REQ_ERRORS.fetch_add(1, Relaxed);
             return err_resp(500, "completion terminated unexpectedly");
         };
+        let lp_field = if want_lp {
+            crate::request_opts::completion_logprobs_json_ex(&all_lps, start_char_off, |tid| st.tok_ro.token_bytes(tid), as_token_ids)
+        } else {
+            Value::Null
+        };
         let payload = json!({
             "id": req_id,
             "object": "text_completion",
@@ -2578,12 +3063,14 @@ async fn completions_ep(
             "choices": [{
                 "index": 0,
                 "text": text,
+                "logprobs": lp_field,
                 "finish_reason": stats.end.finish_reason(false)
             }],
             "usage": {
                 "prompt_tokens": stats.prompt_tokens,
                 "completion_tokens": stats.completion_tokens,
-                "total_tokens": stats.prompt_tokens + stats.completion_tokens
+                "total_tokens": stats.prompt_tokens + stats.completion_tokens,
+                "prompt_tokens_details": { "cached_tokens": stats.prefix_hit }
             }
         });
         if let Some(ot) = otel_req {
@@ -2595,18 +3082,50 @@ async fn completions_ep(
         crate::json_schema::attach_schema_header(&mut r, schema_enforced, schema_unenforced);
         r
     } else {
+        let include_usage = v
+            .pointer("/stream_options/include_usage")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let echo_prefix = if echo && !prompt.is_empty() { Some(prompt) } else { None };
+        let tok_lp = st.tok_ro.clone();
         let stream_body = async_stream::stream! {
             let mut ot = otel_req;
             let mut started = false;
+            let mut lp_char_off = 0usize;
+            let mut pending_lps: Vec<crate::request_opts::TokenLogprob> = Vec::new();
+            if let Some(ep) = echo_prefix {
+                lp_char_off = ep.chars().count();
+                let ech = sse_frame(&json!({
+                    "id": req_id,
+                    "object": "text_completion",
+                    "created": created,
+                    "model": model_id,
+                    "choices": [{ "index": 0, "text": ep, "logprobs": Value::Null, "finish_reason": Value::Null }]
+                }));
+                yield Ok::<String, Infallible>(ech);
+            }
             while let Some(ev) = ev_rx.recv().await {
                 match ev {
+                    EngineEvent::Logprob(lp) => {
+                        if want_lp {
+                            pending_lps.push(lp);
+                        }
+                    }
                     EngineEvent::Piece(piece) => {
+                        let lpv = if want_lp && !pending_lps.is_empty() {
+                            let items = std::mem::take(&mut pending_lps);
+                            let j = crate::request_opts::completion_logprobs_json_ex(&items, lp_char_off, |tid| tok_lp.token_bytes(tid), as_token_ids);
+                            lp_char_off += piece.chars().count();
+                            j
+                        } else {
+                            Value::Null
+                        };
                         let chunk = sse_frame(&json!({
                             "id": req_id,
                             "object": "text_completion",
                             "created": created,
                             "model": model_id,
-                            "choices": [{ "index": 0, "text": piece, "finish_reason": Value::Null }]
+                            "choices": [{ "index": 0, "text": piece, "logprobs": lpv, "finish_reason": Value::Null }]
                         }));
                         if let Some(ref o) = ot {
                             if !started {
@@ -2624,12 +3143,27 @@ async fn completions_ep(
                             "object": "text_completion",
                             "created": created,
                             "model": model_id,
-                            "choices": [{ "index": 0, "text": "", "finish_reason": stats.end.finish_reason(false) }]
+                            "choices": [{ "index": 0, "text": "", "logprobs": Value::Null, "finish_reason": stats.end.finish_reason(false) }]
                         }));
                         if let Some(o) = ot.take() {
                             o.end(crate::otel::sse_json(&fin));
                         }
                         yield Ok::<String, Infallible>(fin);
+                        if include_usage {
+                            yield Ok::<String, Infallible>(sse_frame(&json!({
+                                "id": req_id,
+                                "object": "text_completion",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [],
+                                "usage": {
+                                    "prompt_tokens": stats.prompt_tokens,
+                                    "completion_tokens": stats.completion_tokens,
+                                    "total_tokens": stats.prompt_tokens + stats.completion_tokens,
+                                    "prompt_tokens_details": { "cached_tokens": stats.prefix_hit }
+                                }
+                            })));
+                        }
                         yield Ok::<String, Infallible>("data: [DONE]\n\n".to_string());
                         break;
                     }
@@ -2647,6 +3181,8 @@ async fn completions_ep(
             .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
         r.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        r.headers_mut()
+            .insert(header::HeaderName::from_static("x-accel-buffering"), HeaderValue::from_static("no"));
         crate::json_schema::attach_schema_header(&mut r, schema_enforced, schema_unenforced);
         r
     }
@@ -2664,12 +3200,15 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     let port: u16 = crate::arg_value(args, "--port")
         .and_then(|s| s.parse().ok())
         .unwrap_or(9000);
-    let tp: usize = crate::arg_value(args, "--tp")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1);
+    let tp: usize = crate::parse_tp_world(args).unwrap_or(1);
+    let requested_view = parse_core_view(args)?;
+    let cfg_max_pos = crate::kimi31::config::Kimi31Config::load(dir, requested_view)
+        .map(|c| c.max_position_embeddings)
+        .unwrap_or(DEFAULT_CTX);
     let max_seq_len: usize = crate::arg_value(args, "--max-seq-len")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(DEFAULT_CTX);
+        .unwrap_or(DEFAULT_CTX)
+        .min(cfg_max_pos);
     let lanes_req: usize = crate::arg_value(args, "--max-batch")
         .and_then(|s| s.parse().ok())
         .unwrap_or(1);
@@ -2698,7 +3237,6 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
         Some("off" | "0" | "false" | "no" | "none")
     );
 
-    let requested_view = parse_core_view(args)?;
     let model_name = crate::server::resolve_model_name(
         crate::arg_value(args, "--model-name"),
         crate::arg_value(args, "--served-model-name"),
@@ -2707,6 +3245,8 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     let default_max_tokens: Option<usize> = crate::arg_value(args, "--max-tokens")
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|&n| n > 0);
+    let (default_temp, default_top_p, default_top_k) =
+        crate::request_opts::load_gen_sampling_defaults(dir, 1.0, 0.95, 0);
     let default_thinking: Option<bool> = crate::opt_or_arg(args, "--thinking").and_then(|s| {
         match s.trim().to_ascii_lowercase().as_str() {
             "off" | "0" | "false" | "no" => Some(false),
@@ -2717,10 +3257,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     let default_thinking_effort: Option<String> = crate::opt_or_arg(args, "--reasoning-effort")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto") && !s.eq_ignore_ascii_case("unset"));
-    let default_loop_detect = match crate::opt_or_arg(args, "--loop-detect").as_deref() {
-        Some("off" | "0" | "false") => None,
-        _ => Some((300, 3)),
-    };
+    let default_loop_detect = crate::ling32::serve::parse_loop_detect(args)?;
     let suffix_drafter_on = !matches!(
         crate::opt_or_arg(args, "--suffix-drafter")
             .map(|s| s.trim().to_ascii_lowercase())
@@ -2733,12 +3270,13 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
             .as_deref(),
         Some("off" | "0" | "false" | "no")
     );
-    let dspark_freelong_on = !matches!(
-        crate::opt_or_arg(args, "--dspark-freelong")
-            .map(|s| s.trim().to_ascii_lowercase())
-            .as_deref(),
-        Some("off" | "0" | "false" | "no")
-    );
+    let dspark_freelong_on = crate::hidraft::enabled()
+        && !matches!(
+            crate::opt_or_arg(args, "--dspark-freelong")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("off" | "0" | "false" | "no")
+        );
     let dspark_depth_override: Option<usize> = crate::opt_or_arg(args, "--dspark-depth")
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|&n| (1..=15).contains(&n));
@@ -2765,7 +3303,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
         let boot = boot_head(args, dir, tp, max_seq_len)?;
         (boot.model, boot.describe)
     } else {
-        let dev = cudarc::driver::CudaDevice::new(0).context("CUDA device 0")?;
+        let dev = cudarc::driver::CudaDevice::new(crate::tp::cuda_device_ordinal()).context("CUDA device 0")?;
         crate::thermal::start();
         let mut m = GpuModel::load_rank(dir, &dev, None, requested_view, max_seq_len)?;
         if mtp_on {
@@ -2781,7 +3319,24 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
         tp_rank.broadcast_op(&Op::SetFreeLong(dspark_freelong_on))?;
     }
     let dspark_on = mtp_on && model.dspark.is_some();
-    let mut states = model.alloc_lane_states_with_kv_mode(lanes, max_seq_len, kv_mode)?;
+    let (mut states, vmm_pool, lane_stride) = model.alloc_lane_states_on_vmm(lanes, max_seq_len, kv_mode, true)?;
+    if let Some(ref mut tp_rank) = model.tp {
+        let digest = vmm_pool.as_ref().map_or(0u64, |p| p.boot_digest());
+        tp_rank.broadcast_op(&Op::VmmBootAgree { digest })?;
+    }
+    crate::metrics::kv_pool_init(lanes, max_seq_len);
+    {
+        if let Some(ref pool) = vmm_pool {
+            crate::metrics::kv_pool_add_bytes(0, pool.pool_bytes() as u64);
+            crate::metrics::kv_pool_add_bytes(1, 0);
+            crate::metrics::kv_pool_add_bytes(2, 0);
+        } else {
+            let (trunk_b, idx_b) = states.first().map_or((0, 0), |s| s.kv_allocated_bytes());
+            crate::metrics::kv_pool_add_bytes(0, trunk_b);
+            crate::metrics::kv_pool_add_bytes(1, idx_b);
+            crate::metrics::kv_pool_add_bytes(2, 0);
+        }
+    }
     let prefill_chunk = model.scratch.max_m;
     let copy_rec = if mtp_on && suffix_drafter_on && history_drafts_on {
         let tok_bytes = std::fs::read(dir.join("tiktoken.model")).unwrap_or_default();
@@ -2792,7 +3347,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     };
 
     // Pin HTTP + engine worker threads to big Cortex-X925 cores after weight load completes
-    let _ = crate::cpu_affinity::apply_for_serve(args, &[5, 18, 19], "kimi31")?;
+    let _ = crate::cpu_affinity::apply_for_serve(args, &[5], "kimi31")?;
     crate::kv_vmm::bind_notice();
 
     let alive = Arc::new(AtomicBool::new(true));
@@ -2812,7 +3367,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                 tok,
                 prefill_chunk,
                 prefix_on,
-                prefix_cache: PrefixCache::new(24),
+                prefix_cache: PrefixCache::new(lanes.max(24)),
                 mtp_on,
                 suffix_drafter_on,
                 copy_rec,
@@ -2820,6 +3375,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                 dspark_survival_thresh,
                 reprobe_cfg: crate::mtp_reprobe::ReProbeCfg::default(),
                 alive: alive.clone(),
+                vmm_pool,
             },
             job_rx,
         );
@@ -2831,14 +3387,16 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                 tok,
                 prefill_chunk,
                 prefix_on,
-                prefix_cache: PrefixCache::new(24),
+                prefix_cache: PrefixCache::new(lanes.max(24)),
                 mtp_on,
                 suffix_drafter_on,
                 copy_rec,
                 dspark_depth_override,
                 dspark_survival_thresh,
                 total_kv_slots: max_seq_len,
+                lane_stride,
                 alive: alive.clone(),
+                vmm_pool,
             },
             job_rx,
         );
@@ -2890,6 +3448,9 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
         max_inflight,
         created,
         default_max_tokens,
+        default_temp,
+        default_top_p,
+        default_top_k,
         default_thinking,
         default_thinking_effort,
         default_loop_detect,
@@ -2898,7 +3459,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
         alive,
     });
 
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
     rt.block_on(async move {
         if let Some(sink) = otel_sink {
             tokio::spawn(crate::otel::run_sender(sink));
@@ -2912,12 +3473,11 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                 .route("/v1/tokenize", post(tokenize_ep))
                 .route("/v1/detokenize", post(detokenize_ep))
                 .route("/v1/chat/completions", post(chat_completions))
-                .route("/v1/completions", post(completions_ep))
-                .route("/debug/kimi31_tier3_probe", post(arm_tier3_probe_ep)),
+                .route("/v1/completions", post(completions_ep)),
         )
         .with_state(app_state);
         let listener = crate::server::http_listen(port).await;
-        axum::serve(listener, app).await?;
+        axum::serve(listener, app).tcp_nodelay(true).await?;
         Ok::<(), anyhow::Error>(())
     })
 }
@@ -2928,35 +3488,45 @@ mod thinking_opts_tests {
 
     #[test]
     fn resolve_thinking_opts_handles_disable_and_effort_aliases() {
-        assert_eq!(resolve_thinking_opts(&json!({}), None, None), (true, None));
-        assert_eq!(resolve_thinking_opts(&json!({"reasoning_effort": "none"}), None, None), (false, None));
-        assert_eq!(resolve_thinking_opts(&json!({"reasoning_effort": "OFF"}), None, None), (false, None));
-        assert_eq!(resolve_thinking_opts(&json!({"reasoning": {"effort": "none"}}), None, None), (false, None));
-        assert_eq!(resolve_thinking_opts(&json!({"reasoning": {"enabled": false}}), None, None), (false, None));
-        assert_eq!(resolve_thinking_opts(&json!({"enable_thinking": false}), None, None), (false, None));
-        assert_eq!(resolve_thinking_opts(&json!({"thinking": false}), None, None), (false, None));
+        let r = |v: &Value, st: Option<bool>, se: Option<&str>| {
+            let (en, eff, _) = resolve_thinking_opts(v, st, se).unwrap();
+            (en, eff)
+        };
+        assert_eq!(r(&json!({}), None, None), (true, None));
+        assert_eq!(r(&json!({"reasoning_effort": "none"}), None, None), (false, None));
+        assert_eq!(r(&json!({"reasoning_effort": "OFF"}), None, None), (false, None));
+        assert_eq!(r(&json!({"reasoning_effort": 0}), None, None), (false, None));
+        assert_eq!(r(&json!({"reasoning_effort": "0"}), None, None), (false, None));
+        assert_eq!(r(&json!({"reasoning": {"effort": 0}}), None, None), (false, None));
+        assert_eq!(r(&json!({"thinking": {"type": "disabled"}}), None, None), (false, None));
+        assert_eq!(r(&json!({"reasoning": {"effort": "none"}}), None, None), (false, None));
+        assert_eq!(r(&json!({"reasoning": {"enabled": false}}), None, None), (false, None));
+        assert_eq!(r(&json!({"enable_thinking": false}), None, None), (false, None));
+        assert_eq!(r(&json!({"thinking": false}), None, None), (false, None));
         assert_eq!(
-            resolve_thinking_opts(&json!({"chat_template_kwargs": {"enable_thinking": false}}), None, None),
+            r(&json!({"chat_template_kwargs": {"enable_thinking": false}}), None, None),
             (false, None)
         );
         assert_eq!(
-            resolve_thinking_opts(&json!({"reasoning_effort": "HIGH"}), None, None),
+            r(&json!({"reasoning_effort": "HIGH"}), None, None),
             (true, Some("high".into()))
         );
         assert_eq!(
-            resolve_thinking_opts(&json!({"reasoning_effort": "minimal"}), None, None),
+            r(&json!({"reasoning_effort": "minimal"}), None, None),
             (true, Some("low".into()))
         );
         assert_eq!(
-            resolve_thinking_opts(&json!({"reasoning": {"effort": "xhigh"}}), None, None),
+            r(&json!({"reasoning": {"effort": "xhigh"}}), None, None),
             (true, Some("max".into()))
         );
-        assert_eq!(resolve_thinking_opts(&json!({}), Some(false), None), (false, None));
-        assert_eq!(resolve_thinking_opts(&json!({}), None, Some("none")), (false, None));
+        assert_eq!(r(&json!({}), Some(false), None), (false, None));
+        assert_eq!(r(&json!({}), None, Some("none")), (false, None));
         assert_eq!(
-            resolve_thinking_opts(&json!({"enable_thinking": true, "reasoning_effort": "medium"}), Some(false), None),
+            r(&json!({"enable_thinking": true, "reasoning_effort": "medium"}), Some(false), None),
             (true, Some("medium".into()))
         );
+        // Invalid reasoning_effort returns Err (HTTP 400) rather than silently falling back!
+        assert!(resolve_thinking_opts(&json!({"reasoning_effort": "bogus"}), None, None).is_err());
     }
 
     #[test]

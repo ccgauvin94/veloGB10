@@ -7,7 +7,7 @@
 //
 
 .version 9.0
-.target sm_121a
+.target sm_120f
 .address_size 64
 
 	// .globl	_Z18mxfp4_quant_pack_bPK13__nv_bfloat16iiPjS2_

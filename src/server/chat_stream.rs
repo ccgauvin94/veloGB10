@@ -76,8 +76,9 @@ where
 {
     let ChatSse {
         mut rx, bl, mut mt, otel_req, otel_session, role_chunk, completion_id, created, model_name,
-        stops, think_open, think_close, starts_in_reasoning, tool_hold, parse_as_tool_calls,
+        stops, think_open, think_close, starts_in_reasoning, tool_hold, parse_as_tool_calls, max_calls,
         literal_content, req_tools, include_usage, prompt_len, t0, gen_log, tool_trace, mut scrub, next_turn,
+        logprobs_bytes, mut audit_snap,
     } = cx;
     let split = move |acc: &str| if literal_content {
         split_constrained(acc, think_close, starts_in_reasoning)
@@ -118,8 +119,41 @@ where
         // content. The close marker may span decode chunks, so we hold back a tail that could be
         // its prefix until more text arrives.
         let mut content_start: Option<usize> = if starts_in_reasoning { None } else { Some(0) };
+        let mut trim_content_lead: bool = false;
+        let qwen4_close_id: Option<u32> = gen_log
+            .as_ref()
+            .filter(|g| g.tokenizer.is_qwen4())
+            .and_then(|g| g.tokenizer.token_id_single(think_close));
         let mut reason_emitted: usize = 0;
         let mut content_emitted: usize = 0;
+        let mut pending_lp: TokLp = None;
+        let mut stream_lps: Vec<(u32, usize, usize, TokLp)> = Vec::new();
+        let mut lp_cursor: usize = 0;
+        let build_content_lp = |a: usize, b: usize, slps: &[(u32, usize, usize, TokLp)], cur: &mut usize| -> Option<serde_json::Value> {
+            let bytes_fn = logprobs_bytes.as_ref()?;
+            if b <= a { return None; }
+            let mut entries = Vec::new();
+            while *cur < slps.len() {
+                let (tid, ts, te, ref lp_opt) = slps[*cur];
+                if te <= a && ts < a {
+                    *cur += 1;
+                    continue;
+                }
+                if ts >= b {
+                    break;
+                }
+                if let Some((lp, top)) = lp_opt.as_ref() {
+                    let tlp = crate::request_opts::TokenLogprob {
+                        token_id: tid,
+                        logprob: *lp,
+                        top: top.clone(),
+                    };
+                    entries.push(crate::request_opts::chat_logprob_entry_json(&tlp, |id| bytes_fn(id)));
+                }
+                *cur += 1;
+            }
+            Some(serde_json::json!({ "content": entries }))
+        };
         // Markers whose split tail must not leave before the next token decides it: the
         // think-open tag (content sites) and the request's stop strings (every site). A stop
         // string ends the reply BEFORE itself, so a tail that could be the start of one is held.
@@ -131,6 +165,7 @@ where
                 TokEvent::Admitted { cached_tokens } => {
                     cached = cached_tokens as usize;
                     mt.cached(cached_tokens as u64); // /metrics counter
+                    crate::prefix_audit::observe_admission(audit_snap.take(), cached);
                 }
                 TokEvent::Tok(t) => {
                     // the request's first generated token: the role chunk leaves now
@@ -139,7 +174,12 @@ where
                     mt.tok();
                     last_tok = Some(t);
                     if first_tok.is_none() { first_tok = Some(std::time::Instant::now()); }
+                    let tok_start = acc.len();
                     let text = stream_dec(t);
+                    let tok_end = tok_start + text.len();
+                    if logprobs_bytes.is_some() {
+                        stream_lps.push((t, tok_start, tok_end, pending_lp.take()));
+                    }
                     if !text.is_empty() {
                         acc.push_str(&text);
                         // A stop string ends the reply before itself: cut the buffer FIRST, so
@@ -166,17 +206,24 @@ where
                         if reason_emitted.max(content_emitted) <= acc.len() && content_start.map_or(true, |cs| cs <= acc.len()) {
                             match content_start {
                                 None => {
-                                    // Search the close tag from reason_emitted, not from 0:
-                                    // a second think block must not match the first one's close.
-                                    if let Some(idx) = f_close.find(&acc, reason_emitted, think_close) {
+                                    // On Qwen4, `</think>` is a dedicated control token (248069);
+                                    // literal BPE `</think>` inside CoT must NEVER prematurely
+                                    // split reasoning into content.
+                                    let close_hit = if let Some(cid) = qwen4_close_id {
+                                        if t == cid { Some(tok_start) } else { None }
+                                    } else {
+                                        f_close.find(&acc, reason_emitted, think_close)
+                                    };
+                                    if let Some(idx) = close_hit {
                                         if idx > reason_emitted {
                                             let c = reasoning_chunk(&completion_id, created, &model_name, &scrub.push_reasoning(&acc[reason_emitted..idx]));
                                             if let Some(r) = &otel_req { r.delta(&c); }
                                             yield Ok(Event::default().data(c));
                                         }
-                                        let cs = idx + think_close.len();
+                                        let cs = if qwen4_close_id.is_some() { tok_end } else { idx + think_close.len() };
                                         let mut lead = cs;
                                         while lead < acc.len() && matches!(acc.as_bytes()[lead], b'\n' | b'\r' | b' ' | b'\t') { lead += 1; }
+                                        trim_content_lead = qwen4_close_id.is_some() && lead == acc.len();
                                         content_start = Some(lead);
                                         // Same hold-back as the steady-state content branch
                                         // below: if a tool-call marker arrived in the same
@@ -192,13 +239,14 @@ where
                                             tool_hold.and_then(|_| region.find(TOOL_OPEN).map(|i| lead + i)),
                                             acc.len(), region, &content_marks);
                                         if safe_end > lead {
-                                            let c = content_chunk(&completion_id, created, &model_name, &scrub.push_content(&acc[lead..safe_end]));
+                                            let lp_v = build_content_lp(lead, safe_end, &stream_lps, &mut lp_cursor);
+                                            let c = content_chunk_lp(&completion_id, created, &model_name, &scrub.push_content(&acc[lead..safe_end]), lp_v.as_ref());
                                             if let Some(r) = &otel_req { r.delta(&c); }
                                             yield Ok(Event::default().data(c));
                                         }
                                         content_emitted = safe_end;
                                     } else {
-                                        let overlap = partial_think_overlap(&acc, think_close);
+                                        let overlap = if qwen4_close_id.is_some() { 0 } else { partial_think_overlap(&acc, think_close) };
                                         let safe = (acc.len() - overlap).max(reason_emitted);
                                         // Tool-call hold-back in REASONING mode too. A model
                                         // that calls a tool without ever emitting `</think>`
@@ -227,7 +275,22 @@ where
                                         }
                                     }
                                 }
-                                Some(cs) => {
+                                Some(mut cs) => {
+                                    // Strip leading whitespace immediately after `</think>` even
+                                    // when it arrives in subsequent tokens (matching non-streaming
+                                    // `.trim_start()` and preventing spurious `"\n\n"` before `<tool_call>`).
+                                    if trim_content_lead {
+                                        let mut lead = cs.max(content_emitted);
+                                        while lead < acc.len() && matches!(acc.as_bytes()[lead], b'\n' | b'\r' | b' ' | b'\t') {
+                                            lead += 1;
+                                        }
+                                        cs = lead;
+                                        content_start = Some(lead);
+                                        content_emitted = lead;
+                                        if lead < acc.len() {
+                                            trim_content_lead = false;
+                                        }
+                                    }
                                     // If the model OPENS a think block (hy_v3 with
                                     // reasoning_effort low|high), hand off to the reasoning
                                     // branch: emit the content before the marker, then split
@@ -243,7 +306,8 @@ where
                                     if let Some(upto) = f_open.find(&acc, cs, think_open)
                                         .filter(|&u| !literal_content && tool_at.map_or(true, |t| u < t)) {
                                         if upto > content_emitted {
-                                            let c = content_chunk(&completion_id, created, &model_name, &scrub.push_content(&acc[content_emitted..upto]));
+                                            let lp_v = build_content_lp(content_emitted, upto, &stream_lps, &mut lp_cursor);
+                                            let c = content_chunk_lp(&completion_id, created, &model_name, &scrub.push_content(&acc[content_emitted..upto]), lp_v.as_ref());
                                             if let Some(r) = &otel_req { r.delta(&c); }
                                             yield Ok(Event::default().data(c));
                                         }
@@ -259,7 +323,8 @@ where
                                         tool_hold.and_then(|m| f_tool_c.find(&acc, cs, m)),
                                         acc.len(), region, &content_marks);
                                     if safe_end > content_emitted {
-                                        let c = content_chunk(&completion_id, created, &model_name, &scrub.push_content(&acc[content_emitted..safe_end]));
+                                        let lp_v = build_content_lp(content_emitted, safe_end, &stream_lps, &mut lp_cursor);
+                                        let c = content_chunk_lp(&completion_id, created, &model_name, &scrub.push_content(&acc[content_emitted..safe_end]), lp_v.as_ref());
                                         if let Some(r) = &otel_req { r.delta(&c); }
                                         yield Ok(Event::default().data(c));
                                         content_emitted = safe_end;
@@ -272,7 +337,9 @@ where
                     if stop_hit { break; }
                 }
                 TokEvent::StopInfo { p, rank, sampled } => { stop_info = Some((p, rank, sampled)); }
-                TokEvent::Logprob { .. } => {} // refused with stream=true (chat_logprobs_param)
+                TokEvent::Logprob { logprob, top } => {
+                    if logprobs_bytes.is_some() { pending_lp = Some((logprob, top)); }
+                }
                 TokEvent::PromptLogprobs(_) => {}
                 TokEvent::Finish { reason } => { sched_reason = Some(reason.clone()); finish = reason; break; }
             }
@@ -293,14 +360,27 @@ where
         // held_tail, so streaming can never silently drop text the JSON
         // mode returns (2026-08-27 user report: a malformed `function=NAME>` block with the
         // `<` missing vanished from the SSE stream while the JSON response leaked it).
-        let (_, done_content) = split(&acc);
+        let (_, done_content) = if qwen4_close_id.is_some() && !literal_content {
+            match content_start {
+                None => (Some(acc.clone()), String::new()),
+                Some(cs) => {
+                    let pre = if cs > 0 { Some(acc[..cs].to_string()) } else { None };
+                    (pre, acc[cs..].trim_start().to_string())
+                }
+            }
+        } else {
+            split(&acc)
+        };
         // parse_as_tool_calls == false (keep-tools "none"): never parse — the reply is plain
         // content; finalize_parsed then returns the raw text with finish stop/length.
-        let parsed = if parse_as_tool_calls {
+        let mut parsed = if parse_as_tool_calls {
             crate::tools::parse_served(&done_content, req_tools.as_deref(), &finish)
         } else {
             crate::tools::ParsedOutput { content: done_content.trim().to_string(), tool_calls: Vec::new() }
         };
+        if let Some(mc) = max_calls {
+            parsed.tool_calls.truncate(mc);
+        }
         if req_tools.is_some() {
             let dump = crate::opts::var(crate::opt!("dump-tools")).is_ok();
             if dump || parsed.tool_calls.is_empty() {
@@ -376,7 +456,13 @@ where
             }
             let cs = scrub.finish_content(&content_tail);
             if !cs.is_empty() {
-                let c = content_chunk(&completion_id, created, &model_name, &cs);
+                let lp_v = if !content_tail.is_empty() {
+                    let off = content_tail.as_ptr() as usize - acc.as_ptr() as usize;
+                    build_content_lp(off, off + content_tail.len(), &stream_lps, &mut lp_cursor)
+                } else {
+                    None
+                };
+                let c = content_chunk_lp(&completion_id, created, &model_name, &cs, lp_v.as_ref());
                 if let Some(r) = &otel_req { r.delta(&c); }
                 yield Ok(Event::default().data(c));
             }
@@ -385,7 +471,14 @@ where
         // TURNRESUME: the reply as the client will send it back (content + the calls it received) -> the scheduler
         if let Some(nt) = next_turn {
             if !finish.starts_with("error") && !stop_hit {
-                let (r_txt, c_txt) = split(&acc);
+                // If truncated inside an unclosed `<think>` block, the SSE stream delivered only
+                // `reasoning_content` and empty `content` — keep `content` empty here too instead
+                // of treating unclosed reasoning text as visible content.
+                let (r_txt, c_txt) = if starts_in_reasoning && !think_close.is_empty() && !acc.contains(think_close) {
+                    (Some(acc.clone()), String::new())
+                } else {
+                    split(&acc)
+                };
                 let content = if tool_calls.is_empty() { c_txt } else { tc_content.clone().unwrap_or_default() };
                 let calls: Vec<ToolCall> = tool_calls.iter().map(|t| {
                     let mut t2 = t.clone();
@@ -432,7 +525,10 @@ where
         // waiting for more events after the finish chunk.
         yield Ok(Event::default().data("[DONE]"));
         let dt = t0.elapsed().as_secs_f32();
-        crate::reprintln!("[req] done   tok={} ({:.1} tok/s wall) finish={} stop_hit={}", n, if dt>1e-6 {n as f32/dt} else {0.0}, finish, stop_hit);
+        crate::reprintln!(
+            "[req] done   tok={} ({:.1} tok/s wall) finish={} stop_hit={} end_tok={:?}",
+            n, if dt>1e-6 {n as f32/dt} else {0.0}, finish, stop_hit, last_tok
+        );
     }
 }
 

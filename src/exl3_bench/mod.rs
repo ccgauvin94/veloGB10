@@ -350,6 +350,10 @@ pub(crate) const MODULE_FNS: &[&str] = &[
     // verify conv on the live ring, one-launch a|b GEMV (all bitwise; --wp12-off)
     "xq_gdn_step_chunk_r",
     "xq_gdn_step_r",
+    "xq_gdn_step_r_w32",
+    "xq_hidraft_k_page_mean_prefill",
+    "xq_hidraft_k_page_mean_update",
+    "xq_hidraft_score_pages_from_mean",
     "xq_conv1d_chunk_ns",
     // PACK1 LEG 1: the segmented packed-verify entries (probe-only; see exl3_forward probe_pack2)
     "xq_gdn_step_chunk_seg",

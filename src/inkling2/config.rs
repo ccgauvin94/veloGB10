@@ -153,7 +153,13 @@ impl Inkling2Config {
     pub fn load(dir: &Path) -> Result<Inkling2Config> {
         let raw = std::fs::read(dir.join("config.json")).with_context(|| format!("{}/config.json", dir.display()))?;
         let root: Value = serde_json::from_slice(&raw)?;
-        Self::from_json(&root)
+        let mut cfg = Self::from_json(&root)?;
+        for id in crate::request_opts::load_eos_token_ids(dir, &[]) {
+            if !cfg.eos.contains(&id) {
+                cfg.eos.push(id);
+            }
+        }
+        Ok(cfg)
     }
 
     pub fn from_json(root: &Value) -> Result<Inkling2Config> {

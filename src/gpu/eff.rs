@@ -57,6 +57,22 @@ impl GpuModel {
     pub(super) fn eff_num_kv_heads(&self) -> usize {
         attn_span_for(&self.cfg, self.tp_rank.max(0) as usize, self.tp_world.max(1) as usize, self.tp_shard_mixers()).1.1
     }
+    pub(super) fn eff_kv_head_start(&self) -> usize {
+        attn_span_for(&self.cfg, self.tp_rank.max(0) as usize, self.tp_world.max(1) as usize, self.tp_shard_mixers()).1.0
+    }
+    /// True iff every TP rank owns the exact same KV-head count (lockstep `--kv-pool lazy` gate).
+    pub fn kv_heads_uniform(&self) -> bool {
+        kv_heads_uniform_for(&self.cfg, self.tp_world.max(1) as usize, self.tp_shard_mixers())
+    }
+    /// Rank-0 (max across ranks) GDN head geometry for SPMD-uniform PrefixPool budget accounting.
+    pub(super) fn rank0_lin_v_heads(&self) -> usize {
+        gdn_v_span_for(&self.cfg, 0, self.tp_world.max(1) as usize, self.tp_shard_mixers()).1
+    }
+    pub(super) fn rank0_conv_dim(&self) -> usize {
+        let k0 = gdn_k_span_for(&self.cfg, 0, self.tp_world.max(1) as usize, self.tp_shard_mixers()).1;
+        let v0 = self.rank0_lin_v_heads();
+        self.cfg.lin_k_dim * k0 * 2 + self.cfg.lin_v_dim * v0
+    }
 
     /// TP-local GDN geometry (supports both equal and uneven K-head splits, e.g. TP=3 `[6,5,5]` / TP=6 `[3,3,3,3,2,2]`).
     pub(super) fn eff_lin_v_heads(&self) -> usize {

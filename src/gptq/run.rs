@@ -50,7 +50,7 @@ pub fn run(source: &Path, base: &Path, out: &Path, calib: &Path, opts: GptqOpts)
     println!("[gptq] base layer weights dropped (rebuilt per layer from the source); MemAvailable {:.1} GB", mem_available_gb());
     let mut pool = Pool::new(gpu.gptq_dev().clone());
     let seqlen = opts.seqlen;
-    let mut state = gpu.new_batch_state(1, 1, seqlen);
+    let mut state = gpu.new_batch_state(1, 1, seqlen)?;
     let mut cs = Cusolver::new(&gpu)?;
     let mut writer = Writer::new(out, 4 * 1024 * 1024 * 1024);
     let (h, ne, mi) = (cfg.hidden_size, cfg.num_experts, cfg.moe_intermediate_size);

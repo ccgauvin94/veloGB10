@@ -174,6 +174,47 @@ impl ErgoXport {
         Ok(())
     }
 
+    /// Decoupled PDL (`arXiv:2612.16928` §3.3): returns the GPU `dpdl_rdy` pointer iff a 1-RTT
+    /// native FP32 exchange of `n` floats across `n_slices` contiguous slices can execute via DPDL.
+    pub fn dpdl_rdy_for_f32(&self, n: usize, n_slices: usize) -> Option<u64> {
+        if self.world <= 1 || n == 0 || n % 4 != 0 {
+            return None;
+        }
+        match &self.kind {
+            Kind::Rdma { rdma, .. } => rdma.dpdl_rdy_for(n, 4, n_slices),
+            _ => None,
+        }
+    }
+
+    /// Decoupled PDL (`arXiv:2612.16928` §3.3): 1-RTT native FP32 all-reduce paired with a producer
+    /// that published `dpdl_rdy[0..n_slices) = 1`.
+    pub fn all_reduce_f32_dpdl(
+        &self,
+        dev: &Arc<CudaDevice>,
+        raw_stream: sys::CUstream,
+        base: u64,
+        n: usize,
+        n_slices: usize,
+    ) -> Result<bool> {
+        if n == 0 || self.world <= 1 {
+            return Ok(true);
+        }
+        match &self.kind {
+            Kind::Solo => Ok(true),
+            Kind::Rdma { rdma, stream, .. } => {
+                if n % 4 != 0 {
+                    return Ok(false);
+                }
+                ERGO_REDUCES.fetch_add(1, Ordering::Relaxed);
+                ERGO_BYTES.fetch_add((n * 4) as u64, Ordering::Relaxed);
+                unsafe { result::ctx::set_current(*dev.cu_primary_ctx()) }
+                    .map_err(|e| anyhow!("ergo ctx bind: {e}"))?;
+                rdma.all_reduce_f32_dpdl_raw(raw_stream, stream, base, n, n_slices, 1, n)
+            }
+            Kind::CpuLoop { .. } => Ok(false),
+        }
+    }
+
     /// Canonical FP32 in-place all-reduce on GPU device pointer `base` (`n` floats).
     pub fn all_reduce(&self, dev: &Arc<CudaDevice>, raw_stream: sys::CUstream, base: u64, n: usize) -> Result<()> {
         if n == 0 || self.world <= 1 {

@@ -17,13 +17,28 @@ impl GpuModel {
         unsafe { self.k.f32tobf16.clone().unwrap().launch_on_stream(&self.stream,
             LaunchConfig{grid_dim:grid(inn),block_dim:(256,1,1),shared_mem_bytes:0},
             (*xb.device_ptr() as u64, d(x), inn as i32)).unwrap(); }
-        let cfg = cudarc::cublas::GemmConfig::<half::bf16> {
-            transa: OP::CUBLAS_OP_T, transb: OP::CUBLAS_OP_N,
-            m: outn as i32, n: 1, k: inn as i32,
-            alpha: half::bf16::from_f32(1.0), lda: inn as i32,
-            ldb: inn as i32, beta: half::bf16::from_f32(0.0), ldc: outn as i32,
-        };
-        unsafe { self.blas.gemm(cfg, w, &xb, &mut yb).expect("gemm bf16"); }
+        if crate::numerics::numerics_bitwise() {
+            use cudarc::cublaslt::sys as ltsys;
+            crate::numerics::cublaslt_gemm_canonical(
+                self.stream.stream,
+                OP::CUBLAS_OP_T, OP::CUBLAS_OP_N,
+                outn as i32, 1, inn as i32,
+                1.0,
+                d(w), ltsys::cudaDataType_t::CUDA_R_16BF, inn as i64, 0,
+                d(&xb), ltsys::cudaDataType_t::CUDA_R_16BF, inn as i64, 0,
+                0.0,
+                d(&yb), ltsys::cudaDataType_t::CUDA_R_16BF, outn as i64, 0,
+                1, ltsys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+            ).expect("canonical gemm bf16");
+        } else {
+            let cfg = cudarc::cublas::GemmConfig::<half::bf16> {
+                transa: OP::CUBLAS_OP_T, transb: OP::CUBLAS_OP_N,
+                m: outn as i32, n: 1, k: inn as i32,
+                alpha: half::bf16::from_f32(1.0), lda: inn as i32,
+                ldb: inn as i32, beta: half::bf16::from_f32(0.0), ldc: outn as i32,
+            };
+            unsafe { self.blas.gemm(cfg, w, &xb, &mut yb).expect("gemm bf16"); }
+        }
         unsafe { self.k.bf16tof32.clone().unwrap().launch_on_stream(&self.stream,
             LaunchConfig{grid_dim:grid(outn),block_dim:(256,1,1),shared_mem_bytes:0},
             (d(out), *yb.device_ptr() as u64, outn as i32)).unwrap(); }

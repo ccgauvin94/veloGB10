@@ -25,15 +25,32 @@ pub struct PreparedChat {
     pub tools: Option<Vec<Value>>,
     pub enable_thinking: bool,
     pub preserve_thinking: bool,
+    pub extra_template_kwargs: Map<String, Value>,
     pub images: Vec<ImageRef>,
+    pub think_budget_choice: crate::request_opts::BudgetChoice,
+    pub max_calls: Option<usize>,
 }
 
 /// Normalize an OpenAI Chat Completions JSON body for Gemma 4's Jinja template.
 pub fn prepare_request(body: &Value, default_thinking: bool) -> Result<PreparedChat> {
+    prepare_request_with_defaults(
+        body,
+        default_thinking,
+        &crate::reasoning_opts::ServerReasoningDefaults::default(),
+    )
+}
+
+/// Normalize an OpenAI Chat Completions JSON body using server CLI reasoning defaults.
+pub fn prepare_request_with_defaults(
+    body: &Value,
+    default_thinking: bool,
+    reasoning_defaults: &crate::reasoning_opts::ServerReasoningDefaults,
+) -> Result<PreparedChat> {
     let raw_msgs = body
         .get("messages")
         .and_then(Value::as_array)
-        .context("gemma4 chat: missing 'messages' array")?;
+        .filter(|a| !a.is_empty())
+        .context("gemma4 chat: 'messages' must be a non-empty array")?;
 
     let mut messages = Vec::with_capacity(raw_msgs.len());
     let mut images = Vec::new();
@@ -44,25 +61,65 @@ pub fn prepare_request(body: &Value, default_thinking: bool) -> Result<PreparedC
             .context("gemma4 chat: message must be a JSON object")?
             .clone();
 
-        // 1. Collect images from multimodal content arrays while leaving the structure intact for Jinja.
-        if let Some(parts) = obj.get("content").and_then(Value::as_array) {
-            for part in parts {
-                match part.get("type").and_then(Value::as_str) {
+        // Map OpenAI `developer` role -> `system` if template expects standard roles, and bridge
+        // `reasoning_content` / `reasoning` -> `thinking` on assistant history messages when absent.
+        if obj.get("role").and_then(Value::as_str) == Some("developer") {
+            obj.insert("role".to_string(), Value::String("system".to_string()));
+        }
+        if obj.get("role").and_then(Value::as_str) == Some("assistant")
+            && obj.get("thinking").map_or(true, Value::is_null)
+        {
+            if let Some(rc) = obj
+                .get("reasoning_content")
+                .or_else(|| obj.get("reasoning"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            {
+                obj.insert("thinking".to_string(), Value::String(rc));
+            }
+        }
+
+        // 1. Collect images & normalize content part types (`input_text`/`output_text` -> `text`,
+        //    `input_image` -> `image`); reject unsupported media types (audio/video/file) with 400.
+        if let Some(parts) = obj.get_mut("content").and_then(Value::as_array_mut) {
+            for part in parts.iter_mut() {
+                let Some(po) = part.as_object_mut() else { continue };
+                match po.get("type").and_then(Value::as_str) {
+                    Some("text") | None => {}
+                    Some("input_text" | "output_text") => {
+                        po.insert("type".to_string(), Value::String("text".to_string()));
+                    }
                     Some("image_url") => {
-                        if let Some(url) = part.pointer("/image_url/url").and_then(Value::as_str)
-                            .or_else(|| part.get("image_url").and_then(Value::as_str))
+                        if let Some(url) = po
+                            .get("image_url")
+                            .and_then(|u| u.get("url").or(Some(u)))
+                            .and_then(Value::as_str)
+                            .or_else(|| po.get("url").and_then(Value::as_str))
                         {
                             images.push(ImageRef { url: url.to_string() });
                         }
                     }
-                    Some("image") => {
-                        if let Some(url) = part.get("image").and_then(Value::as_str)
-                            .or_else(|| part.get("url").and_then(Value::as_str))
+                    Some("image" | "input_image") => {
+                        if let Some(url) = po
+                            .get("image")
+                            .and_then(Value::as_str)
+                            .or_else(|| po.get("url").and_then(Value::as_str))
+                            .or_else(|| {
+                                po.get("image_url")
+                                    .and_then(|u| u.get("url").or(Some(u)))
+                                    .and_then(Value::as_str)
+                            })
                         {
                             images.push(ImageRef { url: url.to_string() });
                         }
+                        po.insert("type".to_string(), Value::String("image".to_string()));
                     }
-                    _ => {}
+                    Some(other) => {
+                        anyhow::bail!(
+                            "content part type '{other}' is not supported (text and images only)"
+                        );
+                    }
                 }
             }
         }
@@ -89,61 +146,91 @@ pub fn prepare_request(body: &Value, default_thinking: bool) -> Result<PreparedC
         messages.push(Value::Object(obj));
     }
 
-    let tool_choice_none = body
-        .get("tool_choice")
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.eq_ignore_ascii_case("none"));
-    let tools = if tool_choice_none {
+    let tc_act = crate::request_opts::parse_tool_choice(body.get("tool_choice"))
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let keep_none = crate::request_opts::keep_tools_when_none_enabled();
+    let raw_tools = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .map(|a| {
+            if crate::prefix_audit::Mode::canon_enabled() {
+                crate::prefix_audit::canonicalize_tools(a)
+            } else {
+                a.clone()
+            }
+        });
+    let tools = if tc_act.is_none() && !keep_none {
         None
+    } else if let Some(name) = tc_act.named() {
+        raw_tools.map(|arr| {
+            let filt: Vec<Value> = arr
+                .iter()
+                .filter(|t| crate::request_opts::tool_def_name(t) == Some(name))
+                .cloned()
+                .collect();
+            if filt.is_empty() { arr } else { filt }
+        })
     } else {
-        body.get("tools")
-            .and_then(Value::as_array)
-            .filter(|a| !a.is_empty())
-            .cloned()
+        raw_tools
+    };
+    if let Some(line) = tc_act.force_line(tools.is_some(), keep_none) {
+        crate::request_opts::append_force_line_to_json_messages(&mut messages, &line);
+    }
+
+    // Universal reasoning & thinking toggle resolution (`crate::reasoning_opts`):
+    // handles numeric `0`/`0.0`, `"0"`, `"none"`, `"off"`, `"no_think"`, `thinking` (bool/str/obj),
+    // `reasoning` (bool/num/str/obj), `enable_thinking`, `chat_template_kwargs`, and CLI defaults.
+    let resolved = crate::reasoning_opts::resolve_request(
+        body,
+        reasoning_defaults,
+        default_thinking,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let enable_thinking = resolved.enable_thinking;
+    let max_calls = if body.get("parallel_tool_calls").and_then(Value::as_bool) == Some(false) {
+        Some(1)
+    } else {
+        None
     };
 
-    // Resolve enable_thinking from chat_template_kwargs / enable_thinking / thinking (bool or
-    // Anthropic/OpenAI object {"type": "disabled"|"enabled"}) / reasoning_effort.
-    // VeloBench sends top-level `"thinking": false` when reasoning is disabled.
-    let thinking_obj_bool = body
-        .get("thinking")
-        .and_then(Value::as_object)
-        .and_then(|o| o.get("type").and_then(Value::as_str))
-        .and_then(|t| match t.to_ascii_lowercase().as_str() {
-            "disabled" | "none" | "off" => Some(false),
-            "enabled" => Some(true),
-            _ => None,
-        });
-    let explicit_thinking = body
-        .pointer("/chat_template_kwargs/enable_thinking")
-        .or_else(|| body.get("enable_thinking"))
-        .or_else(|| body.get("thinking"))
-        .and_then(Value::as_bool)
-        .or(thinking_obj_bool);
-    let mut enable_thinking = explicit_thinking.unwrap_or(default_thinking);
-    if let Some(eff) = body.get("reasoning_effort").and_then(Value::as_str) {
-        if eff.eq_ignore_ascii_case("none")
-            || eff.eq_ignore_ascii_case("off")
-            || eff.eq_ignore_ascii_case("no_think")
-        {
-            enable_thinking = false;
-        } else if explicit_thinking != Some(false) {
-            enable_thinking = true;
+    let mut extra_template_kwargs = Map::new();
+    if let Some(ctk) = body.get("chat_template_kwargs").filter(|v| !v.is_null()) {
+        let obj = ctk
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("'chat_template_kwargs' must be a JSON object"))?;
+        for (k, val) in obj {
+            match k.as_str() {
+                "messages" | "tools" | "add_generation_prompt" | "bos_token" | "eos_token" => {
+                    anyhow::bail!("'chat_template_kwargs' may not override engine key '{k}'");
+                }
+                "enable_thinking" | "thinking" | "reasoning_effort" | "thinking_effort" | "preserve_thinking" => {}
+                _ => {
+                    extra_template_kwargs.insert(k.clone(), val.clone());
+                }
+            }
         }
     }
 
-    let preserve_thinking = body
+    let preserve_thinking = match body
         .pointer("/chat_template_kwargs/preserve_thinking")
-        .or_else(|| body.get("preserve_thinking"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .filter(|v| !v.is_null())
+        .or_else(|| body.get("preserve_thinking").filter(|v| !v.is_null()))
+    {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(other) => anyhow::bail!("'preserve_thinking' must be a boolean (got {other})"),
+    };
 
     Ok(PreparedChat {
         messages,
         tools,
         enable_thinking,
         preserve_thinking,
+        extra_template_kwargs,
         images,
+        think_budget_choice: resolved.budget_choice,
+        max_calls,
     })
 }
 
@@ -219,16 +306,25 @@ pub fn render_template(template_src: &str, prep: &PreparedChat, add_generation_p
     } else {
         &prep.messages
     };
+    let mut ctx = serde_json::Map::new();
+    for (k, v) in &prep.extra_template_kwargs {
+        ctx.insert(k.clone(), v.clone());
+    }
+    ctx.insert("messages".into(), Value::Array(render_messages.to_vec()));
+    ctx.insert(
+        "tools".into(),
+        match &prep.tools {
+            Some(t) => Value::Array(t.clone()),
+            None => Value::Null,
+        },
+    );
+    ctx.insert("add_generation_prompt".into(), Value::Bool(add_generation_prompt));
+    ctx.insert("enable_thinking".into(), Value::Bool(prep.enable_thinking));
+    ctx.insert("preserve_thinking".into(), Value::Bool(prep.preserve_thinking));
+    ctx.insert("bos_token".into(), Value::String(super::special::BOS_TOKEN.into()));
+    ctx.insert("eos_token".into(), Value::String(super::special::EOS_TOKEN.into()));
     let rendered = tmpl
-        .render(minijinja::context! {
-            messages => render_messages,
-            tools => prep.tools,
-            add_generation_prompt => add_generation_prompt,
-            enable_thinking => prep.enable_thinking,
-            preserve_thinking => prep.preserve_thinking,
-            bos_token => super::special::BOS_TOKEN,
-            eos_token => super::special::EOS_TOKEN,
-        })
+        .render(Value::Object(ctx))
         .context("render gemma4 chat_template.jinja")?;
     Ok(rendered)
 }
@@ -397,6 +493,18 @@ mod tests {
         });
         assert!(!prepare_request(&b_no_think, true).unwrap().enable_thinking);
 
+        let b_num_zero = serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": 0
+        });
+        assert!(!prepare_request(&b_num_zero, true).unwrap().enable_thinking);
+
+        let b_nested_zero = serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning": {"effort": 0}
+        });
+        assert!(!prepare_request(&b_nested_zero, true).unwrap().enable_thinking);
+
         let b_tool_none = serde_json::json!({
             "messages": [{"role": "user", "content": "hi"}],
             "tools": [{"type": "function", "function": {"name": "foo"}}],
@@ -428,5 +536,31 @@ mod tests {
         assert_eq!(prep.images.len(), 1);
         let out = render_template(hf_tmpl, &prep, false).unwrap();
         assert_eq!(out, "<|image|>What color?");
+    }
+
+    #[test]
+    fn chat_template_kwargs_forwards_extras_and_validates_types() {
+        let tmpl = r#"custom={{ custom_flag | default('none') }}|preserve={{ preserve_thinking }}"#;
+        let body = serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"preserve_thinking": true, "custom_flag": "hello"}
+        });
+        let prep = prepare_request(&body, true).unwrap();
+        assert!(prep.preserve_thinking);
+        assert_eq!(render_template(tmpl, &prep, false).unwrap(), "custom=hello|preserve=true");
+
+        // Non-object chat_template_kwargs, non-bool preserve_thinking, and engine-key overrides fail.
+        assert!(prepare_request(
+            &serde_json::json!({"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": "bad"}),
+            true,
+        ).is_err());
+        assert!(prepare_request(
+            &serde_json::json!({"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": {"preserve_thinking": "yes"}}),
+            true,
+        ).is_err());
+        assert!(prepare_request(
+            &serde_json::json!({"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": {"messages": []}}),
+            true,
+        ).is_err());
     }
 }

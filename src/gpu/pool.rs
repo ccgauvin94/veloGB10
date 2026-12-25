@@ -328,7 +328,11 @@ fn bucket_down(cap: usize) -> usize {
 
 impl Pool {
     pub fn new(dev: Arc<CudaDevice>) -> Self {
-        Pool { dev, free: vec![], free_bf16: vec![], cached_bytes: 0, cap_bytes: POOL_CAP_BYTES,
+        let _ = dev.bind_to_thread();
+        let cap_bytes = cudarc::driver::result::mem_get_info()
+            .map(|(_, total)| (total / 16).clamp(256 << 20, POOL_CAP_BYTES))
+            .unwrap_or(POOL_CAP_BYTES);
+        Pool { dev, free: vec![], free_bf16: vec![], cached_bytes: 0, cap_bytes,
                capturing: std::cell::Cell::new(false) }
     }
 

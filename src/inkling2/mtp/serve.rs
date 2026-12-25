@@ -97,15 +97,15 @@ pub(in crate::inkling2) const LANE_ROWS: usize = 16;
 /// per ms of the iteration) of speculative vs plain iterations, each a ratio of decayed sums (tokens / ms, so a noisy
 /// per-round count does not bias it), with a probe of the other mode every PROBE iterations. Decided from past
 /// iterations only (exact for sampled requests, `policy.rs`).
-struct Ctl { tok: [[f64; 2]; 17], ms: [[f64; 2]; 17], n: [[u32; 2]; 17], since: [u32; 17] }
+struct Ctl { tok: [[f64; 2]; 33], ms: [[f64; 2]; 33], n: [[u32; 2]; 33], since: [u32; 33] }
 const PROBE: u32 = 48;
 const KEEP: f64 = 0.97;
 impl Ctl {
-    fn new() -> Ctl { Ctl { tok: [[0.0; 2]; 17], ms: [[0.0; 2]; 17], n: [[0; 2]; 17], since: [0; 17] } }
+    fn new() -> Ctl { Ctl { tok: [[0.0; 2]; 33], ms: [[0.0; 2]; 33], n: [[0; 2]; 33], since: [0; 33] } }
     fn rate(&self, l: usize, k: usize) -> f64 { self.tok[l][k] / self.ms[l][k].max(1e-9) }
     /// true = speculate this iteration
     fn decide(&mut self, lanes: usize) -> bool {
-        let l = lanes.min(16);
+        let l = lanes.min(32);
         // warm-up: 8 speculative and 4 plain iterations at this lane count
         if self.n[l][1] < 8 { return true; }
         if self.n[l][0] < 4 { return false; }
@@ -115,7 +115,7 @@ impl Ctl {
         best
     }
     fn learn(&mut self, lanes: usize, spec: bool, tokens: usize, ms: f64) {
-        let (l, k) = (lanes.min(16), spec as usize);
+        let (l, k) = (lanes.min(32), spec as usize);
         self.tok[l][k] = self.tok[l][k] * KEEP + tokens as f64;
         self.ms[l][k] = self.ms[l][k] * KEEP + ms;
         self.n[l][k] += 1;
@@ -136,6 +136,9 @@ impl SpecState {
             let batch = dev.new_batch_work(&g.dev, lanes, g.rank.world)?;
             let w = (0..lanes).map(|_| dev.new_work(&g.dev)).collect::<anyhow::Result<Vec<_>>>()?;
             let ls = (0..lanes).map(|_| dev.new_lane(&g.dev, max_ctx)).collect::<anyhow::Result<Vec<_>>>()?;
+            if ls.iter().any(|l| l.hidraft.lock().unwrap().is_some()) {
+                g.ensure_hidraft(ws, lanes, max_ctx)?;
+            }
             let mut t = g.dev.alloc_zeros::<u16>(super::super::model::CHUNK * dev.ntaps * dev.hidden)?;
             g.dev.memset_zeros(&mut t)?;
             ws.taps = Some(t);
@@ -144,7 +147,10 @@ impl SpecState {
         } else if let Some(ref ddir) = o.draft_dir {
             let dev = super::dflash2::Df2Dev::load(g, ddir)?;
             let w = (0..lanes).map(|_| dev.new_work(&g.dev)).collect::<anyhow::Result<Vec<_>>>()?;
-            let ls = (0..lanes).map(|_| dev.new_lane(&g.dev)).collect::<anyhow::Result<Vec<_>>>()?;
+            let ls = (0..lanes).map(|li| dev.new_lane_with_ctx(&g.dev, li, max_ctx)).collect::<anyhow::Result<Vec<_>>>()?;
+            if ls.iter().any(|l| l.hidraft.lock().unwrap().is_some()) {
+                g.ensure_hidraft(ws, lanes, max_ctx)?;
+            }
             let mut t = g.dev.alloc_zeros::<u16>(super::super::model::CHUNK * dev.geom.tap_concat_dim())?;
             g.dev.memset_zeros(&mut t)?;
             ws.taps = Some(t);
@@ -174,6 +180,10 @@ impl SpecState {
         self.pol[li] = p;
         if let SpecBackend::Dwarp { lanes, .. } = &mut self.be {
             lanes[li].reset_carry();
+        } else if let SpecBackend::DFlash2 { lanes, .. } = &mut self.be {
+            if let Some(ref mut hd) = *lanes[li].hidraft.lock().unwrap() {
+                hd.reset_lane(0);
+            }
         }
     }
     /// The drafter context of the `m` prefill rows just run for lane `li` at `p0..` (taps of that forward).
@@ -320,6 +330,7 @@ fn round_df2(
             mt::add(&mt::FWD_CPU_SAMPLED, (acc + 1) as u64);
         }
         dev.commit_ctx(g.k, &mut df_w[i], &df_lanes[i], taps + (r0 * tap_rb) as u64, acc + 1, p0)?;
+        dev.commit_hidraft_rows(g, ws, &df_lanes[i], r0, acc + 1)?;
         lanes[i].pos += acc + 1;
         r0 += c + 1;
         let mut emitted = plan[k].1[..acc].to_vec();
@@ -363,12 +374,17 @@ pub(crate) fn accept_sparse_trunc(
     v: f64,
 ) -> (usize, u32) {
     let it = 1.0f64 / (t as f64);
+    let c_neural = lse_q.len();
     let mut a = 0usize;
     while a < c {
         let d = drafts[a];
         if let Some(pos) = supps[a].iter().position(|&(id, _)| id == d) {
             let p_d = supps[a][pos].1;
-            let q_d = ((dl_sparse[a * k_stride + pos] as f64) * it - (lse_q[a] as f64)).exp();
+            let q_d = if a < c_neural {
+                ((dl_sparse[a * k_stride + pos] as f64) * it - (lse_q[a] as f64)).exp()
+            } else {
+                1.0
+            };
             if !(u[a] < p_d / q_d) {
                 break;
             }
@@ -390,13 +406,23 @@ pub(crate) fn accept_sparse_trunc(
     }
     let mut w: Vec<(u32, f64)> = Vec::with_capacity(supps[a].len());
     let mut s = 0.0f64;
-    let lq = lse_q[a] as f64;
-    for (pos, &(id, pr)) in supps[a].iter().enumerate() {
-        let q = ((dl_sparse[a * k_stride + pos] as f64) * it - lq).exp();
-        let rw = (pr - q).max(0.0);
-        if rw > 0.0 {
-            w.push((id, rw));
-            s += rw;
+    if a < c_neural {
+        let lq = lse_q[a] as f64;
+        for (pos, &(id, pr)) in supps[a].iter().enumerate() {
+            let q = ((dl_sparse[a * k_stride + pos] as f64) * it - lq).exp();
+            let rw = (pr - q).max(0.0);
+            if rw > 0.0 {
+                w.push((id, rw));
+                s += rw;
+            }
+        }
+    } else {
+        let rej_tok = drafts[a];
+        for &(id, pr) in &supps[a] {
+            if id != rej_tok && pr > 0.0 {
+                w.push((id, pr));
+                s += pr;
+            }
         }
     }
     if !(s > 0.0) {
@@ -436,7 +462,7 @@ fn round(g: &GpuModel, ws: &mut Work, lanes: &mut [Lane], sp: &mut Spec, pol: &m
     let mut cs_drafts_used = 0usize;
     for (k, &i) in rows.iter().enumerate() {
         let a = act[i].as_mut().unwrap();
-        let room = if a.schema.is_some() { 0 } else { crate::think_budget::clamp_drafts(
+        let room = if a.schema.is_some() || a.req.logprobs.is_some() { 0 } else { crate::think_budget::clamp_drafts(
             lanes[i].max_ctx.saturating_sub(lanes[i].pos + 1).min(a.req.max_new.saturating_sub(a.gen + 1)),
             a.think_budget.as_ref(),
         ) };
@@ -475,11 +501,14 @@ fn round(g: &GpuModel, ws: &mut Work, lanes: &mut [Lane], sp: &mut Spec, pol: &m
     }
     if ragged && !draft_results.is_empty() {
         // Wave 3A (C12): Provably-optimal & exact-stopping-rule Greedy Marginal Frontier allocator across all active lanes!
-        let draft_budget = max_rows.saturating_sub(rows.len() + cs_drafts_used);
+        let base_rows = rows.len() + cs_drafts_used;
+        let draft_budget = max_rows.saturating_sub(base_rows);
         let pol_refs: Vec<&Policy> = draft_results.iter().map(|(_, r, _)| &pol[r.lane]).collect();
         let conf_refs: Vec<&[f32]> = draft_results.iter().map(|(_, _, d)| d.conf.as_slice()).collect();
         let caps: Vec<usize> = draft_results.iter().map(|(_, r, d)| r.cap.min(d.conf.len())).collect();
-        let alloc = super::policy::allocate_ragged_budget(&pol_refs, &conf_refs, &caps, draft_budget, 0.15);
+        let alloc = super::policy::allocate_ragged_budget_bucketed(
+            &pol_refs, &conf_refs, &caps, base_rows, draft_budget, 0.15, hw,
+        );
         for ((k, _r, d), c) in draft_results.into_iter().zip(alloc) {
             plan[k] = (c, d.toks, d.conf);
         }
@@ -490,7 +519,9 @@ fn round(g: &GpuModel, ws: &mut Work, lanes: &mut [Lane], sp: &mut Spec, pol: &m
             plan[k] = (c, d.toks, d.conf);
         }
     }
-    // Wave 3A (C5): Free Grace-CPU suffix extension on greedy lanes when verify still fits inside ONE 16-row MMA tile!
+    let c_neural: Vec<usize> = plan.iter().map(|p| p.0).collect();
+    // Wave 3A (C5): Free Grace-CPU suffix extension on BOTH greedy AND sampled (`T > 0`) lanes
+    // when verify still fits inside ONE 16-row MMA tile (100% lossless one-hot q=1 Leviathan verify!).
     if multi_row && suffix_drafter_on() {
         let mut tot_rows: usize = plan.iter().map(|p| p.0 + 1).sum();
         let tile_cap = 16usize.min(max_rows);
@@ -503,8 +534,7 @@ fn round(g: &GpuModel, ws: &mut Work, lanes: &mut [Lane], sp: &mut Spec, pol: &m
                 let suffix_ok = c0 >= o.max_drafts.min(6) || (c0 >= 1 && p_reach >= 0.25);
                 if cs_props[k].is_some() || !suffix_ok || tot_rows >= tile_cap { continue; }
                 let a = act[i].as_ref().unwrap();
-                if a.req.temperature > 0.0 || needs_cpu(&a.req) { continue; }
-                let room = if a.schema.is_some() { 0 } else { crate::think_budget::clamp_drafts(
+                let room = if a.schema.is_some() || a.req.logprobs.is_some() { 0 } else { crate::think_budget::clamp_drafts(
             lanes[i].max_ctx.saturating_sub(lanes[i].pos + 1).min(a.req.max_new.saturating_sub(a.gen + 1)),
             a.think_budget.as_ref(),
         ) };
@@ -545,7 +575,8 @@ fn round(g: &GpuModel, ws: &mut Work, lanes: &mut [Lane], sp: &mut Spec, pol: &m
     // Certified Lazy LM Head (100% mathematically bit-exact greedy argmax) for up to 48 greedy verify rows (disabled if penalties active)!
     let any_pen = rows.iter().any(|&i| has_penalties(&act[i].as_ref().unwrap().req));
     let any_schema = rows.iter().any(|&i| act[i].as_ref().unwrap().schema.is_some());
-    ws.greedy_head = !any_pen && !any_schema && nrows <= MAX_OUT && rows.iter().all(|&i| act[i].as_ref().unwrap().req.temperature <= 0.0);
+    let any_lp = rows.iter().any(|&i| act[i].as_ref().unwrap().req.logprobs.is_some());
+    ws.greedy_head = !any_pen && !any_schema && !any_lp && nrows <= MAX_OUT && rows.iter().all(|&i| act[i].as_ref().unwrap().req.temperature <= 0.0);
     g.verify_lanes(ws, lanes, &segs, true)?;
     ws.greedy_head = false;
     if any_pen {
@@ -580,7 +611,10 @@ fn round(g: &GpuModel, ws: &mut Work, lanes: &mut [Lane], sp: &mut Spec, pol: &m
             && act[i].as_ref().unwrap().req.temperature <= 0.0
     };
     let any_batch_gpu = rows.iter().enumerate().any(|(k, &i)| {
-        (cs_props[k].is_some() && !needs_cpu(&act[i].as_ref().unwrap().req)) || is_batched_greedy(k, i)
+        let req = &act[i].as_ref().unwrap().req;
+        (cs_props[k].is_some() && !needs_cpu(req))
+            || is_batched_greedy(k, i)
+            || (!needs_cpu(req) && req.temperature > 0.0 && plan[k].0 > c_neural[k])
     });
     let cs_gpu_toks: Option<Vec<u32>> = if any_batch_gpu {
         let mut temps = vec![0.0f32; ids_len];
@@ -588,10 +622,12 @@ fn round(g: &GpuModel, ws: &mut Work, lanes: &mut [Lane], sp: &mut Spec, pol: &m
         for (k, &i) in rows.iter().enumerate() {
             let a = act[i].as_ref().unwrap();
             let c = plan[k].0;
+            let cn = c_neural[k];
             let r0 = row_offs[k];
             let is_cs_gpu = cs_props[k].is_some() && !needs_cpu(&a.req);
+            let has_suffix_tail = cs_props[k].is_none() && !needs_cpu(&a.req) && a.req.temperature > 0.0 && c > cn;
             for j in 0..=c {
-                if is_cs_gpu {
+                if is_cs_gpu || (has_suffix_tail && j > cn) {
                     temps[r0 + j] = a.req.temperature;
                     seeds[r0 + j] = mix(a.req.seed ^ mix(a.step + j as u64));
                 }
@@ -691,25 +727,31 @@ fn round(g: &GpuModel, ws: &mut Work, lanes: &mut [Lane], sp: &mut Spec, pol: &m
             tt.push(nt);
             (acc, tt)
         } else if needs_cpu(&a.req) && c > 0 {
+            let cn = c_neural[k].min(c);
             let (t, tp, tk) = (a.req.temperature, a.req.top_p, a.req.top_k);
             let seed = mix(a.req.seed ^ mix(a.step ^ 0x7c0b));
             let uni = |z: u64| ((mix(z) >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
             let u: Vec<f64> = (0..c).map(|j| uni(seed ^ (j as u64 + 1))).collect();
             let (acc, nt) = if let Some(ref supps) = lane_supps[k] {
-                // Fast exact sparse truncated accept: gather draft logits ONLY at the <=128 target candidates!
-                let k_stride = supps[..c].iter().map(|s| s.len()).max().unwrap_or(1).max(1);
-                let mut qids = vec![u32::MAX; c * k_stride];
-                for j in 0..c {
-                    for (pos, &(id, _)) in supps[j].iter().enumerate() {
-                        qids[j * k_stride + pos] = id;
+                // Fast exact sparse truncated accept: gather draft logits ONLY for neural rows `0..cn`!
+                let (dl_sparse, k_stride, lse_q) = if cn > 0 {
+                    let ks = supps[..cn].iter().map(|s| s.len()).max().unwrap_or(1).max(1);
+                    let mut qids = vec![u32::MAX; cn * ks];
+                    for j in 0..cn {
+                        for (pos, &(id, _)) in supps[j].iter().enumerate() {
+                            qids[j * ks + pos] = id;
+                        }
                     }
-                }
-                if g.tp.is_some() {
-                    g.mirror_op(super::super::tp::Op::MtpGatherIds { lane: i, rows: c, k_stride, ids: qids.clone() })?;
-                }
-                let dl_sparse = g.gather_sparse_ids(ws, dp(&sp.w[i].step), c, k_stride, &qids)?;
-                let mut lse_q = vec![0.0f32; c];
-                g.dev.dtoh_sync_copy_into(&sp.w[i].lse_q.slice(0..c), &mut lse_q)?;
+                    if g.tp.is_some() {
+                        g.mirror_op(super::super::tp::Op::MtpGatherIds { lane: i, rows: cn, k_stride: ks, ids: qids.clone() })?;
+                    }
+                    let dl = g.gather_sparse_ids(ws, dp(&sp.w[i].step), cn, ks, &qids)?;
+                    let mut lq = vec![0.0f32; cn];
+                    g.dev.dtoh_sync_copy_into(&sp.w[i].lse_q.slice(0..cn), &mut lq)?;
+                    (dl, ks, lq)
+                } else {
+                    (Vec::new(), 1, Vec::new())
+                };
                 mt::inc(&mt::SPEC_TRUNC_ROUNDS);
                 let (a_cnt, tok) = accept_sparse_trunc(c, &plan[k].1[..c], supps, &dl_sparse, k_stride, &lse_q, t, &u, uni(seed ^ 0xff));
                 mt::add(&mt::FWD_GPU_SAMPLED, (a_cnt + 1) as u64);
@@ -717,20 +759,30 @@ fn round(g: &GpuModel, ws: &mut Work, lanes: &mut [Lane], sp: &mut Spec, pol: &m
             } else {
                 // Rare exact fallback for ultra-flat distributions whose nucleus > 128 tokens
                 let l = host_rows.as_ref().unwrap();
-                let mut st = vec![0f32; c * v];
-                if g.tp.is_some() {
-                    g.mirror_op(super::super::tp::Op::MtpGatherStep { lane: i, c })?;
-                    let sfull = g.gather_vocab_rows(dp(&sp.w[i].step), c)?;
-                    g.k.sync()?;
-                    let r = unsafe { cudarc::driver::sys::cuMemcpyDtoH_v2(st.as_mut_ptr() as *mut std::ffi::c_void, sfull, c * v * 4) };
-                    anyhow::ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "draft step rows to host: {r:?}");
-                } else {
-                    g.k.sync()?;
-                    g.dev.dtoh_sync_copy_into(&sp.w[i].step.slice(0..c * v), &mut st)?;
+                let mut st = vec![0f32; cn * v];
+                if cn > 0 {
+                    if g.tp.is_some() {
+                        g.mirror_op(super::super::tp::Op::MtpGatherStep { lane: i, c: cn })?;
+                        let sfull = g.gather_vocab_rows(dp(&sp.w[i].step), cn)?;
+                        g.k.sync()?;
+                        let r = unsafe { cudarc::driver::sys::cuMemcpyDtoH_v2(st.as_mut_ptr() as *mut std::ffi::c_void, sfull, cn * v * 4) };
+                        anyhow::ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "draft step rows to host: {r:?}");
+                    } else {
+                        g.k.sync()?;
+                        g.dev.dtoh_sync_copy_into(&sp.w[i].step.slice(0..cn * v), &mut st)?;
+                    }
                 }
                 let d: Vec<usize> = plan[k].1[..c].iter().map(|&x| x as usize).collect();
                 let (a_cnt, tok) = super::policy::accept_lazy(c, &d, &mut |j| super::policy::trunc_probs_min_p(&l[(r0 + j) * v..(r0 + j + 1) * v], t, tp, a.req.min_p, tk),
-                                                              &mut |j| super::policy::softmax_t(&st[j * v..(j + 1) * v], t), &u, uni(seed ^ 0xff));
+                                                              &mut |j| {
+                                                                  if j < cn {
+                                                                      super::policy::softmax_t(&st[j * v..(j + 1) * v], t)
+                                                                  } else {
+                                                                      let mut q = vec![0.0f64; v];
+                                                                      if d[j] < v { q[d[j]] = 1.0; }
+                                                                      q
+                                                                  }
+                                                              }, &u, uni(seed ^ 0xff));
                 mt::inc(&mt::SPEC_TRUNC_ROUNDS);
                 mt::add(&mt::FWD_CPU_SAMPLED, (a_cnt + 1) as u64);
                 (a_cnt, tok as u32)
@@ -752,11 +804,33 @@ fn round(g: &GpuModel, ws: &mut Work, lanes: &mut [Lane], sp: &mut Spec, pol: &m
             pending_commits.push((i, r0, 1, p0));
             (0, vec![nt])
         } else {
+            let cn = c_neural[k].min(c);
             let seed = mix(a.req.seed ^ mix(a.step ^ 0xacc));
             if g.tp.is_some() {
-                g.mirror_op(super::super::tp::Op::MtpAccept { lane: i, r0, c, t: a.req.temperature, seed, p0 })?;
+                g.mirror_op(super::super::tp::Op::MtpAccept { lane: i, r0, c: cn, t: a.req.temperature, seed, p0 })?;
             }
-            let (acc, nt) = sp.dev.accept_tp(g, &mut sp.w[i], dp(&ws.logits) + (r0 * vn * 4) as u64, c, a.req.temperature, seed)?;
+            let (mut acc, mut nt) = sp.dev.accept_tp(g, &mut sp.w[i], dp(&ws.logits) + (r0 * vn * 4) as u64, cn, a.req.temperature, seed)?;
+            if acc == cn && c > cn {
+                // Lossless exact verification of Grace-CPU one-hot suffix tail `cn..c` using `nt` at `cn`
+                // and batched target draws `cs_gpu_toks[r0 + j]` for `j > cn`!
+                let gt = cs_gpu_toks.as_ref().unwrap();
+                if nt == plan[k].1[cn] {
+                    acc = cn + 1;
+                    let mut done_tail = false;
+                    for j in (cn + 1)..c {
+                        if gt[r0 + j] == plan[k].1[j] {
+                            acc += 1;
+                        } else {
+                            nt = gt[r0 + j];
+                            done_tail = true;
+                            break;
+                        }
+                    }
+                    if !done_tail {
+                        nt = gt[r0 + c];
+                    }
+                }
+            }
             sp.dev.commit_ctx(g.k, &mut sp.w[i], &sp.lanes[i], taps + (r0 * tap_rb) as u64, acc + 1, p0)?;
             mt::add(&mt::FWD_GPU_SAMPLED, (acc + 1) as u64);
             let mut t = plan[k].1[..acc].to_vec();
@@ -783,6 +857,26 @@ fn round(g: &GpuModel, ws: &mut Work, lanes: &mut [Lane], sp: &mut Spec, pol: &m
         hw.learn_verify(nrows, verify_ms);
         if cs_props[0].is_none() && !plan[0].1.is_empty() {
             hw.learn_draft(draft_ms);
+        }
+    }
+    let mut lane_lps: Vec<Option<crate::request_opts::TokenLogprob>> = vec![None; rows.len()];
+    if any_lp {
+        let mut req_rows: Vec<(usize, u32, usize)> = Vec::new();
+        let mut lane_map: Vec<usize> = Vec::new();
+        for (k, &i) in rows.iter().enumerate() {
+            let a = act[i].as_mut().unwrap();
+            if let Some(top_n) = a.req.logprobs {
+                if let Some(tok) = results[k].1.first_mut() {
+                    let ft = crate::think_budget::filter_tok(&mut a.think_budget, *tok);
+                    *tok = ft;
+                    req_rows.push((row_offs[k], ft, top_n as usize));
+                    lane_map.push(k);
+                }
+            }
+        }
+        let lps = super::super::model::serve::compute_lp_for_rows(g, ws, ids_len, &req_rows, v)?;
+        for (k, lp) in lane_map.into_iter().zip(lps) {
+            lane_lps[k] = Some(lp);
         }
     }
     let tokens: usize = results.iter().map(|r| r.1.len()).sum();
@@ -814,7 +908,12 @@ fn round(g: &GpuModel, ws: &mut Work, lanes: &mut [Lane], sp: &mut Spec, pol: &m
             a.next = t;
             a.step += 1;
             a.gen_toks.push(t);
-            if !emit_tok(&mut a, eos, lanes[i].max_ctx, lanes[i].pos) { alive = false; break; }
+            let keep = if let Some(lp) = lane_lps[k].take() {
+                super::super::model::serve::emit_tok_resolved(&mut a, t, eos, lanes[i].max_ctx, lanes[i].pos, Some(lp))
+            } else {
+                emit_tok(&mut a, eos, lanes[i].max_ctx, lanes[i].pos)
+            };
+            if !keep { alive = false; break; }
         }
         if alive {
             act[i] = Some(a);
@@ -851,7 +950,7 @@ fn round_dwarp(
 
     for (k, &i) in rows.iter().enumerate() {
         let a = act[i].as_mut().unwrap();
-        let room = if a.schema.is_some() { 0 } else { crate::think_budget::clamp_drafts(
+        let room = if a.schema.is_some() || a.req.logprobs.is_some() { 0 } else { crate::think_budget::clamp_drafts(
             lanes[i].max_ctx.saturating_sub(lanes[i].pos + 1).min(a.req.max_new.saturating_sub(a.gen + 1)),
             a.think_budget.as_ref(),
         ) };
@@ -921,11 +1020,14 @@ fn round_dwarp(
     }).collect();
 
     if ragged && !draft_results.is_empty() {
-        let draft_budget = max_rows.saturating_sub(rows.len() + cs_drafts_used);
+        let base_rows = rows.len() + cs_drafts_used;
+        let draft_budget = max_rows.saturating_sub(base_rows);
         let pol_refs: Vec<&Policy> = draft_results.iter().map(|(_, li, _, _)| &pol[*li]).collect();
         let conf_refs: Vec<&[f32]> = scores_vec.iter().map(|s| s.as_slice()).collect();
         let caps: Vec<usize> = draft_results.iter().zip(&scores_vec).map(|((_, _, cap, _), s)| (*cap).min(s.len())).collect();
-        let alloc = super::policy::allocate_ragged_budget(&pol_refs, &conf_refs, &caps, draft_budget, 0.15);
+        let alloc = super::policy::allocate_ragged_budget_bucketed(
+            &pol_refs, &conf_refs, &caps, base_rows, draft_budget, 0.15, hw,
+        );
         for (((k, _li, _cap, d), sc), c) in draft_results.into_iter().zip(scores_vec).zip(alloc) {
             plan[k] = (c, d.toks, sc);
         }
@@ -937,7 +1039,9 @@ fn round_dwarp(
         }
     }
 
-    // C5: Free Grace-CPU suffix extension on greedy lanes when verify still fits inside ONE 16-row MMA tile
+    let c_neural: Vec<usize> = plan.iter().map(|p| p.0).collect();
+    // C5: Free Grace-CPU suffix extension on BOTH greedy AND sampled (`T > 0`) lanes
+    // when verify still fits inside ONE 16-row MMA tile (100% lossless one-hot q=1 Leviathan verify!).
     if multi_row && suffix_drafter_on() {
         let mut tot_rows: usize = plan.iter().map(|p| p.0 + 1).sum();
         let tile_cap = 16usize.min(max_rows);
@@ -948,8 +1052,7 @@ fn round_dwarp(
                 let suffix_ok = c0 >= o.max_drafts.min(6) || (c0 >= 1 && p_reach >= 0.25);
                 if cs_props[k].is_some() || !suffix_ok || tot_rows >= tile_cap { continue; }
                 let a = act[i].as_ref().unwrap();
-                if a.req.temperature > 0.0 || needs_cpu(&a.req) { continue; }
-                let room = if a.schema.is_some() { 0 } else { crate::think_budget::clamp_drafts(
+                let room = if a.schema.is_some() || a.req.logprobs.is_some() { 0 } else { crate::think_budget::clamp_drafts(
             lanes[i].max_ctx.saturating_sub(lanes[i].pos + 1).min(a.req.max_new.saturating_sub(a.gen + 1)),
             a.think_budget.as_ref(),
         ) };
@@ -987,7 +1090,8 @@ fn round_dwarp(
     let nrows: usize = toks_l.iter().map(|t| t.len()).sum();
     let any_pen = rows.iter().any(|&i| has_penalties(&act[i].as_ref().unwrap().req));
     let any_schema = rows.iter().any(|&i| act[i].as_ref().unwrap().schema.is_some());
-    ws.greedy_head = !any_pen && !any_schema && nrows <= MAX_OUT && rows.iter().all(|&i| act[i].as_ref().unwrap().req.temperature <= 0.0);
+    let any_lp = rows.iter().any(|&i| act[i].as_ref().unwrap().req.logprobs.is_some());
+    ws.greedy_head = !any_pen && !any_schema && !any_lp && nrows <= MAX_OUT && rows.iter().all(|&i| act[i].as_ref().unwrap().req.temperature <= 0.0);
     g.verify_lanes(ws, lanes, &segs, true)?;
     ws.greedy_head = false;
     if any_pen {
@@ -1018,7 +1122,10 @@ fn round_dwarp(
             && act[i].as_ref().unwrap().req.temperature <= 0.0
     };
     let any_batch_gpu = rows.iter().enumerate().any(|(k, &i)| {
-        (cs_props[k].is_some() && !needs_cpu(&act[i].as_ref().unwrap().req)) || is_batched_greedy(k, i)
+        let req = &act[i].as_ref().unwrap().req;
+        (cs_props[k].is_some() && !needs_cpu(req))
+            || is_batched_greedy(k, i)
+            || (!needs_cpu(req) && req.temperature > 0.0 && plan[k].0 > c_neural[k])
     });
     let cs_gpu_toks: Option<Vec<u32>> = if any_batch_gpu {
         let mut temps = vec![0.0f32; ids_len];
@@ -1026,10 +1133,12 @@ fn round_dwarp(
         for (k, &i) in rows.iter().enumerate() {
             let a = act[i].as_ref().unwrap();
             let c = plan[k].0;
+            let cn = c_neural[k];
             let r0 = row_offs[k];
             let is_cs_gpu = cs_props[k].is_some() && !needs_cpu(&a.req);
+            let has_suffix_tail = cs_props[k].is_none() && !needs_cpu(&a.req) && a.req.temperature > 0.0 && c > cn;
             for j in 0..=c {
-                if is_cs_gpu {
+                if is_cs_gpu || (has_suffix_tail && j > cn) {
                     temps[r0 + j] = a.req.temperature;
                     seeds[r0 + j] = mix(a.req.seed ^ mix(a.step + j as u64));
                 }
@@ -1124,16 +1233,22 @@ fn round_dwarp(
                 g.mirror_op(super::super::tp::Op::MtpCommit { lane: i, tap_off: r0, rows: acc + 1, p0 })?;
             }
             dev.commit_ctx(g.k, &mut dw_w[i], &dw_lanes[i], taps + (r0 * tap_rb) as u64, acc + 1, p0)?;
+            dev.commit_hidraft_rows(g, ws, &dw_lanes[i], r0, acc + 1)?;
             let mut tt = plan[k].1[..acc].to_vec();
             tt.push(nt);
             (acc, tt)
         } else if needs_cpu(&a.req) && c > 0 {
+            let cn = c_neural[k].min(c);
             let (t, tp, tk) = (a.req.temperature, a.req.top_p, a.req.top_k);
             let seed = mix(a.req.seed ^ mix(a.step ^ 0x7c0b));
             let uni = |z: u64| ((mix(z) >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
             let u: Vec<f64> = (0..c).map(|j| uni(seed ^ (j as u64 + 1))).collect();
             let (acc, nt) = if dev.opts.shortlist > 0 {
-                let (sub_ids, sub_lgs, lse_q) = dev.download_shortlist(g, &dw_w[i], c)?;
+                let (sub_ids, sub_lgs, lse_q) = if cn > 0 {
+                    dev.download_shortlist(g, &dw_w[i], cn)?
+                } else {
+                    (Vec::new(), Vec::new(), Vec::new())
+                };
                 let sl = dev.opts.shortlist;
                 let res = if let Some(ref supps) = lane_supps[k] {
                     mt::inc(&mt::SPEC_TRUNC_ROUNDS);
@@ -1152,11 +1267,15 @@ fn round_dwarp(
                         &mut |j| super::policy::trunc_probs_min_p(&l[(r0 + j) * v..(r0 + j + 1) * v], t, tp, a.req.min_p, tk),
                         &mut |j| {
                             let mut q = vec![0.0f64; v];
-                            for s in 0..sl {
-                                let id = sub_ids[j * sl + s] as usize;
-                                if id < v {
-                                    q[id] = ((sub_lgs[j * sl + s] as f64) * it - (lse_q[j] as f64)).exp();
+                            if j < cn {
+                                for s in 0..sl {
+                                    let id = sub_ids[j * sl + s] as usize;
+                                    if id < v {
+                                        q[id] = ((sub_lgs[j * sl + s] as f64) * it - (lse_q[j] as f64)).exp();
+                                    }
                                 }
+                            } else if d[j] < v {
+                                q[d[j]] = 1.0;
                             }
                             q
                         },
@@ -1170,19 +1289,24 @@ fn round_dwarp(
                 res
             } else if let Some(ref supps) = lane_supps[k] {
                 let step_buf = dw_w[i].step.as_ref().expect("dwarp full-vocab step buffer");
-                let k_stride = supps[..c].iter().map(|s| s.len()).max().unwrap_or(1).max(1);
-                let mut qids = vec![u32::MAX; c * k_stride];
-                for j in 0..c {
-                    for (pos, &(id, _)) in supps[j].iter().enumerate() {
-                        qids[j * k_stride + pos] = id;
+                let (dl_sparse, k_stride, lse_q) = if cn > 0 {
+                    let ks = supps[..cn].iter().map(|s| s.len()).max().unwrap_or(1).max(1);
+                    let mut qids = vec![u32::MAX; cn * ks];
+                    for j in 0..cn {
+                        for (pos, &(id, _)) in supps[j].iter().enumerate() {
+                            qids[j * ks + pos] = id;
+                        }
                     }
-                }
-                if g.tp.is_some() {
-                    g.mirror_op(super::super::tp::Op::MtpGatherIds { lane: i, rows: c, k_stride, ids: qids.clone() })?;
-                }
-                let dl_sparse = g.gather_sparse_ids(ws, dp(step_buf), c, k_stride, &qids)?;
-                let mut lse_q = vec![0.0f32; c];
-                g.dev.dtoh_sync_copy_into(&dw_w[i].lse_q.slice(0..c), &mut lse_q)?;
+                    if g.tp.is_some() {
+                        g.mirror_op(super::super::tp::Op::MtpGatherIds { lane: i, rows: cn, k_stride: ks, ids: qids.clone() })?;
+                    }
+                    let dl = g.gather_sparse_ids(ws, dp(step_buf), cn, ks, &qids)?;
+                    let mut lq = vec![0.0f32; cn];
+                    g.dev.dtoh_sync_copy_into(&dw_w[i].lse_q.slice(0..cn), &mut lq)?;
+                    (dl, ks, lq)
+                } else {
+                    (Vec::new(), 1, Vec::new())
+                };
                 mt::inc(&mt::SPEC_TRUNC_ROUNDS);
                 let (a_cnt, tok) = accept_sparse_trunc(c, &plan[k].1[..c], supps, &dl_sparse, k_stride, &lse_q, t, &u, uni(seed ^ 0xff));
                 mt::add(&mt::FWD_GPU_SAMPLED, (a_cnt + 1) as u64);
@@ -1190,22 +1314,32 @@ fn round_dwarp(
             } else {
                 let step_buf = dw_w[i].step.as_ref().expect("dwarp full-vocab step buffer");
                 let l = host_rows.as_ref().unwrap();
-                let mut st = vec![0f32; c * v];
-                if g.tp.is_some() {
-                    g.mirror_op(super::super::tp::Op::MtpGatherStep { lane: i, c })?;
-                    let sfull = g.gather_vocab_rows(dp(step_buf), c)?;
-                    g.k.sync()?;
-                    let r = unsafe { cudarc::driver::sys::cuMemcpyDtoH_v2(st.as_mut_ptr() as *mut std::ffi::c_void, sfull, c * v * 4) };
-                    anyhow::ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "dwarp draft step rows to host: {r:?}");
-                } else {
-                    g.k.sync()?;
-                    g.dev.dtoh_sync_copy_into(&step_buf.slice(0..c * v), &mut st)?;
+                let mut st = vec![0f32; cn * v];
+                if cn > 0 {
+                    if g.tp.is_some() {
+                        g.mirror_op(super::super::tp::Op::MtpGatherStep { lane: i, c: cn })?;
+                        let sfull = g.gather_vocab_rows(dp(step_buf), cn)?;
+                        g.k.sync()?;
+                        let r = unsafe { cudarc::driver::sys::cuMemcpyDtoH_v2(st.as_mut_ptr() as *mut std::ffi::c_void, sfull, cn * v * 4) };
+                        anyhow::ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "dwarp draft step rows to host: {r:?}");
+                    } else {
+                        g.k.sync()?;
+                        g.dev.dtoh_sync_copy_into(&step_buf.slice(0..cn * v), &mut st)?;
+                    }
                 }
                 let d: Vec<usize> = plan[k].1[..c].iter().map(|&x| x as usize).collect();
                 let (a_cnt, tok) = super::policy::accept_lazy(
                     c, &d,
                     &mut |j| super::policy::trunc_probs_min_p(&l[(r0 + j) * v..(r0 + j + 1) * v], t, tp, a.req.min_p, tk),
-                    &mut |j| super::policy::softmax_t(&st[j * v..(j + 1) * v], t),
+                    &mut |j| {
+                        if j < cn {
+                            super::policy::softmax_t(&st[j * v..(j + 1) * v], t)
+                        } else {
+                            let mut q = vec![0.0f64; v];
+                            if d[j] < v { q[d[j]] = 1.0; }
+                            q
+                        }
+                    },
                     &u, uni(seed ^ 0xff),
                 );
                 mt::inc(&mt::SPEC_TRUNC_ROUNDS);
@@ -1216,6 +1350,7 @@ fn round_dwarp(
                 g.mirror_op(super::super::tp::Op::MtpCommit { lane: i, tap_off: r0, rows: acc + 1, p0 })?;
             }
             dev.commit_ctx(g.k, &mut dw_w[i], &dw_lanes[i], taps + (r0 * tap_rb) as u64, acc + 1, p0)?;
+            dev.commit_hidraft_rows(g, ws, &dw_lanes[i], r0, acc + 1)?;
             let mut tt = plan[k].1[..acc].to_vec();
             tt.push(nt);
             (acc, tt)
@@ -1233,14 +1368,36 @@ fn round_dwarp(
                 g.mirror_op(super::super::tp::Op::MtpCommit { lane: i, tap_off: r0, rows: 1, p0 })?;
             }
             dev.commit_ctx(g.k, &mut dw_w[i], &dw_lanes[i], taps + (r0 * tap_rb) as u64, 1, p0)?;
+            dev.commit_hidraft_rows(g, ws, &dw_lanes[i], r0, 1)?;
             (0, vec![nt])
         } else {
+            let cn = c_neural[k].min(c);
             let seed = mix(a.req.seed ^ mix(a.step ^ 0xacc));
             if g.tp.is_some() {
-                g.mirror_op(super::super::tp::Op::DwarpAccept { lane: i, r0, c, t: a.req.temperature, seed, p0 })?;
+                g.mirror_op(super::super::tp::Op::DwarpAccept { lane: i, r0, c: cn, t: a.req.temperature, seed, p0 })?;
             }
-            let (acc, nt) = dev.accept_tp(g, &mut dw_w[i], dp(&ws.logits) + (r0 * vn * 4) as u64, c, a.req.temperature, seed)?;
+            let (mut acc, mut nt) = dev.accept_tp(g, &mut dw_w[i], dp(&ws.logits) + (r0 * vn * 4) as u64, cn, a.req.temperature, seed)?;
+            if acc == cn && c > cn {
+                let gt = cs_gpu_toks.as_ref().unwrap();
+                if nt == plan[k].1[cn] {
+                    acc = cn + 1;
+                    let mut done_tail = false;
+                    for j in (cn + 1)..c {
+                        if gt[r0 + j] == plan[k].1[j] {
+                            acc += 1;
+                        } else {
+                            nt = gt[r0 + j];
+                            done_tail = true;
+                            break;
+                        }
+                    }
+                    if !done_tail {
+                        nt = gt[r0 + c];
+                    }
+                }
+            }
             dev.commit_ctx(g.k, &mut dw_w[i], &dw_lanes[i], taps + (r0 * tap_rb) as u64, acc + 1, p0)?;
+            dev.commit_hidraft_rows(g, ws, &dw_lanes[i], r0, acc + 1)?;
             mt::add(&mt::FWD_GPU_SAMPLED, (acc + 1) as u64);
             let mut t = plan[k].1[..acc].to_vec();
             t.push(nt);
@@ -1249,7 +1406,8 @@ fn round_dwarp(
         // Plausibility-Gated Carry-Over Edit (Item #1): pass rejected tail drafts[acc + 1 .. c] into next
         // round's slots 1.. ONLY when the emitted correction token `nt` had q_acc(nt) >= 0.05 under DWarp's
         // step-`acc` post-Markov shortlist; otherwise clear to cold so stale tails never hurt slot 1.
-        if dev.opts.edit && cs_props[k].is_none() && acc + 1 < c && acc < drafted_k[k] {
+        let cn_edit = c_neural[k].min(drafted_k[k]);
+        if dev.opts.edit && cs_props[k].is_none() && acc + 1 < c && acc < cn_edit {
             let nt_emitted = *toks.last().unwrap();
             let sl = dev.opts.shortlist;
             let plausible = if sl == 0 {
@@ -1287,6 +1445,26 @@ fn round_dwarp(
             hw.learn_draft(draft_ms);
         }
     }
+    let mut lane_lps: Vec<Option<crate::request_opts::TokenLogprob>> = vec![None; rows.len()];
+    if any_lp {
+        let mut req_rows: Vec<(usize, u32, usize)> = Vec::new();
+        let mut lane_map: Vec<usize> = Vec::new();
+        for (k, &i) in rows.iter().enumerate() {
+            let a = act[i].as_mut().unwrap();
+            if let Some(top_n) = a.req.logprobs {
+                if let Some(tok) = results[k].1.first_mut() {
+                    let ft = crate::think_budget::filter_tok(&mut a.think_budget, *tok);
+                    *tok = ft;
+                    req_rows.push((row_offs[k], ft, top_n as usize));
+                    lane_map.push(k);
+                }
+            }
+        }
+        let lps = super::super::model::serve::compute_lp_for_rows(g, ws, ids_len, &req_rows, v)?;
+        for (k, lp) in lane_map.into_iter().zip(lps) {
+            lane_lps[k] = Some(lp);
+        }
+    }
     let tokens: usize = results.iter().map(|r| r.1.len()).sum();
     for (k, &i) in rows.iter().enumerate() {
         let (c, acc) = (plan[k].0, results[k].0);
@@ -1316,7 +1494,12 @@ fn round_dwarp(
             a.next = t;
             a.step += 1;
             a.gen_toks.push(t);
-            if !emit_tok(&mut a, eos, lanes[i].max_ctx, lanes[i].pos) { alive = false; break; }
+            let keep = if let Some(lp) = lane_lps[k].take() {
+                super::super::model::serve::emit_tok_resolved(&mut a, t, eos, lanes[i].max_ctx, lanes[i].pos, Some(lp))
+            } else {
+                emit_tok(&mut a, eos, lanes[i].max_ctx, lanes[i].pos)
+            };
+            if !keep { alive = false; break; }
         }
         if alive {
             act[i] = Some(a);
@@ -1341,16 +1524,17 @@ fn apply_verify_schema_masks(
     v: usize,
 ) -> anyhow::Result<()> {
     let mut row_masks: Vec<Option<std::sync::Arc<Vec<u32>>>> = vec![None; nrows];
+    let lane_refs: Vec<Option<&crate::json_schema::SchemaTracker>> = rows
+        .iter()
+        .map(|&i| act[i].as_ref().and_then(|a| a.schema.as_ref()).filter(|s| s.is_armed()))
+        .collect();
+    let lane_bits = crate::json_schema::collect_bitsets_parallel(&lane_refs);
     let mut r0 = 0usize;
     let mut any = false;
-    for (k, &i) in rows.iter().enumerate() {
-        if let Some(s) = act[i].as_ref().and_then(|a| a.schema.as_ref()) {
-            if s.is_armed() {
-                if let Some(bs) = s.allowed_bitset() {
-                    row_masks[r0] = Some(bs);
-                    any = true;
-                }
-            }
+    for (k, bs) in lane_bits.into_iter().enumerate() {
+        if let Some(bs) = bs {
+            row_masks[r0] = Some(bs);
+            any = true;
         }
         r0 += plan[k].0 + 1;
     }
@@ -1360,4 +1544,71 @@ fn apply_verify_schema_masks(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accept_sparse_trunc_handles_mixed_neural_and_onehot_suffix_tail_kl_zero() {
+        // 1 neural draft (j=0) + 1 Grace-CPU one-hot suffix draft (j=1, deterministic d1=2).
+        // Target at j=0: {1: 0.8, 2: 0.2}; neural q at j=0: {1: 0.8, 2: 0.2} (exact match -> 100% accept!).
+        // Target at j=1: {2: 0.4, 3: 0.6}; one-hot suffix draft d1=2 -> accept prob 0.4, reject emits 3!
+        let supps = vec![
+            vec![(1u32, 0.8f64), (2, 0.2)],
+            vec![(2u32, 0.4f64), (3, 0.6)],
+            vec![(9u32, 1.0f64)],
+        ];
+        let dl_sparse = vec![0.8f64.ln() as f32, 0.2f64.ln() as f32];
+        let lse_q = vec![0.0f32]; // c_neural = 1 < c = 2!
+        let drafts = vec![1u32, 2u32];
+
+        let mut c2 = 0usize;
+        let mut c3 = 0usize;
+        let mut rng: u64 = 0x1234_5678_9abc_def0;
+        let mut next_u = || -> f64 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((rng >> 11) as f64 + 0.5) / ((1u64 << 53) as f64)
+        };
+        const N: usize = 50_000;
+        for _ in 0..N {
+            let u = [next_u(), next_u()];
+            let v = next_u();
+            let (acc, tok) = accept_sparse_trunc(2, &drafts, &supps, &dl_sparse, 2, &lse_q, 1.0, &u, v);
+            if acc == 2 {
+                assert_eq!(tok, 9);
+                c2 += 1;
+            } else {
+                assert_eq!(acc, 1);
+                assert_eq!(tok, 3);
+                c3 += 1;
+            }
+        }
+        let p2 = c2 as f64 / N as f64;
+        let p3 = c3 as f64 / N as f64;
+        assert!((p2 - 0.4).abs() < 8e-3, "p2={p2:.4} expected 0.40");
+        assert!((p3 - 0.6).abs() < 8e-3, "p3={p3:.4} expected 0.60");
+    }
+
+    #[test]
+    fn ctl_tracks_up_to_32_lanes_independently_from_16() {
+        let mut ctl = Ctl::new();
+        // Warm up l=16 favouring spec=true, while l=32 stays distinct and favours spec=false
+        for _ in 0..8 {
+            ctl.learn(16, true, 64, 10.0);
+        }
+        for _ in 0..4 {
+            ctl.learn(16, false, 16, 10.0);
+        }
+        assert!(ctl.decide(16));
+        for _ in 0..8 {
+            ctl.learn(32, true, 16, 10.0);
+        }
+        for _ in 0..4 {
+            ctl.learn(32, false, 64, 10.0);
+        }
+        assert!(!ctl.decide(32), "32 lanes must keep its own bucket rather than aliasing 16");
+        assert!(ctl.decide(16));
+    }
 }

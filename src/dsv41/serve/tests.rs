@@ -928,3 +928,70 @@ async fn wp08_loop_detector_and_reasoning_tokens_details() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn logprobs_chat_and_completions_stream_and_nonstream_exact() {
+    let Some(tok) = tokenizer() else { return };
+    let srv = start(&tok, Box::new(|_| "Hello world".into()), Knobs::default()).await;
+
+    // 1. Chat non-streaming with logprobs=true, top_logprobs=3 (thinking=false)
+    let (st, _, body) = http(srv.addr, "POST", "/v1/chat/completions", Some(&json!({
+        "model": "dsv41-test", "messages": user("hi"), "thinking": false, "logprobs": true, "top_logprobs": 3
+    }))).await;
+    assert_eq!(st, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let content_lps = v["choices"][0]["logprobs"]["content"].as_array().expect("logprobs.content array");
+    assert!(!content_lps.is_empty(), "{body}");
+    for e in content_lps {
+        let lp = e["logprob"].as_f64().unwrap();
+        assert!(lp <= 0.0 && lp.is_finite(), "bad logprob {lp}");
+        let top = e["top_logprobs"].as_array().unwrap();
+        assert_eq!(top.len(), 3);
+        let psum: f64 = top.iter().map(|x| x["logprob"].as_f64().unwrap().exp()).sum();
+        assert!(psum <= 1.0001, "sum(exp(lp))={psum}");
+        assert!(top[0]["logprob"].as_f64().unwrap() >= top[1]["logprob"].as_f64().unwrap());
+    }
+
+    // 2. Chat streaming with logprobs=true, top_logprobs=2
+    let (st, _, body) = http(srv.addr, "POST", "/v1/chat/completions", Some(&json!({
+        "model": "dsv41-test", "messages": user("hi"), "thinking": false, "stream": true, "logprobs": true, "top_logprobs": 2
+    }))).await;
+    assert_eq!(st, 200, "{body}");
+    let frames: Vec<Value> = body.split("\n\n")
+        .filter_map(|f| f.strip_prefix("data: "))
+        .filter(|d| *d != "[DONE]")
+        .map(|d| serde_json::from_str(d).unwrap())
+        .collect();
+    let lp_frames: Vec<&Value> = frames.iter()
+        .filter(|j| j["choices"].get(0).and_then(|c| c.get("logprobs")).and_then(|l| l.get("content")).is_some())
+        .collect();
+    assert!(!lp_frames.is_empty(), "expected streaming logprobs frames: {body}");
+
+    // 3. Completions non-streaming & streaming with logprobs=2
+    for stream in [false, true] {
+        let (st, _, body) = http(srv.addr, "POST", "/v1/completions", Some(&json!({
+            "model": "dsv41-test", "prompt": "Say:", "max_tokens": 8, "logprobs": 2, "stream": stream
+        }))).await;
+        assert_eq!(st, 200, "stream={stream} {body}");
+        if !stream {
+            let v: Value = serde_json::from_str(&body).unwrap();
+            let lp = &v["choices"][0]["logprobs"];
+            assert!(!lp["tokens"].as_array().unwrap().is_empty(), "{body}");
+            assert_eq!(lp["tokens"].as_array().unwrap().len(), lp["token_logprobs"].as_array().unwrap().len());
+            assert_eq!(lp["top_logprobs"][0].as_object().unwrap().len(), 2);
+        } else {
+            let frames: Vec<Value> = body.split("\n\n")
+                .filter_map(|f| f.strip_prefix("data: "))
+                .filter(|d| *d != "[DONE]")
+                .map(|d| serde_json::from_str(d).unwrap())
+                .collect();
+            assert!(frames.iter().any(|j| j["choices"].get(0).and_then(|c| c.get("logprobs")).map_or(false, |l| !l.is_null())), "{body}");
+        }
+    }
+
+    // 4. Invalid logprobs parameter returns 400
+    let (st, _, _) = http(srv.addr, "POST", "/v1/chat/completions", Some(&json!({
+        "model": "dsv41-test", "messages": user("hi"), "top_logprobs": 3
+    }))).await;
+    assert_eq!(st, 400);
+}

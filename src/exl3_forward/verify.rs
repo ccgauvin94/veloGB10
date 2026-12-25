@@ -374,7 +374,7 @@ impl FwdModel {
                             if self.dense_v3_ok(a) {
                                 self.dense_attn_v3(l, sc, a, (*self.k_cache[att_i].device_ptr()) as u64, md, true, att_i)?;
                             } else if self.dense_splitk_ok(cfg.num_heads, cfg.num_kv_heads, cfg.head_dim) {
-                                self.dense_attn_splitk(l, sc, a, (*self.k_cache[att_i].device_ptr()) as u64, md, nh_p, hd_p, eps, false)?;
+                                self.dense_attn_splitk(l, sc, a, (*self.k_cache[att_i].device_ptr()) as u64, md, nh_p, hd_p, eps, false, att_i)?;
                             } else {
                                 anyhow::bail!("mixed-regime packed verify (md {md}) requires dense_v3 or dense_splitk");
                             }
@@ -388,7 +388,7 @@ impl FwdModel {
                         // DSPLITK: the verify rows take the decode step's split-K pipeline — each row's
                         // slices come from its OWN position, so column 0 == a decode at that position
                         // (prep writes every row's K/V first; a row attends positions <= its own only)
-                        self.dense_attn_splitk(l, sc, a, (*self.k_cache[att_i].device_ptr()) as u64, m, nh_p, hd_p, eps, seg_k == 0)?;
+                        self.dense_attn_splitk(l, sc, a, (*self.k_cache[att_i].device_ptr()) as u64, m, nh_p, hd_p, eps, seg_k == 0, att_i)?;
                     } else {
                     // S-A3-m: attention v2 — one block per (head, row), static smem.
                     xqlaunch!(l, "xq_attn_decode_group", ((cfg.num_heads as u32), m as u32, 1), (cfg.head_dim as u32, 1, 1), 0,
@@ -740,4 +740,103 @@ impl FwdModel {
         self.verify_commit_seg(l, sc, k_seg)
     }
 
+}
+
+#[cfg(test)]
+mod gdn_w32_tests {
+    use super::*;
+    use cudarc::driver::DevicePtr;
+
+    #[test]
+    fn exl3_gdn_w32_bitwise_parity_and_speed() -> Result<()> {
+        let dev = CudaDevice::new(0).expect("cuda dev");
+        crate::exl3_bench::load_module_pub(&dev)?;
+        let stream = dev.fork_default_stream().expect("stream");
+        let sync = || -> Result<()> {
+            unsafe { cudarc::driver::result::stream::synchronize(stream.stream)? };
+            Ok(())
+        };
+        let l = Launcher { dev: &dev, stream: &stream };
+        let (kd, vd) = (128usize, 128usize);
+
+        let mut rng: u64 = 0x5EED_6D41_CAFE_BEEF;
+        let mut next_f = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((rng >> 40) as f32) / 16777216.0f32;
+            (u - 0.5f32) * 0.4f32
+        };
+
+        for &(nh, nk, batch) in &[(32usize, 16usize, 1usize), (16, 8, 1), (8, 4, 1), (32, 16, 4)] {
+            let conv_dim = 2 * nk * kd + nh * vd;
+            let state_h: Vec<f32> = (0..batch * nh * kd * vd).map(|_| next_f()).collect();
+            let qkv_h: Vec<u16> = (0..batch * conv_dim).map(|_| half::f16::from_f32(next_f()).to_bits()).collect();
+            let b_h: Vec<u16> = (0..batch * nh).map(|_| half::f16::from_f32(next_f()).to_bits()).collect();
+            let a_h: Vec<u16> = (0..batch * nh).map(|_| half::f16::from_f32(next_f()).to_bits()).collect();
+            let alog_h: Vec<f32> = (0..nh).map(|_| -1.5f32 + next_f()).collect();
+            let dtb_h: Vec<f32> = (0..nh).map(|_| next_f()).collect();
+            let slots_h: Vec<i32> = (0..batch).flat_map(|b| [b as i32, 0i32]).collect();
+
+            let mut d_st_old = dev.htod_sync_copy(&state_h)?;
+            let mut d_st_new = dev.htod_sync_copy(&state_h)?;
+            let d_qkv = dev.htod_sync_copy(&qkv_h)?;
+            let d_b = dev.htod_sync_copy(&b_h)?;
+            let d_a = dev.htod_sync_copy(&a_h)?;
+            let d_alog = dev.htod_sync_copy(&alog_h)?;
+            let d_dtb = dev.htod_sync_copy(&dtb_h)?;
+            let d_slots = dev.htod_sync_copy(&slots_h)?;
+            let mut d_core_old = dev.alloc_zeros::<u16>(batch * nh * vd)?;
+            let mut d_core_new = dev.alloc_zeros::<u16>(batch * nh * vd)?;
+
+            xqlaunch!(l, "xq_gdn_step_r", ((batch * nh) as u32, 1, 1), (128, 1, 1), 0,
+                (&mut d_core_old, &d_qkv, *d_st_old.device_ptr() as u64, &d_b, &d_a,
+                 nh as i32, nk as i32, kd as i32, vd as i32, &d_alog, &d_dtb, &d_slots))?;
+            xqlaunch!(l, "xq_gdn_step_r_w32", ((batch * nh * 4) as u32, 1, 1), (32, 1, 1), 0,
+                (&mut d_core_new, &d_qkv, *d_st_new.device_ptr() as u64, &d_b, &d_a,
+                 nh as i32, nk as i32, kd as i32, vd as i32, &d_alog, &d_dtb, &d_slots))?;
+            sync()?;
+
+            let c_old = dev.dtoh_sync_copy(&d_core_old)?;
+            let c_new = dev.dtoh_sync_copy(&d_core_new)?;
+            assert_eq!(c_old, c_new, "core bitwise mismatch nh={nh} B={batch}");
+            let s_old = dev.dtoh_sync_copy(&d_st_old)?;
+            let s_new = dev.dtoh_sync_copy(&d_st_new)?;
+            assert_eq!(
+                s_old.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                s_new.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "state bitwise mismatch nh={nh} B={batch}"
+            );
+
+            for _ in 0..50 {
+                xqlaunch!(l, "xq_gdn_step_r", ((batch * nh) as u32, 1, 1), (128, 1, 1), 0,
+                    (&mut d_core_old, &d_qkv, *d_st_old.device_ptr() as u64, &d_b, &d_a,
+                     nh as i32, nk as i32, kd as i32, vd as i32, &d_alog, &d_dtb, &d_slots))?;
+            }
+            sync()?;
+            let t0 = std::time::Instant::now();
+            for _ in 0..400 {
+                xqlaunch!(l, "xq_gdn_step_r", ((batch * nh) as u32, 1, 1), (128, 1, 1), 0,
+                    (&mut d_core_old, &d_qkv, *d_st_old.device_ptr() as u64, &d_b, &d_a,
+                     nh as i32, nk as i32, kd as i32, vd as i32, &d_alog, &d_dtb, &d_slots))?;
+            }
+            sync()?;
+            let us_old = t0.elapsed().as_secs_f64() * 1e6 / 400.0;
+
+            for _ in 0..50 {
+                xqlaunch!(l, "xq_gdn_step_r_w32", ((batch * nh * 4) as u32, 1, 1), (32, 1, 1), 0,
+                    (&mut d_core_new, &d_qkv, *d_st_new.device_ptr() as u64, &d_b, &d_a,
+                     nh as i32, nk as i32, kd as i32, vd as i32, &d_alog, &d_dtb, &d_slots))?;
+            }
+            sync()?;
+            let t1 = std::time::Instant::now();
+            for _ in 0..400 {
+                xqlaunch!(l, "xq_gdn_step_r_w32", ((batch * nh * 4) as u32, 1, 1), (32, 1, 1), 0,
+                    (&mut d_core_new, &d_qkv, *d_st_new.device_ptr() as u64, &d_b, &d_a,
+                     nh as i32, nk as i32, kd as i32, vd as i32, &d_alog, &d_dtb, &d_slots))?;
+            }
+            sync()?;
+            let us_new = t1.elapsed().as_secs_f64() * 1e6 / 400.0;
+            eprintln!("EXL3_GDN_DEC_W32 nh={nh:2} B={batch} (0-ULP BITWISE OK): old={us_old:6.2} us -> w32={us_new:6.2} us ({:.2}x)", us_old / us_new);
+        }
+        Ok(())
+    }
 }

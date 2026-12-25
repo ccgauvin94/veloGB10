@@ -42,10 +42,17 @@
         let a = |v: &[&str]| super::lanes_asked(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         assert_eq!(a(&["--max-batch", "4"]), (4, 4));
         assert_eq!(a(&["--max-batch", "2"]), (2, 2));
-        assert_eq!(a(&["--max-batch", "16"]), (4, 16)); // capped and announced, not refused
-        assert_eq!(a(&[]), (4, 8)); // the generic --max-batch default
+        assert_eq!(a(&["--max-batch", "16"]), (16, 16));
+        assert_eq!(a(&["--max-batch", "32"]), (32, 32));
+        assert_eq!(a(&["--max-batch", "64"]), (32, 64)); // capped at 32 and announced, not refused
+        assert_eq!(a(&[]), (4, 4)); // omitted default stays at 4 lanes on single box
         assert_eq!(a(&["--max-batch", "4", "--naive-lanes", "1"]), (1, 1)); // the override wins
         assert_eq!(a(&["--max-batch", "3", "--naive-lanes", "0"]), (3, 3)); // 0 = follow --max-batch
+        assert_eq!(MAX_LANES, 32);
+        let all32: Vec<usize> = (0..32).collect();
+        let chunks: Vec<&[usize]> = all32.chunks(super::super::model::MAX_ROWS).collect();
+        assert_eq!((chunks.len(), chunks[0].len(), chunks[1].len()), (2, 16, 16));
+        assert_eq!(all32[..17].chunks(super::super::model::MAX_ROWS).count(), 2);
     }
 
     #[test]

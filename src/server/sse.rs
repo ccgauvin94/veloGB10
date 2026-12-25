@@ -17,6 +17,16 @@ pub(super) fn content_chunk(cid: &str, created: i64, model: &str, text: &str) ->
         esc(cid), created, esc(model), esc(text))
 }
 
+pub(super) fn content_chunk_lp(cid: &str, created: i64, model: &str, text: &str, lp: Option<&serde_json::Value>) -> String {
+    match lp {
+        Some(v) => format!(
+            "{{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"logprobs\":{},\"finish_reason\":null}}]}}",
+            esc(cid), created, esc(model), esc(text), v
+        ),
+        None => content_chunk(cid, created, model, text),
+    }
+}
+
 pub(super) fn reasoning_chunk(cid: &str, created: i64, model: &str, text: &str) -> String {
     format!("{{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":\"{}\"}},\"finish_reason\":null}}]}}",
         esc(cid), created, esc(model), esc(text))
@@ -117,7 +127,14 @@ pub(super) fn serve_options_boot_line() -> Result<String, String> {
 /// line, when the server binds.)
 pub fn check_serve_options(args: &[String]) -> Result<(), String> {
     serve_options_boot_line()?;
-    stall_drill_topology(crate::opts::get(crate::opt!("inject-stall")).is_some(), args)
+    stall_drill_topology(crate::opts::get(crate::opt!("inject-stall")).is_some(), args)?;
+    // Validate --cognitive-lookup / --cognitive-classifier-dir upfront on head/standalone runs
+    // (TP --node workers do not run the classifier) so missing credentials or classifier weights
+    // fail gracefully in milliseconds before loading multi-GB model weights.
+    if !args.iter().any(|a| a == "--node") {
+        let _ = crate::epistemic::EpistemicConfig::from_opts()?;
+    }
+    Ok(())
 }
 
 /// `--inject-stall` is a one-box drill: it puts ONE process's scheduler thread to sleep. On a TP

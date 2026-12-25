@@ -78,6 +78,9 @@ pub const FNS: &[&str] = &[
     "flint_tfq5_gu_part",
     "flint_tfq5_gu_epilogue",
     "flint_tfq5_down",
+    "flint_tfq5_tier_doorbell",
+    "flint_tfq5_tier_down_wait",
+    "flint_tfq5_tier_prefetch",
     // 50_dflash2
     "flint_df2_store_tap",
     "flint_df2_conv2",
@@ -500,6 +503,7 @@ impl FlintKernels {
     pub fn routed_moe(
         &self,
         routed: &RoutedExpertsWeight,
+        moe_tier: Option<&crate::moe_tier::MoeTierManager>,
         x_bf16: u64,
         _x_f16: u64,
         din_bf16: u64,
@@ -658,52 +662,187 @@ impl FlintKernels {
                 gt_su, gt_sv, up_su, up_sv, dn_su, dn_sv,
                 gt_w_stride, up_w_stride, dn_w_stride,
                 gt_rx2, up_rx2, dn_rx2,
-                ni, k, ..
+                e0, e1, ni, k,
+                tier_layer,
+                gt_word_offs,
+                up_word_offs,
+                dn_word_offs,
             } => {
                 let sk_n = 4i32;
                 let nbr_gu = (*ni / 128) as u32;
                 let nbr_dn = (*k / 128) as u32;
-                self.launch(
-                    "flint_tfq5_gu_part",
-                    (max_tiles, 2 * nbr_gu, sk_n as u32),
-                    (256, 1, 1),
-                    0,
-                    KArgs::new()
-                        .v(dp(gt_w)).v(dp(gt_sc)).v(dp(gt_su))
-                        .v(dp(up_w)).v(dp(up_sc)).v(dp(up_su))
-                        .v(dp(lut_fp16.as_ref()))
-                        .v(x_bf16)
-                        .v(sorted_tok).v(tile_e).v(tile_off).v(tile_cnt).v(total_tiles)
-                        .v(tfq5_gu_part)
-                        .v(*gt_w_stride).v(*up_w_stride)
-                        .v(*k as i32).v(*ni as i32).v(*gt_rx2).v(*up_rx2).v(sk_n),
-                )?;
-                self.launch(
-                    "flint_tfq5_gu_epilogue",
-                    (max_tiles, nbr_gu, 1),
-                    (128, 1, 1),
-                    0,
-                    KArgs::new()
-                        .v(tfq5_gu_part)
-                        .v(dp(gt_sv)).v(dp(up_sv)).v(dp(dn_su))
-                        .v(tile_e).v(tile_off).v(tile_cnt).v(total_tiles)
-                        .v(tfq5_act_rot).v(tfq5_act_sc)
-                        .v(*ni as i32).v(sk_n),
-                )?;
-                self.launch(
-                    "flint_tfq5_down",
-                    (max_tiles, nbr_dn, 1),
-                    (256, 1, 1),
-                    0,
-                    KArgs::new()
-                        .v(dp(dn_w)).v(dp(dn_sc)).v(dp(dn_sv))
-                        .v(dp(lut_fp16.as_ref()))
-                        .v(tfq5_act_rot).v(tfq5_act_sc)
-                        .v(tile_e).v(tile_off).v(tile_cnt).v(total_tiles)
-                        .v(yf_f32)
-                        .v(*dn_w_stride)
-                        .v(*k as i32).v(*ni as i32).v(*dn_rx2),
-                )
+                let e_local = (*e1 - *e0) as u32;
+                if let (Some(mgr), Some(tl)) = (moe_tier, *tier_layer) {
+                    if m <= crate::flint::model::MAX_VERIFY {
+                        let gt_wo = dp(gt_word_offs.as_ref().expect("tiered flint gt_word_offs"));
+                        let up_wo = dp(up_word_offs.as_ref().expect("tiered flint up_word_offs"));
+                        let dn_wo = dp(dn_word_offs.as_ref().expect("tiered flint dn_word_offs"));
+                        self.launch(
+                            "flint_tfq5_tier_doorbell",
+                            (1, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            KArgs::new()
+                                .v(mgr.doorbell_dev_ptr())
+                                .v(tile_e)
+                                .v(total_tiles)
+                                .v(gt_wo)
+                                .v(up_wo)
+                                .v(dn_wo)
+                                .v(mgr.doorbell_layer_arg(tl))
+                                .v(e_local),
+                        )?;
+                        mgr.drain_if_eager(self.stream.get())?;
+                        let l1_base = mgr.l1_base_ptr();
+                        self.launch(
+                            "flint_tfq5_gu_part",
+                            (max_tiles, 2 * nbr_gu, sk_n as u32),
+                            (256, 1, 1),
+                            0,
+                            KArgs::new()
+                                .v(l1_base).v(dp(gt_sc)).v(dp(gt_su))
+                                .v(l1_base).v(dp(up_sc)).v(dp(up_su))
+                                .v(dp(lut_fp16.as_ref()))
+                                .v(x_bf16)
+                                .v(sorted_tok).v(tile_e).v(tile_off).v(tile_cnt).v(total_tiles)
+                                .v(tfq5_gu_part)
+                                .v(*gt_w_stride).v(*up_w_stride)
+                                .v(*k as i32).v(*ni as i32).v(*gt_rx2).v(*up_rx2).v(sk_n)
+                                .v(gt_wo).v(up_wo),
+                        )?;
+                        self.launch(
+                            "flint_tfq5_gu_epilogue",
+                            (max_tiles, nbr_gu, 1),
+                            (128, 1, 1),
+                            0,
+                            KArgs::new()
+                                .v(tfq5_gu_part)
+                                .v(dp(gt_sv)).v(dp(up_sv)).v(dp(dn_su))
+                                .v(tile_e).v(tile_off).v(tile_cnt).v(total_tiles)
+                                .v(tfq5_act_rot).v(tfq5_act_sc)
+                                .v(*ni as i32).v(sk_n),
+                        )?;
+                        if mgr.split_enabled() {
+                            self.launch(
+                                "flint_tfq5_tier_down_wait",
+                                (1, 1, 1),
+                                (32, 1, 1),
+                                0,
+                                KArgs::new().v(mgr.doorbell_dev_ptr()),
+                            )?;
+                            mgr.drain_if_eager(self.stream.get())?;
+                        }
+                        self.launch(
+                            "flint_tfq5_down",
+                            (max_tiles, nbr_dn, 1),
+                            (256, 1, 1),
+                            0,
+                            KArgs::new()
+                                .v(l1_base).v(dp(dn_sc)).v(dp(dn_sv))
+                                .v(dp(lut_fp16.as_ref()))
+                                .v(tfq5_act_rot).v(tfq5_act_sc)
+                                .v(tile_e).v(tile_off).v(tile_cnt).v(total_tiles)
+                                .v(yf_f32)
+                                .v(*dn_w_stride)
+                                .v(*k as i32).v(*ni as i32).v(*dn_rx2)
+                                .v(dn_wo),
+                        )
+                    } else {
+                        let grant = mgr.acquire_prefill_layer(tl, self.stream.get())?;
+                        let res = (|| -> Result<()> {
+                            self.launch(
+                                "flint_tfq5_gu_part",
+                                (max_tiles, 2 * nbr_gu, sk_n as u32),
+                                (256, 1, 1),
+                                0,
+                                KArgs::new()
+                                    .v(grant.weights_base_ptr).v(dp(gt_sc)).v(dp(gt_su))
+                                    .v(grant.weights_base_ptr).v(dp(up_sc)).v(dp(up_su))
+                                    .v(dp(lut_fp16.as_ref()))
+                                    .v(x_bf16)
+                                    .v(sorted_tok).v(tile_e).v(tile_off).v(tile_cnt).v(total_tiles)
+                                    .v(tfq5_gu_part)
+                                    .v(*gt_w_stride).v(*up_w_stride)
+                                    .v(*k as i32).v(*ni as i32).v(*gt_rx2).v(*up_rx2).v(sk_n)
+                                    .v(grant.gt_word_offs_ptr).v(grant.up_word_offs_ptr),
+                            )?;
+                            self.launch(
+                                "flint_tfq5_gu_epilogue",
+                                (max_tiles, nbr_gu, 1),
+                                (128, 1, 1),
+                                0,
+                                KArgs::new()
+                                    .v(tfq5_gu_part)
+                                    .v(dp(gt_sv)).v(dp(up_sv)).v(dp(dn_su))
+                                    .v(tile_e).v(tile_off).v(tile_cnt).v(total_tiles)
+                                    .v(tfq5_act_rot).v(tfq5_act_sc)
+                                    .v(*ni as i32).v(sk_n),
+                            )?;
+                            self.launch(
+                                "flint_tfq5_down",
+                                (max_tiles, nbr_dn, 1),
+                                (256, 1, 1),
+                                0,
+                                KArgs::new()
+                                    .v(grant.weights_base_ptr).v(dp(dn_sc)).v(dp(dn_sv))
+                                    .v(dp(lut_fp16.as_ref()))
+                                    .v(tfq5_act_rot).v(tfq5_act_sc)
+                                    .v(tile_e).v(tile_off).v(tile_cnt).v(total_tiles)
+                                    .v(yf_f32)
+                                    .v(*dn_w_stride)
+                                    .v(*k as i32).v(*ni as i32).v(*dn_rx2)
+                                    .v(grant.dn_word_offs_ptr),
+                            )
+                        })();
+                        let rel = mgr.release_prefill_layer(grant.vram_buf_slot, self.stream.get());
+                        res?;
+                        rel
+                    }
+                } else {
+                    self.launch(
+                        "flint_tfq5_gu_part",
+                        (max_tiles, 2 * nbr_gu, sk_n as u32),
+                        (256, 1, 1),
+                        0,
+                        KArgs::new()
+                            .v(dp(gt_w)).v(dp(gt_sc)).v(dp(gt_su))
+                            .v(dp(up_w)).v(dp(up_sc)).v(dp(up_su))
+                            .v(dp(lut_fp16.as_ref()))
+                            .v(x_bf16)
+                            .v(sorted_tok).v(tile_e).v(tile_off).v(tile_cnt).v(total_tiles)
+                            .v(tfq5_gu_part)
+                            .v(*gt_w_stride).v(*up_w_stride)
+                            .v(*k as i32).v(*ni as i32).v(*gt_rx2).v(*up_rx2).v(sk_n)
+                            .v(0u64).v(0u64),
+                    )?;
+                    self.launch(
+                        "flint_tfq5_gu_epilogue",
+                        (max_tiles, nbr_gu, 1),
+                        (128, 1, 1),
+                        0,
+                        KArgs::new()
+                            .v(tfq5_gu_part)
+                            .v(dp(gt_sv)).v(dp(up_sv)).v(dp(dn_su))
+                            .v(tile_e).v(tile_off).v(tile_cnt).v(total_tiles)
+                            .v(tfq5_act_rot).v(tfq5_act_sc)
+                            .v(*ni as i32).v(sk_n),
+                    )?;
+                    self.launch(
+                        "flint_tfq5_down",
+                        (max_tiles, nbr_dn, 1),
+                        (256, 1, 1),
+                        0,
+                        KArgs::new()
+                            .v(dp(dn_w)).v(dp(dn_sc)).v(dp(dn_sv))
+                            .v(dp(lut_fp16.as_ref()))
+                            .v(tfq5_act_rot).v(tfq5_act_sc)
+                            .v(tile_e).v(tile_off).v(tile_cnt).v(total_tiles)
+                            .v(yf_f32)
+                            .v(*dn_w_stride)
+                            .v(*k as i32).v(*ni as i32).v(*dn_rx2)
+                            .v(0u64),
+                    )
+                }
             }
         }
     }

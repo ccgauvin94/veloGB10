@@ -263,19 +263,36 @@ pub fn warn_wide_skip(p0: usize, n: usize, stride: usize) {
     });
 }
 
-/// One DFlash transformer layer's weights (all from `model.safetensors`, BF16).
+/// MMA-repacked NVFP4 linear weight on device for `gemm_mma_fp4_b` (`m % 16 == 0, k % 32 == 0`).
+pub struct DflashNvfp4 {
+    pub wt: CudaSlice<u8>,
+    pub st: CudaSlice<u8>,
+    pub gs: CudaSlice<f32>,
+    pub m: usize,
+    pub k: usize,
+}
+
+/// A DFlash v1 linear weight: exact BF16 (probe/oracle or `--dflash-bf16`) or load-time NVFP4-MMA
+/// (~3.55x less DRAM traffic per draft round and zero `batch <= 2` scalar GEMM cliff).
+pub enum Df1W {
+    Bf16(CudaSlice<bf16>),
+    Nvfp4(DflashNvfp4),
+}
+
+/// One DFlash transformer layer's weights (BF16 or load-time NVFP4-MMA with fused `gate_up`).
 pub struct DflashLayer {
     pub input_ln: CudaSlice<f32>,      // [h]
     pub post_ln: CudaSlice<f32>,       // [h]
     pub q_norm: CudaSlice<f32>,        // [hd]
     pub k_norm: CudaSlice<f32>,        // [hd]
-    pub q_proj: CudaSlice<bf16>,       // [nh*hd, h]
-    pub k_proj: CudaSlice<bf16>,       // [nkv*hd, h]
-    pub v_proj: CudaSlice<bf16>,       // [nkv*hd, h]
-    pub o_proj: CudaSlice<bf16>,       // [h, nh*hd]
-    pub gate_proj: CudaSlice<bf16>,    // [inter, h]
-    pub up_proj: CudaSlice<bf16>,      // [inter, h]
-    pub down_proj: CudaSlice<bf16>,    // [h, inter]
+    pub q_proj: Df1W,                  // [nh*hd, h]
+    pub k_proj: Df1W,                  // [nkv*hd, h]
+    pub v_proj: Df1W,                  // [nkv*hd, h]
+    pub o_proj: Df1W,                  // [h, nh*hd]
+    pub gate_up: Option<DflashNvfp4>,  // fused [2*inter, h] NVFP4-MMA (serving fast path)
+    pub gate_proj: Option<Df1W>,       // [inter, h] (used when gate_up is None)
+    pub up_proj: Option<Df1W>,         // [inter, h]
+    pub down_proj: Df1W,               // [h, inter]
 }
 
 /// Per-layer context+block KV caches in RANK space: ctx at rows 0..L-1, block at rows L..L+7.
@@ -310,16 +327,23 @@ pub struct DflashDrafter {
     /// The block's embedding table [vocab, h] — doubles as the LM-head stand-in (no lm_head in
     /// the checkpoint). The real loop passes the target's head instead.
     pub embed: CudaSlice<bf16>,
-    fc: CudaSlice<bf16>,        // [h, 20480]
-    hidden_norm: CudaSlice<f32>,// [h] (w-1 convention)
-    norm: CudaSlice<f32>,       // [h] (w-1 convention)
+    fc: Df1W,                   // [h, nctx*h]
+    hidden_norm: CudaSlice<f32>,// [h]
+    norm: CudaSlice<f32>,       // [h]
     cos_table: CudaSlice<f32>,  // [cos_max, rdim]
     sin_table: CudaSlice<f32>,
     cos_max: usize,
-    // Persistent per-forward device arrays (sized BLOCK).
+    // Persistent per-forward device arrays (sized MAX_BLOCK).
     toks_dev: CudaSlice<i32>,    // block token ids for embed_gather_b
-    write_pos: CudaSlice<i32>,   // KV cache rows for the block (L..L+7)
+    write_pos: CudaSlice<i32>,   // KV cache rows for the block
     slot_ids: CudaSlice<i32>,    // all 0 (rank-space cache base)
+    /// Preallocated per-step argmax output buffer (`[MAX_BLOCK]` i32) — zero per-step cuMemAlloc/Free.
+    pub argmax_ids: CudaSlice<i32>,
+    /// Reusable GPU-only cross-stream sync events (engine stream <-> drafter stream, zero CPU stall).
+    ev_in: cudarc::driver::sys::CUevent,
+    ev_out: cudarc::driver::sys::CUevent,
+    /// True when linear weights are NVFP4-MMA quantized (serving fast path).
+    nvfp4_mode: bool,
     // Geometry.
     pub h: usize,
     pub nh: usize,
@@ -389,10 +413,33 @@ fn bf16_slice(data: &[u8]) -> std::borrow::Cow<'_, [bf16]> {
     crate::podread::pod_cow::<bf16>(data)
 }
 
+impl Drop for DflashDrafter {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.ev_in.is_null() {
+                let _ = cudarc::driver::sys::cuEventDestroy_v2(self.ev_in);
+            }
+            if !self.ev_out.is_null() {
+                let _ = cudarc::driver::sys::cuEventDestroy_v2(self.ev_out);
+            }
+        }
+    }
+}
+
 impl DflashDrafter {
-    /// Load the DFlash drafter from a model directory (config.json + model.safetensors).
-    /// `max_pos` sizes the rope tables (must cover the largest block position the probe feeds).
+    /// Load the DFlash drafter in exact BF16 mode (probe/oracle path).
     pub fn load_from_dir(dir: &Path, max_pos: usize) -> Result<Self> {
+        Self::load_from_dir_ex(dir, max_pos, None, false)
+    }
+
+    /// Load the DFlash drafter with optional shared `CudaDevice` and load-time NVFP4-MMA weight
+    /// quantization + fused `gate_up` (serving fast path).
+    pub fn load_from_dir_ex(
+        dir: &Path,
+        max_pos: usize,
+        shared_dev: Option<Arc<CudaDevice>>,
+        quant_nvfp4: bool,
+    ) -> Result<Self> {
         let cfg = DflashCfg::load(dir)?;
         let (h, n_layers, nh, nkv, hd, inter, vocab) =
             (cfg.h, cfg.n_layers, cfg.nh, cfg.nkv, cfg.hd, cfg.inter, cfg.vocab);
@@ -406,21 +453,27 @@ impl DflashDrafter {
         let raw = std::fs::read(&sf_path).with_context(|| format!("read {}", sf_path.display()))?;
         let st = SafeTensors::deserialize(&raw).context("deserialize model.safetensors")?;
 
-        let dev = CudaDevice::new(0)?;
+        let dev = match shared_dev {
+            Some(d) => d,
+            None => CudaDevice::new(crate::tp::cuda_device_ordinal())?,
+        };
         let stream = fork_blocking_stream(&dev);
         let blas = CudaBlas::new(dev.clone())?;
         unsafe { blas.set_stream(Some(&stream))?; }
 
         // Load the batch kernels this module uses (gpu_batch.ptx, verified against this binary).
+        // Use a dedicated module name (`dflash_batch`) so loading on a shared `GpuModel` device
+        // never collides with `gpu_batch` already loaded by `GpuModel`.
         let bptx = Ptx::from_src(crate::ptx_embed::GPU_BATCH);
         let bfnames = ["write_kv_prefill", "write_kv_b", "add_residual_b", "silu_mul_b",
+            "moe_silu_bf16_b", "gemm_mma_fp4_b", "dequant_fp4_tiled_b",
             "embed_gather_b", "gemm_binv_b", "gemm_binv_f32_b", "kernel_build_id"];
-        dev.load_ptx(bptx, "gpu_batch", &bfnames)?;
-        crate::gpu::GpuModel::assert_kernel_build_id(&dev, "gpu_batch")?;
+        dev.load_ptx(bptx, "dflash_batch", &bfnames)?;
+        crate::gpu::GpuModel::assert_kernel_build_id(&dev, "dflash_batch")?;
         let mut bk = HashMap::new();
         for n in bfnames {
-            bk.insert(n.to_string(), dev.get_func("gpu_batch", n)
-                .with_context(|| format!("gpu_batch.{n} not in ptx"))?);
+            bk.insert(n.to_string(), dev.get_func("dflash_batch", n)
+                .with_context(|| format!("dflash_batch.{n} not in ptx"))?);
         }
         // The DFlash-specific kernels (src/ptx/gpu_dflash.ptx): reference-exact bf16 rounding.
         let dptx = Ptx::from_src(crate::ptx_embed::GPU_DFLASH);
@@ -446,11 +499,46 @@ impl DflashDrafter {
                 .with_context(|| format!("gpu_dflash.{n} not in ptx"))?);
         }
 
-        let tensor = |name: &str| -> Result<CudaSlice<bf16>> {
+        let use_nvfp4 = quant_nvfp4
+            && h % 32 == 0
+            && (nctx * h) % 32 == 0
+            && (nh * hd) % 32 == 0
+            && (nkv * hd) % 32 == 0
+            && inter % 32 == 0;
+        if use_nvfp4 {
+            crate::quant::set_repack_threading(true);
+        }
+        let load_t0 = std::time::Instant::now();
+
+        let tensor_host = |name: &str| -> Result<Vec<bf16>> {
             let view = st.tensor(name).with_context(|| format!("missing tensor {name}"))?;
             assert_eq!(view.dtype(), safetensors::Dtype::BF16, "{name} not BF16");
-            let data = bf16_slice(view.data()).to_vec();
+            Ok(bf16_slice(view.data()).to_vec())
+        };
+        let tensor_bf16 = |name: &str| -> Result<CudaSlice<bf16>> {
+            let data = tensor_host(name)?;
             Ok(dev.htod_sync_copy(&data).with_context(|| format!("upload {name}"))?)
+        };
+        let quant_linear = |host: &[bf16], m: usize, k: usize, name: &str| -> Result<DflashNvfp4> {
+            assert_eq!(host.len(), m * k, "{name} shape mismatch: {} != {m}*{k}", host.len());
+            let q = crate::quant::quantize_nvfp4_46mse_bf16(host, m, k);
+            let (wt, st_b) = crate::quant::repack_nvfp4_mma(&q.qweight, &q.scales, m, k);
+            let gs = vec![1.0f32 / q.global_scale; m / 16];
+            Ok(DflashNvfp4 {
+                wt: dev.htod_sync_copy(&wt).with_context(|| format!("upload {name}.wt"))?,
+                st: dev.htod_sync_copy(&st_b).with_context(|| format!("upload {name}.st"))?,
+                gs: dev.htod_sync_copy(&gs).with_context(|| format!("upload {name}.gs"))?,
+                m,
+                k,
+            })
+        };
+        let linear = |name: &str, m: usize, k: usize| -> Result<Df1W> {
+            let host = tensor_host(name)?;
+            if use_nvfp4 {
+                Ok(Df1W::Nvfp4(quant_linear(&host, m, k, name)?))
+            } else {
+                Ok(Df1W::Bf16(dev.htod_sync_copy(&host).with_context(|| format!("upload {name}"))?))
+            }
         };
         let norm_f32 = |name: &str, n: usize| -> Result<CudaSlice<f32>> {
             let view = st.tensor(name).with_context(|| format!("missing tensor {name}"))?;
@@ -470,33 +558,79 @@ impl DflashDrafter {
         // `forward_step` refuses loudly when neither the checkpoint nor the caller supplies one
         // (a silently wrong gather is exactly the mxfp4-permuted-embed class of bug, AGENTS §3).
         let embed = if st.tensor("embed_tokens.weight").is_ok() {
-            tensor("embed_tokens.weight")?
+            tensor_bf16("embed_tokens.weight")?
         } else {
             eprintln!("[dflash] artifact has no embed_tokens.weight — the caller MUST pass the \
                        target's embed as the noise source (the serving lane always does)");
             dev.alloc_zeros::<bf16>(1)?
         };
-        let fc = tensor("fc.weight")?;
+        let fc = linear("fc.weight", h, nctx * h)?;
         let hidden_norm = norm_f32("hidden_norm.weight", h)?;
         let norm = norm_f32("norm.weight", h)?;
         let mut layers = Vec::with_capacity(n_layers);
         for i in 0..n_layers {
             let lp = format!("layers.{i}");
+            let (gate_up, gate_proj, up_proj) = if use_nvfp4 {
+                // Quantize gate and up independently so each keeps its own exact global_scale per
+                // 16-row tile, then tile-concatenate into one fused [2*inter, h] NVFP4-MMA weight.
+                let gh = tensor_host(&format!("{lp}.mlp.gate_proj.weight"))?;
+                let uh = tensor_host(&format!("{lp}.mlp.up_proj.weight"))?;
+                let qg = crate::quant::quantize_nvfp4_46mse_bf16(&gh, inter, h);
+                let qu = crate::quant::quantize_nvfp4_46mse_bf16(&uh, inter, h);
+                let (mut wt, mut st_b) = crate::quant::repack_nvfp4_mma(&qg.qweight, &qg.scales, inter, h);
+                let (wt_u, st_u) = crate::quant::repack_nvfp4_mma(&qu.qweight, &qu.scales, inter, h);
+                wt.extend_from_slice(&wt_u);
+                st_b.extend_from_slice(&st_u);
+                let mut gs = vec![1.0f32 / qg.global_scale; inter / 16];
+                gs.extend(std::iter::repeat(1.0f32 / qu.global_scale).take(inter / 16));
+                let fused = DflashNvfp4 {
+                    wt: dev.htod_sync_copy(&wt).with_context(|| format!("upload {lp}.gate_up.wt"))?,
+                    st: dev.htod_sync_copy(&st_b).with_context(|| format!("upload {lp}.gate_up.st"))?,
+                    gs: dev.htod_sync_copy(&gs).with_context(|| format!("upload {lp}.gate_up.gs"))?,
+                    m: 2 * inter,
+                    k: h,
+                };
+                (Some(fused), None, None)
+            } else {
+                (
+                    None,
+                    Some(linear(&format!("{lp}.mlp.gate_proj.weight"), inter, h)?),
+                    Some(linear(&format!("{lp}.mlp.up_proj.weight"), inter, h)?),
+                )
+            };
             layers.push(DflashLayer {
                 input_ln: norm_f32(&format!("{lp}.input_layernorm.weight"), h)?,
                 post_ln: norm_f32(&format!("{lp}.post_attention_layernorm.weight"), h)?,
                 q_norm: norm_f32(&format!("{lp}.self_attn.q_norm.weight"), hd)?,
                 k_norm: norm_f32(&format!("{lp}.self_attn.k_norm.weight"), hd)?,
-                q_proj: tensor(&format!("{lp}.self_attn.q_proj.weight"))?,
-                k_proj: tensor(&format!("{lp}.self_attn.k_proj.weight"))?,
-                v_proj: tensor(&format!("{lp}.self_attn.v_proj.weight"))?,
-                o_proj: tensor(&format!("{lp}.self_attn.o_proj.weight"))?,
-                gate_proj: tensor(&format!("{lp}.mlp.gate_proj.weight"))?,
-                up_proj: tensor(&format!("{lp}.mlp.up_proj.weight"))?,
-                down_proj: tensor(&format!("{lp}.mlp.down_proj.weight"))?,
+                q_proj: linear(&format!("{lp}.self_attn.q_proj.weight"), nh * hd, h)?,
+                k_proj: linear(&format!("{lp}.self_attn.k_proj.weight"), nkv * hd, h)?,
+                v_proj: linear(&format!("{lp}.self_attn.v_proj.weight"), nkv * hd, h)?,
+                o_proj: linear(&format!("{lp}.self_attn.o_proj.weight"), h, nh * hd)?,
+                gate_up,
+                gate_proj,
+                up_proj,
+                down_proj: linear(&format!("{lp}.mlp.down_proj.weight"), h, inter)?,
             });
         }
+        if use_nvfp4 {
+            crate::reprintln!("[dflash] quantized {n_layers}-layer drafter to NVFP4-MMA + fused gate_up in {:.2}s",
+                      load_t0.elapsed().as_secs_f32());
+        }
         dev.synchronize()?;
+
+        let mut ev_in: cudarc::driver::sys::CUevent = std::ptr::null_mut();
+        let mut ev_out: cudarc::driver::sys::CUevent = std::ptr::null_mut();
+        unsafe {
+            let flags = cudarc::driver::sys::CUevent_flags::CU_EVENT_DISABLE_TIMING as u32;
+            let r1 = cudarc::driver::sys::cuEventCreate(&mut ev_in, flags);
+            let r2 = cudarc::driver::sys::cuEventCreate(&mut ev_out, flags);
+            anyhow::ensure!(
+                r1 == cudarc::driver::sys::CUresult::CUDA_SUCCESS
+                    && r2 == cudarc::driver::sys::CUresult::CUDA_SUCCESS,
+                "dflash cuEventCreate failed: {r1:?} {r2:?}"
+            );
+        }
 
         let mut s = Self {
             dev: dev.clone(),
@@ -514,6 +648,10 @@ impl DflashDrafter {
             toks_dev: dev.alloc_zeros::<i32>(MAX_BLOCK)?,
             write_pos: dev.alloc_zeros::<i32>(MAX_BLOCK)?,
             slot_ids: dev.alloc_zeros::<i32>(MAX_BLOCK)?,
+            argmax_ids: dev.alloc_zeros::<i32>(MAX_BLOCK)?,
+            ev_in,
+            ev_out,
+            nvfp4_mode: use_nvfp4,
             h, nh, nkv, hd, inter, vocab, rdim, rms_eps, rope_theta, mask_token_id,
             block, nctx, tap_layers: cfg.tap_layers.clone(), sliding: cfg.sliding.clone(),
             sliding_window: cfg.sliding_window,
@@ -521,6 +659,33 @@ impl DflashDrafter {
         };
         s.ensure_rope(max_pos.max(1024))?;
         Ok(s)
+    }
+
+    #[inline]
+    pub fn is_nvfp4(&self) -> bool { self.nvfp4_mode }
+
+    /// GPU-only cross-stream ordering: make `self.stream` wait for all prior work on `src_stream`
+    /// without stalling the CPU.
+    pub fn stream_wait_on(&self, src_stream: cudarc::driver::sys::CUstream) {
+        unsafe {
+            let r1 = cudarc::driver::sys::cuEventRecord(self.ev_in, src_stream);
+            let r2 = cudarc::driver::sys::cuStreamWaitEvent(self.stream.stream, self.ev_in, 0);
+            assert!(r1 == cudarc::driver::sys::CUresult::CUDA_SUCCESS
+                && r2 == cudarc::driver::sys::CUresult::CUDA_SUCCESS,
+                "dflash stream_wait_on failed: {r1:?} {r2:?}");
+        }
+    }
+
+    /// GPU-only cross-stream ordering: make `dst_stream` wait for all prior work on `self.stream`
+    /// without stalling the CPU.
+    pub fn record_done_for(&self, dst_stream: cudarc::driver::sys::CUstream) {
+        unsafe {
+            let r1 = cudarc::driver::sys::cuEventRecord(self.ev_out, self.stream.stream);
+            let r2 = cudarc::driver::sys::cuStreamWaitEvent(dst_stream, self.ev_out, 0);
+            assert!(r1 == cudarc::driver::sys::CUresult::CUDA_SUCCESS
+                && r2 == cudarc::driver::sys::CUresult::CUDA_SUCCESS,
+                "dflash record_done_for failed: {r1:?} {r2:?}");
+        }
     }
 
     /// (Re)build the cos/sin rope tables so they cover `max_pos` positions (theta, hd 128).
@@ -558,22 +723,52 @@ impl DflashDrafter {
         Ok(())
     }
 
-    /// bf16 GEMM: out[outn, batch] = W[outn, inn] @ x[inn, batch] (all col-major except W row-major).
-    /// batch <= 2 → the deterministic `gemm_binv_b`; larger → cuBLAS (same dispatch as gemm_act).
-    fn gemm<X: DevicePtr<bf16>>(&self, w: &CudaSlice<bf16>, x: &X, out: &mut CudaSlice<bf16>,
-            inn: usize, outn: usize, batch: usize) {
-        if batch <= 2 {
-            let smem = (batch * 256 * 4) as u32;
-            dlaunch!(self, "gemm_binv_b", (outn as u32, 1, 1), (256, 1, 1), smem,
-                (d(out), d(w), *x.device_ptr() as u64, outn as i32, inn as i32, batch as i32));
+    /// Linear GEMM: out[outn, batch] = W[outn, inn] @ x[inn, batch] (col-major acts, row-major W).
+    /// Supports both exact BF16 (probe path) and NVFP4-MMA (`gemm_mma_fp4_b` for `batch <= 64`,
+    /// `dequant_fp4_tiled_b` + cuBLAS for wider prompt-prime batches).
+    fn gemm_nvfp4<X: DevicePtr<bf16>>(&self, pool: &mut Pool, nw: &DflashNvfp4, x: &X,
+                                      out: &mut CudaSlice<bf16>, inn: usize, outn: usize, batch: usize) {
+        if batch <= crate::gpu::MAX_VERIFY {
+            let gx = (outn / 16).min(288) as u32;
+            let gy = batch.div_ceil(16) as u32;
+            dlaunch!(self, "gemm_mma_fp4_b", (gx, gy, 1), (256, 1, 1), 0,
+                (d(out), d(&nw.wt), d(&nw.st), d(&nw.gs), *x.device_ptr() as u64,
+                 outn as i32, inn as i32, batch as i32, 0u64, 0i32));
         } else {
+            let tmp = pool.get_bf16(outn * inn);
+            let g = ((outn * inn) + 255) / 256;
+            dlaunch!(self, "dequant_fp4_tiled_b", (g as u32, 1, 1), (256, 1, 1), 0,
+                (d(&tmp), d(&nw.wt), d(&nw.st), d(&nw.gs), outn as i32, inn as i32));
             let cfg = GemmConfig::<bf16> {
                 transa: OP::CUBLAS_OP_T, transb: OP::CUBLAS_OP_N,
                 m: outn as i32, n: batch as i32, k: inn as i32,
                 alpha: bf16::from_f32(1.0), lda: inn as i32,
                 ldb: inn as i32, beta: bf16::from_f32(0.0), ldc: outn as i32,
             };
-            unsafe { self.blas.gemm(cfg, w, x, out).expect("dflash gemm"); }
+            unsafe { self.blas.gemm(cfg, &tmp, x, out).expect("dflash fp4 dequant gemm"); }
+            pool.release_bf16(tmp, outn * inn);
+        }
+    }
+
+    fn gemm<X: DevicePtr<bf16>>(&self, pool: &mut Pool, w: &Df1W, x: &X, out: &mut CudaSlice<bf16>,
+            inn: usize, outn: usize, batch: usize) {
+        match w {
+            Df1W::Nvfp4(nw) => self.gemm_nvfp4(pool, nw, x, out, inn, outn, batch),
+            Df1W::Bf16(wb) => {
+                if batch <= 2 {
+                    let smem = (batch * 256 * 4) as u32;
+                    dlaunch!(self, "gemm_binv_b", (outn as u32, 1, 1), (256, 1, 1), smem,
+                        (d(out), d(wb), *x.device_ptr() as u64, outn as i32, inn as i32, batch as i32));
+                } else {
+                    let cfg = GemmConfig::<bf16> {
+                        transa: OP::CUBLAS_OP_T, transb: OP::CUBLAS_OP_N,
+                        m: outn as i32, n: batch as i32, k: inn as i32,
+                        alpha: bf16::from_f32(1.0), lda: inn as i32,
+                        ldb: inn as i32, beta: bf16::from_f32(0.0), ldc: outn as i32,
+                    };
+                    unsafe { self.blas.gemm(cfg, wb, x, out).expect("dflash gemm"); }
+                }
+            }
         }
     }
 
@@ -632,15 +827,23 @@ impl DflashDrafter {
         }
 
         // ---- conditioning: hidden_norm(fc(target_hidden)) — once, shared by all layers ----
-        let mut ctx_cond = pool.get_bf16(h * ctx_len);
-        self.gemm(&self.fc, ctx, &mut ctx_cond, self.nctx * h, h, ctx_len);
-        let cc = d(&ctx_cond);
-        self.rmsnorm(cc, cc, &self.hidden_norm, 1, h, ctx_len);
+        // `ctx_len == 0` occurs on a 100% verbatim prefix-cache carry hit where DflashKv rows
+        // `[0..ctx_row0)` are already populated: skip all ctx projection/norm/rope/KV-write work.
+        let mut ctx_cond = if ctx_len > 0 {
+            let mut cc_buf = pool.get_bf16(h * ctx_len);
+            self.gemm(pool, &self.fc, ctx, &mut cc_buf, self.nctx * h, h, ctx_len);
+            let cc = d(&cc_buf);
+            self.rmsnorm(cc, cc, &self.hidden_norm, 1, h, ctx_len);
+            Some(cc_buf)
+        } else {
+            None
+        };
 
         // ---- noise embedding: the block's tokens (the TARGET's embed when the loop passes it) ----
         let hidden = pool.get_bf16(h * q);
         if let Some(nb) = noise_block {
-            assert_eq!(nb.len(), h * q, "dflash noise block must be [h, block]");
+            assert!(nb.len() >= h * q,
+                "dflash noise block too small: {} < [h, block] ({})", nb.len(), h * q);
             unsafe {
                 let r = cudarc::driver::sys::cuMemcpyDtoDAsync_v2(
                     d(&hidden), *nb.device_ptr() as u64, h * q * 2, self.stream.stream);
@@ -664,11 +867,12 @@ impl DflashDrafter {
         let mut attn = pool.get_bf16(nh * hd * q);
         let mut attn_out = pool.get_bf16(h * q);
         let mut gate = pool.get_bf16(inter * q);
-        let mut up = pool.get_bf16(inter * q);
+        let mut up = if self.nvfp4_mode { None } else { Some(pool.get_bf16(inter * q)) };
+        let mut gu_buf = if self.nvfp4_mode { Some(pool.get_bf16(2 * inter * q)) } else { None };
         let mut mlp_out = pool.get_bf16(h * q);
-        // ctx-sized scratch.
-        let mut k_ctx = pool.get_bf16(nkv * hd * ctx_len);
-        let mut v_ctx = pool.get_bf16(nkv * hd * ctx_len);
+        // ctx-sized scratch (only allocated when appending ctx_len > 0 columns).
+        let mut k_ctx = if ctx_len > 0 { Some(pool.get_bf16(nkv * hd * ctx_len)) } else { None };
+        let mut v_ctx = if ctx_len > 0 { Some(pool.get_bf16(nkv * hd * ctx_len)) } else { None };
 
         // --dflash-debug: dump intermediates as f32 for the golden comparison.
         let dbg = crate::opts::var(crate::opt!("dflash-debug")).is_ok();
@@ -681,7 +885,10 @@ impl DflashDrafter {
                 for x in v { f.write_all(&x.to_le_bytes()).unwrap(); }
             }
         };
-        if dbg { dump("ctx_cond", &ctx_cond, h * ctx_len); dump("block", &hidden, h * q); }
+        if dbg {
+            if let Some(cc) = &ctx_cond { dump("ctx_cond", cc, h * ctx_len); }
+            dump("block", &hidden, h * q);
+        }
         if dbg {
             // dump the cos/sin table rows [pos_start, pos_start+8)
             for (tag, t) in [("cos", &self.cos_table), ("sin", &self.sin_table)] {
@@ -711,11 +918,14 @@ impl DflashDrafter {
         for (li, layer) in self.layers.iter().enumerate() {
             self.rmsnorm(d(&mut normed), d(&hidden), &layer.input_ln, 1, h, q);
             // q / k_noise / v_noise from the block hidden; k_ctx / v_ctx from the conditioning.
-            self.gemm(&layer.q_proj, &normed, &mut q_raw, h, nh * hd, q);
-            self.gemm(&layer.k_proj, &normed, &mut kn_raw, h, nkv * hd, q);
-            self.gemm(&layer.v_proj, &normed, &mut v_noise, h, nkv * hd, q);
-            self.gemm(&layer.k_proj, &ctx_cond, &mut k_ctx, h, nkv * hd, ctx_len);
-            self.gemm(&layer.v_proj, &ctx_cond, &mut v_ctx, h, nkv * hd, ctx_len);
+            self.gemm(pool, &layer.q_proj, &normed, &mut q_raw, h, nh * hd, q);
+            self.gemm(pool, &layer.k_proj, &normed, &mut kn_raw, h, nkv * hd, q);
+            self.gemm(pool, &layer.v_proj, &normed, &mut v_noise, h, nkv * hd, q);
+            if ctx_len > 0 {
+                let cc = ctx_cond.as_ref().unwrap();
+                self.gemm(pool, &layer.k_proj, cc, k_ctx.as_mut().unwrap(), h, nkv * hd, ctx_len);
+                self.gemm(pool, &layer.v_proj, cc, v_ctx.as_mut().unwrap(), h, nkv * hd, ctx_len);
+            }
             if dbg { dump(&format!("normed_{li}"), &normed, h * q); }
             if dbg { dump(&format!("qraw_{li}"), &q_raw, nh * hd * q); }
             if dbg { dump(&format!("knraw_{li}"), &kn_raw, nkv * hd * q); }
@@ -723,27 +933,34 @@ impl DflashDrafter {
             self.rmsnorm(d(&mut qb), d(&q_raw), &layer.q_norm, nh, hd, q);
             self.rmsnorm(d(&mut k_noise), d(&kn_raw), &layer.k_norm, nkv, hd, q);
             if dbg { dump(&format!("qnorm_{li}"), &qb, nh * hd * q); }
-            self.rmsnorm(d(&mut k_ctx), d(&k_ctx), &layer.k_norm, nkv, hd, ctx_len);
+            if let Some(kc) = k_ctx.as_mut() {
+                self.rmsnorm(d(kc), d(kc), &layer.k_norm, nkv, hd, ctx_len);
+            }
             if dbg {
                 dump(&format!("knn_{li}"), &k_noise, nkv * hd * q);
-                dump(&format!("kcn_{li}"), &k_ctx, nkv * hd * ctx_len);
+                if let Some(kc) = &k_ctx { dump(&format!("kcn_{li}"), kc, nkv * hd * ctx_len); }
             }
             dlaunch!(self, "dflash_rope_b", grid(q * nh * (self.rdim / 2)), (256, 1, 1), 0,
                 (d(&qb), cos0 + block_off, sin0 + block_off, nh as i32, hd as i32, self.rdim as i32, q as i32));
             dlaunch!(self, "dflash_rope_b", grid(q * nkv * (self.rdim / 2)), (256, 1, 1), 0,
                 (d(&k_noise), cos0 + block_off, sin0 + block_off, nkv as i32, hd as i32, self.rdim as i32, q as i32));
-            dlaunch!(self, "dflash_rope_b", grid(ctx_len * nkv * (self.rdim / 2)), (256, 1, 1), 0,
-                (d(&k_ctx), cos0 + ctx_off, sin0 + ctx_off, nkv as i32, hd as i32, self.rdim as i32, ctx_len as i32));
+            if let Some(kc) = &k_ctx {
+                dlaunch!(self, "dflash_rope_b", grid(ctx_len * nkv * (self.rdim / 2)), (256, 1, 1), 0,
+                    (d(kc), cos0 + ctx_off, sin0 + ctx_off, nkv as i32, hd as i32, self.rdim as i32, ctx_len as i32));
+            }
             if dbg {
                 dump(&format!("q_{li}"), &qb, nh * hd * q);
                 dump(&format!("kn_{li}"), &k_noise, nkv * hd * q);
-                dump(&format!("kc_{li}"), &k_ctx, nkv * hd * ctx_len);
+                if let Some(kc) = &k_ctx { dump(&format!("kc_{li}"), kc, nkv * hd * ctx_len); }
                 dump(&format!("v_{li}"), &v_noise, nkv * hd * q);
             }
-            // KV: ctx at rows 0..L-1, block at rows L..L+7 (rank space).
-            dlaunch!(self, "write_kv_prefill", grid(ctx_len * nkv * hd), (256, 1, 1), 0,
-                (d(&kv.k_cache[li]), d(&kv.v_cache[li]), d(&k_ctx), d(&v_ctx),
-                 stride as i32, nkv as i32, hd as i32, ctx_len as i32, ctx_row0 as i32));
+            // KV: ctx at rows [ctx_row0, ctx_row0+ctx_len), block at rows [pos_start, pos_start+q).
+            if ctx_len > 0 {
+                dlaunch!(self, "write_kv_prefill", grid(ctx_len * nkv * hd), (256, 1, 1), 0,
+                    (d(&kv.k_cache[li]), d(&kv.v_cache[li]),
+                     d(k_ctx.as_ref().unwrap()), d(v_ctx.as_ref().unwrap()),
+                     stride as i32, nkv as i32, hd as i32, ctx_len as i32, ctx_row0 as i32));
+            }
             dlaunch!(self, "write_kv_b", grid(q * nkv * hd), (256, 1, 1), 0,
                 (d(&kv.k_cache[li]), d(&kv.v_cache[li]), d(&k_noise), d(&v_noise),
                  *self.write_pos.device_ptr() as u64, stride as i32, nkv as i32, hd as i32, q as i32,
@@ -815,16 +1032,24 @@ impl DflashDrafter {
             }
             if dbg { dump(&format!("attn_{li}"), &attn, nh * hd * q); }
             // o_proj → residual → post-attention norm → swiglu MLP → residual.
-            self.gemm(&layer.o_proj, &attn, &mut attn_out, nh * hd, h, q);
+            self.gemm(pool, &layer.o_proj, &attn, &mut attn_out, nh * hd, h, q);
             if dbg { dump(&format!("attnout_{li}"), &attn_out, h * q); }
             dlaunch!(self, "add_residual_b", grid(h * q), (256, 1, 1), 0,
                 (d(&hidden), d(&hidden), d(&attn_out), (h * q) as i32));
             self.rmsnorm(d(&mut normed), d(&hidden), &layer.post_ln, 1, h, q);
-            self.gemm(&layer.gate_proj, &normed, &mut gate, h, inter, q);
-            self.gemm(&layer.up_proj, &normed, &mut up, h, inter, q);
-            dlaunch!(self, "silu_mul_b", grid(inter * q), (256, 1, 1), 0,
-                (d(&gate), d(&gate), d(&up), (inter * q) as i32));
-            self.gemm(&layer.down_proj, &gate, &mut mlp_out, inter, h, q);
+            if let Some(gu) = &layer.gate_up {
+                let gu_out = gu_buf.as_mut().unwrap();
+                self.gemm_nvfp4(pool, gu, &normed, gu_out, h, 2 * inter, q);
+                dlaunch!(self, "moe_silu_bf16_b", grid(inter * q), (256, 1, 1), 0,
+                    (d(&gate), d(gu_out), inter as i32, q as i32, 0u64, 0i32));
+            } else {
+                let up_b = up.as_mut().unwrap();
+                self.gemm(pool, layer.gate_proj.as_ref().unwrap(), &normed, &mut gate, h, inter, q);
+                self.gemm(pool, layer.up_proj.as_ref().unwrap(), &normed, up_b, h, inter, q);
+                dlaunch!(self, "silu_mul_b", grid(inter * q), (256, 1, 1), 0,
+                    (d(&gate), d(&gate), d(up_b), (inter * q) as i32));
+            }
+            self.gemm(pool, &layer.down_proj, &gate, &mut mlp_out, inter, h, q);
             dlaunch!(self, "add_residual_b", grid(h * q), (256, 1, 1), 0,
                 (d(&hidden), d(&hidden), d(&mlp_out), (h * q) as i32));
             if dbg { dump(&format!("layer{li}_hidden"), &hidden, h * q); }
@@ -838,19 +1063,22 @@ impl DflashDrafter {
                  let mut f = std::io::BufWriter::new(std::fs::File::create("/tmp/dflash_final_normed.bin").unwrap());
                  use std::io::Write; for x in v { f.write_all(&x.to_le_bytes()).unwrap(); } }
 
-        pool.release_bf16(ctx_cond, h * ctx_len);
+        if let Some(cc) = ctx_cond { pool.release_bf16(cc, h * ctx_len); }
         pool.release_bf16(hidden, h * q);
         pool.release_bf16(normed, h * q);
         pool.release_bf16(qb, nh * hd * q);
         pool.release_bf16(k_noise, nkv * hd * q);
         pool.release_bf16(v_noise, nkv * hd * q);
+        pool.release_bf16(q_raw, nh * hd * q);
+        pool.release_bf16(kn_raw, nkv * hd * q);
         pool.release_bf16(attn, nh * hd * q);
         pool.release_bf16(attn_out, h * q);
         pool.release_bf16(gate, inter * q);
-        pool.release_bf16(up, inter * q);
+        if let Some(u) = up { pool.release_bf16(u, inter * q); }
+        if let Some(g) = gu_buf { pool.release_bf16(g, 2 * inter * q); }
         pool.release_bf16(mlp_out, h * q);
-        pool.release_bf16(k_ctx, nkv * hd * ctx_len);
-        pool.release_bf16(v_ctx, nkv * hd * ctx_len);
+        if let Some(kc) = k_ctx { pool.release_bf16(kc, nkv * hd * ctx_len); }
+        if let Some(vc) = v_ctx { pool.release_bf16(vc, nkv * hd * ctx_len); }
         Ok(())
     }
 

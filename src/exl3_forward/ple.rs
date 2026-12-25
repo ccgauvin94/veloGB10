@@ -790,20 +790,15 @@ impl PleDev {
         self.prefetch_rows(&uids);
     }
 
-    /// `prefetch_h3s` split over up to `nt` scoped threads (each advise call is independent; at most one
-    /// thread per 64 histories so short chunks stay on the calling thread). Workers re-pin to the worker
-    /// CPU mask, as in `rows_par`.
+    /// `prefetch_h3s` split over the persistent big-core worker pool (each advise call is
+    /// independent; short chunks stay inline on the calling thread).
     pub(super) fn prefetch_h3s_par(&self, h3s: &[[i32; 3]], nt: usize) {
         if self.ram.get().is_some() || h3s.is_empty() { return; }
         let nt = nt.min(h3s.len().div_ceil(64)).max(1);
         if nt <= 1 { return self.prefetch_h3s(h3s); }
-        let per = h3s.len().div_ceil(nt);
-        // Re-pin to the worker mask like rows_par: a pinned scheduler thread (TP serve) would otherwise
-        // confine every spawned prefetch thread to its own core.
-        std::thread::scope(|s| {
-            for c in h3s.chunks(per) {
-                s.spawn(move || { crate::cpu_affinity::pin_worker(); self.prefetch_h3s(c) });
-            }
+        let chunk = h3s.len().div_ceil(nt * 2).max(32);
+        crate::host_pool::parallel_for(h3s.len(), chunk, |r0, r1| {
+            self.prefetch_h3s(&h3s[r0..r1]);
         });
     }
 
@@ -848,8 +843,33 @@ impl PleDev {
             Ok(())
         };
         // SSD-resident table: the gather is drive-latency-bound (two positioned reads per FP4L row), so more readers
-        // in flight; the RAM table is decode-bound (8 threads). Rows are independent: the split changes no bit.
-        let nt = if reference { 1 } else if self.ram.get().is_some() { (n / 32).clamp(1, 8) } else { (n / 16).clamp(1, 64) };
+        // in flight; the RAM table is decode-bound and uses the persistent big-core worker pool (zero OS thread
+        // creation per prefill chunk). Rows are independent: the split changes no bit.
+        if !reference && self.ram.get().is_some() {
+            if n < 32 {
+                return run(h3s, &mut out[..n * 2560]);
+            }
+            let out_ptr = crate::host_pool::SendMutPtr(out.as_mut_ptr());
+            let err_slot: parking_lot::Mutex<Option<anyhow::Error>> = parking_lot::Mutex::new(None);
+            let chunk = (n / 16).clamp(8, 64);
+            crate::host_pool::parallel_for(n, chunk, |r0, r1| {
+                if err_slot.lock().is_some() {
+                    return;
+                }
+                let slice = unsafe { out_ptr.slice_mut(r0 * 2560, (r1 - r0) * 2560) };
+                if let Err(e) = run(&h3s[r0..r1], slice) {
+                    let mut g = err_slot.lock();
+                    if g.is_none() {
+                        *g = Some(e);
+                    }
+                }
+            });
+            if let Some(e) = err_slot.into_inner() {
+                return Err(e);
+            }
+            return Ok(());
+        }
+        let nt = if reference { 1 } else { (n / 16).clamp(1, 64) };
         if nt <= 1 {
             return run(h3s, &mut out[..n * 2560]);
         }

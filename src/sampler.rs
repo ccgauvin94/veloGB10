@@ -54,10 +54,17 @@ pub fn gpu_top_k_capped(top_k: usize) -> bool {
     top_k == 0 || top_k > GPU_SAMPLE_K_MAX
 }
 
-/// Greedy argmax.
+#[inline]
+fn f32_cmp_nan_last(a: f32, b: f32) -> std::cmp::Ordering {
+    let aa = if a.is_nan() { f32::NEG_INFINITY } else { a };
+    let bb = if b.is_nan() { f32::NEG_INFINITY } else { b };
+    aa.total_cmp(&bb)
+}
+
+/// Greedy argmax (NaN-safe: NaN logits never panic and sort below finite logits).
 pub fn argmax(logits: &[f32]) -> u32 {
     logits.iter().enumerate()
-        .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
+        .max_by(|(ia, a), (ib, b)| f32_cmp_nan_last(**a, **b).then_with(|| ib.cmp(ia)))
         .map(|(idx, _)| idx as u32)
         .unwrap_or(0)
 }
@@ -83,17 +90,24 @@ pub fn sample_with_min_p(logits: &[f32], temperature: f32, top_k: usize, top_p: 
     let k = if top_k == 0 { v } else { top_k.min(v) };
     let mut indices: Vec<usize> = (0..v).collect();
     if k < v {
-        indices.select_nth_unstable_by(k, |&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
+        indices.select_nth_unstable_by(k, |&a, &b| f32_cmp_nan_last(logits[b], logits[a]));
     }
     // indices[0..k] are the top-k token indices
 
     // Temperature-scaled unnormalized weights over top-k (max weight == 1.0)
-    let max_logit = indices[..k].iter().map(|&i| logits[i] * inv_temp)
+    let max_logit = indices[..k]
+        .iter()
+        .map(|&i| {
+            let x = logits[i] * inv_temp;
+            if x.is_nan() { f32::NEG_INFINITY } else { x }
+        })
         .fold(f32::NEG_INFINITY, f32::max);
     let mut probs: Vec<(usize, f32)> = indices[..k].iter().map(|&i| {
-        (i, (logits[i] * inv_temp - max_logit).exp())
+        let x = logits[i] * inv_temp;
+        let w = if x.is_finite() && max_logit.is_finite() { (x - max_logit).exp() } else { 0.0 };
+        (i, w)
     }).collect();
-    probs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    probs.sort_by(|a, b| f32_cmp_nan_last(b.1, a.1).then_with(|| a.0.cmp(&b.0)));
 
     // min_p: drop tokens with p_i < min_p * p_max (since probs[0] == 1.0, weight < min_p); always keep index 0.
     let kept_len = if min_p > 0.0 {
@@ -115,8 +129,11 @@ pub fn sample_with_min_p(logits: &[f32], temperature: f32, top_k: usize, top_p: 
     }).unwrap_or(kept.len() - 1);
     let nucleus = &kept[..=cutoff];
 
-    // Renormalize and sample
+    // Renormalize and sample (NaN/zero safe)
     let nuc_sum: f32 = nucleus.iter().map(|(_, p)| *p).sum();
+    if !(nuc_sum > 0.0 && nuc_sum.is_finite()) {
+        return nucleus[0].0 as u32;
+    }
     let mut rng = rand::thread_rng();
     let r = rng.gen_range(0.0..nuc_sum);
     let mut acc = 0.0f32;
@@ -276,7 +293,13 @@ pub fn parse_min_p_and_penalties(v: &serde_json::Value) -> Result<(f32, f32, f32
         return Err("'repetition_penalty' must be > 0".into());
     }
     let freq = read("frequency_penalty", 0.0)?;
+    if !(-2.0..=2.0).contains(&freq) {
+        return Err("'frequency_penalty' must be in [-2, 2]".into());
+    }
     let pres = read("presence_penalty", 0.0)?;
+    if !(-2.0..=2.0).contains(&pres) {
+        return Err("'presence_penalty' must be in [-2, 2]".into());
+    }
     Ok((min_p, rep, freq, pres))
 }
 

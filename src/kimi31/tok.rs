@@ -57,7 +57,12 @@ pub struct Kimi31Tokenizer {
 
 impl Kimi31Tokenizer {
     pub fn load(dir: &Path) -> Result<Self> {
-        let stop_ids = vec![TOK_END_OF_MSG, TOK_EOS, TOK_EOT];
+        let mut stop_ids = vec![TOK_END_OF_MSG, TOK_EOS, TOK_EOT];
+        for id in crate::request_opts::load_eos_token_ids(dir, &[]) {
+            if !stop_ids.contains(&id) {
+                stop_ids.push(id);
+            }
+        }
         let tj = dir.join("tokenizer.json");
         if tj.is_file() {
             let tok = tokenizers::Tokenizer::from_file(&tj)
@@ -266,6 +271,25 @@ impl Kimi31Tokenizer {
                 }
                 Ok(String::from_utf8_lossy(&bytes).into_owned())
             }
+        }
+    }
+
+    /// Raw token bytes for OpenAI `logprobs.content[].bytes` (preserves partial UTF-8 BPE pieces).
+    pub fn token_bytes(&self, id: u32) -> Vec<u8> {
+        match &self.backend {
+            Backend::Tiktoken { decoder, special_dec, .. } => {
+                if let Some(b) = decoder.get(&id) {
+                    b.clone()
+                } else if let Some(sp) = special_dec.get(&id) {
+                    sp.as_bytes().to_vec()
+                } else {
+                    Vec::new()
+                }
+            }
+            Backend::HfFast(tok) => tok
+                .decode(&[id], false)
+                .map(|s| s.into_bytes())
+                .unwrap_or_default(),
         }
     }
 

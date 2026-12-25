@@ -34,6 +34,7 @@ pub const FNS: &[&str] = &[
     "g4_topk_topp_sample_ag",
     "g4_apply_penalties_sparse",
     "g4_apply_schema_mask",
+    "g4_log_softmax_stats_f32",
     // 20_rope_kv.cuh
     "g4_qkv_rope_kv_hd256",
     "g4_qkv_rope_kv_hd512",
@@ -41,6 +42,8 @@ pub const FNS: &[&str] = &[
     "g4_qkv_rope_kv_bf12_hd512",
     "g4_qkv_rope_kv_fp8_hd256",
     "g4_qkv_rope_kv_fp8_hd512",
+    "g4_qkv_rope_kv_nvfp4_hd256",
+    "g4_qkv_rope_kv_nvfp4_hd512",
     "g4_ulysses_pack_heads_bf16",
     "g4_ulysses_unpack_heads_bf16",
     // 30_attn.cuh
@@ -56,6 +59,10 @@ pub const FNS: &[&str] = &[
     "g4_attn_dec_fp8_hd512",
     "g4_attn_dec_tc_fp8_hd256",
     "g4_attn_dec_tc_fp8_hd512",
+    "g4_attn_dec_nvfp4_hd256",
+    "g4_attn_dec_nvfp4_hd512",
+    "g4_attn_dec_tc_nvfp4_hd256",
+    "g4_attn_dec_tc_nvfp4_hd512",
     "g4_attn_combine_hd256",
     "g4_attn_combine_hd512",
     "g4_attn_prefill_hd256",
@@ -72,6 +79,11 @@ pub const FNS: &[&str] = &[
     "g4_attn_prefill_tc_fp8_hd256",
     "g4_attn_prefill_tc_fp8_hd512",
     "g4_attn_prefill_tc_fp8_hd512_sb",
+    "g4_attn_prefill_nvfp4_hd256",
+    "g4_attn_prefill_nvfp4_hd512",
+    "g4_attn_prefill_tc_nvfp4_hd256",
+    "g4_attn_prefill_tc_nvfp4_hd512",
+    "g4_attn_prefill_tc_nvfp4_hd512_sb",
     // 40_dflash.cuh
     "g4_dflash_tap_store",
     "g4_dflash_silu_mul",
@@ -122,6 +134,12 @@ pub const FNS: &[&str] = &[
     "g4_moe_pf_gemm_gu_bf16",
     "g4_moe_pf_gemm_dn",
     "g4_moe_combine_post_norm_scalar",
+    "g4_nv4_tier_doorbell",
+    // 80_bf12.cuh
+    "g4_bf12_gemm_dec_g1",
+    "g4_bf12_gemm_dec_g2",
+    "g4_bf12_gemm_dec_g4",
+    "g4_bf12_dequant_rows",
 ];
 
 /// Mirror of `G4Nvfp4GroupArgs` in `kernels/gpu_gemma4/60_nvfp4.cuh`.
@@ -262,6 +280,10 @@ impl G4Kernels {
             ("g4_attn_prefill_tc_fp8_hd512", 73_728i32),
             ("g4_attn_prefill_tc_fp8_hd512_sb", 73_728i32),
             ("g4_attn_dec_tc_fp8_hd512", 65_536i32),
+            ("g4_attn_prefill_tc_nvfp4_hd256", 28_672i32),
+            ("g4_attn_prefill_tc_nvfp4_hd512", 73_728i32),
+            ("g4_attn_prefill_tc_nvfp4_hd512_sb", 73_728i32),
+            ("g4_attn_dec_tc_nvfp4_hd512", 65_536i32),
             ("g4_nvfp4_gemm_prefill", 49_152i32),
             ("g4_nvfp4_gemm_prefill_bf16", 49_152i32),
             ("g4_moe_pf_gemm_gu_bf16", 49_152i32),
@@ -458,10 +480,53 @@ impl G4Kernels {
         n_out: usize,
         k_dim: usize,
     ) -> Result<()> {
+        self.bf16_gemm_ldc(x_bf16_ptr, w_bf16_ptr, y_f32_ptr, rows, n_out, k_dim, n_out)
+    }
+
+    /// Tensor Core BF16×BF16 -> F32 GEMM writing into a row-major output slice of stride `ldc >= n_out`
+    /// (used for bounded-scratch strip-mined wide prefill of lossless `bf12` weights).
+    #[allow(clippy::too_many_arguments)]
+    pub fn bf16_gemm_ldc(
+        &self,
+        x_bf16_ptr: u64,
+        w_bf16_ptr: u64,
+        y_f32_ptr: u64,
+        rows: usize,
+        n_out: usize,
+        k_dim: usize,
+        ldc: usize,
+    ) -> Result<()> {
         use cudarc::cublas::sys::{
             cublasComputeType_t, cublasGemmAlgo_t, cublasOperation_t, cublasStatus_t, cudaDataType_t,
         };
         self.bind_ctx()?;
+        if crate::numerics::numerics_bitwise() {
+            use cudarc::cublaslt::sys as ltsys;
+            return crate::numerics::cublaslt_gemm_canonical(
+                self.stream.get(),
+                cublasOperation_t::CUBLAS_OP_T,
+                cublasOperation_t::CUBLAS_OP_N,
+                n_out as i32,
+                rows as i32,
+                k_dim as i32,
+                1.0,
+                w_bf16_ptr,
+                ltsys::cudaDataType_t::CUDA_R_16BF,
+                k_dim as i64,
+                0,
+                x_bf16_ptr,
+                ltsys::cudaDataType_t::CUDA_R_16BF,
+                k_dim as i64,
+                0,
+                0.0,
+                y_f32_ptr,
+                ltsys::cudaDataType_t::CUDA_R_32F,
+                ldc as i64,
+                0,
+                1,
+                ltsys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+            );
+        }
         let (alpha, beta) = (1.0f32, 0.0f32);
         let r = unsafe {
             cudarc::cublas::sys::cublasGemmEx(
@@ -481,14 +546,14 @@ impl G4Kernels {
                 &beta as *const f32 as *const _,
                 y_f32_ptr as *mut _,
                 cudaDataType_t::CUDA_R_32F,
-                n_out as i32,
+                ldc as i32,
                 cublasComputeType_t::CUBLAS_COMPUTE_32F,
                 cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
             )
         };
         ensure!(
             r == cublasStatus_t::CUBLAS_STATUS_SUCCESS,
-            "gpu_gemma4 cublasGemmEx ({rows}x{n_out}x{k_dim}): {r:?}"
+            "gpu_gemma4 cublasGemmEx ({rows}x{n_out}x{k_dim}, ldc={ldc}): {r:?}"
         );
         Ok(())
     }

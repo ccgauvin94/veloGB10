@@ -68,12 +68,22 @@ pub(super) fn lt_plan_build(handle: ltsys::cublasLtHandle_t, k: usize, n: usize,
         .map_err(|r| e("b_layout", r))?;
     let c_layout = lt::create_matrix_layout(bf, n as u64, m as u64, n as i64)
         .map_err(|r| e("c_layout", r))?;
-    let heur = lt::get_matmul_algo_heuristic(handle, desc,
-            a_layout, b_layout, c_layout, c_layout, pref)
-        .map_err(|r| e("heuristic (f16 wide-M)", r));
+    let algo = if crate::numerics::numerics_bitwise() {
+        crate::numerics::select_canonical_lt_algo(
+            handle, desc, a_layout, b_layout, c_layout,
+            ltsys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+            ltsys::cudaDataType_t::CUDA_R_32F,
+            bf, bf, bf,
+        ).map_err(|s| format!("cublasLt canonical (k={k} n={n} m={m} ta={ta}): {s}"))
+    } else {
+        lt::get_matmul_algo_heuristic(handle, desc,
+                a_layout, b_layout, c_layout, c_layout, pref)
+            .map(|h| h.algo)
+            .map_err(|r| e("heuristic (f16 wide-M)", r))
+    };
     // the preference only feeds the heuristic query (its result is a value copy)
     unsafe { let _ = lt::destroy_matmul_pref(pref); }
-    Ok(LtPlan { algo: heur?.algo, desc, a_layout, b_layout, c_layout })
+    Ok(LtPlan { algo: algo?, desc, a_layout, b_layout, c_layout })
 }
 
 /// Release a plan's descriptors (PFX1: a pre-populated duplicate that lost the insert race).

@@ -62,8 +62,8 @@ pub(crate) fn print_help() {
     println!("  SERVING");
     println!("    --port <N>                 Listen port                                          [8000]");
     println!("    --max-batch <N>            Max concurrent sequences (lanes)                        [8]");
-    println!("                              server (EXL3 and the NVFP4 trunk): at most 16 lanes serve at");
-    println!("                              once; a larger N boots with 16 (EXL3 may boot fewer still when");
+    println!("                              server (EXL3 and the NVFP4 trunk): at most 32 lanes serve at");
+    println!("                              once; a larger N boots with 32 (EXL3 may boot fewer still when");
     println!("                              memory at the asked --max-seq-len holds fewer — the boot line");
     println!("                              and /metrics velogb10_max_batch say); requests beyond wait in queue");
     println!("    --max-tokens <N>           Output length for a CHAT request that omits max_tokens. A default,\n\
@@ -211,10 +211,10 @@ pub(crate) fn print_help() {
     println!("  sides LOUDLY on any divergence.");
     println!();
     println!("  Node (on the peer, resident — re-arms itself between head sessions):");
-    println!("    gb10_inference --node [--port 29500] [--discovery-port 29499] [--rdma-dev <ib0[,ib1]>] [--once]");
+    println!("    velo_inference --node [--port 29500] [--discovery-port 29499] [--rdma-dev <ib0[,ib1]>] [--once]");
     println!();
     println!("  Head (this box):");
-    println!("    gb10_inference --server --model-dir <DIR> --tp --nodes <ip>[:port] \\");
+    println!("    velo_inference --server --model-dir <DIR> --tp --nodes <ip>[:port] \\");
     println!("        [--max-seq-len N] [--max-batch N] [--prefix-cache on] [usual server flags]");
     println!();
     println!("  TP FLAGS (head)");
@@ -373,8 +373,8 @@ pub(crate) fn print_help() {
     println!("  world-2 pre-verify exchange/epoch slot race) — see --help-diag.");
     println!();
     println!("  TYPICAL");
-    println!("    peer: ./gb10_inference --node --port 29500");
-    println!("    head: ./gb10_inference --server --model-dir /models/3.5-122b-nvfp4-gdn4 --tp \\");
+    println!("    peer: ./velo_inference --node --port 29500");
+    println!("    head: ./velo_inference --server --model-dir /models/3.5-122b-nvfp4-gdn4 --tp \\");
     println!("          --nodes <peer-ip>:29500 --port 9000 --max-seq-len 32768");
     println!("  See TP2_SERVING_RUNBOOK.md for the full runbook + troubleshooting table.");
     println!();
@@ -403,7 +403,7 @@ pub(crate) fn print_help() {
     println!("                           (--model-dir <d> [--prompt <text>] [--max-new-tokens N]");
     println!("                            [--max-seq-len N] [--chat] [--tokens 1,2,3]");
     println!("                            [--dump-logits <dir>])");
-    println!("  --ple-offload <ssd|none> qwen4_exp (Qwen3.8-Flash-Next): keep the PLE n-gram table on SSD [none = GPU-resident]");
+    println!("  --ple-offload <auto|ram|ssd|none> qwen4_exp: keep the PLE n-gram table in GPU VRAM (none), Host DDR5 RAM (ram), SSD (ssd), or auto");
     println!("  --tripwire <posture>     Permanent pool/OOB tripwire: off|observe|assert (default off;");
     println!("                           assert is downgraded to observe on a TP rank). Counters move");
     println!("                           in every posture — a `debug_assert!` used to be dead in release");
@@ -539,9 +539,9 @@ println!("  --probe-exl3-ltrows      Sequence-parallel precondition (synthetic):
     println!("  SESSION BEHAVIOR FLAGS");
     println!("════════════════════════════════════════════════════════════════════════════════");
     println!();
-    println!("  --kv-cache bf16|q4|tq|tq3|k8v4|k8v8|sealkv|sealkv-k4v2|sealkv-k2v2  KV cache format");
+    println!("  --kv-cache bf16|q4|tq|tq3|k8v4|k8v8|nvfp4|sealkv|sealkv-k4v2|sealkv-k2v2  KV cache format");
     println!("                           (sealkv = k4v2 3.69 bpw; sealkv-k2v2 = 2.69 bpw; q4/tq/k8v4/k8v8; bf16 = default)");
-    println!("  --kv-cache f32|f16|fp8|q8|q4k  EXL3 packs: attention KV format (default q8 = H32-rotated int8");
+    println!("  --kv-cache f32|f16|fp8|q8|q4k|nvfp4  EXL3 packs: attention KV format (default q8 = H32-rotated int8");
     println!("                           + f16 per-32 scale, the reference implementation's -cq 8; q4k = the");
     println!("                           same basis at 4 bits, 2 dims per byte; f32 = exact)");
     println!("  --reasoning-effort <e>   reasoning level in the chat template (no_think|low|high|medium|xhigh)");

@@ -4,36 +4,163 @@
 
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DflashBlockMode {
+    Auto,
+    Fixed(usize),
+}
+
+pub(crate) fn parse_dflash_block_mode(raw: &str) -> DflashBlockMode {
+    let s = raw.trim();
+    if s.eq_ignore_ascii_case("auto") {
+        DflashBlockMode::Auto
+    } else if let Ok(v) = s.parse::<usize>() {
+        DflashBlockMode::Fixed(v.clamp(2, crate::dflash::MAX_BLOCK))
+    } else {
+        DflashBlockMode::Auto
+    }
+}
+
+pub(crate) fn dflash_block_mode() -> DflashBlockMode {
+    static MODE: std::sync::OnceLock<DflashBlockMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = crate::opts::get(crate::opt!("dflash-block")).unwrap_or_else(|| "auto".to_string());
+        parse_dflash_block_mode(&raw)
+    })
+}
+
+/// Initial verify width for a new request on a DFlash v1 drafter (`auto` starts at 8 on block=16
+/// artifacts so prose avoids wasted 16-col verify overhead on step 0 while keeping fast burst up to 16).
+#[inline]
+pub(crate) fn dflash_init_eff_block(mode: DflashBlockMode, trained_block: usize, max_verify_live: usize) -> usize {
+    let cap = trained_block.min(max_verify_live).max(2);
+    match mode {
+        DflashBlockMode::Fixed(n) => n.clamp(2, cap),
+        DflashBlockMode::Auto => if cap >= 12 { 8 } else { cap },
+    }
+}
+
+/// Choose this step's verify width (`4`, `8`, or `16` in `auto` mode -> at most 3 warm CUDA verify graphs).
+#[inline]
+pub(crate) fn dflash_choose_eff_block(mode: DflashBlockMode, trained_block: usize, max_verify_live: usize, cur_eff: usize) -> usize {
+    let cap = trained_block.min(max_verify_live).max(2);
+    match mode {
+        DflashBlockMode::Fixed(n) => n.clamp(2, cap),
+        DflashBlockMode::Auto => cur_eff.clamp(2, cap),
+    }
+}
+
+/// Update EMA acceptance and compute next verify width with hysteresis across `{4, 8, 16}`.
+pub(crate) fn dflash_update_eff_block(
+    mode: DflashBlockMode,
+    trained_block: usize,
+    max_verify_live: usize,
+    cur_eff: usize,
+    ema_nacc: &mut f32,
+    nacc: usize,
+) -> usize {
+    *ema_nacc = 0.65 * (*ema_nacc) + 0.35 * (nacc as f32);
+    let cap = trained_block.min(max_verify_live).max(2);
+    match mode {
+        DflashBlockMode::Fixed(n) => n.clamp(2, cap),
+        DflashBlockMode::Auto => {
+            if cur_eff <= 4 {
+                if nacc >= 3 && *ema_nacc >= 2.2 && cap >= 8 { 8 } else { 4.min(cap) }
+            } else if cur_eff <= 8 {
+                if *ema_nacc >= 5.2 && cap >= 16 {
+                    16.min(cap)
+                } else if *ema_nacc < 1.8 {
+                    4.min(cap)
+                } else {
+                    8.min(cap)
+                }
+            } else if *ema_nacc < 4.0 {
+                8.min(cap)
+            } else {
+                cap
+            }
+        }
+    }
+}
+
 impl BatchScheduler {
-    /// P14 — install the DFlash v1 lane. Loads the artifact, allocates the lane's ctx feature and
-    /// arms the trunk's wide capture surface (the tap sink reads the same geometry from the
-    /// artifact's config.json — no geometry is assumed here).
+    /// P14 — install the DFlash v1 lane. Loads the artifact (NVFP4-MMA + fused gate_up by default,
+    /// or exact BF16 under `--dflash-bf16` / `--dflash-debug`), allocates the lane's ctx feature and
+    /// arms the trunk's wide capture surface.
     pub fn install_dflash_lane(&mut self, dir: &str) -> anyhow::Result<()> {
         use crate::dflash::{DflashDrafter, DflashKv};
         let h = self.gpu.mtp_hidden_width();   // backbone hidden width (hc streams on qwen4_exp)
         let stride = self.kv_stride;
-        let draf = DflashDrafter::load_from_dir(std::path::Path::new(dir), stride + 16)?;
+        let bf16_exact = crate::opts::var(crate::opt!("dflash-bf16")).is_ok()
+            || crate::opts::var(crate::opt!("dflash-debug")).is_ok();
+        let draf = DflashDrafter::load_from_dir_ex(
+            std::path::Path::new(dir),
+            stride + 16,
+            Some(self.gpu.dev().clone()),
+            !bf16_exact,
+        )?;
         let (nctx, block, mask) = (draf.nctx, draf.block, draf.mask_token_id);
         let kv = DflashKv::new(&draf, stride + crate::dflash::MAX_BLOCK);
         let pool = crate::gpu::Pool::new(draf.dev.clone());
         let feat = self.gpu.dev().alloc_zeros::<half::bf16>(nctx * h * stride)?;
         self.gpu.arm_dflash_wide(dir, stride)?;
-        eprintln!("[dflash] v1 lane installed: {} layers, block {block}, {nctx} taps, mask {mask}, \
-                   ctx stride {stride}", draf.layers.len());
-        self.dflash = Some(DflashLane { draf, kv, pool, feat, nctx, block, mask, row0: 0, ncols: 0 });
+        let mode = dflash_block_mode();
+        let eff_block = dflash_init_eff_block(mode, block, self.max_verify_live);
+        eprintln!("[dflash] v1 lane installed: {} layers ({}), block {block} (verify={mode:?}, init={eff_block}), \
+                   {nctx} taps, mask {mask}, ctx stride {stride}",
+                  draf.layers.len(), if draf.is_nvfp4() { "NVFP4-MMA" } else { "BF16" });
+        self.dflash = Some(DflashLane {
+            draf, kv, pool, feat, nctx, block, mask, row0: 0, ncols: 0,
+            owner_slot: None, kv_valid: 0, feat_valid: 0, eff_block, ema_nacc: 3.0,
+        });
         Ok(())
     }
 
-    /// P14 — prime the v1 lane's ctx feature from the prompt prefill (the trunk's wide capture wrote
-    /// every prompt position at its absolute column). The drafter's KV cache is appended lazily by
-    /// the first draft step, so priming is a D2D plus the frontier bookkeeping.
-    pub(super) fn dflash_prime(&mut self, plen: usize) {
+    /// P14 + Wave 4 — prime the v1 lane's ctx feature from prompt prefill (cold `reuse == 0` OR
+    /// carried linear prefix `reuse > 0`). On prefix carry, `DflashKv` rows `[0..keep_kv)` and
+    /// `feat` rows `[keep_kv..reuse)` are preserved without recomputation, and only `[reuse..plen)`
+    /// are copied from the trunk's wide capture surface.
+    pub(super) fn dflash_prime_suffix(&mut self, phys: usize, reuse: usize, plen: usize) {
+        let mode = dflash_block_mode();
+        let mv_live = self.max_verify_live;
         if let Some(d) = self.dflash.as_mut() {
-            let (feat, nctx) = (&d.feat, d.nctx);
-            self.gpu.dflash_feat_copy_at(feat, 0, 0, plen);
-            drop(nctx);
-            d.row0 = 0;
-            d.ncols = plen;
+            let suffix = plen.saturating_sub(reuse);
+            if suffix > 0 {
+                self.gpu.dflash_feat_copy_at(&d.feat, reuse, reuse, suffix);
+            }
+            let keep_kv = if reuse > 0 && d.owner_slot == Some(phys) && reuse <= d.feat_valid {
+                reuse.min(d.kv_valid)
+            } else {
+                0
+            };
+            d.owner_slot = Some(phys);
+            d.kv_valid = keep_kv;
+            d.feat_valid = plen;
+            d.row0 = keep_kv;
+            d.ncols = plen - keep_kv;
+            d.eff_block = dflash_init_eff_block(mode, d.block, mv_live);
+            d.ema_nacc = 3.0;
+        }
+    }
+
+    /// True iff `self.dflash`'s linear ctx frontier matches `(phys, pos)` exactly (mirror of
+    /// `df2_ring_at` / `dspark_ring_at`: protects against stale lane panic after a `b >= 2` burst).
+    pub(super) fn dflash_frontier_at(&self, phys: usize, pos: usize) -> bool {
+        self.dflash.as_ref().is_some_and(|d| {
+            d.owner_slot == Some(phys) && d.row0 + d.ncols == pos
+        })
+    }
+
+    /// Invalidate carried DFlash v1 state when a non-DFlash request mutates `phys`.
+    pub(super) fn dflash_invalidate_slot(&mut self, phys: usize) {
+        if let Some(d) = self.dflash.as_mut() {
+            if d.owner_slot == Some(phys) {
+                d.owner_slot = None;
+                d.kv_valid = 0;
+                d.feat_valid = 0;
+                d.row0 = 0;
+                d.ncols = 0;
+            }
         }
     }
 
@@ -55,7 +182,10 @@ impl BatchScheduler {
         let generated = self.lanes[i].as_ref().unwrap().generated;
         let max_new = self.lanes[i].as_ref().unwrap().max_new;
         let eos = self.eos.clone();
-        let (ignore_eos, min_new) = { let l = self.lanes[i].as_ref().unwrap(); (l.ignore_eos, l.min_new) };
+        let (ignore_eos, min_new, defer_tok) = {
+            let l = self.lanes[i].as_ref().unwrap();
+            (l.ignore_eos, l.min_new, l.schema_defer_tok())
+        };
         let (rep_pen, presence_pen, freq_pen, has_penalty) = {
             let l = self.lanes[i].as_ref().unwrap();
             (l.rep_penalty, l.presence_penalty, l.frequency_penalty, l.has_penalty())
@@ -63,9 +193,14 @@ impl BatchScheduler {
         let history: Vec<u32> = self.lanes[i].as_ref().unwrap().history.clone();
 
         let step_t0 = std::time::Instant::now();
-        let block = self.dflash.as_ref().unwrap().block;
-        // ---- 1. draft: append the pending ctx span, block forward, then the TARGET's own head over
-        // the block and argmax per column (the lane is greedy-only). ----
+        let mode = dflash_block_mode();
+        let mv_live = self.max_verify_live;
+        let (block, eff_block) = {
+            let d = self.dflash.as_ref().unwrap();
+            (d.block, dflash_choose_eff_block(mode, d.block, mv_live, d.eff_block))
+        };
+        // ---- 1. draft: append the pending ctx span, run full-block forward, then draft head on
+        // `eff_block` columns (`eff_block - 1` proposals) with GPU-only event ordering. ----
         let drafts: Vec<u32> = {
             let d = self.dflash.as_mut().unwrap();
             assert_eq!(d.row0 + d.ncols, main_pos,
@@ -74,42 +209,44 @@ impl BatchScheduler {
             let mut bt = Vec::with_capacity(block);
             bt.push(committed_tok);
             bt.extend(std::iter::repeat(d.mask).take(block - 1));
-            self.gpu.sync_stream();   // the tap D2Ds run on the engine stream
-            let DflashLane { draf, kv, pool, feat, nctx, row0, ncols, .. } = d;
-            self.gpu.dflash_draft(draf, kv, pool, feat, *nctx, h, *row0, *ncols, *row0, &bt)
+            let DflashLane { draf, kv, pool, feat, nctx, row0, ncols, kv_valid, .. } = d;
+            let out = self.gpu.dflash_draft_n(draf, kv, pool, feat, *nctx, h, *row0, *ncols, *row0, &bt, eff_block);
+            *kv_valid = main_pos;
+            out
         };
         let round_ms = step_t0.elapsed().as_secs_f32() * 1e3;
-        // ---- 2. verify [committed, drafts...] at [main_pos, main_pos + block) ----
-        let mut verify_input = Vec::with_capacity(block);
+        // ---- 2. verify [committed, drafts...] at [main_pos, main_pos + eff_block) ----
+        let mut verify_input = Vec::with_capacity(eff_block);
         verify_input.push(committed_tok);
         verify_input.extend(drafts.iter().copied());
-        // The lane's verify width is the artifact's whole block (`dflash_draft` drops the block's
-        // anchor row, so 1 + (block-1) columns), which must stay inside MAX_VERIFY: past it the
-        // verify stops being batch-invariant AND walks a per-layer GDN checkpoint band sized
-        // MAX_VERIFY (`verify_forward_core_topo` asserts both — this one names the lane).
-        assert_eq!(verify_input.len(), block, "dflash verify width != block");
-        assert!(block <= crate::gpu::MAX_VERIFY,
-                "dflash block {block} exceeds MAX_VERIFY {}: the verify would fall to the prefill \
-                 dequant path and the GDN checkpoint band would overflow", crate::gpu::MAX_VERIFY);
+        assert_eq!(verify_input.len(), eff_block, "dflash verify width != eff_block");
+        assert!(eff_block <= mv_live && eff_block <= crate::gpu::MAX_VERIFY,
+                "dflash eff_block {eff_block} exceeds verify cap {mv_live}");
         let penalty = self.make_penalty(i, rep_pen, presence_pen, freq_pen, has_penalty);
+        let use_gdn_ro = self.gpu.gdn_forest_replay_enabled();
         let verify_t0 = std::time::Instant::now();
-        let (preds, vout) = self.gpu.verify_forward(&mut self.pool, &verify_input, &mut self.state,
-                                                    phys, kv_stride, main_pos, Some(snapshot), penalty);
+        let (preds, vout) = if use_gdn_ro {
+            self.gpu.verify_forward_ro(&mut self.pool, &verify_input, &mut self.state,
+                                       phys, kv_stride, main_pos, Some(snapshot), penalty)
+        } else {
+            self.gpu.verify_forward(&mut self.pool, &verify_input, &mut self.state,
+                                    phys, kv_stride, main_pos, Some(snapshot), penalty)
+        };
         let verify_ms = verify_t0.elapsed().as_secs_f32() * 1e3;
         // ---- 3. accept the longest agreeing prefix; the bonus is the trunk's own argmax ----
         let mut nacc = 0usize;
         while nacc < drafts.len() && preds[nacc] == drafts[nacc] { nacc += 1; }
-        let bonus = preds[nacc];
-        if nacc + 1 != block { self.gpu.copy_gdn_slot(&self.state, snapshot + nacc, phys); }
-        self.record_decode_ring_ckpts(phys, main_pos, nacc, snapshot);
+        let mut bonus = preds[nacc];
+        // Wave D2: if a deferred schema's arm token (`</think>`) appeared in accepted drafts,
+        // truncate right at that token so no unmasked post-`</think>` tokens escape!
+        if let Some(dt) = defer_tok {
+            if let Some(pos) = drafts[..nacc].iter().position(|&t| t == dt) {
+                nacc = pos;
+                bonus = dt;
+            }
+        }
+        self.commit_gdn_chain_step(phys, main_pos, nacc, eff_block, snapshot, use_gdn_ro, false);
         // ---- 4. the verified span's taps are the next ctx append ----
-        // The verify captured them into the POSITION-INDEPENDENT ring staging — its D2D lives inside
-        // a captured CUDA graph, so it cannot address an absolute column (see the tap site in
-        // `verify_forward_core_topo`). This host-issued D2D moves the ACCEPTED span
-        // `[0, nacc+1)` to its absolute ctx column. It is the P14 twin of S5F3's
-        // `sync_staging_from_sink` before `inject_dev`: without it the drafter conditioned every
-        // generated position on ctx columns no forward had written, which is exactly how the DF2
-        // lane's τ collapsed 4.06 → 1.27 with every gate still green (PLAN/B8_S5F3_REPORT §R3).
         {
             let d = self.dflash.as_ref().unwrap();
             self.gpu.dflash_tap_to_feature(&d.feat, main_pos, nacc + 1);
@@ -118,6 +255,8 @@ impl BatchScheduler {
             let d = self.dflash.as_mut().unwrap();
             d.row0 = main_pos;
             d.ncols = nacc + 1;
+            d.feat_valid = main_pos + nacc + 1;
+            d.eff_block = dflash_update_eff_block(mode, d.block, mv_live, eff_block, &mut d.ema_nacc, nacc);
         }
         // ---- 5. emit (the mtp/df2 rule: EOS + max_new on the drafts too) ----
         let mut new_toks: Vec<u32> = Vec::with_capacity(nacc + 1);
@@ -125,11 +264,11 @@ impl BatchScheduler {
         for &d in drafts.iter().take(nacc) {
             if generated + new_toks.len() >= max_new { break; }
             new_toks.push(d);
-            if eos.contains(&d) && !ignore_eos && generated + new_toks.len() >= min_new { hit_eos = true; break; }
+            if eos.contains(&d) && crate::request_opts::eos_stop_allowed(generated + new_toks.len() - 1, min_new, ignore_eos) { hit_eos = true; break; }
         }
         if !hit_eos && generated + new_toks.len() < max_new {
             new_toks.push(bonus);
-            if eos.contains(&bonus) && !ignore_eos && generated + new_toks.len() >= min_new { hit_eos = true; }
+            if eos.contains(&bonus) && crate::request_opts::eos_stop_allowed(generated + new_toks.len() - 1, min_new, ignore_eos) { hit_eos = true; }
         }
         let emit_count = new_toks.len();
         let finished = hit_eos || generated + emit_count >= max_new;
@@ -154,7 +293,7 @@ impl BatchScheduler {
                 lane.pos = main_pos + emit_count;
             }
         }
-        self.pool.release_bf16(vout, h * block);
+        self.pool.release_bf16(vout, h * eff_block);
         self.rec_step(SpecStepRec {
             greedy: true, pos: main_pos as u32, drafts: drafts.len() as u32, nacc: nacc as u32,
             emitted: emit_count as u32, round_ms, verify_ms,
@@ -197,7 +336,7 @@ impl BatchScheduler {
         }
         crate::tel::publish_dflash(
             self.dflash_stat_steps, self.dflash_stat_drafts, self.dflash_stat_accepted,
-            self.dflash_stat_emitted, block, &acc_pairs[..drafts.len()]);
+            self.dflash_stat_emitted, eff_block, &acc_pairs[..drafts.len()]);
         if self.dflash_stat_steps % 10 == 0 {
             let acc = if self.dflash_stat_drafts > 0 {
                 self.dflash_stat_accepted as f64 / self.dflash_stat_drafts as f64 * 100.0
@@ -211,10 +350,163 @@ impl BatchScheduler {
                         self.dflash_acc_a[k] as f64 / n as f64 * 100.0));
                 }
             }
-            eprintln!("[dflash] steps={} block={block} drafts={} accepted={acc:.1}% emitted={} \
+            eprintln!("[dflash] steps={} block={eff_block}/{block} drafts={} accepted={acc:.1}% emitted={} \
                        yield={yield_tok:.2} tok/step accept@k[{ak} ]",
                       self.dflash_stat_steps, self.dflash_stat_drafts, self.dflash_stat_emitted);
         }
+        finished
+    }
+
+    /// Wave D2 + Wave 4: one DFlash v1 speculative step for a SAMPLING (`T > 0`) lane.
+    /// Greedy block drafts = point-mass proposals (`q = 1.0`), verified with `verify_forward_sample`
+    /// under exact Leviathan / Sun Alg. 2 block verification — distribution-exact (`KL = 0`).
+    pub(super) fn dflash_lane_step_sample(&mut self, i: usize) -> bool {
+        crate::tel::note_step();
+        let h = self.gpu.mtp_hidden_width();
+        let snapshot = self.mtp_snapshot_slot;
+        let kv_stride = self.kv_stride;
+        let (phys, committed_tok, main_pos, generated, max_new, ignore_eos, min_new, defer_tok,
+             temperature, top_k, top_p, min_p, rep_pen, presence_pen, freq_pen, has_penalty, step_key) = {
+            let l = self.lanes[i].as_ref().unwrap();
+            (l.phys, l.last_tok, l.pos, l.generated, l.max_new, l.ignore_eos, l.min_new, l.schema_defer_tok(),
+             l.temperature, l.top_k, l.top_p, l.min_p, l.rep_penalty, l.presence_penalty,
+             l.frequency_penalty, l.has_penalty(), l.seed)
+        };
+        let eos = self.eos.clone();
+
+        let step_t0 = std::time::Instant::now();
+        let mode = dflash_block_mode();
+        let mv_live = self.max_verify_live;
+        let (block, eff_block) = {
+            let d = self.dflash.as_ref().unwrap();
+            (d.block, dflash_choose_eff_block(mode, d.block, mv_live, d.eff_block))
+        };
+        let drafts: Vec<u32> = {
+            let d = self.dflash.as_mut().unwrap();
+            assert_eq!(d.row0 + d.ncols, main_pos,
+                "dflash ctx frontier {} != lane pos {main_pos} (unprimed or stale lane)",
+                d.row0 + d.ncols);
+            let mut bt = Vec::with_capacity(block);
+            bt.push(committed_tok);
+            bt.extend(std::iter::repeat(d.mask).take(block - 1));
+            let DflashLane { draf, kv, pool, feat, nctx, row0, ncols, kv_valid, .. } = d;
+            let out = self.gpu.dflash_draft_n(draf, kv, pool, feat, *nctx, h, *row0, *ncols, *row0, &bt, eff_block);
+            *kv_valid = main_pos;
+            out
+        };
+        let round_ms = step_t0.elapsed().as_secs_f32() * 1e3;
+
+        let mut verify_input = Vec::with_capacity(eff_block);
+        verify_input.push(committed_tok);
+        verify_input.extend(drafts.iter().copied());
+        assert_eq!(verify_input.len(), eff_block, "dflash verify width != eff_block");
+        assert!(eff_block <= mv_live && eff_block <= crate::gpu::MAX_VERIFY,
+                "dflash eff_block {eff_block} exceeds verify cap {mv_live}");
+        let verify_seeds: Vec<u32> =
+            (0..eff_block).map(|j| rng_u32(step_key, RNG_DOM_VERIFY, j)).collect();
+        let qprobs: Vec<f32> = vec![1.0; drafts.len()];
+        let penalty = self.make_penalty_drafts(i, &drafts, rep_pen, presence_pen, freq_pen, has_penalty);
+        let use_gdn_ro = self.gpu.gdn_forest_replay_enabled();
+        let verify_t0 = std::time::Instant::now();
+        let (vsample, vout) = if use_gdn_ro {
+            self.gpu.verify_forward_sample_ro(
+                &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
+                Some(snapshot), penalty,
+                &drafts, &qprobs, temperature, top_k, top_p, min_p, &verify_seeds, None)
+        } else {
+            self.gpu.verify_forward_sample(
+                &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
+                Some(snapshot), penalty,
+                &drafts, &qprobs, temperature, top_k, top_p, min_p, &verify_seeds, None)
+        };
+        let verify_ms = verify_t0.elapsed().as_secs_f32() * 1e3;
+
+        let mut nacc = 0usize;
+        let mut emitted: Vec<u32> = Vec::with_capacity(eff_block);
+        if let Some((na, bn)) = vsample.block_result {
+            emitted.extend_from_slice(&drafts[..na]);
+            emitted.push(bn);
+            nacc = na;
+        } else {
+            let mut rejected = false;
+            for j in 0..drafts.len() {
+                if rng_uniform(step_key, RNG_DOM_ACCEPT, j) < vsample.p_of_draft[j] {
+                    emitted.push(drafts[j]);
+                    nacc += 1;
+                } else {
+                    emitted.push(vsample.resid_tok[j]);
+                    rejected = true;
+                    break;
+                }
+            }
+            if !rejected { emitted.push(vsample.bonus_tok); }
+        }
+        if let Some(dt) = defer_tok {
+            if let Some(pos) = drafts[..nacc].iter().position(|&t| t == dt) {
+                nacc = pos;
+                emitted.truncate(pos + 1);
+            }
+        }
+        self.commit_gdn_chain_step(phys, main_pos, nacc, eff_block, snapshot, use_gdn_ro, false);
+        {
+            let d = self.dflash.as_ref().unwrap();
+            self.gpu.dflash_tap_to_feature(&d.feat, main_pos, nacc + 1);
+        }
+        {
+            let d = self.dflash.as_mut().unwrap();
+            d.row0 = main_pos;
+            d.ncols = nacc + 1;
+            d.feat_valid = main_pos + nacc + 1;
+            d.eff_block = dflash_update_eff_block(mode, d.block, mv_live, eff_block, &mut d.ema_nacc, nacc);
+        }
+
+        let mut hit_eos = false;
+        let mut to_emit: Vec<u32> = Vec::with_capacity(emitted.len());
+        for &t in &emitted {
+            if generated + to_emit.len() >= max_new { break; }
+            to_emit.push(t);
+            if eos.contains(&t) && crate::request_opts::eos_stop_allowed(generated + to_emit.len() - 1, min_new, ignore_eos) { hit_eos = true; break; }
+        }
+        let emit_count = to_emit.len();
+        let finished = hit_eos || generated + emit_count >= max_new;
+        {
+            let cache = &mut self.slot_cache[phys];
+            cache.push(committed_tok);
+            cache.extend_from_slice(&drafts[..nacc]);
+        }
+        {
+            let lane = self.lanes[i].as_mut().unwrap();
+            for &t in &to_emit {
+                let _ = lane.tx.send(TokEvent::Tok(t));
+                lane.hist_push(t);
+                lane.hist_trim();
+            }
+            lane.generated += emit_count;
+            lane.seed = splitmix64(step_key);
+            lane.last_tok = *to_emit.last().unwrap_or(&committed_tok);
+            lane.pos = if !finished { main_pos + nacc + 1 } else { main_pos + emit_count };
+        }
+        self.pool.release_bf16(vout, h * eff_block);
+        self.rec_step(SpecStepRec {
+            greedy: false, pos: main_pos as u32, drafts: drafts.len() as u32, nacc: nacc as u32,
+            emitted: emit_count as u32, round_ms, verify_ms,
+            step_ms: step_t0.elapsed().as_secs_f32() * 1e3,
+        });
+        self.dflash_stat_steps += 1;
+        self.dflash_stat_drafts += drafts.len() as u64;
+        self.dflash_stat_accepted += nacc as u64;
+        self.dflash_stat_emitted += emit_count as u64;
+        for k in 0..drafts.len().min(crate::dflash::MAX_BLOCK) {
+            if nacc >= k { self.dflash_acc_n[k] += 1; }
+            if nacc > k { self.dflash_acc_a[k] += 1; }
+        }
+        let mut acc_pairs = [(0u64, 0u64); crate::dflash::MAX_BLOCK];
+        for k in 0..drafts.len().min(crate::dflash::MAX_BLOCK) {
+            acc_pairs[k] = (self.dflash_acc_a[k], self.dflash_acc_n[k]);
+        }
+        crate::tel::publish_dflash(
+            self.dflash_stat_steps, self.dflash_stat_drafts, self.dflash_stat_accepted,
+            self.dflash_stat_emitted, eff_block, &acc_pairs[..drafts.len()]);
         finished
     }
 
@@ -238,7 +530,10 @@ impl BatchScheduler {
         // Phase-8: the stop rule is a property of the REQUEST, not the serving path —
         // every emit loop must honor ignore_eos/min_new exactly like the batched decode path
         // (batch.rs' `eos_hit`), or spec-on and spec-off streams stop at different tokens.
-        let (ignore_eos, min_new) = { let l = self.lanes[i].as_ref().unwrap(); (l.ignore_eos, l.min_new) };
+        let (ignore_eos, min_new, defer_tok) = {
+            let l = self.lanes[i].as_ref().unwrap();
+            (l.ignore_eos, l.min_new, l.schema_defer_tok())
+        };
         let (rep_pen, presence_pen, freq_pen, has_penalty) = {
             let l = self.lanes[i].as_ref().unwrap();
             (l.rep_penalty, l.presence_penalty, l.frequency_penalty, l.has_penalty())
@@ -300,31 +595,48 @@ impl BatchScheduler {
         let penalty = self.make_penalty(i, rep_pen, presence_pen, freq_pen, has_penalty);
         let verify_t0 = std::time::Instant::now();
         let relax_on = self.gpu.spec_relax_packed().0 != 0 && self.gpu.spec_verify_block_enabled();
-        let (preds, nacc, bonus, vout) = if relax_on {
+        let use_gdn_ro = self.gpu.gdn_forest_replay_enabled();
+        let (preds, mut nacc, mut bonus, vout) = if relax_on {
             let qprobs = vec![1.0f32; drafts.len()];
             let seeds = vec![0u32; verify_input.len()];
-            let (vsample, vout) = self.gpu.verify_forward_sample(
-                &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
-                Some(snapshot), penalty, &drafts, &qprobs,
-                0.0f32, 1usize, 1.0f32, 0.0f32, &seeds, None);
+            let (vsample, vout) = if use_gdn_ro {
+                self.gpu.verify_forward_sample_ro(
+                    &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
+                    Some(snapshot), penalty, &drafts, &qprobs,
+                    0.0f32, 1usize, 1.0f32, 0.0f32, &seeds, None)
+            } else {
+                self.gpu.verify_forward_sample(
+                    &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
+                    Some(snapshot), penalty, &drafts, &qprobs,
+                    0.0f32, 1usize, 1.0f32, 0.0f32, &seeds, None)
+            };
             let (na, bn) = vsample.block_result.expect("dspark relax_on requires block_result");
             (Vec::new(), na, bn, vout)
         } else {
-            let (preds, vout) = self.gpu.verify_forward(
-                &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
-                Some(snapshot), penalty);
+            let (preds, vout) = if use_gdn_ro {
+                self.gpu.verify_forward_ro(
+                    &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
+                    Some(snapshot), penalty)
+            } else {
+                self.gpu.verify_forward(
+                    &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
+                    Some(snapshot), penalty)
+            };
             let mut na = 0usize;
             while na < drafts.len() && preds[na] == drafts[na] { na += 1; }
             let bn = preds[na];
             (preds, na, bn, vout)
         };
         let verify_ms = verify_t0.elapsed().as_secs_f32() * 1e3;
-
-        // ---- GDN rollback on partial reject. ----
-        if nacc + 1 != 8 {
-            self.gpu.copy_gdn_slot(&self.state, snapshot + nacc, phys);
+        if let Some(dt) = defer_tok {
+            if let Some(pos) = drafts[..nacc].iter().position(|&t| t == dt) {
+                nacc = pos;
+                bonus = dt;
+            }
         }
-        self.record_decode_ring_ckpts(phys, main_pos, nacc, snapshot);
+
+        // ---- Zero-checkpoint read-only GDN commit/defer (or legacy rollback). ----
+        self.commit_gdn_chain_step(phys, main_pos, nacc, 8, snapshot, use_gdn_ro, false);
 
         // ---- Inject the accepted span's taps into the DSpark ring (the S5F3 live-staging copy
         // ---- then the inject; nprev = main_pos+nacc+1). ----
@@ -341,11 +653,11 @@ impl BatchScheduler {
         for &d in drafts.iter().take(nacc) {
             if generated + new_toks.len() >= max_new { break; }
             new_toks.push(d);
-            if eos.contains(&d) && !ignore_eos && generated + new_toks.len() >= min_new { hit_eos = true; break; }
+            if eos.contains(&d) && crate::request_opts::eos_stop_allowed(generated + new_toks.len() - 1, min_new, ignore_eos) { hit_eos = true; break; }
         }
         if !hit_eos && generated + new_toks.len() < max_new {
             new_toks.push(bonus);
-            if eos.contains(&bonus) && !ignore_eos && generated + new_toks.len() >= min_new { hit_eos = true; }
+            if eos.contains(&bonus) && crate::request_opts::eos_stop_allowed(generated + new_toks.len() - 1, min_new, ignore_eos) { hit_eos = true; }
         }
         let emit_count = new_toks.len();
         let finished = hit_eos || generated + emit_count >= max_new;
@@ -473,7 +785,10 @@ impl BatchScheduler {
         // Phase-8: the stop rule is a property of the REQUEST, not the serving path —
         // every emit loop must honor ignore_eos/min_new exactly like the batched decode path
         // (batch.rs' `eos_hit`), or spec-on and spec-off streams stop at different tokens.
-        let (ignore_eos, min_new) = { let l = self.lanes[i].as_ref().unwrap(); (l.ignore_eos, l.min_new) };
+        let (ignore_eos, min_new, defer_tok) = {
+            let l = self.lanes[i].as_ref().unwrap();
+            (l.ignore_eos, l.min_new, l.schema_defer_tok())
+        };
         let temperature = self.lanes[i].as_ref().unwrap().temperature;
         let top_k = self.lanes[i].as_ref().unwrap().top_k;
         let top_p = self.lanes[i].as_ref().unwrap().top_p;
@@ -502,11 +817,19 @@ impl BatchScheduler {
             (0..crate::dflash2::block()).map(|j| rng_u32(step_key, RNG_DOM_VERIFY, j)).collect();
         let qprobs: Vec<f32> = vec![1.0; crate::dflash2::levels()];
         let penalty = self.make_penalty(i, rep_pen, presence_pen, freq_pen, has_penalty);
+        let use_gdn_ro = self.gpu.gdn_forest_replay_enabled();
         let verify_t0 = std::time::Instant::now();
-        let (vsample, vout) = self.gpu.verify_forward_sample(
-            &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
-            Some(snapshot), penalty,
-            &drafts, &qprobs, temperature, top_k, top_p, min_p, &verify_seeds, None);
+        let (vsample, vout) = if use_gdn_ro {
+            self.gpu.verify_forward_sample_ro(
+                &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
+                Some(snapshot), penalty,
+                &drafts, &qprobs, temperature, top_k, top_p, min_p, &verify_seeds, None)
+        } else {
+            self.gpu.verify_forward_sample(
+                &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
+                Some(snapshot), penalty,
+                &drafts, &qprobs, temperature, top_k, top_p, min_p, &verify_seeds, None)
+        };
         let verify_ms = verify_t0.elapsed().as_secs_f32() * 1e3;
 
         // ---- Rejection-sampling accept loop (Sun Alg. 2 block verify / opt-in fast, or q = 1 token). ----
@@ -531,12 +854,15 @@ impl BatchScheduler {
             }
             if !rejected { emitted.push(vsample.bonus_tok); }
         }
-
-        // ---- GDN rollback + tap inject. ----
-        if nacc + 1 != 8 {
-            self.gpu.copy_gdn_slot(&self.state, snapshot + nacc, phys);
+        if let Some(dt) = defer_tok {
+            if let Some(pos) = drafts[..nacc].iter().position(|&t| t == dt) {
+                nacc = pos;
+                emitted.truncate(pos + 1);
+            }
         }
-        self.record_decode_ring_ckpts(phys, main_pos, nacc, snapshot);
+
+        // ---- Zero-checkpoint read-only GDN commit/defer (or legacy rollback) + tap inject. ----
+        self.commit_gdn_chain_step(phys, main_pos, nacc, 8, snapshot, use_gdn_ro, false);
         {
             let ds = self.dspark.as_mut().unwrap();
             ds.sync_staging_from_sink().expect("dspark sync staging");
@@ -549,7 +875,7 @@ impl BatchScheduler {
         let mut to_emit: Vec<u32> = Vec::with_capacity(emitted.len());
         for &t in &emitted {
             to_emit.push(t);
-            if eos.contains(&t) && !ignore_eos && generated + to_emit.len() >= min_new { hit_eos = true; break; }
+            if eos.contains(&t) && crate::request_opts::eos_stop_allowed(generated + to_emit.len() - 1, min_new, ignore_eos) { hit_eos = true; break; }
             if generated + to_emit.len() >= max_new { break; }
         }
         let emit_count = to_emit.len();
@@ -568,6 +894,7 @@ impl BatchScheduler {
                 lane.hist_trim();
             }
             lane.generated += emit_count;
+            lane.seed = splitmix64(step_key);
             if !finished {
                 let last = *to_emit.last().unwrap_or(&committed_tok);
                 lane.last_tok = last;
@@ -605,5 +932,51 @@ impl BatchScheduler {
                                        self.dspark_stat_accepted, self.dspark_stat_emitted);
         }
         finished
+    }
+}
+
+#[cfg(test)]
+mod dflash_adaptive_tests {
+    use super::*;
+
+    #[test]
+    fn parse_dflash_block_modes() {
+        assert_eq!(parse_dflash_block_mode("auto"), DflashBlockMode::Auto);
+        assert_eq!(parse_dflash_block_mode("AUTO"), DflashBlockMode::Auto);
+        assert_eq!(parse_dflash_block_mode("4"), DflashBlockMode::Fixed(4));
+        assert_eq!(parse_dflash_block_mode("8"), DflashBlockMode::Fixed(8));
+        assert_eq!(parse_dflash_block_mode("16"), DflashBlockMode::Fixed(16));
+        assert_eq!(parse_dflash_block_mode("1"), DflashBlockMode::Fixed(2));
+        assert_eq!(parse_dflash_block_mode("99"), DflashBlockMode::Fixed(crate::dflash::MAX_BLOCK));
+        assert_eq!(parse_dflash_block_mode("invalid"), DflashBlockMode::Auto);
+    }
+
+    #[test]
+    fn dflash_auto_hysteresis_transitions() {
+        assert_eq!(dflash_init_eff_block(DflashBlockMode::Auto, 16, 64), 8);
+        assert_eq!(dflash_init_eff_block(DflashBlockMode::Auto, 8, 64), 8);
+        assert_eq!(dflash_init_eff_block(DflashBlockMode::Fixed(16), 16, 64), 16);
+
+        // Low acceptance drops 8 -> 4 cleanly
+        let mut ema = 3.0f32;
+        let mut cur = 8usize;
+        for _ in 0..4 {
+            cur = dflash_update_eff_block(DflashBlockMode::Auto, 16, 64, cur, &mut ema, 1);
+        }
+        assert_eq!(cur, 4, "low prose acceptance must step down to 4 (ema={ema})");
+
+        // Strong burst acceptance climbs 4 -> 8 -> 16 cleanly
+        for _ in 0..4 {
+            cur = dflash_update_eff_block(DflashBlockMode::Auto, 16, 64, cur, &mut ema, 3);
+        }
+        assert_eq!(cur, 8, "high acceptance at b=4 must step up to 8 (ema={ema})");
+        for _ in 0..6 {
+            cur = dflash_update_eff_block(DflashBlockMode::Auto, 16, 64, cur, &mut ema, 7);
+        }
+        assert_eq!(cur, 16, "sustained high acceptance at b=8 must step up to 16 (ema={ema})");
+
+        // Fixed mode never drifts regardless of acceptance
+        let mut ema_f = 0.0f32;
+        assert_eq!(dflash_update_eff_block(DflashBlockMode::Fixed(8), 16, 64, 8, &mut ema_f, 0), 8);
     }
 }

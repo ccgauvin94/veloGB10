@@ -5,7 +5,8 @@
 This guide walks through bringing up **Gemma 4 31B-it** (Dense, NVFP4 or EXL3 `mul1`) and **Gemma 4 26B-A4B-it** (MoE, NVFP4) — both standalone and paired with **DFlash / DFlash2** speculative drafters — on **VeloEngine** across **TP=1, TP=2, TP=3, TP=4, TP=6, and TP=8** over **Velo-Fabric** (dual-rail 200GbE RoCEv2 Ethernet, no NCCL, no MPI).
 
 - **Gemma 4 31B-it (Dense) target packs:**
-  - **[RedHatAI/gemma-4-31B-it-NVFP4](https://huggingface.co/RedHatAI/gemma-4-31B-it-NVFP4)** *(recommended)* — `23.3 GB` (`21.7 GiB`, 1 safetensors file). Native Blackwell OMMA; fastest long-context prefill (`1.55×` faster at 128K than EXL3) and highest multi-user concurrency.
+  - **[doth4580/Gemma-4-31B-it-VeloQ1-7.83bpw](https://huggingface.co/doth4580/Gemma-4-31B-it-VeloQ1-7.83bpw)** *(highest quantized fidelity — new in `v0.9.0`)* — `30.39 GiB` (`16` shards). Calibrated MLP-only `CHALICE-NVFP4` (`25.9–32.0 dB` `H_SNR`, `0` QDA fallbacks) while keeping **all 60 attention layers, 27L ViT, `embed_tokens`, and `lm_head` in 100% Gold `BF16`** (automatically packed at serve time into **0-ULP lossless `bf12`**, `27.34 GiB` VMM; `25.8 tok/s` `T=0` / `24.1 tok/s` `T=0.8` on `TP=1` and **`73.7 tok/s` `T=0.8`** on `TP=4` with `z-lab/gemma-4-31B-it-DFlash`!).
+  - **[RedHatAI/gemma-4-31B-it-NVFP4](https://huggingface.co/RedHatAI/gemma-4-31B-it-NVFP4)** *(recommended for fastest raw speed & smallest NVFP4 footprint)* — `23.3 GB` (`21.7 GiB`, 1 safetensors file). Native Blackwell OMMA; fastest long-context prefill (`1.55×` faster at 128K than EXL3) and highest multi-user concurrency.
   - **[nvidia/gemma-4-31B-it-NVFP4](https://huggingface.co/nvidia/gemma-4-31B-it-NVFP4)** — `32.7 GB` (`30.4 GiB`, 4 shards). NVIDIA ModelOpt NVFP4 pack.
   - **[igor255/gemma-4-31b-it-exl3-sc](https://huggingface.co/igor255/gemma-4-31b-it-exl3-sc)** *(branch `SC_4.00bpw_H5_V6`, `18.9 GB`)* — sensitivity-calibrated EXL3 `mul1` pack (non-uniform 2–7 bit text linears, 5-bit LM head, 6-bit vision tower; `SC_5.00bpw_H6_V6` and `SC_6.00bpw_H6_V8` branches also use `mul1`).
   - **[turboderp/gemma-4-31b-it-exl3](https://huggingface.co/turboderp/gemma-4-31b-it-exl3)** *(use `*_mul1` branches only, e.g. `4.00bpw_mul1`)* — uniform EXL3 `mul1` quants (`2.00bpw_mul1` through `6.00bpw_mul1`).
@@ -40,7 +41,17 @@ This guide walks through bringing up **Gemma 4 31B-it** (Dense, NVFP4 or EXL3 `m
 
 Download the target model (and optional DFlash/DFlash2 drafter) onto the **head** machine using the Hugging Face CLI (`pip install -U huggingface_hub`):
 
-#### Option A — Gemma 4 31B-it NVFP4 + DFlash *(recommended for 31B)*
+#### Option A0 — Gemma 4 31B-it `VeloQ1-7.83bpw` (Gold-BF16 Attention/ViT/Head + `CHALICE-NVFP4` MLP) + DFlash *(highest fidelity)*
+
+```bash
+hf download doth4580/Gemma-4-31B-it-VeloQ1-7.83bpw \
+  --local-dir ./Gemma-4-31B-it-VeloQ1-7.83bpw
+
+hf download z-lab/gemma-4-31B-it-DFlash \
+  --local-dir ./gemma-4-31B-it-DFlash
+```
+
+#### Option A — Gemma 4 31B-it NVFP4 + DFlash *(fastest 31B pack)*
 
 ```bash
 hf download RedHatAI/gemma-4-31B-it-NVFP4 \
@@ -266,7 +277,7 @@ Measured live on 8× NVIDIA GB10 (`TP=8`, dual-rail 200GbE ConnectX-7 RoCEv2, `-
 - **DFlash / DFlash2 drafter (`--draft-dir <dir>`):** Auto-detects `DFlashDraftModel` (`z-lab`, `RedHatAI .dflash`) vs `DFlash2DraftModel` (`RedHatAI .dflash2`) from `config.json`. Both reuse the target model's `embed_tokens` and vocab-parallel `lm_head`. Optionally cap block width with `--df2-block <2..16>`.
 - **Zero-VRAM speculation helpers (ON by default):** `--suffix-drafter on` (Grace-CPU suffix drafter) and `--history-drafts on` (`CopyRecord`) plus `--copy-span on` work automatically alongside DFlash or plain decoding.
 - **Thinking control:** Gemma 4 instruct models support per-request `thinking` (`true`/`false` or `{"type":"enabled"|"disabled"}`), `enable_thinking`, and server default `--thinking auto|on|off`.
-- **Concurrency & scheduling (`--max-batch`, `--scheduler`, `--chunked-prefill`):** Supports `1..=16` concurrent lanes (default `4` on TP=1, `8` on TP≥2). Uses `--scheduler kelly-stall` by default so short requests never stall behind 128K prefills, and supports `--chunked-prefill sarathi` for lower p99 ITL jitter under heavy mixed traffic.
+- **Concurrency, tiering & scheduling (`--max-batch`, `--expert-tier`, `--scheduler`, `--chunked-prefill`):** Supports **`1..=32` concurrent lanes** (`--max-batch 32` with `--kv-pool lazy`). On `26B-A4B-it` MoE, `--expert-tier auto` (`BlobTierManager`) also enables tiered VRAM/DDR5/NVMe expert streaming on smaller discrete RTX Blackwell GPUs. Uses `--scheduler kelly-stall` by default so short requests never stall behind 128K prefills, and supports `--chunked-prefill sarathi` for lower p99 ITL jitter under heavy mixed traffic.
 - **Multi-user scaling (`--exec-mode elastic-pool`):** On 4–8 nodes serving 8–32 simultaneous users, consider `--exec-mode elastic-pool --pool-tp 2` or `--pool-tp 4` to split the cluster into independent TP sub-clusters behind a prefix-affinity HTTP router.
 - **Live telemetry (`/metrics`):**
   ```bash
@@ -279,7 +290,8 @@ Measured live on 8× NVIDIA GB10 (`TP=8`, dual-rail 200GbE ConnectX-7 RoCEv2, `-
 ## 6. Credits & References
 
 - **Base Models:** Google DeepMind (Gemma 4 31B-it & Gemma 4 26B-A4B-it).
+- **`VeloQ1-7.83bpw` High-Fidelity Pack:** DotH ([`doth4580/Gemma-4-31B-it-VeloQ1-7.83bpw`](https://huggingface.co/doth4580/Gemma-4-31B-it-VeloQ1-7.83bpw)).
 - **NVFP4 Packs:** RedHatAI ([`RedHatAI/gemma-4-31B-it-NVFP4`](https://huggingface.co/RedHatAI/gemma-4-31B-it-NVFP4), [`RedHatAI/gemma-4-26B-A4B-it-NVFP4`](https://huggingface.co/RedHatAI/gemma-4-26B-A4B-it-NVFP4)) and NVIDIA ([`nvidia/gemma-4-31B-it-NVFP4`](https://huggingface.co/nvidia/gemma-4-31B-it-NVFP4), [`nvidia/Gemma-4-26B-A4B-NVFP4`](https://huggingface.co/nvidia/Gemma-4-26B-A4B-NVFP4)).
 - **EXL3 `mul1` Packs:** `igor255` ([`igor255/gemma-4-31b-it-exl3-sc`](https://huggingface.co/igor255/gemma-4-31b-it-exl3-sc)) and `turboderp` ([`turboderp/gemma-4-31b-it-exl3`](https://huggingface.co/turboderp/gemma-4-31b-it-exl3)).
 - **DFlash / DFlash2 Drafters:** `z-lab` ([`z-lab/gemma-4-31B-it-DFlash`](https://huggingface.co/z-lab/gemma-4-31B-it-DFlash), [`z-lab/gemma-4-26B-A4B-it-DFlash`](https://huggingface.co/z-lab/gemma-4-26B-A4B-it-DFlash)) and RedHatAI ([`RedHatAI/gemma-4-31B-it-speculator.dflash2`](https://huggingface.co/RedHatAI/gemma-4-31B-it-speculator.dflash2), [`RedHatAI/gemma-4-31B-it-speculator.dflash`](https://huggingface.co/RedHatAI/gemma-4-31B-it-speculator.dflash)).
-- **See also:** [BEST_WAYS_TO_RUN.md](BEST_WAYS_TO_RUN.md), [VELO_FABRIC.md](VELO_FABRIC.md).
+- **See also:** [BEST_WAYS_TO_RUN.md](BEST_WAYS_TO_RUN.md), [VELO_FABRIC.md](../../VELO_FABRIC.md).

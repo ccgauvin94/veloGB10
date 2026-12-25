@@ -1,12 +1,125 @@
 # Changelog
 
-> **Binary renamed: `gb10_inference` → `velo_inference`.** From the next release on, the engine
-> binary is called `velo_inference` (the library crate name is unchanged). The release assets are
-> named `veloengine-<tag>-linux-aarch64-sm121.tar.gz`; `install.sh` and `--update` still accept the
-> older `velogb10-<tag>-gb10-sm121.tar.gz` tarballs and the `gb10_inference` binary inside them, so
-> upgrading keeps working. If you installed before the rename, remove the stale
-> `~/.local/bin/gb10_inference`. A binary from a pre-rename release (`gb10_inference`) cannot
-> self-update into the renamed one — re-run the installer once.
+> **Cross-platform blank-slate installer & self-update (`v0.9.0+`):** Starting with `v0.9.0`,
+> VeloEngine ships prebuilt release bundles for **both** **`aarch64` Linux (NVIDIA GB10 / DGX Spark,
+> `veloengine-<tag>-linux-aarch64-sm121.tar.gz`)** and **`x86_64` Linux (`PREVIEW - BETA` discrete
+> NVIDIA RTX / RTX PRO Blackwell, `veloengine-<tag>-linux-x86_64-sm120f.tar.gz`)** under a unified
+> versioned layout (`~/.local/share/veloengine/releases/<tag>/bin/velo_inference` with atomic
+> `current` / `prev` symlinks and mandatory `SHA256SUMS` verification). If you are upgrading from
+> `v0.8.x` (or from the pre-rename `gb10_inference` binary), run the one-line `install.sh` once to
+> initialize the `v0.9.0` layout; all subsequent upgrades work in place via `velo_inference --update`
+> on both `aarch64` and `x86_64`.
+
+## v0.9.0 — Dual-architecture Blackwell (`GB10` + `PREVIEW - BETA` discrete RTX / RTX PRO), `PREVIEW - BETA` Cognitive Runtime, 4 new model families + `Loyal-6GB` ternary, `VeloQ2`, & `13/13` Tiered MoE Streaming
+
+`v0.9.0` is VeloEngine's largest release to date (286+ commits since `v0.8.6`): it unifies **NVIDIA GB10 (`aarch64-sm121`)** and **`PREVIEW - BETA` discrete NVIDIA RTX / RTX PRO Blackwell (`x86_64-sm120f`)** under a single kernel codebase, introduces a zero-VRAM **`PREVIEW - BETA` Cognitive Runtime** (`--cognitive-anti-spin`, `--cognitive-max-think`, `--cognitive-lookup`), adds **four brand-new frontier model families** plus **`Loyal-6GB-Q2-Ternary`**, launches **`VeloQ2`** (`INT8_g128` auto-packed dense + variable-rate `TFP5 v5` MoE) and six new **`VeloQ1`** packs, unlocks **`13/13` Tiered MoE Expert Streaming (`--expert-tier auto`)**, and redesigns `install.sh` and `velo_inference --update` from a clean cross-platform blank slate.
+
+---
+
+### PREVIEW - BETA: Cognitive Runtime (`--cognitive-anti-spin`, `--cognitive-max-think`, `--cognitive-lookup`)
+
+Three orthogonal, pure-Rust, **`0 B` GPU VRAM** reasoning controls wired natively into the token stream (all default `off` with zero overhead when disabled; full guide & test recipes in **[docs/COGNITIVE_PREVIEW.md](docs/COGNITIVE_PREVIEW.md)**):
+
+- **`--cognitive-anti-spin <off|on>` (Dual-Mode Closed-World Spin-Loop Detector):**
+  - Monitors emitted `u32` token IDs inside `<think>` in exact TP-rank lockstep across all serving families, `32` concurrent lanes, `TP=1..8`, `DWarp`/`MTP`/`DFlash`, and `temperature > 0` sampling (`~0.01 ms` CPU every `24` thinking tokens).
+  - Detects both **Mode A micro-stutter** (rolling 140-token 4-gram lexical collapse → `micro_pivot`) and **Mode B macro-spin** (12-gram FNV-1a long-range echo + rolling 1,800-token compulsive re-check spiral → non-destructive `soft_commit_nudge` preserving the derived answer; hard `force_close_think` reserved strictly for unmistakable post-nudge collapse).
+  - **Measured A/B (`Qwen4-35B-A3B-VeloQ2-4.00bpw`, `T=0.7, top_p=0.95`):** **`50.0% → 88.9%` (`+38.9 pts`, `+14` fixed / `0` broken, `0` triggers on controls)** at a `2,048`-token budget; **`66.7% → 94.4%` (`+27.7 pts`, `35/36 = 97.2%` full-suite equivalent) while cutting tokens by `-57.4%` (`2.34×` fewer) and wall time by `-56.3%` (`2.29×` faster)** at an `8,192`-token budget.
+- **`--cognitive-max-think <off|%N|N>` (Regime-Aware Soft + Hard Thinking Budget Guardrail):**
+  - Caps `<think>` tokens as a percentage (`%1..%95` for requests with `max_tokens >= 500`) or fixed integer, injecting an `85%` boundary-deferred soft wrap-up (cleanly deferring past open sentences and closing open Markdown ```` ``` ```` code fences) before a `100%` forced `</think>` close + `8`-step `<think>` reopen blocker. Also supports per-request `"thinking_token_budget"` in JSON request bodies.
+- **`--cognitive-lookup <off|brave|endpoint|on>` (Open-World Mid-Thought Epistemic Web-RAG):**
+  - Runs our open-weights **`13.55M` distilled ELECTRA classifier** ([`doth4580/velo-epistemic-classifier-electra-13m`](https://huggingface.co/doth4580/velo-epistemic-classifier-electra-13m), `52 MB`, `0 B` GPU VRAM, `< 200 ns` entropy pre-gate rejecting `~92%` of tokens, `~9 ms` CPU SIMD/NEON evaluation on uncertain spikes).
+  - On `p_lookup >= 0.55`, releases the GPU lane during async web retrieval (`BRAVE_API_KEY` or any custom HTTP JSON/SearXNG endpoint via `--cognitive-lookup-endpoint`), synthesizes an entity-anchored 4–9 word query, injects verified evidence directly into `<think>`, and resumes seamlessly via `--prefix-cache` KV reuse.
+  - **Measured A/B (`T=0.7, top_p=0.95`):** **`94.4%` exact accuracy (`17/18`, `97.6%` sub-fact accuracy, `0` regressions)** vs `72.2%` baseline and `77.8%` Pre-Turn RAG — hitting **`100%` (`5/5`) on multi-hop prompts** (vs `60%` Pre-Turn RAG) with **`-34.8%` fewer tokens** and `0` false-positive searches on confident controls.
+
+---
+
+### PREVIEW - BETA: Discrete NVIDIA RTX / RTX PRO Blackwell Support (`x86_64-sm120f`) & `13/13` Tiered MoE Streaming
+
+Full architecture overview, compatibility matrix, and setup/benchmark reports in **[docs/RTX_BLACKWELL_PREVIEW_OVERVIEW.md](docs/RTX_BLACKWELL_PREVIEW_OVERVIEW.md)**, **[docs/RTX_BLACKWELL_PERFORMANCE_PREVIEW.md](docs/RTX_BLACKWELL_PERFORMANCE_PREVIEW.md)**, and **[docs/RTX_BLACKWELL_TP_SETUP_PREVIEW.md](docs/RTX_BLACKWELL_TP_SETUP_PREVIEW.md)**:
+
+- **Unified `sm_120f` Kernel Codebase (Zero GB10 vs RTX Fork):** Parameterized dynamically by `device_sm_count()` from `48` SMs (GB10) up to `170–188` SMs (`RTX 5090` / `RTX PRO 6000`) with `0.0000000` batch invariance (`--probe-binv` `N=1..64`). Optimizations built for RTX (`Screen2Bit` vocab-parallel draft screening, fused `bf12`/`INT8_g128` Hyper-Connections, persistent QSA scoring, read-only `gdn_ro` verify reclaiming `-3.36 GiB` VRAM) simultaneously lifted **GB10 `TP=2`** median decode by **`+71.4%`** (`63.5 → 109 tok/s`, Ansi C `179 → 232 tok/s`).
+- **Single-Host PCIe Tensor Parallelism (`TP=1 / TP=2 / TP=4`, No NVLink / No NCCL):** Native **BAR1 Direct GPU-to-GPU IPC-P2P (`ipc-p2p`, `7.5–18 µs`)** with automatic **POSIX Shared-Memory Pinned IPC (`ipc-shm`)** fallback and zero-copy local model sharing.
+- **Zero-Copy `DEVICEMAP` Host-DDR5 PLE Offload (`--ple-offload auto|ram`):** Keeps 11–41 GB Per-Layer Embedding tables in Host DDR5 (`0 B` GPU VRAM) with **100% full CUDA graphs**.
+- **Self-Contained `x86_64-sm120f` Release Bundle (`GLIBC <= 2.35`, Zero System CUDA 13 Required):** Statically links `libcudart_static.a` and bundles unmodified CUDA 13 `libcublas.so.13` + `libcublasLt.so.13` under `$ORIGIN/../lib` (with `THIRD_PARTY_NOTICES.txt`), running out of the box on Ubuntu 22.04+, Debian 12+, Ubuntu 24.04+, bare driver-only Linux hosts, and CUDA 12.x containers (NVIDIA `R580+` driver only).
+- **Live Measured 4-SKU RTX Blackwell Highlights (`T > 0` Lossless Speculation):**
+  - **`1× GeForce RTX 5090 (32 GB, TP=1)`:** **`518–578` med / `664 tok/s` peak** Code, **`1,217 tok/s` `c=16`** (`2,505` peak, `0%` CV), **`16.9K ptok/s`** 64K / **`13.6K ptok/s` (`14.51 s`) `192K` clean prefill** (`Qwen4-35B-A3B-VeloQ2-4.00bpw` + `DWarp-v2-VeloQ2-PQD`); also runs the `65 GB` Gold-PLE `VeloQ2-4.50bpw-bf16ple` pack at **`481.6 tok/s`** Code!
+  - **`2× GeForce RTX 5090 (32 GB, TP=2)`:** **`1,519 tok/s` aggregate at `c=32`** (`256K` ctx) · **`4× RTX 5090 (TP=4)`:** `1,373 tok/s` sustained / `1,691 tok/s` peak at `c=32`.
+  - **`2× RTX PRO 6000 (96 GB, TP=2)`:** **`465–518` med / `577 tok/s` peak** Code (`Qwen4-35B VeloQ2-4.00bpw`); **`182–221` med / `252 tok/s` peak** Code, **`432 tok/s` `c=3` (`770` peak)**, and **`244.6K`-token clean prefill** on **`154 GiB` `Inkling-2-Small-VeloQ1-2.00bpw`**!
+  - **`2× RTX PRO 4000 (24 GB, TP=2)`:** `266–397` med / `451 tok/s` peak Code (`192K` clean) · **`2× GeForce RTX 5080 (16 GB, TP=2)`:** `280–335` med / `377 tok/s` peak Code, **`567 tok/s` `c=4`**.
+- **`13/13` Tiered MoE Expert Streaming (`--expert-tier auto`, `--expert-vram-gb`):**
+  - Dual-QoS `O_DIRECT` `io_uring` + `L1` CUDA VMM VRAM + `L2` Pinned Host DDR5 + Tideway prefill + zero-retrain norm lookahead prefetch + `BlobTierManager` across all 13 MoE model families (`0-ULP` exact parity).
+  - Unlocks **`154 GiB` `Inkling-2-Small-VeloQ1-2.00bpw` (`4.8×` GPU VRAM!) live on `1× 32 GB RTX 5090`** (`15.5 tok/s` Code w/ bundled FP8 `DSpark`, `1,097 ptok/s` 4K Tideway prefill, `0.00 GB` NVMe decode reads), **`378 GiB` `DeepSeek-V4.1-Flash-1214-VeloQ1-2.50bpw` (`3.0×` RAM!) Solo `TP=1` on `1× 128 GB GB10`** (`8.0 tok/s` Code, `56.1 tok/s` `c=32`), **`Naive-N0.5-Flash` EXL3 Solo `TP=1`**, and `Qwen4-35B VeloQ2-4.00bpw` on simulated `8–16 GB` single GPUs (`102–238 tok/s` Code, `381–685 tok/s` `c=32`).
+
+---
+
+### Four New Model Families + `Loyal-6GB` Rotated Ternary (`All Public on Hugging Face`)
+
+1. **GLM-5.3-Flash & GLM-5.3 (`MLA + DSA + KDA MoE` — [GLM_53_FLASH_SETUP.md](docs/usage-guides/GLM_53_FLASH_SETUP.md)):**
+   - Public packs: **[`doth4580/GLM-5.3-Flash-VeloQ1-2.25bpw`](https://huggingface.co/doth4580/GLM-5.3-Flash-VeloQ1-2.25bpw)** (`97.6 GiB` — fits on **1× 128 GB GB10**!), stock [`zai-org/GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash), and speculative drafter **[`doth4580/GLM-5.3-Flash-DFlash2-LiteTree`](https://huggingface.co/doth4580/GLM-5.3-Flash-DFlash2-LiteTree)** (`2.19 GiB` with `LiteTree` residual tree-scoring draft head).
+   - Live GB10 throughput (`256K` ctx, `32` lanes): **`41.8 tok/s` (`T=0.6`)** on `TP=1`; **`107.2 tok/s` (`T=0.6`)** on `TP=4`; **`150.7 tok/s` (`T=0.6`) / `117.5 tok/s` (`T=1.0`) / `155.0 tok/s` (`T=0.0`)** on `TP=8` (`99.0%` CUDA graph replay, `8.4 s` warm boot).
+2. **Tencent Hy4-flash (`42L` Hybrid Indexed-Sparse MLA + SWA-512 + IHC4 + Latent-MoE + 4L External Engram + ViT — [HY4_FLASH_SETUP.md](docs/usage-guides/HY4_FLASH_SETUP.md)):**
+   - Public packs: **[`doth4580/Hy4-flash-VeloQ1-3.35bpw-Quality`](https://huggingface.co/doth4580/Hy4-flash-VeloQ1-3.35bpw-Quality)** (`70.6 GiB`), **[`doth4580/Hy4-flash-VeloQ1-2.00bpw-Speed`](https://huggingface.co/doth4580/Hy4-flash-VeloQ1-2.00bpw-Speed)** (`47.0 GiB`), and zero-duplication `O_DIRECT` + `io_uring` external Engram discovery from official [`tencent/Hy4-flash`](https://huggingface.co/tencent/Hy4-flash) shards `1..4` (or `--engram-dir`), plus zero-retrain `DWarp` (`PivotTree` + adaptive width + packed `c=2..4`) on the bundled 5-layer `DFly2` speculator.
+   - Live GB10 throughput (`T=0.7`, `320K` ctx, `32` lanes): **`39.1 tok/s` Code** (`TP=1`), **`63.5 tok/s` Code / `70.5 tok/s` `c=4` / `76.0 tok/s` `c=8`** (`TP=2`), and **`1.77 s` `1024×1024` Vision ViT**.
+3. **Mistral NemoChonk (`Nano-95B-A7B` & `Flash-422B-A24B` Hybrid GDP-J3 + DSA + Latent-MoE + Pixtral Vision — [NEMOCHONK_SETUP.md](docs/usage-guides/NEMOCHONK_SETUP.md)):**
+   - Public packs: [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) + **[`doth4580/NemoChonk-Nano-95B-A7B-DWarp-v25`](https://huggingface.co/doth4580/NemoChonk-Nano-95B-A7B-DWarp-v25)** (`1.30 GiB` custom `DWarp v2.5 + OPQSpec NVFP4` drafter), and **[`doth4580/NemoChonk-Flash-422B-A24B-Pruned-MXFP4`](https://huggingface.co/doth4580/NemoChonk-Flash-422B-A24B-Pruned-MXFP4)** (`206.5 GiB`, `-34.0 GiB` ReLU² energy-pruned OCP `MXFP4` unlocking 2-node `TP=2` serving alongside `TP=3, 4, 6, 8`).
+   - Live GB10 throughput (`T=1.0`): Nano-95B hits **`59.9 tok/s` Code / `331.2 tok/s` `c=32` (`TP=1`)**, **`576.7 tok/s` `c=32` (`TP=2`)**, and **`136.9 tok/s` `16K` / `640.9 tok/s` `c=32` (`TP=4`)**.
+4. **Meta Muse-Glimmer-1.5-30B (`52L` Dense `30B` Multimodal Text/Image/Video + Official 5L `DFlash2` Assistant — [MUSE_GLIMMER_SETUP.md](docs/usage-guides/MUSE_GLIMMER_SETUP.md)):**
+   - Serves ungated public [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) (`17.0 GiB` — fits single `24 GB+` RTX Blackwell cards too!) and [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (`BF12` lossless) + official 5L `DFlash2` assistants across `TP=1..8` (`103–110 tok/s` Math / `61–75 tok/s` Code on `TP=1`; **`184.5 tok/s` Math / `118.1 tok/s` Code / `241–250 tok/s` `c=8`** on `TP=2`; 50L Perception Encoder Image & Video ViT).
+5. **Loyal-6GB-Q2-Ternary (`~6.0 GiB` 27B Rotated `H1024 Q2` Ternary — [QWEN_35_36_FAMILY_SETUP.md](docs/usage-guides/QWEN_35_36_FAMILY_SETUP.md)):**
+   - Public pack **[`doth4580/Loyal-6GB-Q2-Ternary`](https://huggingface.co/doth4580/Loyal-6GB-Q2-Ternary)**: native Blackwell `H1024` Walsh-Hadamard ternary kernels (`TP=1..4`, `32` lanes, lossless `T > 0` DFlash / DFlash2 speculation in `~6 GiB` VRAM).
+
+---
+
+### `VeloQ2` & Six New `VeloQ1` Packs Across Existing Families
+
+- **`Qwen4-35B-A3B` `VeloQ2` 3-Tier Ladder + `VeloQ2-PQD` Drafter:** [`doth4580/Qwen4-35B-A3B-VeloQ2-4.00bpw`](https://huggingface.co/doth4580/Qwen4-35B-A3B-VeloQ2-4.00bpw) (`32.5 GiB`), [`VeloQ2-4.50bpw-bf16ple`](https://huggingface.co/doth4580/Qwen4-35B-A3B-VeloQ2-4.50bpw-bf16ple) (`64.6 GiB`), [`VeloQ2-3.67bpw-rt-bf16ple`](https://huggingface.co/doth4580/Qwen4-35B-A3B-VeloQ2-3.67bpw-rt-bf16ple), [`VeloQ1-3.35bpw`](https://huggingface.co/doth4580/Qwen4-35B-A3B-VeloQ1-3.35bpw), and [`DotH-DWarp-v2-VeloQ2-PQD-NVFP4`](https://huggingface.co/doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-VeloQ2-PQD-NVFP4) (`+8.2%` overall median, `+27%` long-context decode, `2×` `c=16` acceptance; `--dense-dtype auto` packs Gold-BF16 dense weights into `1.65 GiB` `INT8_g128` for `~30%` faster decode than `VeloQ1-2.26bpw`).
+- **`DeepSeek-V4.1-Flash-1214` `VeloQ1-2.50bpw`:** [`doth4580/DeepSeek-V4.1-Flash-1214-VeloQ1-2.50bpw`](https://huggingface.co/doth4580/DeepSeek-V4.1-Flash-1214-VeloQ1-2.50bpw) (`TP=1..8` zero-copy `ExpertSplit::Inner` + `1214` `_Prompt` special-token injection guard neutralizing all 54 untrusted control tokens).
+- **`Gemma-4-31B-it-VeloQ1-7.83bpw`:** [`doth4580/Gemma-4-31B-it-VeloQ1-7.83bpw`](https://huggingface.co/doth4580/Gemma-4-31B-it-VeloQ1-7.83bpw) (`30.4 GiB`, MLP-only `CHALICE-NVFP4` + 100% Gold-BF16 Attention/ViT/`lm_head` packed to 0-ULP `bf12`, `73.7 tok/s` `TP=4` `T=0.8` with default BF16 TP wire).
+- **`Qwen3.8-27B-VeloQ1-4.50bpw`:** [`doth4580/Qwen3.8-27B-VeloQ1-4.50bpw`](https://huggingface.co/doth4580/Qwen3.8-27B-VeloQ1-4.50bpw) (`18.6 GiB`, `28.72 dB` `H_SNR`, `0` QDA fallbacks, `59.1 tok/s` `TP=1` / **`190.3 tok/s` `TP=8` @ `T=0.6`**).
+- **`Qwen3.6-35B-A3B-VeloQ1-3.35bpw`:** [`doth4580/Qwen3.6-35B-A3B-VeloQ1-3.35bpw`](https://huggingface.co/doth4580/Qwen3.6-35B-A3B-VeloQ1-3.35bpw) (`16.6 GiB`, `171–198 tok/s` `TP=1`, **`633.4 tok/s` `c=32` `T=0.7`**, `289.8 tok/s` `TP=8`).
+- **`MiniCPM5-15B-A2.5B-VeloQ1-4.00bpw`:** [`doth4580/MiniCPM5-15B-A2.5B-VeloQ1-4.00bpw`](https://huggingface.co/doth4580/MiniCPM5-15B-A2.5B-VeloQ1-4.00bpw) (`9.04 GiB`, **`KL(T=1.0) = 0.02374 nats`** = `-60.3%` lower KL than `3.00bpw`, `95.11%` Top-1 agreement).
+- **`Qwen3.8-Flash-Next-DotH-MTP-EXL3-1.66bpw`:** [`doth4580/Qwen3.8-Flash-Next-DotH-MTP-EXL3-1.66bpw`](https://huggingface.co/doth4580/Qwen3.8-Flash-Next-DotH-MTP-EXL3-1.66bpw) (ultra-compact EXL3 tier).
+
+---
+
+### Cross-Platform Blank-Slate Installer, Self-Update & Engine Hygiene
+
+- **Redesigned Cross-Platform `install.sh` & `velo_inference --update`:**
+  - `(os, arch)`-aware asset resolution (`linux-aarch64-sm121` for GB10, `linux-x86_64-sm120f` for RTX Blackwell with `compute_cap == 12.0` & `R580+` driver checks).
+  - **Mandatory `SHA256SUMS` verification** (never installs unverified binaries if checksums are missing or tampered), **pre-activation `<staged_bin> --version` dynamic-linkage smoke check**, atomic versioned `<share>/releases/<tag>` bundle directory + `current`/`prev` symlink swap (keeps `bin/velo_inference` and bundled `lib/libcublas*.so.13` atomically synchronized with zero torn window for live servers), and automatic pruning of older release directories.
+- **Universal Engine Guarantees:**
+  - **Universal `32`-lane concurrency (`--max-batch 1..=32`)** across every serving model family (pair with `--kv-pool lazy` for zero idle-slot waste).
+  - **Universal `reasoning_effort` & thinking toggles** across every family (`0` / `0.0`, `"0"`, `"none"`, `"off"`, `"no_think"`, `"disabled"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`, `"thinking": false`, `"reasoning": {"effort": 0}`).
+  - **Expanded Hugging Face cache resolution:** `--model-dir`, `--draft-dir`, `--engram-dir`, `--glm53-litetree-dir`, and `--cognitive-classifier-dir` all resolve cached `org/repo` IDs automatically.
+
+---
+
+### Community PR & Issue Ports
+
+- **Thanks to [@andersc](https://github.com/andersc)** — pull requests
+  [#69](https://github.com/sf-stav/VeloEngine/pull/69) (opt-in `--numerics bitwise`
+  run / batch / prefix / load-invariant output; extended with SealKV verify-width clamping and an
+  explicit refusal on families that do not implement it), [#70](https://github.com/sf-stav/VeloEngine/pull/70)
+  (exact `max_tokens` on the plain decode path, extended to deferred-schema lanes and closing the
+  speculation-past-budget race), [#71](https://github.com/sf-stav/VeloEngine/pull/71)
+  (three cherry-picked fixes: the `--device-loop on` eager-decode hazard, skipping MTP/DWarp
+  admission priming on logprobs lanes, and `return_tokens_as_token_ids` on `/v1/completions`), and
+  [#72](https://github.com/sf-stav/VeloEngine/pull/72) (graphs-off boot `smem_bytes` notice) —
+  plus [issue #73](https://github.com/sf-stav/VeloEngine/issues/73) (same request returning
+  different bytes, resolved by `--numerics bitwise`).
+- **Thanks to [@jeffpeng3](https://github.com/jeffpeng3)** — pull requests
+  [#74](https://github.com/sf-stav/VeloEngine/pull/74) (KV occupancy `/metrics` gauges, rolled out
+  across all 11 serving families), [#75](https://github.com/sf-stav/VeloEngine/pull/75)
+  (cold-weight staging speedup: `io_uring` prefetch, direct-`pread` TFQ5 verification, overlapped
+  PLE preload), [#76](https://github.com/sf-stav/VeloEngine/pull/76) (opt-in `--kv-cache nvfp4`,
+  extended across all 11 serving families and trunk), and
+  [#77](https://github.com/sf-stav/VeloEngine/pull/77) (shared CUDA VMM KV pool
+  `--kv-pool lazy|full` with zero-copy active-lane forks, hardened and extended to TP=2..8).
+- **Thanks to [@ccgauvin94](https://github.com/ccgauvin94)** — pull request
+  [#79](https://github.com/sf-stav/VeloEngine/pull/79) (Mistral NemoChonk family bring-up: slot
+  engine, MTP, vision + prefix cache, schema/parser and deterministic seeded-sampling fixes;
+  hardened and verified for this release).
+
 
 ## v0.8.6 — Hotfix for withdrawn v0.8.5 + Qwen4-35B-A3B huge speed upgrade, VeloQ1 SM121a, TP=1..8 SP-HC4
 

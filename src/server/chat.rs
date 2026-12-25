@@ -24,12 +24,48 @@ pub(super) async fn chat_completions(
         let names: Vec<&str> = req.unused_fields.keys().map(|k| k.as_str()).collect();
         crate::dreprintln!("[req] fields not used by this server: {names:?}");
     }
+    if req.messages.is_empty() {
+        return bad_param("'messages' must be a non-empty array".into());
+    }
+    if let Some(n_val) = req.n.as_ref() {
+        let wrap = serde_json::json!({"n": n_val});
+        if let Err(msg) = crate::request_opts::validate_n(&wrap) {
+            return bad_param(msg);
+        }
+    }
+    if let Some(t) = req.temperature {
+        if !t.is_finite() || t < 0.0 {
+            return bad_param("'temperature' must be a finite number >= 0".into());
+        }
+    }
+    if let Some(p) = req.top_p {
+        if !p.is_finite() || !(p > 0.0 && p <= 1.0) {
+            return bad_param("'top_p' must be a finite number in (0, 1]".into());
+        }
+    }
     if let Err(msg) = validate_penalties(req.repetition_penalty, req.presence_penalty,
                                          req.frequency_penalty, req.min_p) {
         return bad_param(msg);
     }
-    if let Some(m) = req.max_completion_tokens {
-        req.max_tokens = Some(m);
+    if let Err(msg) = validate_tool_choice(req.tool_choice.as_ref()) {
+        return bad_param(msg);
+    }
+    let max_tokens_choice = req.max_completion_tokens.or_else_choice(req.max_tokens);
+    if matches!(max_tokens_choice, crate::request_opts::BudgetChoice::Cap(0)) {
+        return bad_param("'max_tokens' must be at least 1 (or -1 for unlimited)".into());
+    }
+    let resolved_max_tokens: Option<usize> = match max_tokens_choice {
+        crate::request_opts::BudgetChoice::Unset => None,
+        crate::request_opts::BudgetChoice::Unlimited => Some(usize::MAX),
+        crate::request_opts::BudgetChoice::Cap(n) => Some(n),
+    };
+    if req.response_format.is_none() {
+        if let Some(gj) = req.guided_json.as_ref().filter(|v| !v.is_null()) {
+            req.response_format = Some(serde_json::json!({
+                "type": "json_schema",
+                "json_schema": {"name": "guided_json", "schema": gj}
+            }));
+        }
     }
     if let Some(t) = &req.tools {
         let names: Vec<&str> = t.iter()
@@ -123,34 +159,30 @@ and the NVFP4 server do)", m.summary()));
         Ok(e) => e,
         Err(msg) => return bad_effort(msg),
     };
-    // Support top-level `thinking` (bool | "on"|"off"|"enabled"|"disabled" | {"type":"enabled"|"disabled","budget_tokens":N}),
-    // top-level `enable_thinking` (bool), and `reasoning.enabled` when `chat_template_kwargs.enable_thinking` is not set.
-    let mut thinking_obj_budget: Option<usize> = None;
-    let top_think: Option<bool> = match req.thinking.as_ref().filter(|v| !v.is_null()) {
-        None => req.enable_thinking.or(parsed_reasoning.enable_thinking),
-        Some(serde_json::Value::Bool(b)) => Some(*b),
-        Some(serde_json::Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
-            "on" | "true" | "enabled" | "1" => Some(true),
-            "off" | "false" | "disabled" | "0" | "none" => Some(false),
-            _ => return bad_param("'thinking' must be a boolean or {\"type\": \"enabled\" | \"disabled\"}".into()),
-        },
-        Some(serde_json::Value::Object(o)) => {
-            if let Some(bv) = o.get("budget_tokens").filter(|x| !x.is_null()) {
-                match parse_budget_value(bv, "thinking.budget_tokens") {
-                    Ok(b) => thinking_obj_budget = b,
-                    Err(msg) => return bad_param(msg),
-                }
-            }
-            match o.get("type").and_then(|t| t.as_str()) {
-                Some("enabled") => Some(true),
-                Some("disabled") => Some(false),
-                _ => return bad_param("'thinking.type' must be \"enabled\" or \"disabled\"".into()),
-            }
-        }
-        Some(_) => return bad_param("'thinking' must be a boolean or {\"type\": \"enabled\" | \"disabled\"}".into()),
+    let (ctk_think_sw, ctk_think_budget) = match take_ctk_thinking_switch(req.chat_template_kwargs.as_mut()) {
+        Ok(pair) => pair,
+        Err(msg) => return bad_param(msg),
+    };
+    // Support top-level `thinking` (bool | "on"|"off"|"enabled"|"disabled"|"none" | {"type":..., "budget_tokens":N}),
+    // top-level `enable_thinking` (bool), `think_budget`, and `reasoning.enabled` via universal `reasoning_opts`.
+    let (think_sw, thinking_obj_budget) = match crate::reasoning_opts::parse_thinking_switch(req.thinking.as_ref()) {
+        Ok(pair) => pair,
+        Err(msg) => return bad_param(msg),
+    };
+    let top_think = ctk_think_sw
+        .or(think_sw)
+        .or(req.enable_thinking)
+        .or(parsed_reasoning.enable_thinking);
+    let alias_budget = match crate::request_opts::parse_budget_choice(req.think_budget.as_ref(), "think_budget", true) {
+        Ok(bc) => bc,
+        Err(msg) => return bad_param(msg),
     };
     if req.thinking_token_budget.is_none() {
-        req.thinking_token_budget = parsed_reasoning.budget.or(thinking_obj_budget);
+        req.thinking_token_budget = alias_budget
+            .resolve(None)
+            .or(parsed_reasoning.budget)
+            .or(ctk_think_budget)
+            .or(thinking_obj_budget);
     }
     if let Some(et) = top_think {
         let ctk = req.chat_template_kwargs.get_or_insert_with(|| serde_json::json!({}));
@@ -158,12 +190,11 @@ and the NVFP4 server do)", m.summary()));
             obj.entry("enable_thinking".to_string()).or_insert(serde_json::Value::Bool(et));
         }
     }
-    // Precedence: top-level `reasoning_effort` > nested `reasoning.effort` > `chat_template_kwargs.reasoning_effort`.
-    req.reasoning_effort = req.reasoning_effort
-        .take()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .or(parsed_reasoning.effort)
-        .or(ctk_effort);
+    // Precedence (aligned with `crate::reasoning_opts` across all standalone families):
+    // `chat_template_kwargs.reasoning_effort` > top-level `reasoning_effort` > nested `reasoning.effort`.
+    req.reasoning_effort = ctk_effort
+        .or_else(|| req.reasoning_effort.take().map(|s| s.trim().to_ascii_lowercase()))
+        .or(parsed_reasoning.effort);
     // An unknown effort is the CLIENT's error: a 400 naming the accepted values, never the
     // template's raise surfacing as a plain-text 500.
     if let Some(e) = req.reasoning_effort.as_deref() {
@@ -195,10 +226,11 @@ and the NVFP4 server do)", m.summary()));
         apply_force_line(&mut messages, &line); // S4: the ONE append (unit-tested)
     }
     let t_render = std::time::Instant::now();
-    let prompt = match state.tokenizer.apply_chat_template(&messages, tools_for_template, effort,
-                                                          req.chat_template_kwargs.as_ref(),
-                                                          state.thinking) {
-        Ok(p) => p,
+    let (prompt, mut prompt_tokens) = match encode_chat_off_thread(
+        &state.tokenizer, &messages, tools_for_template, effort,
+        req.chat_template_kwargs.as_ref(), state.thinking, true,
+    ).await {
+        Ok(pair) => pair,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
     let render_ms = t_render.elapsed().as_secs_f64() * 1000.0;
@@ -215,15 +247,9 @@ and the NVFP4 server do)", m.summary()));
         }
     }
 
-    let t_encode = std::time::Instant::now();
-    let mut prompt_tokens = match encode_off_thread(&state.tokenizer, &prompt, true).await {
-        Ok(t) => t,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    let encode_ms = t_encode.elapsed().as_secs_f64() * 1000.0;
     // TTFT fix 0 attribution (--prefill-trace): the request-path pre-model costs.
     if crate::opts::var(crate::opt!("prefill-trace")).ok().is_some() {
-        crate::reprintln!("[pf] server render={render_ms:.3}ms encode={encode_ms:.3}ms");
+        crate::reprintln!("[pf] server render+encode={render_ms:.3}ms");
     }
 
     // V3 vision dispatch: if any message carries images (and the server has a vision tower),
@@ -326,10 +352,9 @@ and the NVFP4 server do)", m.summary()));
     // cache off this second render+encode is pure TTFT cost (fix (e), EXPERT_TTFT_PREFILL_RESPONSE).
     let ckpt_at = if state.prefix_cache {
         state.tokenizer
-            .apply_chat_template_no_gen(&req.messages, req.tools.as_deref(), effort,
-                                        req.chat_template_kwargs.as_ref(), state.thinking).ok()
-            .and_then(|s| state.tokenizer.encode(&s, true).ok())
-            .map(|t| t.len())
+            .encode_chat_template_no_gen(&messages, tools_for_template, effort,
+                                         req.chat_template_kwargs.as_ref(), state.thinking, true).ok()
+            .map(|(_, t)| t.len())
             .filter(|&n| n > 0 && n < prompt_len)
     } else { None };
 
@@ -348,13 +373,9 @@ and the NVFP4 server do)", m.summary()));
     }
     let room = generation_room(state.max_seq_len, prompt_len, state.decode_headroom)
         .expect("context room checked above");
-    let asked = req.max_tokens.unwrap_or(state.default_max_tokens);
+    let asked = resolved_max_tokens.unwrap_or(state.default_max_tokens);
     let req_max = asked.min(room);
-    // If the KV cache forced generation shorter than asked, SAY SO. A thinking model spends a big fixed
-    // chunk on its <think> block, so a silently-shrunk budget looks like "truncated output / only
-    // reasoning" as a conversation grows — which is exactly how this surfaced in the wild. Raise
-    // --max-seq-len (graphs cost ~nothing here; KV is ~64 KB/token) to give multi-turn room.
-    if req_max < asked && req.max_tokens.is_some() {
+    if req_max < asked && matches!(max_tokens_choice, crate::request_opts::BudgetChoice::Cap(_)) {
         crate::reprintln!("[req] max_tokens clamped {} -> {} (KV cache: {}-token prompt + {} reserved decode positions of {}; \
                    raise --max-seq-len)", asked, req_max, prompt_len, state.decode_headroom, state.max_seq_len);
     }
@@ -372,9 +393,9 @@ and the NVFP4 server do)", m.summary()));
             let why = if !state.schema_defer {
                 Some("this engine cannot start the constraint after the reasoning block (send enable_thinking=false)".to_string())
             } else {
-                match state.tokenizer.encode(close, false).as_deref() {
-                    Ok([id]) => { m.set_defer_until(Some(*id)); None }
-                    _ => Some(format!("the think-close tag {close:?} is not one token")),
+                match state.tokenizer.token_id_single(close) {
+                    Some(id) => { m.set_defer_until(Some(id)); None }
+                    None => Some(format!("the think-close tag {close:?} is not one token")),
                 }
             };
             if let Some(why) = why {
@@ -395,15 +416,22 @@ and the NVFP4 server do)", m.summary()));
     let (d_temp, d_top_p, d_top_k) = if thinking_on { state.sampling_defaults.think }
                                      else { state.sampling_defaults.no_think };
     let temperature = req.temperature.unwrap_or(d_temp);
-    let top_p = req.top_p.unwrap_or(d_top_p).max(0.01);
+    let top_p = req.top_p.unwrap_or(d_top_p);
     let top_k = req.top_k.unwrap_or(d_top_k);
+    let max_calls = if req.parallel_tool_calls == Some(false) { Some(1usize) } else { None };
     crate::dreprintln!("[req] sampling temp={temperature} top_p={top_p} top_k={top_k} (thinking={thinking_on}; \
                sent: temp={:?} top_p={:?} top_k={:?})", req.temperature, req.top_p, req.top_k);
 
     // Submit to the batching scheduler and receive tokens on a channel.
     // Use request's penalties if explicitly set, else fall back to server defaults.
     let rep_penalty = req.repetition_penalty.unwrap_or(state.default_rep_penalty);
-    let presence_penalty = req.presence_penalty.unwrap_or(state.default_presence_penalty);
+    // Qwen4 card specifies presence_penalty=0.0 in thinking mode and 1.5 in non-thinking mode.
+    let default_pp = if !thinking_on && state.tokenizer.is_qwen4() && state.default_presence_penalty == 0.0 {
+        1.5f32
+    } else {
+        state.default_presence_penalty
+    };
+    let presence_penalty = req.presence_penalty.unwrap_or(default_pp);
     let pp_source = if req.presence_penalty.is_some() { "request" } else { "server-default" };
     let frequency_penalty = req.frequency_penalty.unwrap_or(state.default_frequency_penalty);
     // TOOLEVAL (P18): arm the per-turn tool trace for requests that involve tools - the
@@ -433,36 +461,88 @@ and the NVFP4 server do)", m.summary()));
         }
     };
 
-    let (tx, mut rx, bl) = tok_channel(); // LR-5: `bl` counts consumed events in the loops below
-    let request = BatchRequest {
-        prompt: prompt_tokens.clone(),
-        max_new: req_max,
-        temperature,
-        received_at: std::time::Instant::now(),
-        top_p,
-        top_k,
-        rep_penalty,
-        presence_penalty,
-        frequency_penalty,
-        min_p: req.min_p.unwrap_or(0.0),
-        min_new: req.min_tokens.unwrap_or(0),
-        ignore_eos: req.ignore_eos.unwrap_or(false),
-        tx,
-        seed: req.seed,
-        ckpt_at,
-        domain: crate::batch::classify_domain(&prompt),
-        image_embeds,
-        image_spans,
-        schema: schema_mask.clone(),
-        thinking_budget: req.thinking_token_budget,
-        logprobs: logprobs_n,
-        prompt_logprobs: false,
-    };
     if admit_gate_busy() { return server_busy(); } // LR-4: --max-waiting
-    // WP02: a DEAD engine or a gone scheduler is a 503, never a request that hangs or reads "length"
-    if !engine_ok() || state.scheduler.send(request).is_err() {
-        return engine_unavailable();
-    }
+    if !engine_ok() { return engine_unavailable(); }
+
+    let resolved_think_budget = crate::think_budget::resolve_request_budget(
+        req_max,
+        req.thinking_token_budget,
+        thinking_on,
+    );
+    let user_q = if state.epistemic.is_some() {
+        crate::epistemic::search::extract_user_question(&req.messages)
+    } else {
+        String::new()
+    };
+    let (mut rx, bl) = if crate::epistemic::orchestrator::should_engage(
+        &state,
+        thinking_on,
+        schema_mask.is_some(),
+        req_max,
+        &user_q,
+    ) {
+        let rt = std::sync::Arc::clone(state.epistemic.as_ref().unwrap());
+        let (_, tc_str, _) = state.tokenizer.think_tags();
+        let tc_id = state.tokenizer.token_id_single(tc_str);
+        let req_tag = format!("epi-{}", &Uuid::new_v4().to_string()[..8]);
+        crate::epistemic::spawn_epistemic_chat_relay(crate::epistemic::EpistemicRelayArgs {
+            state: state.clone(),
+            runtime: rt,
+            req_tag,
+            user_question: user_q,
+            base_prompt: prompt_tokens.clone(),
+            max_new: req_max,
+            temperature,
+            top_p,
+            top_k,
+            rep_penalty,
+            presence_penalty,
+            frequency_penalty,
+            min_p: req.min_p.unwrap_or(0.0),
+            min_new: req.min_tokens.unwrap_or(0),
+            ignore_eos: req.ignore_eos.unwrap_or(false),
+            seed: req.seed,
+            ckpt_at,
+            domain: crate::batch::classify_domain(&prompt),
+            image_embeds,
+            image_spans,
+            thinking_budget: resolved_think_budget,
+            client_logprobs: logprobs_n,
+            think_close_str: tc_str,
+            think_close_id: tc_id,
+        })
+    } else {
+        let (tx, rx, bl) = tok_channel(); // LR-5: `bl` counts consumed events in the loops below
+        let request = BatchRequest {
+            prompt: prompt_tokens.clone(),
+            max_new: req_max,
+            temperature,
+            received_at: std::time::Instant::now(),
+            top_p,
+            top_k,
+            rep_penalty,
+            presence_penalty,
+            frequency_penalty,
+            min_p: req.min_p.unwrap_or(0.0),
+            min_new: req.min_tokens.unwrap_or(0),
+            ignore_eos: req.ignore_eos.unwrap_or(false),
+            tx,
+            seed: req.seed,
+            ckpt_at,
+            domain: crate::batch::classify_domain(&prompt),
+            image_embeds,
+            image_spans,
+            schema: schema_mask.clone(),
+            thinking_budget: resolved_think_budget,
+            logprobs: logprobs_n,
+            prompt_logprobs: false,
+        };
+        // WP02: a DEAD engine or a gone scheduler is a 503, never a request that hangs or reads "length"
+        if state.scheduler.send(request).is_err() {
+            return engine_unavailable();
+        }
+        (rx, bl)
+    };
     let mut mt = crate::metrics::Req::start(prompt_len); // /metrics (recorded when the response ends)
 
     // SESSION identity for the OTel generation-telemetry (crate::otel::SessionRegistry). One
@@ -489,6 +569,23 @@ and the NVFP4 server do)", m.summary()));
     // TOOLSCRUB1: the per-request emission-side scrubber (one registry read +, when
     // provenance is on, candidate extraction from this conversation's tool results).
     let scrub = crate::tool_scrub::Scrubber::new(crate::tool_scrub::Mode::from_opt(), &req.messages);
+    let mut audit_snap = if crate::prefix_audit::Mode::audit_enabled() {
+        let first_role = req.messages.first().map(|m| m.role.as_str()).unwrap_or("");
+        let first_text = req.messages.first().and_then(|m| m.content.as_deref()).unwrap_or("");
+        let tc_none = req.tool_choice.as_ref().and_then(|v| v.as_str()) == Some("none");
+        Some(crate::prefix_audit::AuditSnap::build(
+            &prompt,
+            &prompt_tokens,
+            first_role,
+            first_text,
+            req.tools.as_deref(),
+            tools_for_template.is_some(),
+            tc_none,
+            thinking_on,
+        ))
+    } else {
+        None
+    };
     if req.stream {
         crate::dreprintln!("[req] stream  prompt_tokens={} max_tokens={} stop={:?}", prompt_len, req_max, req.stop);
         let tokenizer = Arc::clone(&state.tokenizer);
@@ -541,14 +638,19 @@ and the NVFP4 server do)", m.summary()));
             rx, bl, mt, otel_req, otel_session,
             role_chunk: role_chunk(&completion_id, created, &model_name), // S8: esc(model)
             completion_id, created, model_name, stops,
-            think_open, think_close, starts_in_reasoning, tool_hold, parse_as_tool_calls,
+            think_open, think_close, starts_in_reasoning, tool_hold, parse_as_tool_calls, max_calls,
             literal_content, req_tools, include_usage, prompt_len, t0,
             tool_trace, scrub,
             next_turn: NextTurn::arm(&state, &req.messages, tools_for_template, effort, req.chat_template_kwargs.as_ref()),
+            logprobs_bytes: logprobs_n.map(|_| {
+                let tok = Arc::clone(&state.tokenizer);
+                Arc::new(move |id: u32| tok.token_bytes(id, false)) as Arc<dyn Fn(u32) -> Vec<u8> + Send + Sync>
+            }),
             gen_log: Some(GenLog {
                 tokenizer: Arc::clone(&state.tokenizer), stop_ids: state.stop_ids.clone(),
                 effort: effort_for_log, presence_penalty, pp_source,
             }),
+            audit_snap,
         };
         let ka_frame = sse_keepalive_frame(&cx.completion_id, cx.created, &cx.model_name, "chat.completion.chunk");
         let stream = chat_sse_stream(cx, move || {
@@ -582,6 +684,7 @@ and the NVFP4 server do)", m.summary()));
                 TokEvent::Admitted { cached_tokens } => {
                     cached = cached_tokens as usize;
                     mt.cached(cached_tokens as u64); // /metrics counter
+                    crate::prefix_audit::observe_admission(audit_snap.take(), cached);
                 }
                 TokEvent::Tok(t) => {
                     tokens.push(t);
@@ -617,7 +720,10 @@ and the NVFP4 server do)", m.summary()));
                 stop_string_hit = true;
             }
         }
-        crate::reprintln!("[req] done   tok={} ({:.1} tok/s wall) finish={}", tokens.len(), if dt>1e-6 {tokens.len() as f32/dt} else {0.0}, finish);
+        crate::reprintln!(
+            "[req] done   tok={} ({:.1} tok/s wall) finish={} end_tok={:?}",
+            tokens.len(), if dt>1e-6 {tokens.len() as f32/dt} else {0.0}, finish, tokens.last().copied()
+        );
         // An engine error is an HTTP error, never a 200 that a client (or a benchmark) would read
         // as an answer. WP02: also when some tokens came first (the text is incomplete).
         if finish.starts_with("error") {
@@ -662,11 +768,14 @@ and the NVFP4 server do)", m.summary()));
         // declined, or it emitted a call we failed to understand, and those need very different fixes.
         // parse_as_tool_calls == false (keep-tools "none"): never parse — the reply is plain
         // content; finalize_parsed then returns the raw text with finish stop/length.
-        let parsed = if parse_as_tool_calls {
+        let mut parsed = if parse_as_tool_calls {
             crate::tools::parse_served(&content, req.tools.as_deref(), &finish)
         } else {
             crate::tools::ParsedOutput { content: content.trim().to_string(), tool_calls: Vec::new() }
         };
+        if let Some(mc) = max_calls {
+            parsed.tool_calls.truncate(mc);
+        }
         if req.tools.is_some() {
             let dump = crate::opts::var(crate::opt!("dump-tools")).is_ok();
             if dump || parsed.tool_calls.is_empty() {

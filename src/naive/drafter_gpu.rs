@@ -250,6 +250,10 @@ pub struct GpuDrafter {
     pub pin: DraftPin,
     pub round_exec: Option<DraftRoundGraph>,
     pub append_execs: Vec<DraftAppendGraph>,
+    /// Optional UMA-HiDraft pre-RoPE FP8 archive (`W = 1024 = 8*64 + 512`, F16 ring).
+    pub hidraft: std::sync::Mutex<Option<crate::hidraft::HidraftRingArchive>>,
+    /// Currently active logical lane index for HiDraft archiving & repacking.
+    pub hidraft_lane: std::sync::atomic::AtomicUsize,
 }
 
 /// Device addresses of a round's outputs (all `ws` memory, valid until the caller resets `ws`).
@@ -569,9 +573,105 @@ impl GpuDrafter {
             conf_w, conf_b, ring, stats, cfg,
             params_d, tap_ptrs_d, kv_ptrs_d, pin,
             round_exec: None, append_execs: Vec::new(),
+            hidraft: std::sync::Mutex::new(None),
+            hidraft_lane: std::sync::atomic::AtomicUsize::new(0),
         };
         dev.synchronize()?;
         Ok(d)
+    }
+
+    /// Initialize UMA-HiDraft pre-RoPE FP8 archive (`W = 1024 = 8*64 + 512`) when `max_seq_len > sliding_window`.
+    pub fn init_hidraft(&self, max_lanes: usize, max_seq_len: usize) -> Result<()> {
+        let win = self.cfg.sliding_window.min(self.ring);
+        let arch = crate::hidraft::HidraftRingArchive::new(
+            &self.dev,
+            max_lanes.max(1),
+            self.layers.len(),
+            self.kv_l,
+            self.cfg.head_dim,
+            max_seq_len,
+            win,
+            crate::hidraft::window_plan(win),
+        )?;
+        *self.hidraft.lock().unwrap() = arch;
+        Ok(())
+    }
+
+    #[inline]
+    pub fn has_hidraft(&self) -> bool {
+        self.hidraft.lock().unwrap().is_some()
+    }
+
+    #[inline]
+    pub fn set_hidraft_lane(&self, lane: usize) {
+        self.hidraft_lane.store(lane, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn reset_hidraft_lane(&self, lane: usize) {
+        if let Some(ref mut hd) = *self.hidraft.lock().unwrap() {
+            hd.reset_lane(lane);
+        }
+    }
+
+    pub fn mark_hidraft_incomplete(&self, lane: usize) {
+        if let Some(ref mut hd) = *self.hidraft.lock().unwrap() {
+            hd.mark_incomplete(lane);
+        }
+    }
+
+    pub fn copy_hidraft_lane(&self, s: &CudaStream, from: usize, to: usize) -> Result<()> {
+        if let Some(ref mut hd) = *self.hidraft.lock().unwrap() {
+            let cap = hd.arch_cap;
+            hd.copy_lane(s.stream, from, to, cap)?;
+        }
+        Ok(())
+    }
+
+    pub fn commit_hidraft_scores(
+        &self,
+        s: &CudaStream,
+        model: &super::model::GpuModel,
+        lane: usize,
+        stage_cols: &[i32],
+    ) -> Result<()> {
+        if stage_cols.is_empty() {
+            return Ok(());
+        }
+        if let Some(ref trk) = model.hidraft {
+            let mut guard = self.hidraft.lock().unwrap();
+            if let Some(ref mut hd) = *guard {
+                let pairs: Vec<(i32, usize)> = stage_cols.iter().map(|&c| (c, lane)).collect();
+                hd.commit_scores(&self.dev, s.stream, trk.stage_ptr(), trk.page_stride, &pairs)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn repack_hidraft(&self, s: &CudaStream, t: usize) -> Result<usize> {
+        let mut guard = self.hidraft.lock().unwrap();
+        let Some(ref mut hd) = *guard else {
+            return Ok(t);
+        };
+        let lane = self.hidraft_lane.load(std::sync::atomic::Ordering::Relaxed);
+        let rk: Vec<u64> = self.layers.iter().map(|l| dptr(&l.kc)).collect();
+        let rv: Vec<u64> = self.layers.iter().map(|l| dptr(&l.vc)).collect();
+        Ok(hd
+            .repack_or_restore_lane(
+                &self.dev,
+                s.stream,
+                lane,
+                t,
+                &rk,
+                &rv,
+                None,
+                None,
+                self.ring,
+                0,
+                self.cfg.rope_theta,
+                crate::hidraft::HidraftRingOut::F16,
+                false,
+            )?
+            .unwrap_or(t))
     }
 
     fn l<P>(&self, s: &CudaStream, name: &str, cfg: LaunchConfig, params: P) -> Result<()>
@@ -681,7 +781,9 @@ impl GpuDrafter {
         ensure!((self.shard.world == 1) == tp.is_none() || self.shard.world == 1, "sharded drafter without a transport");
         let nt = c.taps.len();
         ensure!(taps.len() == nt, "append_context: {} taps, the drafter takes {nt}", taps.len());
-        let skip = rows.saturating_sub(self.ring);
+        let has_hd = self.has_hidraft();
+        let active_lane = self.hidraft_lane.load(std::sync::atomic::Ordering::Relaxed);
+        let skip = if has_hd { 0 } else { rows.saturating_sub(self.ring) };
         let mut r0 = skip;
         while r0 < rows {
             let m = (rows - r0).min(APPEND_ROWS);
@@ -706,9 +808,22 @@ impl GpuDrafter {
             let ctx16 = ws.alloc::<u16>(m * h)?;
             self.l(s, "nd_rmsnorm", rows_cfg(m, 256), (ctx16, 0u64, ctx32, &self.hidden_norm, h as i32, c.eps))?;
             let raw = ws.alloc::<f32>(m * 2 * kv * hd)?;
-            for l in &self.layers {
+            for (li, l) in self.layers.iter().enumerate() {
                 // the k|v tail of the fused qkv matrix (this rank's heads)
                 self.linear_kv_tail(s, ws, &l.qkv, self.nh_l * hd, ctx16, m, h, 2 * kv * hd, raw)?;
+                if has_hd {
+                    let guard = self.hidraft.lock().unwrap();
+                    if let Some(ref hd_arch) = *guard {
+                        let k_ptr = raw;
+                        let v_ptr = raw + (kv * hd * 4) as u64;
+                        let stride = 2 * kv * hd;
+                        hd_arch.archive_layer_kv(
+                            &self.dev, s.stream, li, m, k_ptr, v_ptr, stride, stride,
+                            crate::hidraft::HidraftDtype::F32, dptr(&l.k_norm),
+                            crate::hidraft::HidraftNormDtype::F32, 0, 0, pos0 + r0, active_lane, c.eps,
+                        )?;
+                    }
+                }
                 self.l(s, "nd_ctx_kv", rows_cfg(m * kv, 64),
                        (&l.kc, &l.vc, raw, &l.k_norm, (pos0 + r0) as i32, kv as i32, hd as i32, self.ring as i32, c.eps, c.rope_theta))?;
             }
@@ -1055,9 +1170,10 @@ impl GpuDrafter {
                        lm: &mut dyn FnMut(&mut Ws, u64, usize) -> Result<u64>, smp: Option<SmpDraft>, tp: Option<&NaiveTp>) -> Result<(Vec<u32>, Vec<f32>)> {
         ensure!((anchor as usize) < self.cfg.vocab, "anchor {anchor}");
         ensure!(t + n < i32::MAX as usize, "position");
+        let eff_t = self.repack_hidraft(s, t)?;
         if smp.is_none() {
             if let Some(g) = self.round_exec.as_ref().filter(|g| g.n == n) {
-                self.pin.htod_async(s.stream, dptr(&self.params_d), &[anchor as i32, t as i32])?;
+                self.pin.htod_async(s.stream, dptr(&self.params_d), &[anchor as i32, eff_t as i32])?;
                 let r = unsafe { cudarc::driver::sys::cuGraphLaunch(g.exec, s.stream) };
                 ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "drafter round cuGraphLaunch: {r:?}");
                 unsafe { cudarc::driver::result::stream::synchronize(s.stream) }.context("drafter stream sync")?;
@@ -1066,7 +1182,7 @@ impl GpuDrafter {
                 return Ok((tok[1..].iter().map(|&x| x as u32).collect(), conf));
             }
         }
-        let b = self.backbone(s, ws, t, anchor, n, embed, tp)?;
+        let b = self.backbone(s, ws, eff_t, anchor, n, embed, tp)?;
         let logits = lm(ws, b.hidden16, n)?;
         self.markov(s, ws, &b, logits, smp, tp)?;
         unsafe { cudarc::driver::result::stream::synchronize(s.stream) }.context("stream synchronize")?;
@@ -1079,7 +1195,7 @@ impl GpuDrafter {
     /// `1 <= rows <= append_execs.len()` and taps have uniform pitch `H` (falls back to eager for prefill).
     pub fn append_context_serve(&self, s: &CudaStream, ws: &mut Ws, taps: &[(u64, usize)], rows: usize, pos0: usize, tp: Option<&NaiveTp>) -> Result<()> {
         let h = self.cfg.hidden;
-        if rows >= 1 && rows <= self.append_execs.len() && taps.len() == self.cfg.taps.len() && taps.iter().all(|&(_, pitch)| pitch == h) {
+        if !self.has_hidraft() && rows >= 1 && rows <= self.append_execs.len() && taps.len() == self.cfg.taps.len() && taps.iter().all(|&(_, pitch)| pitch == h) {
             let ptrs: Vec<u64> = taps.iter().map(|&(p, _)| p).collect();
             self.pin.htod_async(s.stream, dptr(&self.params_d) + 8, &[pos0 as i32])?;
             self.pin.htod_async(s.stream, dptr(&self.tap_ptrs_d), &ptrs)?;
@@ -1169,7 +1285,7 @@ fn gate_case(label: &str, g: &GpuDrafter, cpu: &CpuDrafter, s: &CudaStream, ws: 
 /// then 20 timed rounds of the real drafter with the pack's embedding and EXL3 lm_head.
 pub fn probe_drafter(model_dir: &str, draft_dir: &str) -> Result<()> {
     use crate::dsv4_load::{read_npz_key, NpyData};
-    let dev = CudaDevice::new(0).context("CudaDevice::new(0)")?;
+    let dev = CudaDevice::new(crate::tp::cuda_device_ordinal()).context("CudaDevice::new(crate::tp::cuda_device_ordinal())")?;
     let s = dev.fork_default_stream().context("fork stream")?;
 
     // ---- 1. the gate on the fixture ----

@@ -62,7 +62,8 @@
     #[test]
     fn the_stamps_cover_the_manifests_and_every_included_file() {
         let (hashed, kernel, root) = (hashed(), kernel(), root());
-        for f in ["Cargo.lock", "Cargo.toml", "build.rs", "native/net_shim.c", "data/ep_deal/qwen38_flash_next_tp2.json",
+        for f in ["Cargo.lock", "Cargo.toml", "build.rs", "native/net_shim.c", "native/net_shim_ipc.c",
+                  "data/ep_deal/qwen38_flash_next_tp2.json",
                   "data/ep_deal/qwen38_flash_next_tp4.json", "src/tq_consts/Pi.bin", "src/tq_consts/Pit.bin",
                   "src/tq_consts/S.bin", "src/tq_consts/codebooks.bin", "src/tq_consts/scale.bin"] {
             assert!(hashed.contains(f), "{f} is not in the source stamp");

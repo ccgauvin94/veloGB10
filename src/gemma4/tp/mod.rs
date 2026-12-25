@@ -84,11 +84,21 @@ pub enum Op {
     },
     /// Gather full-vocabulary logits to host (for CPU `top_p`/`top_k`/logprobs lanes).
     Logits { n: usize },
+    /// Exact full-vocab `T = 1.0` log-softmax stats + top-64 candidates across TP ranks (used only when `logprobs` requested).
+    LogSoftmaxTop64 {
+        rows: usize,
+        probe_ids: Vec<i32>,
+        softcap: f32,
+    },
     /// DFlash / DFlash2: ingest newly captured target hidden taps into the drafter's KV ring.
     DFlashIngest {
         lane: usize,
         n_rows: usize,
         pos0: usize,
+    },
+    /// DFlash / DFlash2: batched tap ingest across multiple synced lanes `(lane, src_row0, n_rows, pos0)`.
+    DFlashIngestBatch {
+        spans: Vec<(usize, usize, usize, usize)>,
     },
     /// DFlash / DFlash2 parallel block draft on a lane (coupled Gumbel-Max with `samp` for lossless
     /// speculative decoding at BOTH `temperature == 0.0` AND `temperature > 0.0`!).
@@ -109,8 +119,8 @@ pub enum Op {
         taps: bool,
         check: Vec<u32>,
     },
-    /// Fused 1-RPC Verify + Sample (+ optional tap ingest on a single lane) — eliminates 1–2 TCP
-    /// round-trips per round on plain decode, Copy-Span Tier 1, and suffix drafting!
+    /// Fused 1-RPC Verify + Sample (+ optional tap ingest on one or more synced lanes) — eliminates
+    /// 1–2 TCP round-trips per round on plain decode (`1..=32` lanes), Copy-Span Tier 1, and suffix drafting!
     VerifyAndSample {
         segs: Vec<(usize, Vec<u32>, usize)>,
         graph: bool,
@@ -119,6 +129,10 @@ pub enum Op {
         /// When `Some((lane, pos0))` and `taps == true`, accepts `segs[0]` tokens `[1..]` against
         /// sampled draws in lockstep, rolls back `kv.pos[lane]`, and ingests `n_acc + 1` taps!
         ingest_copy: Option<(usize, usize)>,
+        /// Multi-lane batched decode tap sync: indices into `segs` that are DFlash-synced so all
+        /// `1..=32` lanes keep their DFlash KV ring current across `c > 16 -> c <= 16` transitions.
+        #[serde(default)]
+        ingest_lanes: Vec<usize>,
         check: Vec<u32>,
     },
     /// Fused 1-RPC DFlash / DFlash2 round across `1..=8` concurrent lanes (`lanes.len() * block_size <= 32`):
@@ -131,9 +145,24 @@ pub enum Op {
         check: Vec<u32>,
     },
     /// Prefix-cache snapshot save / restore / evict on every rank (keyed by prompt+VL prefix hash).
-    SnapSave { lane: usize, key: u64 },
-    SnapRestore { lane: usize, key: u64 },
+    SnapSave {
+        lane: usize,
+        key: u64,
+        #[serde(default)]
+        row_start: usize,
+    },
+    SnapRestore {
+        lane: usize,
+        key: u64,
+        /// `PFXPOOL2` ancestor-to-leaf global KV slices `(snap_key, lo, hi)` covering `[0..pos)`.
+        #[serde(default)]
+        parts: Vec<(u64, usize, usize)>,
+    },
     SnapEvict { keys: Vec<u64> },
+    /// Shared CUDA VMM KV pool lockstep ops (`--kv-pool lazy|full`).
+    VmmBootAgree { digest: u64 },
+    VmmPrepare { lane: usize, keep_rows: usize, want_rows: usize, evict: Vec<usize> },
+    VmmFork { src: usize, dst: usize, reuse: usize, want_rows: usize, evict: Vec<usize>, copy_dflash: bool },
     Shutdown,
 }
 

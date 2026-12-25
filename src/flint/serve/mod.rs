@@ -16,7 +16,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub const DEFAULT_LANES: usize = 4;
-pub const MAX_LANES: usize = 16;
+pub const MAX_LANES: usize = 32;
 pub const DEFAULT_CTX_NVFP4: usize = 65_536;
 pub const DEFAULT_CTX_STOCK: usize = 32_768;
 
@@ -60,16 +60,8 @@ pub fn parse_loop_detect(args: &[String]) -> Result<Option<(usize, usize)>> {
 }
 
 pub fn default_sampling(dir: &Path) -> (f32, f32, usize) {
-    let v: Option<serde_json::Value> = std::fs::read_to_string(dir.join("generation_config.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok());
-    let g = |k: &str| v.as_ref().and_then(|v| v.get(k)).and_then(|x| x.as_f64());
     // Official RecursiveSI/flint-v1.1 defaults: temperature=1.0, top_p=0.95, top_k=20
-    (
-        g("temperature").unwrap_or(1.0) as f32,
-        g("top_p").unwrap_or(0.95) as f32,
-        g("top_k").unwrap_or(20.0) as usize,
-    )
+    crate::request_opts::load_gen_sampling_defaults(dir, 1.0, 0.95, 20)
 }
 
 pub struct Setup {
@@ -107,7 +99,7 @@ pub fn setup(args: &[String], model_dir: &str) -> Result<Setup> {
         notices.push(format!("--max-batch {lanes_req}: Flint server caps concurrent lanes at {MAX_LANES}; serving {lanes}"));
     }
 
-    let tp_asked: usize = arg("--tp").and_then(|s| s.parse().ok()).unwrap_or(1);
+    let tp_asked: usize = crate::parse_tp_world(args).unwrap_or(1);
     let tp = match tp_asked { 0 | 1 => 1, 2 => 2, 3 => 3, 4 | 5 => 4, 6 | 7 => 6, _ => 8 };
     if tp != tp_asked.max(1) {
         notices.push(format!("--tp {tp_asked}: Flint supports TP=1/2/3/4/6/8; serving TP={tp}"));
@@ -196,6 +188,7 @@ pub fn setup(args: &[String], model_dir: &str) -> Result<Setup> {
         eos_ids: cfg.eos_token_ids,
         thinking_mode,
         loop_detect,
+        reasoning_defaults: crate::reasoning_opts::ServerReasoningDefaults::from_args(args),
     };
 
     Ok(Setup {
@@ -271,7 +264,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
             su.history_drafts_on,
         )?
     } else {
-        let dev = cudarc::driver::CudaDevice::new(0).context("CUDA device 0")?;
+        let dev = cudarc::driver::CudaDevice::new(crate::tp::cuda_device_ordinal()).context("CUDA device 0")?;
         let mut model = super::model::GpuModel::load_rank_opts(dir, &dev, None, su.stock_mode, su.stage_cache)?;
         model.kv_mode = su.kv_mode;
         let df2 = match su.draft_dir.as_deref() {
@@ -342,9 +335,9 @@ pub fn serve_with(args: &[String], model_dir: &str, forward: Arc<dyn Forward>) -
         otel: otel_sink.clone(),
     });
     crate::thermal::start();
-    let _ = crate::cpu_affinity::apply_for_serve(args, &[5, 18, 19], "flint")?;
+    let _ = crate::cpu_affinity::apply_for_serve(args, &[5], "flint")?;
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(4)
         .enable_all()
         .build()
         .context("tokio runtime")?;
@@ -372,4 +365,16 @@ pub fn serve_with(args: &[String], model_dir: &str, forward: Arc<dyn Forward>) -
         crate::kv_vmm::bind_notice();
         axum::serve(listener, http::router(app)).tcp_nodelay(true).await.context("axum serve")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_lanes_and_verify_are_32() {
+        assert_eq!(MAX_LANES, 32);
+        assert_eq!(DEFAULT_LANES, 4);
+        assert_eq!(crate::flint::model::MAX_VERIFY, 32);
+    }
 }

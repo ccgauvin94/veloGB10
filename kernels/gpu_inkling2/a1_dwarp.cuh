@@ -317,7 +317,7 @@ extern "C" __global__ __launch_bounds__(256) void ink7_dattn_16_g(
     INK2_PDL_ENTRY();
     const int lo = attn_meta[layer_idx * 2];
     const int per = attn_meta[layer_idx * 2 + 1];
-    const int P = attn_meta[16];
+    const int P = (attn_meta[17] > 0 && cap_mask < 4096u) ? attn_meta[17] : attn_meta[16];
     ink7_dattn_16_impl(qf, kc, vc, cap_mask, bk, bv, M, nq, nkv, gqa, lo, P, per, (int)blockIdx.z, blk_mask, pm, pl, pacc, ks, vs);
 }
 

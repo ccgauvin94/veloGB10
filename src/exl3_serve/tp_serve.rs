@@ -179,6 +179,7 @@ impl Exl3Scheduler {
                             }
                             TpEvent::RecordClear => self.record_empty(), // COPYREC1
                     TpEvent::SkipPrefill => {} // Qwen4/GPU serve only
+                            TpEvent::IdleTurnChunk { .. } => {} // Qwen4/GPU serve only
                             TpEvent::Admit(w) => {
                                 let (tx, _rx, _bl) = crate::server::tok_channel(); // mirror dummy; LR-5 gated off under TP
                                 let min_p = w.min_p;
@@ -456,6 +457,7 @@ impl Exl3Scheduler {
                     }
                     TpEvent::RecordClear => self.record_empty(), // COPYREC1
                     TpEvent::SkipPrefill => {} // Qwen4/GPU serve only
+                    TpEvent::IdleTurnChunk { .. } => {} // Qwen4/GPU serve only
                     TpEvent::Admit(w) => {
                         let req = admits.pop_front().context("admit queue out of step")?;
                         // LANERES3: apply the same scoping we shipped (`WireRequest::reserve`)
@@ -847,11 +849,20 @@ pub fn run_tp_node_serve(args: &[String], model_dir: &str, ctx: crate::tp::TpCon
 /// sampling (gate: --probe-spec-sampling), but seeded sampled bytes change. Greedy requests are
 /// unaffected. --draft-temperature default = the request's temperature.
 pub fn parse_spec_sampling(args: &[String]) -> Result<(bool, Option<f32>)> {
+    let bitwise = crate::numerics::numerics_bitwise();
     let spec_ratio = match arg(args, "--spec-sampling") {
+        // NUMERICS-BITWISE: ratio rule's accept/residual draws make emitted bytes depend on round
+        // split; bitwise serves match rule (sample == draft) so bytes equal plain decoding.
+        None if bitwise => false,
+        Some("ratio") if bitwise => anyhow::bail!("--numerics bitwise needs --spec-sampling match (ratio is distribution-exact, not byte-exact)"),
         None | Some("ratio") => true, // owner ruling 2026-09-27: ratio is the default (χ² gate PASS, +5.1% T=1 thinking)
         Some("match") => false,
         Some(v) => anyhow::bail!("--spec-sampling must be match or ratio (got '{v}')"),
     };
+    if bitwise {
+        crate::numerics::numerics_bitwise_check(true)?;
+        crate::rprintln!("[exl3-serve] numerics: bitwise (seeded sampling keyed by token position; sampled lanes verify by the match rule; speculative tokens == plain decoding)");
+    }
     let draft_temp: Option<f32> = match arg(args, "--draft-temperature") {
         None => None,
         Some(v) => {

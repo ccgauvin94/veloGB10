@@ -62,6 +62,15 @@ pub fn set_max_batch(n: usize) {
     START.get_or_init(Instant::now);
 }
 
+/// Record prompt tokens served from the prefix cache (prefill skipped) for standalone family
+/// servers that do not route through `metrics::Req`. Feeds `velogb10_prompt_tokens_cached_total`.
+#[inline]
+pub fn record_prompt_tokens_cached(n: u64) {
+    if n > 0 {
+        CACHED_PROMPT.fetch_add(n, Relaxed);
+    }
+}
+
 /// One accepted request, from the moment the scheduler took it to the moment its response ended. Dropping it
 /// without `finish` (client disconnected, handler returned early) records it as `cancelled`.
 pub struct Req {
@@ -83,6 +92,17 @@ impl Req {
     pub fn tok(&mut self) {
         if self.first.is_none() { self.first = Some(Instant::now()); }
         self.ntok += 1;
+    }
+    /// Record a batch of `n` delivered tokens with optional explicit first-token timestamp
+    /// (for handlers that flush visible deltas in groups).
+    #[inline]
+    pub fn observe_tokens(&mut self, n: usize, first: Option<Instant>) {
+        if n > 0 {
+            if self.first.is_none() {
+                self.first = Some(first.unwrap_or_else(Instant::now));
+            }
+            self.ntok += n as u64;
+        }
     }
     /// v0.7.3 (#8.2): prompt tokens this request served from the prefix cache
     /// (TokEvent::Admitted). Counted once, at request end, into

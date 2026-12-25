@@ -31,3 +31,4 @@
 #include "gpu_gemma4/50_vision.cuh"
 #include "gpu_gemma4/60_nvfp4.cuh"
 #include "gpu_gemma4/70_moe.cuh"
+#include "gpu_gemma4/80_bf12.cuh"

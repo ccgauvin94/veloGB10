@@ -562,6 +562,8 @@ pub(super) fn snap_slot0_kv(model: &FwdModel, n: usize) -> Result<Vec<Vec<f32>>>
                     let row = &b[off..off + rb];
                     match model.kv_fmt {
                         KV_Q8 => v.extend(kvnll::q8_dequant_row(row, hd)),
+                        KV_Q4K => v.extend(kvnll::q4k_dequant_row(row, hd)),
+                        KV_NVFP4 => v.extend(kvnll::nvfp4_dequant_row(row, hd)),
                         KV_F32 => v.extend(row.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))),
                         KV_F16 => v.extend(row.chunks_exact(2).map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())),
                         _ => {}

@@ -125,7 +125,7 @@ pub const MAX_BLOCKS: usize = 11;
 /// splits per row at most
 pub const MAX_SPLITS: usize = MAX_BLOCKS.div_ceil(SPLIT_BLOCKS);
 /// lanes one call can address
-pub const MAX_LANES: usize = 8;
+pub const MAX_LANES: usize = 32;
 /// compressed entries per row at most (index_topk)
 pub const SEL_MAX: usize = 512;
 /// extra keys per lane at most (one block)
@@ -397,13 +397,14 @@ fn resolve_2cta(rows: usize, heads: usize, ns: usize, sms: usize, defer: bool) -
 /// SMs of the current device (read once).
 fn sm_count() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
+    let sms = crate::numerics::effective_split_sms(*N.get_or_init(|| {
         use cudarc::driver::sys::*;
         let (mut dev, mut n) = (0 as CUdevice, 0i32);
         let ok = unsafe { cuCtxGetDevice(&mut dev) == CUresult::CUDA_SUCCESS
             && cuDeviceGetAttribute(&mut n, CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev) == CUresult::CUDA_SUCCESS };
         if ok && n > 0 { n as usize } else { 48 }
-    })
+    }));
+    sms
 }
 
 /// PV1 / P7ATTN receipts (for /metrics): decode calls, split-grouped calls, and 2-CTA/SM decode calls
@@ -540,8 +541,10 @@ mod tests {
     fn dsv41_attn_host_abi_layout() {
         let h = host_abi();
         assert_eq!(h[0], 80, "d41_attn_lane is 80 B");
-        assert_eq!(h[1], 944 + 88, "d41_attn_args is 1,032 B (944 + PD1's rot_out block of 88 B at the end)");
-        assert_eq!(h[5], 944 - 128);
+        assert_eq!(h[1], 2864 + 88, "d41_attn_args is 2,952 B (2864 + PD1's rot_out block of 88 B at the end)");
+        assert!(h[1] <= 4096, "d41_attn_args {} B exceeds 4KB CUDA parameter limit", h[1]);
+        assert_eq!(h[5], 2864 - 128);
+        assert_eq!(h[10], MAX_LANES as u32);
         assert_eq!(h[11], 80);
         assert_eq!(PART_FLOATS, 8224);
         assert_eq!(nsplit_for(512, false), 10usize.div_ceil(SPLIT_BLOCKS));

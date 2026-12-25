@@ -715,7 +715,7 @@ __device__ void xq_attn_decode_group_v2(__half* __restrict__ attn,
         qbuf[tid + rdim / 2] = x2 * c[tid] + x1 * s[tid];
     }
     __syncthreads();
-    if (kc.fmt >= XQ_KV_Q8) {   // WP25 q8: q into the rotated basis (own element; then publish)
+    if (xq_kv_is_h32(kc.fmt)) {   // WP25 q8: q into the rotated basis (own element; then publish)
         qbuf[tid] = xq_h32r(qbuf[tid], tid & 31);
         __syncthreads();
     }

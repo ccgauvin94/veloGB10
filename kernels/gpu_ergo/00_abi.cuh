@@ -57,9 +57,11 @@ __device__ __forceinline__ float ergo_e4m3(unsigned c) {
 }
 
 __device__ __forceinline__ float ergo_e2m1(unsigned code) {
-    unsigned e = (code >> 1) & 3u, m = code & 1u;
-    float v = e ? __int_as_float((int)(((e + 126u) << 23) | (m << 22))) : 0.5f * (float)m;
-    return (code & 8u) ? -v : v;
+    uint32_t h2;
+    const uint16_t packed = (uint16_t)(code & 0xFu);
+    asm("{ .reg .b8 b0, b1; mov.b16 {b0, b1}, %1; cvt.rn.f16x2.e2m1x2 %0, b0; }"
+        : "=r"(h2) : "h"(packed));
+    return __half2float(*reinterpret_cast<const __half*>(&h2));
 }
 
 __device__ __forceinline__ float ergo_pow2_scale_e4m3(float amax) {

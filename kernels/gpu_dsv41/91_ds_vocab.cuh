@@ -262,3 +262,137 @@ extern "C" __global__ void __launch_bounds__(32) d41_ds_accept(d41_ds_accept_arg
     else if (L.copy) a.out_tok[l * D41_DS_OUT_TOK + n] = tr.gid;                     // leg CD1: the plain decode's own draw, no residual
     else L.need_res = 1;                                                             // the residual draw follows
 }
+
+// Exact full-vocab T=1.0 log-softmax + top-21 candidates for a single f32 row shard [v0, v0 + vlocal).
+// Launched ONLY when a request explicitly requests `logprobs` (0 ns overhead otherwise).
+// Writes 48 floats (192 B, 16-B aligned for VocabExchange::all_gather):
+//   out[0] = local_max (-INFINITY if all masked), out[1] = local_sum_exp (FP64),
+//   out[2] = probe_logit, out[3] = 1.0f if owned else 0.0f,
+//   out[4] = __int_as_float(k_found), out[5] = 0.0f,
+//   out[6 + 2*k] = top_val[k], out[7 + 2*k] = __int_as_float(top_id[k]) for k in 0..k_found.
+struct d41_ds_logprob_args {
+    const float* row;
+    float* out;
+    int vlocal;
+    int v0;
+    int probe_id;
+    int top_n;
+    int suppress_eos;
+    int pad;
+    int stop_ids[4];
+};
+static_assert(sizeof(d41_ds_logprob_args) == 2 * 8 + 10 * 4, "d41_ds_logprob_args layout");
+
+extern "C" __global__ void __launch_bounds__(256) d41_log_softmax_top21(d41_ds_logprob_args a) {
+    D41_PDL_ENTRY();
+    __shared__ float s_val[256];
+    __shared__ int s_idx[256];
+    __shared__ double s_sum[256];
+    __shared__ float s_top_v[21];
+    __shared__ int s_top_i[21];
+    __shared__ float s_probe;
+    __shared__ float s_probe_own;
+
+    const int tid = threadIdx.x;
+    for (int i = tid; i < 48; i += 256) a.out[i] = 0.0f;
+    if (tid == 0) { s_probe = 0.0f; s_probe_own = 0.0f; }
+    __syncthreads();
+
+    const bool sup_eos = (a.suppress_eos != 0) && (a.stop_ids[0] >= 0);
+    auto eval_logit = [&](int i) -> float {
+        const int g = a.v0 + i;
+        if (sup_eos && d41_ds_is_stop(g, a.stop_ids)) return -INFINITY;
+        const float v = a.row[i];
+        return (isfinite(v) && v > -1.0e29f) ? v : -INFINITY;
+    };
+
+    float tmax = -INFINITY;
+    for (int i = tid; i < a.vlocal; i += 256) {
+        const float v = eval_logit(i);
+        if (a.v0 + i == a.probe_id) {
+            s_probe = v;
+            s_probe_own = 1.0f;
+        }
+        if (v > tmax) tmax = v;
+    }
+    s_val[tid] = tmax;
+    __syncthreads();
+    for (int o = 128; o > 0; o >>= 1) {
+        if (tid < o && s_val[tid + o] > s_val[tid]) s_val[tid] = s_val[tid + o];
+        __syncthreads();
+    }
+    const float lmax = s_val[0];
+    const bool has_valid = isfinite(lmax) && lmax > -1.0e29f;
+
+    double lsum = 0.0;
+    if (has_valid) {
+        const double dmax = (double)lmax;
+        for (int i = tid; i < a.vlocal; i += 256) {
+            const float v = eval_logit(i);
+            if (isfinite(v)) lsum += exp((double)v - dmax);
+        }
+    }
+    s_sum[tid] = lsum;
+    __syncthreads();
+    for (int o = 128; o > 0; o >>= 1) {
+        if (tid < o) s_sum[tid] += s_sum[tid + o];
+        __syncthreads();
+    }
+    const double gsum = s_sum[0];
+
+    const int k_want = (a.top_n > 21) ? 21 : ((a.top_n < 0) ? 0 : a.top_n);
+    int k_found = 0;
+    if (has_valid && k_want > 0) {
+        for (int k = 0; k < k_want; ++k) {
+            float bv = -INFINITY;
+            int bi = 0x7fffffff;
+            for (int i = tid; i < a.vlocal; i += 256) {
+                const int g = a.v0 + i;
+                bool used = false;
+                for (int p = 0; p < k; ++p) {
+                    if (s_top_i[p] == g) { used = true; break; }
+                }
+                if (used) continue;
+                const float v = eval_logit(i);
+                if (isfinite(v) && (v > bv || (v == bv && g < bi))) {
+                    bv = v;
+                    bi = g;
+                }
+            }
+            s_val[tid] = bv;
+            s_idx[tid] = bi;
+            __syncthreads();
+            for (int o = 128; o > 0; o >>= 1) {
+                if (tid < o) {
+                    const float rv = s_val[tid + o];
+                    const int ri = s_idx[tid + o];
+                    if (rv > s_val[tid] || (rv == s_val[tid] && ri < s_idx[tid])) {
+                        s_val[tid] = rv;
+                        s_idx[tid] = ri;
+                    }
+                }
+                __syncthreads();
+            }
+            if (!isfinite(s_val[0])) break;
+            if (tid == 0) {
+                s_top_v[k] = s_val[0];
+                s_top_i[k] = s_idx[0];
+            }
+            k_found = k + 1;
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0) {
+        a.out[0] = has_valid ? lmax : -INFINITY;
+        a.out[1] = has_valid ? (float)gsum : 0.0f;
+        a.out[2] = s_probe;
+        a.out[3] = s_probe_own;
+        a.out[4] = __int_as_float(k_found);
+        a.out[5] = 0.0f;
+        for (int k = 0; k < k_found; ++k) {
+            a.out[6 + 2 * k] = s_top_v[k];
+            a.out[7 + 2 * k] = __int_as_float(s_top_i[k]);
+        }
+    }
+}

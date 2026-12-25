@@ -6,8 +6,9 @@
 use crate::ergo::config::{ErgoConfig, ErgoDsparkConfig, ErgoKvDtype};
 use crate::ergo::gpu::{dp, ErgoKernels, KArgs};
 use crate::ergo::tp::shard::{ErgoDsparkRank, ErgoRank};
+use crate::kv_vmm::planes::{KvBuf, PlanePool};
 use anyhow::Result;
-use cudarc::driver::{CudaDevice, CudaSlice};
+use cudarc::driver::{sys, CudaDevice, CudaSlice};
 use std::sync::{Arc, Mutex};
 
 /// Extra ring-buffer headroom slots so block-8 / copy-15 speculative verify never overwrites live window KV.
@@ -132,6 +133,10 @@ pub enum LayerKvPtrs {
         v_q: u64,
         v_s: u64,
     },
+    Nvfp4 {
+        k: u64,
+        v: u64,
+    },
     SealKv {
         is_k2v2: bool,
         k_sink: u64,
@@ -154,24 +159,28 @@ pub enum LayerKvStorage {
         /// Byte offset of this layer inside lane 0's SWA region.
         layer_off_in_lane: usize,
     },
-    /// Owned per-layer global full-context storage (`lane_byte_stride = 0`).
+    /// Owned-or-VMM per-layer global full-context storage (`lane_byte_stride = 0`).
     GlobalBf16 {
-        k: CudaSlice<u16>,
-        v: CudaSlice<u16>,
+        k: KvBuf<u16>,
+        v: KvBuf<u16>,
     },
     GlobalBf12 {
-        k_sm: CudaSlice<u8>,
-        k_en: CudaSlice<u8>,
-        k_eb: CudaSlice<u8>,
-        v_sm: CudaSlice<u8>,
-        v_en: CudaSlice<u8>,
-        v_eb: CudaSlice<u8>,
+        k_sm: KvBuf<u8>,
+        k_en: KvBuf<u8>,
+        k_eb: KvBuf<u8>,
+        v_sm: KvBuf<u8>,
+        v_en: KvBuf<u8>,
+        v_eb: KvBuf<u8>,
     },
     GlobalFp8 {
-        k_q: CudaSlice<u8>,
-        k_s: CudaSlice<f32>,
-        v_q: CudaSlice<u8>,
-        v_s: CudaSlice<f32>,
+        k_q: KvBuf<u8>,
+        k_s: KvBuf<f32>,
+        v_q: KvBuf<u8>,
+        v_s: KvBuf<f32>,
+    },
+    GlobalNvfp4 {
+        k: KvBuf<u8>,
+        v: KvBuf<u8>,
     },
     GlobalSealKv {
         is_k2v2: bool,
@@ -179,7 +188,7 @@ pub enum LayerKvStorage {
         v_sink: CudaSlice<u16>,
         k_tail: CudaSlice<u16>,
         v_tail: CudaSlice<u16>,
-        sealed_buf: CudaSlice<u8>,
+        sealed_buf: KvBuf<u8>,
         seal_end_ptr: u64,
         seal_lut_ptr: u64,
         max_blocks: usize,
@@ -221,6 +230,7 @@ impl ErgoLayerKv {
                 },
                 0,
             ),
+            LayerKvStorage::GlobalNvfp4 { k, v } => (LayerKvPtrs::Nvfp4 { k: dp(k), v: dp(v) }, 0),
             LayerKvStorage::GlobalSealKv {
                 is_k2v2,
                 k_sink,
@@ -271,6 +281,9 @@ pub struct ErgoKvPool {
     pub seal_end_host: Mutex<Vec<usize>>,
     pub layers: Vec<ErgoLayerKv>,
     pub total_bytes: u64,
+    /// Shared CUDA VMM pool backing the 16 global layers (`--kv-pool lazy|full`).
+    /// Declared LAST so `layers` drops before `vmm_pool`.
+    pub vmm_pool: Option<PlanePool>,
 }
 
 impl ErgoKvPool {
@@ -282,8 +295,28 @@ impl ErgoKvPool {
         max_lanes: usize,
         max_seq_len: usize,
     ) -> Result<Self> {
+        Self::alloc_vmm(dev, cfg, rank, dtype, max_lanes, max_seq_len, false)
+    }
+
+    pub fn alloc_vmm(
+        dev: &Arc<CudaDevice>,
+        cfg: &ErgoConfig,
+        rank: &ErgoRank,
+        dtype: ErgoKvDtype,
+        max_lanes: usize,
+        max_seq_len: usize,
+        allow_vmm: bool,
+    ) -> Result<Self> {
         let nkv = rank.kv_nh;
         let hd = cfg.head_dim;
+        let boot_bytes = Self::estimate_boot_bytes(cfg, rank, dtype, max_lanes, max_seq_len, allow_vmm);
+        crate::memwatch::check_boot_kv_fit(
+            "ergo",
+            max_lanes,
+            max_seq_len,
+            boot_bytes,
+            crate::memwatch::default_boot_headroom_bytes(rank.world <= 1),
+        )?;
         // On SealKV modes, all 48 SWA-512 layers use compact lossless-range L2-pinned BF12 (`~9.8 MiB` total).
         let swa_dtype = if dtype.is_sealkv() { ErgoKvDtype::Bf12 } else { dtype };
 
@@ -307,6 +340,7 @@ impl ErgoKvPool {
                 let kv_cap = 2 * sw + SWA_SPEC_HEADROOM;
                 let hs = kv_cap * nkv;
                 let el = hs * hd;
+                let nvfp4_hb = hd / 2 + hd / 16;
                 let layer_bytes = match swa_dtype {
                     ErgoKvDtype::Bf16 => align256(el * 2) * 2,
                     ErgoKvDtype::Fp8 => {
@@ -314,6 +348,7 @@ impl ErgoKvPool {
                         let s_b = align256(hs * 4);
                         (q_b + s_b) * 2
                     }
+                    ErgoKvDtype::Nvfp4 => align256(hs * nvfp4_hb) * 2,
                     ErgoKvDtype::Bf12 | ErgoKvDtype::SealKvK4V2 | ErgoKvDtype::SealKvK2V2 => {
                         let sm_b = align256(el);
                         let en_b = align256(el / 2);
@@ -339,118 +374,287 @@ impl ErgoKvPool {
             total_bytes += 2048 + (max_lanes.max(1) * 4) as u64;
         }
 
-        for l in 0..cfg.num_hidden_layers {
-            let is_global = cfg.is_global_layer(l);
-            let sw = cfg.sliding_window(l);
-            if let Some((off, layer_bytes, kv_cap)) = swa_offsets[l] {
-                let hs = kv_cap * nkv;
-                let el = hs * hd;
-                let base = slab_base + off as u64;
-                let ptrs = match swa_dtype {
-                    ErgoKvDtype::Bf16 => {
-                        let b = align256(el * 2) as u64;
-                        LayerKvPtrs::Bf16 { k: base, v: base + b }
+        let global_kv_cap = max_seq_len + SWA_SPEC_HEADROOM;
+        let has_global = (0..cfg.num_hidden_layers).any(|l| cfg.is_global_layer(l));
+        let mut vmm_pool: Option<PlanePool> = if allow_vmm && has_global && nkv > 0 {
+            if let Some(mode) = crate::kv_vmm::mode_from_opts() {
+                let floor = 4096usize.min(global_kv_cap);
+                match PlanePool::new(
+                    dev.clone(),
+                    mode,
+                    crate::kv_vmm::pool_bytes_from_opts(),
+                    max_lanes,
+                    global_kv_cap,
+                    floor,
+                ) {
+                    Ok(p) => Some(p),
+                    Err(e) if crate::kv_vmm::is_oom_or_budget_err(&e) => return Err(e),
+                    Err(e) => {
+                        crate::kv_vmm::note_fallback_once(
+                            2,
+                            &format!("ergo --kv-pool fell back to standard KV allocation: {e:#}"),
+                        );
+                        None
                     }
-                    ErgoKvDtype::Fp8 => {
-                        let q_b = align256(el) as u64;
-                        let s_b = align256(hs * 4) as u64;
-                        let v_base = base + q_b + s_b;
-                        LayerKvPtrs::Fp8 {
-                            k_q: base,
-                            k_s: base + q_b,
-                            v_q: v_base,
-                            v_s: v_base + q_b,
-                        }
-                    }
-                    ErgoKvDtype::Bf12 | ErgoKvDtype::SealKvK4V2 | ErgoKvDtype::SealKvK2V2 => {
-                        let sm_b = align256(el) as u64;
-                        let en_b = align256(el / 2) as u64;
-                        let eb_b = align256(hs) as u64;
-                        let v_base = base + sm_b + en_b + eb_b;
-                        LayerKvPtrs::Bf12 {
-                            k_sm: base,
-                            k_en: base + sm_b,
-                            k_eb: base + sm_b + en_b,
-                            v_sm: v_base,
-                            v_en: v_base + sm_b,
-                            v_eb: v_base + sm_b + en_b,
-                        }
-                    }
-                };
-                layers.push(ErgoLayerKv {
-                    is_global: false,
-                    sliding_window: sw,
-                    kv_cap,
-                    storage: LayerKvStorage::SwaSlabView {
-                        ptrs,
-                        lane_byte_stride: swa_lane_bytes as u64,
-                        per_lane_bytes: layer_bytes,
-                        layer_off_in_lane: off,
-                    },
-                    bytes: (layer_bytes * max_lanes) as u64,
-                });
+                }
             } else {
-                let kv_cap = max_seq_len + SWA_SPEC_HEADROOM;
-                let head_slots = max_lanes * kv_cap * nkv;
-                let elems = head_slots * hd;
-                let (storage, bytes) = match dtype {
-                    ErgoKvDtype::Bf16 => {
-                        let k = dev.alloc_zeros::<u16>(elems)?;
-                        let v = dev.alloc_zeros::<u16>(elems)?;
-                        (LayerKvStorage::GlobalBf16 { k, v }, (elems * 4) as u64)
-                    }
-                    ErgoKvDtype::Bf12 => {
-                        let k_sm = dev.alloc_zeros::<u8>(elems)?;
-                        let k_en = dev.alloc_zeros::<u8>(elems / 2)?;
-                        let k_eb = dev.alloc_zeros::<u8>(head_slots)?;
-                        let v_sm = dev.alloc_zeros::<u8>(elems)?;
-                        let v_en = dev.alloc_zeros::<u8>(elems / 2)?;
-                        let v_eb = dev.alloc_zeros::<u8>(head_slots)?;
-                        let b = (elems * 3 + head_slots * 2) as u64;
-                        (LayerKvStorage::GlobalBf12 { k_sm, k_en, k_eb, v_sm, v_en, v_eb }, b)
-                    }
-                    ErgoKvDtype::Fp8 => {
-                        let k_q = dev.alloc_zeros::<u8>(elems)?;
-                        let k_s = dev.alloc_zeros::<f32>(head_slots)?;
-                        let v_q = dev.alloc_zeros::<u8>(elems)?;
-                        let v_s = dev.alloc_zeros::<f32>(head_slots)?;
-                        let b = (elems * 2 + head_slots * 8) as u64;
-                        (LayerKvStorage::GlobalFp8 { k_q, k_s, v_q, v_s }, b)
-                    }
-                    ErgoKvDtype::SealKvK4V2 | ErgoKvDtype::SealKvK2V2 => {
-                        let is_k2v2 = dtype == ErgoKvDtype::SealKvK2V2;
-                        let sink_elems = max_lanes * SEALKV_SINK_CAP * nkv * hd;
-                        let tail_elems = max_lanes * SEALKV_TAIL_CAP * nkv * hd;
-                        let max_blocks = kv_cap.saturating_sub(SEALKV_SINK_CAP).div_ceil(SEALKV_BLK_TOKENS).max(1);
-                        let blk_bytes = sealkv_block_bytes(dtype);
-                        let sealed_bytes = max_lanes * max_blocks * nkv * blk_bytes;
-                        let k_sink = dev.alloc_zeros::<u16>(sink_elems)?;
-                        let v_sink = dev.alloc_zeros::<u16>(sink_elems)?;
-                        let k_tail = dev.alloc_zeros::<u16>(tail_elems)?;
-                        let v_tail = dev.alloc_zeros::<u16>(tail_elems)?;
-                        let sealed_buf = dev.alloc_zeros::<u8>(sealed_bytes)?;
-                        let b = ((sink_elems + tail_elems) * 4 + sealed_bytes) as u64;
-                        (
-                            LayerKvStorage::GlobalSealKv {
-                                is_k2v2,
-                                k_sink,
-                                v_sink,
-                                k_tail,
-                                v_tail,
-                                sealed_buf,
-                                seal_end_ptr,
-                                seal_lut_ptr,
-                                max_blocks,
-                                blk_bytes,
-                            },
-                            b,
-                        )
-                    }
-                };
-                total_bytes += bytes;
-                layers.push(ErgoLayerKv { is_global, sliding_window: sw, kv_cap, storage, bytes });
+                None
             }
-        }
+        } else {
+            None
+        };
+
+        let mut build_layers = |pool_opt: &mut Option<PlanePool>| -> Result<(Vec<ErgoLayerKv>, u64)> {
+            let mut out = Vec::with_capacity(cfg.num_hidden_layers);
+            let mut extra_b = 0u64;
+            for l in 0..cfg.num_hidden_layers {
+                let is_global = cfg.is_global_layer(l);
+                let sw = cfg.sliding_window(l);
+                if let Some((off, layer_bytes, kv_cap)) = swa_offsets[l] {
+                    let hs = kv_cap * nkv;
+                    let el = hs * hd;
+                    let base = slab_base + off as u64;
+                    let ptrs = match swa_dtype {
+                        ErgoKvDtype::Bf16 => {
+                            let b = align256(el * 2) as u64;
+                            LayerKvPtrs::Bf16 { k: base, v: base + b }
+                        }
+                        ErgoKvDtype::Fp8 => {
+                            let q_b = align256(el) as u64;
+                            let s_b = align256(hs * 4) as u64;
+                            let v_base = base + q_b + s_b;
+                            LayerKvPtrs::Fp8 {
+                                k_q: base,
+                                k_s: base + q_b,
+                                v_q: v_base,
+                                v_s: v_base + q_b,
+                            }
+                        }
+                        ErgoKvDtype::Nvfp4 => {
+                            let nvfp4_hb = hd / 2 + hd / 16;
+                            let b = align256(hs * nvfp4_hb) as u64;
+                            LayerKvPtrs::Nvfp4 { k: base, v: base + b }
+                        }
+                        ErgoKvDtype::Bf12 | ErgoKvDtype::SealKvK4V2 | ErgoKvDtype::SealKvK2V2 => {
+                            let sm_b = align256(el) as u64;
+                            let en_b = align256(el / 2) as u64;
+                            let eb_b = align256(hs) as u64;
+                            let v_base = base + sm_b + en_b + eb_b;
+                            LayerKvPtrs::Bf12 {
+                                k_sm: base,
+                                k_en: base + sm_b,
+                                k_eb: base + sm_b + en_b,
+                                v_sm: v_base,
+                                v_en: v_base + sm_b,
+                                v_eb: v_base + sm_b + en_b,
+                            }
+                        }
+                    };
+                    out.push(ErgoLayerKv {
+                        is_global: false,
+                        sliding_window: sw,
+                        kv_cap,
+                        storage: LayerKvStorage::SwaSlabView {
+                            ptrs,
+                            lane_byte_stride: swa_lane_bytes as u64,
+                            per_lane_bytes: layer_bytes,
+                            layer_off_in_lane: off,
+                        },
+                        bytes: (layer_bytes * max_lanes) as u64,
+                    });
+                } else {
+                    let kv_cap = global_kv_cap;
+                    let head_slots = max_lanes * kv_cap * nkv;
+                    let elems = head_slots * hd;
+                    let (storage, bytes) = if let Some(pool) = pool_opt.as_mut() {
+                        match dtype {
+                            ErgoKvDtype::Bf16 => {
+                                let row_b = nkv * hd * 2;
+                                let ka = pool.reserve_slab_linear(1, kv_cap, row_b, 1, true)?;
+                                let va = pool.reserve_slab_linear(1, kv_cap, row_b, 1, true)?;
+                                (
+                                    LayerKvStorage::GlobalBf16 {
+                                        k: unsafe { KvBuf::from_vmm(dev, ka, elems) },
+                                        v: unsafe { KvBuf::from_vmm(dev, va, elems) },
+                                    },
+                                    0u64,
+                                )
+                            }
+                            ErgoKvDtype::Bf12 => {
+                                let k_sm = pool.reserve_slab_linear(1, kv_cap, nkv * hd, 1, true)?;
+                                let k_en = pool.reserve_slab_linear(1, kv_cap, nkv * hd / 2, 1, true)?;
+                                let k_eb = pool.reserve_slab_linear(1, kv_cap, nkv, 1, true)?;
+                                let v_sm = pool.reserve_slab_linear(1, kv_cap, nkv * hd, 1, true)?;
+                                let v_en = pool.reserve_slab_linear(1, kv_cap, nkv * hd / 2, 1, true)?;
+                                let v_eb = pool.reserve_slab_linear(1, kv_cap, nkv, 1, true)?;
+                                (
+                                    LayerKvStorage::GlobalBf12 {
+                                        k_sm: unsafe { KvBuf::from_vmm(dev, k_sm, elems) },
+                                        k_en: unsafe { KvBuf::from_vmm(dev, k_en, elems / 2) },
+                                        k_eb: unsafe { KvBuf::from_vmm(dev, k_eb, head_slots) },
+                                        v_sm: unsafe { KvBuf::from_vmm(dev, v_sm, elems) },
+                                        v_en: unsafe { KvBuf::from_vmm(dev, v_en, elems / 2) },
+                                        v_eb: unsafe { KvBuf::from_vmm(dev, v_eb, head_slots) },
+                                    },
+                                    0u64,
+                                )
+                            }
+                            ErgoKvDtype::Fp8 => {
+                                let k_q = pool.reserve_slab_linear(1, kv_cap, nkv * hd, 1, true)?;
+                                let k_s = pool.reserve_slab_linear(1, kv_cap, nkv * 4, 1, true)?;
+                                let v_q = pool.reserve_slab_linear(1, kv_cap, nkv * hd, 1, true)?;
+                                let v_s = pool.reserve_slab_linear(1, kv_cap, nkv * 4, 1, true)?;
+                                (
+                                    LayerKvStorage::GlobalFp8 {
+                                        k_q: unsafe { KvBuf::from_vmm(dev, k_q, elems) },
+                                        k_s: unsafe { KvBuf::from_vmm(dev, k_s, head_slots) },
+                                        v_q: unsafe { KvBuf::from_vmm(dev, v_q, elems) },
+                                        v_s: unsafe { KvBuf::from_vmm(dev, v_s, head_slots) },
+                                    },
+                                    0u64,
+                                )
+                            }
+                            ErgoKvDtype::Nvfp4 => {
+                                let nvfp4_hb = hd / 2 + hd / 16;
+                                let row_b = nkv * nvfp4_hb;
+                                let ka = pool.reserve_slab_linear(1, kv_cap, row_b, 1, true)?;
+                                let va = pool.reserve_slab_linear(1, kv_cap, row_b, 1, true)?;
+                                (
+                                    LayerKvStorage::GlobalNvfp4 {
+                                        k: unsafe { KvBuf::from_vmm(dev, ka, head_slots * nvfp4_hb) },
+                                        v: unsafe { KvBuf::from_vmm(dev, va, head_slots * nvfp4_hb) },
+                                    },
+                                    0u64,
+                                )
+                            }
+                            ErgoKvDtype::SealKvK4V2 | ErgoKvDtype::SealKvK2V2 => {
+                                let is_k2v2 = dtype == ErgoKvDtype::SealKvK2V2;
+                                let sink_elems = max_lanes * SEALKV_SINK_CAP * nkv * hd;
+                                let tail_elems = max_lanes * SEALKV_TAIL_CAP * nkv * hd;
+                                let max_blocks = kv_cap.saturating_sub(SEALKV_SINK_CAP).div_ceil(SEALKV_BLK_TOKENS).max(1);
+                                let blk_bytes = sealkv_block_bytes(dtype);
+                                let sealed_bytes = max_lanes * max_blocks * nkv * blk_bytes;
+                                let k_sink = dev.alloc_zeros::<u16>(sink_elems)?;
+                                let v_sink = dev.alloc_zeros::<u16>(sink_elems)?;
+                                let k_tail = dev.alloc_zeros::<u16>(tail_elems)?;
+                                let v_tail = dev.alloc_zeros::<u16>(tail_elems)?;
+                                let sb_a = pool.reserve_slab_sealed(
+                                    max_blocks,
+                                    max_blocks,
+                                    SEALKV_SINK_CAP,
+                                    SEALKV_BLK_TOKENS,
+                                    nkv * blk_bytes,
+                                    true,
+                                )?;
+                                (
+                                    LayerKvStorage::GlobalSealKv {
+                                        is_k2v2,
+                                        k_sink,
+                                        v_sink,
+                                        k_tail,
+                                        v_tail,
+                                        sealed_buf: unsafe { KvBuf::from_vmm(dev, sb_a, sealed_bytes) },
+                                        seal_end_ptr,
+                                        seal_lut_ptr,
+                                        max_blocks,
+                                        blk_bytes,
+                                    },
+                                    ((sink_elems + tail_elems) * 4) as u64,
+                                )
+                            }
+                        }
+                    } else {
+                        match dtype {
+                            ErgoKvDtype::Bf16 => {
+                                let k = KvBuf::owned(dev.alloc_zeros::<u16>(elems)?);
+                                let v = KvBuf::owned(dev.alloc_zeros::<u16>(elems)?);
+                                (LayerKvStorage::GlobalBf16 { k, v }, (elems * 4) as u64)
+                            }
+                            ErgoKvDtype::Bf12 => {
+                                let k_sm = KvBuf::owned(dev.alloc_zeros::<u8>(elems)?);
+                                let k_en = KvBuf::owned(dev.alloc_zeros::<u8>(elems / 2)?);
+                                let k_eb = KvBuf::owned(dev.alloc_zeros::<u8>(head_slots)?);
+                                let v_sm = KvBuf::owned(dev.alloc_zeros::<u8>(elems)?);
+                                let v_en = KvBuf::owned(dev.alloc_zeros::<u8>(elems / 2)?);
+                                let v_eb = KvBuf::owned(dev.alloc_zeros::<u8>(head_slots)?);
+                                let b = (elems * 3 + head_slots * 2) as u64;
+                                (LayerKvStorage::GlobalBf12 { k_sm, k_en, k_eb, v_sm, v_en, v_eb }, b)
+                            }
+                            ErgoKvDtype::Fp8 => {
+                                let k_q = KvBuf::owned(dev.alloc_zeros::<u8>(elems)?);
+                                let k_s = KvBuf::owned(dev.alloc_zeros::<f32>(head_slots)?);
+                                let v_q = KvBuf::owned(dev.alloc_zeros::<u8>(elems)?);
+                                let v_s = KvBuf::owned(dev.alloc_zeros::<f32>(head_slots)?);
+                                let b = (elems * 2 + head_slots * 8) as u64;
+                                (LayerKvStorage::GlobalFp8 { k_q, k_s, v_q, v_s }, b)
+                            }
+                            ErgoKvDtype::Nvfp4 => {
+                                let nvfp4_hb = hd / 2 + hd / 16;
+                                let bytes_one = head_slots * nvfp4_hb;
+                                let k = KvBuf::owned(dev.alloc_zeros::<u8>(bytes_one)?);
+                                let v = KvBuf::owned(dev.alloc_zeros::<u8>(bytes_one)?);
+                                (LayerKvStorage::GlobalNvfp4 { k, v }, (bytes_one * 2) as u64)
+                            }
+                            ErgoKvDtype::SealKvK4V2 | ErgoKvDtype::SealKvK2V2 => {
+                                let is_k2v2 = dtype == ErgoKvDtype::SealKvK2V2;
+                                let sink_elems = max_lanes * SEALKV_SINK_CAP * nkv * hd;
+                                let tail_elems = max_lanes * SEALKV_TAIL_CAP * nkv * hd;
+                                let max_blocks = kv_cap.saturating_sub(SEALKV_SINK_CAP).div_ceil(SEALKV_BLK_TOKENS).max(1);
+                                let blk_bytes = sealkv_block_bytes(dtype);
+                                let sealed_bytes = max_lanes * max_blocks * nkv * blk_bytes;
+                                let k_sink = dev.alloc_zeros::<u16>(sink_elems)?;
+                                let v_sink = dev.alloc_zeros::<u16>(sink_elems)?;
+                                let k_tail = dev.alloc_zeros::<u16>(tail_elems)?;
+                                let v_tail = dev.alloc_zeros::<u16>(tail_elems)?;
+                                let sealed_buf = KvBuf::owned(dev.alloc_zeros::<u8>(sealed_bytes)?);
+                                let b = ((sink_elems + tail_elems) * 4 + sealed_bytes) as u64;
+                                (
+                                    LayerKvStorage::GlobalSealKv {
+                                        is_k2v2,
+                                        k_sink,
+                                        v_sink,
+                                        k_tail,
+                                        v_tail,
+                                        sealed_buf,
+                                        seal_end_ptr,
+                                        seal_lut_ptr,
+                                        max_blocks,
+                                        blk_bytes,
+                                    },
+                                    b,
+                                )
+                            }
+                        }
+                    };
+                    extra_b += bytes;
+                    out.push(ErgoLayerKv { is_global, sliding_window: sw, kv_cap, storage, bytes });
+                }
+            }
+            if let Some(pool) = pool_opt.as_mut() {
+                pool.seal_and_map_floor()?;
+                extra_b += pool.pool_bytes() as u64;
+            }
+            Ok((out, extra_b))
+        };
+
+        let (built_layers, built_extra) = if vmm_pool.is_some() {
+            match build_layers(&mut vmm_pool) {
+                Ok(v) => v,
+                Err(e) if crate::kv_vmm::is_oom_or_budget_err(&e) => return Err(e),
+                Err(e) => {
+                    crate::kv_vmm::note_fallback_once(
+                        2,
+                        &format!("ergo --kv-pool fell back to standard KV allocation: {e:#}"),
+                    );
+                    vmm_pool = None;
+                    build_layers(&mut vmm_pool)?
+                }
+            }
+        } else {
+            build_layers(&mut vmm_pool)?
+        };
+        layers.extend(built_layers);
+        total_bytes += built_extra;
 
         Ok(Self {
             dtype,
@@ -465,7 +669,61 @@ impl ErgoKvPool {
             seal_end_host: Mutex::new(vec![SEALKV_SINK_CAP; max_lanes.max(1)]),
             layers,
             total_bytes,
+            vmm_pool,
         })
+    }
+
+    #[inline]
+    pub fn vmm_lazy(&self) -> bool {
+        self.vmm_pool.as_ref().is_some_and(|p| p.is_lazy())
+    }
+
+    pub fn vmm_boot_digest(&self) -> u64 {
+        self.vmm_pool.as_ref().map_or(0, |p| p.boot_digest())
+    }
+
+    pub fn vmm_mapped_rows(&self, lane_id: usize) -> usize {
+        self.vmm_pool.as_ref().map_or(self.max_seq_len, |p| p.mapped_rows(lane_id))
+    }
+
+    pub fn vmm_extent_rows(&self, rows: usize) -> usize {
+        self.vmm_pool.as_ref().map_or(rows, |p| p.extent_rows(rows))
+    }
+
+    pub fn vmm_ensure(&self, lane_id: usize, want_rows: usize) -> Result<()> {
+        if let Some(pool) = self.vmm_pool.as_ref() {
+            pool.ensure(lane_id, want_rows)?;
+        }
+        Ok(())
+    }
+
+    pub fn vmm_truncate(&self, lane_id: usize, keep_rows: usize, stream: sys::CUstream) -> Result<()> {
+        if let Some(pool) = self.vmm_pool.as_ref() {
+            pool.truncate(lane_id, keep_rows, stream)?;
+        }
+        Ok(())
+    }
+
+    pub fn vmm_prepare(
+        &self,
+        lane_id: usize,
+        keep_rows: usize,
+        want_rows: usize,
+        truncate_first: bool,
+        stream: sys::CUstream,
+    ) -> Result<()> {
+        let Some(pool) = self.vmm_pool.as_ref() else {
+            return Ok(());
+        };
+        if !pool.is_lazy() {
+            return Ok(());
+        }
+        if truncate_first {
+            pool.truncate(lane_id, 0, stream)?;
+        }
+        pool.privatize_past(lane_id, keep_rows, stream)?;
+        pool.ensure(lane_id, want_rows)?;
+        Ok(())
     }
 
     #[inline]
@@ -577,6 +835,7 @@ impl ErgoKvPool {
     ) -> u64 {
         let nkv = rank.kv_nh as u64;
         let hd = cfg.head_dim as u64;
+        let nvfp4_hb = hd / 2 + hd / 16;
         let mut total = 0u64;
         for l in 0..cfg.num_hidden_layers {
             if cfg.is_global_layer(l) {
@@ -587,6 +846,7 @@ impl ErgoKvPool {
                     ErgoKvDtype::Bf16 => el * 4,
                     ErgoKvDtype::Bf12 => el * 3 + hs * 2,
                     ErgoKvDtype::Fp8 => el * 2 + hs * 8,
+                    ErgoKvDtype::Nvfp4 => hs * nvfp4_hb * 2,
                     ErgoKvDtype::SealKvK4V2 | ErgoKvDtype::SealKvK2V2 => {
                         let sink_el = (max_lanes as u64) * (SEALKV_SINK_CAP as u64) * nkv * hd;
                         let tail_el = (max_lanes as u64) * (SEALKV_TAIL_CAP as u64) * nkv * hd;
@@ -602,11 +862,34 @@ impl ErgoKvPool {
                 total += match dtype {
                     ErgoKvDtype::Bf16 => el * 4,
                     ErgoKvDtype::Fp8 => el * 2 + hs * 8,
+                    ErgoKvDtype::Nvfp4 => hs * nvfp4_hb * 2,
                     ErgoKvDtype::Bf12 | ErgoKvDtype::SealKvK4V2 | ErgoKvDtype::SealKvK2V2 => el * 3 + hs * 2,
                 };
             }
         }
         total
+    }
+
+    /// Estimate GPU KV and histogram bytes committed during boot (`max_lanes × max_seq_len`),
+    /// accounting for `--kv-pool lazy` initial mapped floor (`4096` tokens) when active.
+    pub fn estimate_boot_bytes(
+        cfg: &ErgoConfig,
+        rank: &ErgoRank,
+        dtype: ErgoKvDtype,
+        max_lanes: usize,
+        max_seq_len: usize,
+        allow_vmm: bool,
+    ) -> u64 {
+        let lanes = max_lanes.max(1) as u64;
+        let full = if rank.rank == 0 { cfg.vocab_size as u64 } else { 0 };
+        let hist_bytes = lanes * (rank.vn as u64 + full) * 4;
+        let vmm_mode = if allow_vmm { crate::kv_vmm::mode_from_opts() } else { None };
+        let eff_global_seq = match vmm_mode {
+            Some(crate::kv_vmm::Mode::Lazy) => 4096usize.min(max_seq_len),
+            Some(crate::kv_vmm::Mode::Full) | None => max_seq_len,
+        };
+        let kv_bytes = Self::estimate_bytes(cfg, rank, dtype, max_lanes, eff_global_seq);
+        kv_bytes.saturating_add(hist_bytes)
     }
 }
 
@@ -625,6 +908,21 @@ pub struct ErgoDsparkKvPool {
 }
 
 impl ErgoDsparkKvPool {
+    /// Estimate GPU KV bytes for `ErgoDsparkKvPool::alloc` without allocating GPU memory.
+    pub fn estimate_bytes(
+        cfg: &ErgoDsparkConfig,
+        rank: &ErgoDsparkRank,
+        max_lanes: usize,
+        max_seq_len: usize,
+    ) -> u64 {
+        let kv_cap = cfg.sliding_window.min(max_seq_len) + SWA_SPEC_HEADROOM;
+        let nkv = rank.kv_nh;
+        let hd = cfg.head_dim;
+        let layer_elems = max_lanes * kv_cap * nkv * hd;
+        let total_elems = cfg.num_hidden_layers * layer_elems;
+        (total_elems * 4) as u64
+    }
+
     pub fn alloc(
         dev: &Arc<CudaDevice>,
         cfg: &ErgoDsparkConfig,

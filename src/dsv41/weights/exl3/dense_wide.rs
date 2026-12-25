@@ -164,10 +164,23 @@ fn build_lt_plan(handle: ltsys::cublasLtHandle_t, k: usize, n: usize, m: usize, 
         lt::set_matmul_pref_attribute(pref, ltsys::cublasLtMatmulPreferenceAttributes_t::CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes as *const _ as *const _, 8)
             .map_err(|e| anyhow::anyhow!("cublasLt set MAX_WORKSPACE: {e:?}"))?;
     }
-    let heur = lt::get_matmul_algo_heuristic(handle, desc, la, lb, lc, lc, pref);
+    let algo_res = if crate::numerics::numerics_bitwise() {
+        crate::numerics::select_canonical_lt_algo(
+            handle, desc, la, lb, lc,
+            ltsys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+            ltsys::cudaDataType_t::CUDA_R_32F,
+            ltsys::cudaDataType_t::CUDA_R_16F,
+            ltsys::cudaDataType_t::CUDA_R_16F,
+            ltsys::cudaDataType_t::CUDA_R_32F,
+        ).map_err(|e| format!("canonical ({k},{n},{m}): {e}"))
+    } else {
+        lt::get_matmul_algo_heuristic(handle, desc, la, lb, lc, lc, pref)
+            .map(|h| h.algo)
+            .map_err(|e| format!("heuristic ({k},{n},{m}): {e:?}"))
+    };
     unsafe { let _ = lt::destroy_matmul_pref(pref); }
-    match heur {
-        Ok(h) => Ok(DwLtPlan { algo: h.algo, desc, la, lb, lc }),
+    match algo_res {
+        Ok(algo) => Ok(DwLtPlan { algo, desc, la, lb, lc }),
         Err(e) => {
             unsafe {
                 let _ = lt::destroy_matrix_layout(lc);
@@ -175,7 +188,7 @@ fn build_lt_plan(handle: ltsys::cublasLtHandle_t, k: usize, n: usize, m: usize, 
                 let _ = lt::destroy_matrix_layout(la);
                 let _ = lt::destroy_matmul_desc(desc);
             }
-            bail!("cublasLt heuristic ({k},{n},{m}): {e:?}");
+            bail!("cublasLt {e}");
         }
     }
 }

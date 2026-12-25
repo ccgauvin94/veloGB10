@@ -544,9 +544,10 @@ __device__ __forceinline__ void xq_sample_rows_rq_impl(
     __shared__ unsigned int ush[32];
     __shared__ float fsh[32];
     __shared__ unsigned int hist[256];
-    __shared__ float fh[256];
+    __shared__ unsigned long long fh_q[256];
     __shared__ unsigned int s_u[4];
     __shared__ float s_f[2];
+    __shared__ unsigned long long s_q[1];
     __shared__ int l_id[XQ_RQ_K];
     __shared__ float l_q[XQ_RQ_K];
     __shared__ unsigned int bloom[32];
@@ -607,49 +608,60 @@ __device__ __forceinline__ void xq_sample_rows_rq_impl(
     }
     const float S = xq_bsum_f32(part, fsh);
 
-    // 4. top-p key threshold theta (mass radix select; boundary ties included)
+    // 4. top-p key threshold theta (associative Q32.32 integer mass radix select; boundary ties included)
     unsigned int thr = tau;
     if (top_p < 1.0f && S > 0.0f) {
-        const float target = top_p * S;
-        for (int i = tid; i < 256; i += bs) fh[i] = 0.0f;
+        constexpr double Q_SCALE = 4294967296.0; // 2^32: p in [0,1] -> [0, 2^32], associative u64 sum for V < 2^32
+        for (int i = tid; i < 256; i += bs) fh_q[i] = 0ULL;
         __syncthreads();
         for (int i = tid; i < V; i += bs) {
             unsigned int k = xq_skey(L[i]);
             if (k >= tau) {
                 float x = xq_skey_val(k);
-                if (x >= mfloor) atomicAdd(&fh[k >> 8], __expf((x - lmax) * invT));
+                if (x >= mfloor) {
+                    const double p = fmin(fmax((double)__expf((x - lmax) * invT), 0.0), 1.0);
+                    atomicAdd(&fh_q[k >> 8], (unsigned long long)llround(p * Q_SCALE));
+                }
             }
         }
         __syncthreads();
         if (tid == 0) {
-            float cum = 0.0f; unsigned int hb = 0u; float rem = 0.0f; int last = -1, found = 0;
+            unsigned long long tot_q = 0ULL;
+            for (int b = 0; b < 256; b++) tot_q += fh_q[b];
+            const unsigned long long target_q = (unsigned long long)llround((double)top_p * (double)tot_q);
+            unsigned long long cum = 0ULL, rem = 0ULL;
+            unsigned int hb = 0u; int last = -1, found = 0;
             for (int b = 255; b >= 0; b--) {
-                if (fh[b] > 0.0f) last = b;
-                if (cum + fh[b] >= target) { hb = (unsigned int)b; rem = target - cum; found = 1; break; }
-                cum += fh[b];
+                if (fh_q[b] > 0ULL) last = b;
+                if (cum + fh_q[b] >= target_q) { hb = (unsigned int)b; rem = target_q - cum; found = 1; break; }
+                cum += fh_q[b];
             }
-            if (!found) { hb = (unsigned int)max(last, 0); rem = 3.0e38f; }
-            s_u[0] = hb; s_f[0] = rem;
+            if (!found) { hb = (unsigned int)max(last, 0); rem = ~0ULL; }
+            s_u[0] = hb; s_q[0] = rem;
         }
         __syncthreads();
         const unsigned int hb = s_u[0];
-        const float rem = s_f[0];
-        for (int i = tid; i < 256; i += bs) fh[i] = 0.0f;
+        const unsigned long long rem = s_q[0];
+        for (int i = tid; i < 256; i += bs) fh_q[i] = 0ULL;
         __syncthreads();
         for (int i = tid; i < V; i += bs) {
             unsigned int k = xq_skey(L[i]);
             if (k >= tau && (k >> 8) == hb) {
                 float x = xq_skey_val(k);
-                if (x >= mfloor) atomicAdd(&fh[k & 255u], __expf((x - lmax) * invT));
+                if (x >= mfloor) {
+                    const double p = fmin(fmax((double)__expf((x - lmax) * invT), 0.0), 1.0);
+                    atomicAdd(&fh_q[k & 255u], (unsigned long long)llround(p * Q_SCALE));
+                }
             }
         }
         __syncthreads();
         if (tid == 0) {
-            float cum = 0.0f; unsigned int lb = 0u; int last = -1, found = 0;
+            unsigned long long cum = 0ULL;
+            unsigned int lb = 0u; int last = -1, found = 0;
             for (int b = 255; b >= 0; b--) {
-                if (fh[b] > 0.0f) last = b;
-                if (cum + fh[b] >= rem) { lb = (unsigned int)b; found = 1; break; }
-                cum += fh[b];
+                if (fh_q[b] > 0ULL) last = b;
+                if (cum + fh_q[b] >= rem) { lb = (unsigned int)b; found = 1; break; }
+                cum += fh_q[b];
             }
             if (!found) lb = (unsigned int)max(last, 0);
             s_u[3] = max((hb << 8) | lb, tau);

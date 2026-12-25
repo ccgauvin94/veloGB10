@@ -53,23 +53,29 @@ pub const FNS: &[&str] = &[
     "ergo_hist_bump",
     "ergo_apply_penalties_batch",
     "ergo_vp_top_s_extract_batch",
+    "ergo_apply_schema_mask",
     // 30_attn.cuh
     "ergo_qk_norm_rope_kv_bf16",
     "ergo_qk_norm_rope_kv_bf12",
     "ergo_qk_norm_rope_kv_fp8",
+    "ergo_qk_norm_rope_kv_nvfp4",
     "ergo_attn_dec_bf16",
     "ergo_attn_dec_bf12",
     "ergo_attn_dec_fp8",
+    "ergo_attn_dec_nvfp4",
     "ergo_attn_combine",
     "ergo_attn_prefill_bf16",
     "ergo_attn_prefill_bf12",
     "ergo_attn_prefill_fp8",
+    "ergo_attn_prefill_nvfp4",
     "ergo_attn_gqa8_tc_bf16",
     "ergo_attn_gqa8_tc_bf12",
     "ergo_attn_gqa8_tc_fp8",
+    "ergo_attn_gqa8_tc_nvfp4",
     "ergo_attn_fa2_tc_bf16",
     "ergo_attn_fa2_tc_bf12",
     "ergo_attn_fa2_tc_fp8",
+    "ergo_attn_fa2_tc_nvfp4",
     "ergo_qk_norm_rope_kv_sealkv",
     "ergo_sealkv_seal_blocks_k4v2",
     "ergo_sealkv_seal_blocks_k2v2",
@@ -105,6 +111,7 @@ pub const FNS: &[&str] = &[
     "ergo_inner_tp_norm_combine_sharded",
     "ergo_router_topk_and_plan_global",
     "ergo_expert_norm_combine_fused",
+    "ergo_expert_norm_combine_fused_dpdl",
     // 45_moe_tfq5.cuh
     "ergo_tfq5_prep_up_x",
     "ergo_tfq5_up_g1",
@@ -117,6 +124,8 @@ pub const FNS: &[&str] = &[
     "ergo_tfq5_down_w_fp8",
     "ergo_tfq5_up_w_fp16",
     "ergo_tfq5_down_w_fp16",
+    "ergo_tfq5_tier_doorbell",
+    "ergo_tfq5_tier_prefetch",
     // 50_dspark.cuh
     "ergo_dspark_ctx_kv_write",
     "ergo_dspark_blk_qkv_neox",
@@ -265,12 +274,13 @@ pub struct ErgoTfq5UpArgs {
     pub act_rot: u64,
     pub act_scale: u64,
     pub up_w_stride: u64,
+    pub up_word_offs: u64,
     pub top_k: i32,
     pub hidden: i32,
     pub moe_ns: i32,
     pub rate_x2: i32,
 }
-const _: () = assert!(std::mem::size_of::<ErgoTfq5UpArgs>() == 104);
+const _: () = assert!(std::mem::size_of::<ErgoTfq5UpArgs>() == 112);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -284,12 +294,13 @@ pub struct ErgoTfq5DownArgs {
     pub plan: u64,
     pub route_out: u64,
     pub dn_w_stride: u64,
+    pub dn_word_offs: u64,
     pub top_k: i32,
     pub hidden: i32,
     pub moe_ns: i32,
     pub rate_x2: i32,
 }
-const _: () = assert!(std::mem::size_of::<ErgoTfq5DownArgs>() == 88);
+const _: () = assert!(std::mem::size_of::<ErgoTfq5DownArgs>() == 96);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -310,12 +321,13 @@ pub struct ErgoTfq5WideArgs {
     pub out: u64,
     pub out_scale: u64,
     pub w_stride: u64,
+    pub word_offs: u64,
     pub top_k: i32,
     pub n_out: i32,
     pub k_in: i32,
     pub rate_x2: i32,
 }
-const _: () = assert!(std::mem::size_of::<ErgoTfq5WideArgs>() == 144);
+const _: () = assert!(std::mem::size_of::<ErgoTfq5WideArgs>() == 152);
 
 #[inline]
 pub fn dp<T>(s: &CudaSlice<T>) -> u64 {

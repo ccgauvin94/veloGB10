@@ -17,6 +17,6 @@
         assert_eq!(logprobs_fallback(true, false, false), None);
         assert_eq!(logprobs_fallback(false, false, false).map(|f| f.0), Some("unsupported"));
         assert_eq!(logprobs_fallback(true, true, false).map(|f| f.0), Some("withheld"));
-        assert_eq!(logprobs_fallback(true, false, true).map(|f| f.0), Some("stream"));
+        assert_eq!(logprobs_fallback(true, false, true), None);
         assert_eq!(logprobs_fallback(false, true, true).map(|f| f.0), Some("unsupported"), "the engine reason wins");
     }

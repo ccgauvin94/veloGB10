@@ -129,6 +129,9 @@ pub(super) fn compile_schema(v: &Value, depth: usize, via: &str, table: &mut Vec
     // so the error always names the thing the caller has to change.
     let mut declared: Option<String> = None;
     for k in obj.keys() {
+        if META_KEYWORDS.contains(&k.as_str()) {
+            continue;
+        }
         if !KNOWN_KEYWORDS.contains(&k.as_str()) {
             return Err(err_unsupported(k));
         }
@@ -168,6 +171,9 @@ pub(super) fn compile_schema(v: &Value, depth: usize, via: &str, table: &mut Vec
         None => "no \"type\"".to_string(),
     };
     for k in obj.keys() {
+        if META_KEYWORDS.contains(&k.as_str()) {
+            continue;
+        }
         if !keyword_allowed_for(ty, k) {
             return Err(err_msg(format!(
                 "keyword '{k}' is not supported with {ty_label} in this release (V1 supports: {SUPPORTED_LIST})"

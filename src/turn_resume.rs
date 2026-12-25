@@ -47,8 +47,14 @@ impl NtMode {
 /// The server posts hints only while a scheduler that consumes them is running (set at boot).
 static ACCEPTING: AtomicBool = AtomicBool::new(false);
 static HINTS: Mutex<Vec<(Vec<u32>, std::time::Instant)>> = Mutex::new(Vec::new());
+static HINT_NOTIFY: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
 /// At most this many hints wait (the oldest go first): a hint is only useful for the conversation that just ended.
 const MAX_HINTS: usize = 16;
+
+/// Event-driven wakeup handle signaled whenever `post()` enqueues a rendered next-turn hint.
+pub fn notify() -> &'static tokio::sync::Notify {
+    HINT_NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
 
 pub fn set_accepting(on: bool) { ACCEPTING.store(on, Relaxed); }
 pub fn accepting() -> bool { ACCEPTING.load(Relaxed) }
@@ -59,7 +65,19 @@ pub fn post(toks: Vec<u32>) {
     let mut q = HINTS.lock().unwrap_or_else(|e| e.into_inner());
     if q.len() >= MAX_HINTS { q.remove(0); HINTS_DROPPED.fetch_add(1, Relaxed); }
     q.push((toks, std::time::Instant::now()));
+    drop(q);
     HINTS_POSTED.fetch_add(1, Relaxed);
+    notify().notify_one();
+}
+
+/// Deep-context guard: at `live_len >= 65536`, skip tiny divergences (`< 64` tokens stripped and
+/// `< 64` tokens added past the live common prefix) to avoid unnecessary KV churn on deep slots.
+pub fn skip_deep_tiny_strip(live_len: usize, lcp_live: usize, hint_len: usize) -> bool {
+    const DEEP_CTX_THRESHOLD: usize = 65_536;
+    const DEEP_MIN_DELTA: usize = 64;
+    live_len >= DEEP_CTX_THRESHOLD
+        && live_len.saturating_sub(lcp_live) < DEEP_MIN_DELTA
+        && hint_len.saturating_sub(lcp_live) < DEEP_MIN_DELTA
 }
 
 pub fn pending() -> bool { !HINTS.lock().unwrap_or_else(|e| e.into_inner()).is_empty() }

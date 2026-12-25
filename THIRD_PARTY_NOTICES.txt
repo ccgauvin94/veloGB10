@@ -1,0 +1,20 @@
+THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
+
+VeloEngine binary releases include or statically link the following unmodified
+redistributable runtime libraries from the NVIDIA CUDA Toolkit under the
+NVIDIA Software License Agreement / CUDA Toolkit End User License Agreement
+(https://docs.nvidia.com/cuda/eula/index.html):
+
+1. NVIDIA CUDA Runtime Static Library (`libcudart_static.a`)
+   - Statically linked into `velo_inference` on Linux release builds (`aarch64`
+     and `x86_64`) to remove runtime dependence on a system-installed
+     `libcudart.so.13`.
+
+2. NVIDIA cuBLAS Runtime Libraries (`libcublas.so.13`, `libcublasLt.so.13`)
+   - Distributed unmodified inside the `lib/` directory of `x86_64-sm120f`
+     binary release archives and loaded via `$ORIGIN/../lib` RUNPATH.
+   - Provided strictly in compliance with NVIDIA's CUDA Toolkit Redistributable
+     Components terms; no modification has been made to NVIDIA's binary files.
+
+All NVIDIA trademarks, CUDA, cuBLAS, and related components remain the
+property of NVIDIA Corporation.

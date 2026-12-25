@@ -529,15 +529,16 @@ __device__ __forceinline__ void xq_w4a_body(__half* __restrict__ attn, const flo
                                             const __half* __restrict__ qg, int nh, int hd,
                                             int kvh, int row, int npos, char* vb, float* vsc, float* wb) {
     constexpr int T = XQ_W4A_T, NST = XQ_W4A_NST, SD = 16 * DPT, WST = XQ_W4A_T + 4;
-    constexpr bool P4 = FMT == XQ_KV_Q4K;
+    constexpr bool P4 = (FMT == XQ_KV_Q4K || FMT == XQ_KV_NVFP4);
     constexpr int EB = P4 ? 1 : (FMT == XQ_KV_F32 ? 4 : (FMT == XQ_KV_F16 ? 2 : 1));
-    // q4k: SD/2 code bytes per smem row (2 dims per byte); q8: SD; f32/f16/fp8: SD*4.
+    // q4k/nvfp4: SD/2 code bytes per smem row (2 dims per byte); q8: SD; f32/f16/fp8: SD*4.
     constexpr int N16 = P4 ? SD / 32 : SD * EB / 16;
-    // The closing un-rotation runs the q8 branch for q4k too (same H32, same rotated basis).
-    constexpr bool Q8 = FMT >= XQ_KV_Q8;
-    constexpr int RS = P4 ? SD / 2 : (Q8 ? SD : SD * 4);
-    constexpr bool SCH = FMT == XQ_KV_FP8 || Q8;
-    static_assert(!Q8 || DPT >= 2, "q8/q4k: a thread's 16-dgl slice must hold whole 32-groups");
+    // The closing un-rotation runs the q8 branch for q8/q4x/q4k only (nvfp4 is unrotated).
+    constexpr bool Q8_PACK = FMT >= XQ_KV_Q8;
+    constexpr bool Q8_ROT = (FMT >= XQ_KV_Q8 && FMT <= XQ_KV_Q4K);
+    constexpr int RS = P4 ? SD / 2 : (Q8_PACK ? SD : SD * 4);
+    constexpr bool SCH = FMT == XQ_KV_FP8 || Q8_PACK;
+    static_assert(!Q8_PACK || DPT >= 2, "q8/q4k/nvfp4: a thread's 16-dgl slice must hold >= 32 dims");
     static_assert(T == 32, "the weight tile below maps 16 threads x 2 positions");
     const int tid = threadIdx.x;
     const int h = tid >> 4;
@@ -597,9 +598,10 @@ __device__ __forceinline__ void xq_w4a_body(__half* __restrict__ attn, const flo
             #pragma unroll
             for (int u = 0; u < 4; u++) {
                 float v[DPT];
-                if constexpr (P4)      xq_dv3_ldv_q4k<DPT, RS>(v, vcur, scur, t + u, dgl, d0);
-                else if constexpr (Q8) xq_dv3_ldv_q8<DPT, RS>(v, vcur, scur, t + u, dgl, d0 >> 5);
-                else                   xq_dv3_ldv<FMT, DPT, SD>(v, vcur, scur, t + u, dgl);
+                if constexpr (FMT == XQ_KV_NVFP4)    xq_dv3_ldv_nvfp4<DPT, RS>(v, vcur, scur, t + u, dgl, d0);
+                else if constexpr (FMT == XQ_KV_Q4K) xq_dv3_ldv_q4k<DPT, RS>(v, vcur, scur, t + u, dgl, d0);
+                else if constexpr (Q8_ROT)           xq_dv3_ldv_q8<DPT, RS>(v, vcur, scur, t + u, dgl, d0 >> 5);
+                else                                 xq_dv3_ldv<FMT, DPT, SD>(v, vcur, scur, t + u, dgl);
                 denom = __fadd_rn(denom, ws[u]);
                 #pragma unroll
                 for (int e = 0; e < DPT; e++) acc[e] = __fmaf_rn(ws[u], v[e], acc[e]);
@@ -608,9 +610,10 @@ __device__ __forceinline__ void xq_w4a_body(__half* __restrict__ attn, const flo
         for (; t < tn; t++) {
             const float w = wh[t];
             float v[DPT];
-            if constexpr (P4)      xq_dv3_ldv_q4k<DPT, RS>(v, vcur, scur, t, dgl, d0);
-            else if constexpr (Q8) xq_dv3_ldv_q8<DPT, RS>(v, vcur, scur, t, dgl, d0 >> 5);
-            else                   xq_dv3_ldv<FMT, DPT, SD>(v, vcur, scur, t, dgl);
+            if constexpr (FMT == XQ_KV_NVFP4)    xq_dv3_ldv_nvfp4<DPT, RS>(v, vcur, scur, t, dgl, d0);
+            else if constexpr (FMT == XQ_KV_Q4K) xq_dv3_ldv_q4k<DPT, RS>(v, vcur, scur, t, dgl, d0);
+            else if constexpr (Q8_ROT)           xq_dv3_ldv_q8<DPT, RS>(v, vcur, scur, t, dgl, d0 >> 5);
+            else                                 xq_dv3_ldv<FMT, DPT, SD>(v, vcur, scur, t, dgl);
             denom = __fadd_rn(denom, w);
             #pragma unroll
             for (int e = 0; e < DPT; e++) acc[e] = __fmaf_rn(w, v[e], acc[e]);
@@ -619,7 +622,7 @@ __device__ __forceinline__ void xq_w4a_body(__half* __restrict__ attn, const flo
     }
     asm volatile("cp.async.wait_group 0;\n" ::: "memory");           // no copy outlives the CTA
     const int head = kvh * G + h;
-    if constexpr (Q8) {
+    if constexpr (Q8_ROT) {
         float o[DPT];
         #pragma unroll
         for (int e = 0; e < DPT; e++) o[e] = acc[e] / denom;
@@ -695,6 +698,14 @@ __device__ __forceinline__ void xq_w4a_entry(__half* __restrict__ attn, const fl
             } else {
                 if ((int)blockIdx.x < hd / 32)   // block-uniform
                     xq_w4a_body<G, XQ_KV_Q4K, 2>(attn, sc, pmx, kc, qg, nh, hd, kvh, row, npos, vb, vsc, wb);
+            }
+            break;
+        case XQ_KV_NVFP4:
+            if constexpr (DPT >= 2) {
+                xq_w4a_body<G, XQ_KV_NVFP4, DPT>(attn, sc, pmx, kc, qg, nh, hd, kvh, row, npos, vb, vsc, wb);
+            } else {
+                if ((int)blockIdx.x < hd / 32)   // block-uniform
+                    xq_w4a_body<G, XQ_KV_NVFP4, 2>(attn, sc, pmx, kc, qg, nh, hd, kvh, row, npos, vb, vsc, wb);
             }
             break;
         default:

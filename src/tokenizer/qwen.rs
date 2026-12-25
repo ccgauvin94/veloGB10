@@ -6,9 +6,9 @@ use super::*;
 impl QwenTokenizer {
     pub fn from_file(path: &str) -> Result<Self> {
         let tokenizer = load_tokenizer(path)?;
-        let (chat_env, template_meta, raw_tool_args_history, qwen4_effort_vocab) = match load_chat_env(path)? {
-            Some((env, meta, raw, q4e)) => (Some(env), Some(meta), raw, q4e),
-            None => (None, None, false, false),
+        let (chat_env, template_meta, raw_tool_args_history, qwen4_effort_vocab, naive_effort_vocab) = match load_chat_env(path)? {
+            Some((env, meta, raw, q4e, naive_e)) => (Some(env), Some(meta), raw, q4e, naive_e),
+            None => (None, None, false, false, false),
         };
         let model_dir = Path::new(path).parent().map(|p| p.to_path_buf());
         let cache = if wp01_env(crate::opt!("wp01-off")) {
@@ -19,8 +19,16 @@ impl QwenTokenizer {
         };
         let me = Self {
             tokenizer, chat_env, model_dir, tool_call_format: None, auto_disable_think_tools: false,
-            template_meta, raw_tool_args_history, qwen4_effort_vocab, cache,
+            template_meta, raw_tool_args_history, qwen4_effort_vocab, naive_effort_vocab, cache,
+            literal_no_added: std::sync::OnceLock::new(),
+            parallel_bpe_safe: std::sync::OnceLock::new(),
         };
+        // Eagerly warm parallel BPE probe + (on Qwen4) the literal_no_added tokenizer once at boot
+        // so the first user request never pays the ~250 ms JSON round-trip & BPE table parse!
+        let _ = me.check_parallel_bpe_safe();
+        if me.qwen4_effort_vocab {
+            let _ = me.warm_literal_no_added();
+        }
         if me.cache.is_some() && wp01_env(crate::opt!("wp01-xcheck")) { me.wp01_xcheck(); }
         Ok(me)
     }
@@ -60,10 +68,344 @@ impl QwenTokenizer {
                   n, legacy.specials.len(), c.stream.dup_ids, t0.elapsed().as_secs_f64() * 1e3);
     }
 
+    /// Verify once whether newline-before-ASCII-letter BPE chunk splitting is mathematically
+    /// identical to sequential `Tokenizer::encode` for this loaded tokenizer.
+    /// Returns `(safe_no_special, safe_with_special)`.
+    fn check_parallel_bpe_safe(&self) -> (bool, bool) {
+        *self.parallel_bpe_safe.get_or_init(|| {
+            let Ok(raw) = self.tokenizer.to_string(false) else {
+                return (false, false);
+            };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                return (false, false);
+            };
+            // Must be BPE.
+            if v.pointer("/model/type").and_then(|x| x.as_str()) != Some("BPE") {
+                return (false, false);
+            }
+            // Normalizer must be absent or standard Unicode NFC/NFKC (never mutating '\n' / ASCII).
+            let norm_ok = match v.get("normalizer") {
+                None | Some(serde_json::Value::Null) => true,
+                Some(n) => matches!(
+                    n.get("type").and_then(|x| x.as_str()),
+                    Some("NFC") | Some("NFKC") | Some("NFD") | Some("NFKD")
+                ),
+            };
+            if !norm_ok {
+                return (false, false);
+            }
+            // Pre-tokenizer must be ByteLevel(add_prefix_space=false) or Sequence of Split + ByteLevel(false).
+            let check_byte_level = |o: &serde_json::Value| -> bool {
+                o.get("type").and_then(|x| x.as_str()) == Some("ByteLevel")
+                    && o.get("add_prefix_space").and_then(|x| x.as_bool()) == Some(false)
+            };
+            let pre_ok = match v.get("pre_tokenizer") {
+                Some(p) if check_byte_level(p) => true,
+                Some(p) if p.get("type").and_then(|x| x.as_str()) == Some("Sequence") => {
+                    p.get("pretokenizers").and_then(|a| a.as_array()).is_some_and(|arr| {
+                        !arr.is_empty()
+                            && arr.iter().any(check_byte_level)
+                            && arr.iter().all(|item| {
+                                check_byte_level(item)
+                                    || item.get("type").and_then(|x| x.as_str()) == Some("Split")
+                            })
+                    })
+                }
+                _ => false,
+            };
+            if !pre_ok {
+                return (false, false);
+            }
+            // No added token may contain '\n' or ' ' (otherwise splitting after '\n' or before ' '
+            // could bisect an added token when `allow_special = true`).
+            let mut added_has_space = false;
+            if let Some(arr) = v.get("added_tokens").and_then(|x| x.as_array()) {
+                for tok in arr {
+                    if let Some(s) = tok.get("content").and_then(|x| x.as_str()) {
+                        if s.contains('\n') {
+                            return (false, false);
+                        }
+                        if s.contains(' ') {
+                            added_has_space = true;
+                        }
+                    }
+                }
+            }
+            // Self-probe bit-exactness on ALL boundary classes used by `bpe_safe_cut_points`:
+            //   1) `\n` followed by any non-whitespace ASCII (`33..=126`: letters, digits, `#`, `-`, `{`, `"`)
+            //   2) ASCII letter/digit followed by single `' '` + ASCII letter (cutting before `' '`)
+            // while NEVER cutting at `\n` + whitespace (e.g. `\n   \n`).
+            let probe_parts = [
+                "foo\n",
+                "Bar\n\n",
+                "Baz   \n",
+                "# Heading\n",
+                "- item 123",
+                " alpha",
+                " beta\n",
+                "{ \"k\": 1 }\n",
+                "99",
+                " bottles\n",
+                "Zed\t\n",
+                "End",
+            ];
+            let probe_full: String = probe_parts.concat();
+            let Ok(seq_no) = self.tokenizer.encode(probe_full.as_str(), false) else {
+                return (false, false);
+            };
+            let mut par_no = Vec::new();
+            for part in &probe_parts {
+                let Ok(e) = self.tokenizer.encode(*part, false) else {
+                    return (false, false);
+                };
+                par_no.extend_from_slice(e.get_ids());
+            }
+            if par_no.as_slice() != seq_no.get_ids() {
+                return (false, false);
+            }
+            // Safe for `add_special_tokens = true` only if post_processor does not inject BOS/EOS
+            // and no added token contains a space that space-cutting could bisect.
+            let post_no_inject = match v.get("post_processor") {
+                None | Some(serde_json::Value::Null) => true,
+                Some(p) => p.get("type").and_then(|x| x.as_str()) == Some("ByteLevel"),
+            };
+            let with_sp_ok = if post_no_inject && !added_has_space {
+                self.tokenizer
+                    .encode(probe_full.as_str(), true)
+                    .ok()
+                    .is_some_and(|e| e.get_ids() == par_no.as_slice())
+            } else {
+                false
+            };
+            (true, with_sp_ok)
+        })
+    }
+
+    /// Split `text` along exact BPE-independent boundaries verified by `check_parallel_bpe_safe`:
+    ///   1) Prefer `bytes[i-1] == b'\n'` followed by any non-whitespace ASCII (`33..=126`) within
+    ///      a small window around the target offset (handles code, markdown, JSON, multi-line prose).
+    ///   2) Fall back to `(ASCII alnum) | (' ' + ASCII alpha)` (cutting right before `' '`), which
+    ///      handles indented blocks and single-paragraph prose with zero unindented newlines!
+    /// Returns the slice boundaries `[0, ..., text.len()]`.
+    pub(super) fn bpe_safe_cut_points(text: &str, min_step: usize, target_chunks: usize) -> Vec<usize> {
+        let step = (text.len() / target_chunks.max(1)).max(min_step);
+        let bytes = text.as_bytes();
+        let mut cuts: Vec<usize> = Vec::with_capacity(target_chunks + 2);
+        cuts.push(0);
+        let mut pos = step;
+        while pos + 2048 < bytes.len() {
+            let nl_limit = (pos + step / 2).min(bytes.len());
+            let mut found = None;
+            // Tier 1: `\n` followed by any non-whitespace ASCII (`33..=126`), excluding `\n`+ws.
+            let mut i = pos;
+            while i < nl_limit {
+                let b = bytes[i];
+                if bytes[i - 1] == b'\n' && (33..=126).contains(&b) {
+                    found = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            // Tier 2: ASCII alnum followed by single `' '` + ASCII alpha (cut BEFORE `' '`).
+            if found.is_none() {
+                let mut j = pos;
+                while j + 1 < bytes.len() {
+                    let b = bytes[j];
+                    if bytes[j - 1] == b'\n' && (33..=126).contains(&b) {
+                        found = Some(j);
+                        break;
+                    }
+                    if b == b' ' && bytes[j - 1].is_ascii_alphanumeric() && bytes[j + 1].is_ascii_alphabetic() {
+                        found = Some(j);
+                        break;
+                    }
+                    j += 1;
+                }
+            }
+            match found {
+                Some(cut) => {
+                    cuts.push(cut);
+                    pos = cut + step;
+                }
+                None => break,
+            }
+        }
+        cuts.push(bytes.len());
+        cuts
+    }
+
+    /// True if newline-before-ASCII-letter splitting is verified bit-exact for this tokenizer's
+    /// literal (`allow_special = false`) / special (`allow_special = true`) path.
+    pub(super) fn parallel_bpe_safe_for(&self, allow_special: bool) -> bool {
+        let (no_sp, with_sp) = self.check_parallel_bpe_safe();
+        if allow_special { with_sp } else { no_sp }
+    }
+
+    /// Split `text` into ~8-16 KiB chunks ONLY at exact `(b'\n' -> ASCII letter)` boundaries
+    /// proven independent under ByteLevel GPT-4/Qwen regex BPE, and encode in parallel across
+    /// `host_pool`. Falls back cleanly to single-threaded `encode` if fewer than 2 chunks exist.
+    fn encode_parallel_chunks(tok: &Tokenizer, text: &str, add_special_tokens: bool) -> Result<Vec<u32>> {
+        const PAR_MIN_BYTES: usize = 32 * 1024;
+        if text.len() < PAR_MIN_BYTES || crate::host_pool::concurrency() <= 1 {
+            let enc = tok
+                .encode(text, add_special_tokens)
+                .map_err(|e| anyhow::anyhow!("Encoding failed: {}", e))?;
+            return Ok(enc.get_ids().to_vec());
+        }
+        let target_chunks = (crate::host_pool::concurrency() * 2).clamp(4, 16);
+        let cuts = Self::bpe_safe_cut_points(text, 8 * 1024, target_chunks);
+        let n_chunks = cuts.len() - 1;
+        if n_chunks < 2 {
+            let enc = tok
+                .encode(text, add_special_tokens)
+                .map_err(|e| anyhow::anyhow!("Encoding failed: {}", e))?;
+            return Ok(enc.get_ids().to_vec());
+        }
+        let mut results: Vec<Result<Vec<u32>>> = (0..n_chunks).map(|_| Ok(Vec::new())).collect();
+        let res_ptr = crate::host_pool::SendMutPtr(results.as_mut_ptr());
+        let cuts_ref = &cuts;
+        crate::host_pool::parallel_for(n_chunks, 1, |s, e| {
+            for ci in s..e {
+                let slice = &text[cuts_ref[ci]..cuts_ref[ci + 1]];
+                let r = tok
+                    .encode(slice, add_special_tokens)
+                    .map(|enc| enc.get_ids().to_vec())
+                    .map_err(|err| anyhow::anyhow!("Encoding failed: {}", err));
+                unsafe { res_ptr.write_at(ci, r); }
+            }
+        });
+        let total_ids: usize = results.iter().map(|r| r.as_ref().map_or(0, Vec::len)).sum();
+        let mut out = Vec::with_capacity(total_ids);
+        for r in results {
+            out.extend_from_slice(&r?);
+        }
+        Ok(out)
+    }
+
     pub fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>> {
+        if text.len() >= 32 * 1024 {
+            let (no_sp, with_sp) = self.check_parallel_bpe_safe();
+            if (!add_special_tokens && no_sp) || (add_special_tokens && with_sp) {
+                return Self::encode_parallel_chunks(&self.tokenizer, text, add_special_tokens);
+            }
+        }
         let encoding = self.tokenizer.encode(text, add_special_tokens)
             .map_err(|e| anyhow::anyhow!("Encoding failed: {}", e))?;
         Ok(encoding.get_ids().iter().map(|&x| x as u32).collect())
+    }
+
+    /// Resolve a single exact token ID for a structural/control tag (such as `<think>` or
+    /// `</think>`), checking the vocabulary directly before falling back to `encode(s, false)`.
+    /// Required on Qwen4 where `<think>` (248068) and `</think>` (248069) are marked
+    /// `"special": true`, causing `encode(s, false)` to split them into 3 BPE tokens.
+    pub fn token_id_single(&self, s: &str) -> Option<u32> {
+        if let Some(id) = self.tokenizer.token_to_id(s) {
+            return Some(id);
+        }
+        match self.encode(s, false).as_deref() {
+            Ok([id]) => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// Initialize the cached literal (`added_tokens = []`) tokenizer eagerly (safe to call at boot
+    /// or before parallel worker fan-out; unlike `encode_literal_no_added("")`, never short-circuits).
+    pub(super) fn warm_literal_no_added(&self) -> Result<&(Tokenizer, std::collections::HashMap<String, u32>)> {
+        let entry = self.literal_no_added.get_or_init(|| {
+            let raw = self.tokenizer.to_string(false).map_err(|e| format!("tokenizer.to_string: {e}"))?;
+            let mut data: serde_json::Value =
+                serde_json::from_str(&raw).map_err(|e| format!("tokenizer JSON parse: {e}"))?;
+            let mut special_ids = std::collections::HashMap::new();
+            if let Some(arr) = data.get("added_tokens").and_then(|v| v.as_array()) {
+                for tok in arr {
+                    if let (Some(content), Some(id)) = (
+                        tok.get("content").and_then(|v| v.as_str()),
+                        tok.get("id").and_then(|v| v.as_u64()),
+                    ) {
+                        special_ids.insert(content.to_string(), id as u32);
+                    }
+                }
+            }
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("added_tokens".to_string(), serde_json::Value::Array(Vec::new()));
+                obj.insert("padding".to_string(), serde_json::Value::Null);
+                obj.insert("truncation".to_string(), serde_json::Value::Null);
+            }
+            let bytes = serde_json::to_vec(&data).map_err(|e| format!("literal tokenizer JSON: {e}"))?;
+            let mut plain = Tokenizer::from_bytes(bytes).map_err(|e| format!("literal Tokenizer::from_bytes: {e}"))?;
+            let _ = plain.with_truncation(None);
+            plain.with_padding(None);
+            Ok((plain, special_ids))
+        });
+        match entry {
+            Ok(pair) => Ok(pair),
+            Err(msg) => anyhow::bail!("failed to build literal tokenizer: {msg}"),
+        }
+    }
+
+    /// Encode `text` using a cached literal copy of this tokenizer with `added_tokens = []`, so
+    /// no control-token substring inside untrusted user/tool data can ever become a special token ID.
+    pub fn encode_literal_no_added(&self, text: &str) -> Result<Vec<u32>> {
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (plain, _) = self.warm_literal_no_added()?;
+        if text.len() >= 32 * 1024 && self.check_parallel_bpe_safe().0 {
+            return Self::encode_parallel_chunks(plain, text, false);
+        }
+        let enc = plain
+            .encode(text, false)
+            .map_err(|e| anyhow::anyhow!("literal encode failed: {e}"))?;
+        Ok(enc.get_ids().to_vec())
+    }
+
+    /// True when the loaded tokenizer uses the Qwen4 chat/effort protocol (`xhigh|high|low|off`).
+    pub fn is_qwen4(&self) -> bool {
+        self.qwen4_effort_vocab
+    }
+
+    /// Render and tokenize a chat conversation.
+    /// On Qwen4, runs exact `encoding_qwen4.py` segmented tokenization (`allow_special = false`
+    /// on all data segments — anti-injection + exact cross-boundary BPE). On all other models,
+    /// renders via `apply_chat_template` and encodes with `add_special`.
+    pub fn encode_chat_template(
+        &self,
+        messages: &[ChatMessage],
+        tools: Option<&[serde_json::Value]>,
+        reasoning_effort: Option<&str>,
+        tpl_kwargs: Option<&serde_json::Value>,
+        thinking: ThinkingMode,
+        add_special: bool,
+    ) -> Result<(String, Vec<u32>)> {
+        if self.qwen4_effort_vocab {
+            return super::qwen4_encode::encode_qwen4_chat(
+                self, messages, tools, true, reasoning_effort, tpl_kwargs, thinking,
+            );
+        }
+        let rendered = self.apply_chat_template(messages, tools, reasoning_effort, tpl_kwargs, thinking)?;
+        let ids = self.encode(&rendered, add_special)?;
+        Ok((rendered, ids))
+    }
+
+    /// Same as `encode_chat_template` without the trailing assistant generation opener
+    /// (for exact prefix-cache `ckpt_at` and background `NextTurn` alignment).
+    pub fn encode_chat_template_no_gen(
+        &self,
+        messages: &[ChatMessage],
+        tools: Option<&[serde_json::Value]>,
+        reasoning_effort: Option<&str>,
+        tpl_kwargs: Option<&serde_json::Value>,
+        thinking: ThinkingMode,
+        add_special: bool,
+    ) -> Result<(String, Vec<u32>)> {
+        if self.qwen4_effort_vocab {
+            return super::qwen4_encode::encode_qwen4_chat(
+                self, messages, tools, false, reasoning_effort, tpl_kwargs, thinking,
+            );
+        }
+        let rendered = self.apply_chat_template_no_gen(messages, tools, reasoning_effort, tpl_kwargs, thinking)?;
+        let ids = self.encode(&rendered, add_special)?;
+        Ok((rendered, ids))
     }
 
     /// Encode rendered template text with special-token recognition disabled only inside the
@@ -82,6 +424,69 @@ impl QwenTokenizer {
             let encoded = tokenizer.encode(span, false)
                 .map_err(|e| anyhow::anyhow!("Encoding failed: {}", e))?;
             ids.extend_from_slice(encoded.get_ids());
+        }
+        Ok(ids)
+    }
+
+    /// Encode `text` while honoring ONLY the explicit template-generated `special_spans` as added
+    /// token IDs; every character outside `spans` is tokenized by a literal copy of this tokenizer
+    /// with `added_tokens = []`, preventing prompt/tool-result injection of control markers even
+    /// when `tokenizer.json` marks them `"special": false`.
+    pub fn encode_with_special_spans(&self, text: &str, spans: &[(usize, usize)]) -> Result<Vec<u32>> {
+        let entry = self.literal_no_added.get_or_init(|| {
+            let raw = self.tokenizer.to_string(false).map_err(|e| format!("tokenizer.to_string: {e}"))?;
+            let mut data: serde_json::Value =
+                serde_json::from_str(&raw).map_err(|e| format!("tokenizer JSON parse: {e}"))?;
+            let mut special_ids = std::collections::HashMap::new();
+            if let Some(arr) = data.get("added_tokens").and_then(|v| v.as_array()) {
+                for tok in arr {
+                    if let (Some(content), Some(id)) = (
+                        tok.get("content").and_then(|v| v.as_str()),
+                        tok.get("id").and_then(|v| v.as_u64()),
+                    ) {
+                        special_ids.insert(content.to_string(), id as u32);
+                    }
+                }
+            }
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("added_tokens".to_string(), serde_json::Value::Array(Vec::new()));
+                obj.insert("padding".to_string(), serde_json::Value::Null);
+                obj.insert("truncation".to_string(), serde_json::Value::Null);
+            }
+            let bytes = serde_json::to_vec(&data).map_err(|e| format!("literal tokenizer JSON: {e}"))?;
+            let mut plain = Tokenizer::from_bytes(bytes).map_err(|e| format!("literal Tokenizer::from_bytes: {e}"))?;
+            let _ = plain.with_truncation(None);
+            plain.with_padding(None);
+            Ok((plain, special_ids))
+        });
+        let (plain, special_ids) = match entry {
+            Ok(pair) => pair,
+            Err(msg) => anyhow::bail!("failed to build literal tokenizer: {msg}"),
+        };
+        let mut ids = Vec::new();
+        let mut cursor = 0usize;
+        for &(start, end) in spans {
+            if start < cursor || end < start || end > text.len() {
+                anyhow::bail!("invalid special span ({start}..{end}) at cursor {cursor} (len {})", text.len());
+            }
+            if start > cursor {
+                let enc = plain
+                    .encode(&text[cursor..start], false)
+                    .map_err(|e| anyhow::anyhow!("literal encode failed: {e}"))?;
+                ids.extend_from_slice(enc.get_ids());
+            }
+            let marker = &text[start..end];
+            let &tok_id = special_ids
+                .get(marker)
+                .ok_or_else(|| anyhow::anyhow!("marked control token {marker:?} not in tokenizer added_tokens"))?;
+            ids.push(tok_id);
+            cursor = end;
+        }
+        if cursor < text.len() {
+            let enc = plain
+                .encode(&text[cursor..], false)
+                .map_err(|e| anyhow::anyhow!("literal encode tail failed: {e}"))?;
+            ids.extend_from_slice(enc.get_ids());
         }
         Ok(ids)
     }
@@ -263,10 +668,14 @@ impl QwenTokenizer {
             }
         }
 
-        // 2b. config.json fields beyond eos_token_id (already covered by the caller): hy_v3
-        //     declares eod_token_id (120026) as a second advertised terminator.
+        // 2b. config.json fields beyond the first eos_token_id (handles multi-EOS arrays in
+        //     `config.json` / `text_config.eos_token_id` plus `eod_token_id` on hy_v3).
         if let Ok(raw) = std::fs::read_to_string(dir.join("config.json")) {
             if let Ok(cj) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(tc) = cj.get("text_config") {
+                    crate::request_opts::parse_eos_value(tc.get("eos_token_id"), &mut ids);
+                }
+                crate::request_opts::parse_eos_value(cj.get("eos_token_id"), &mut ids);
                 if let Some(i) = cj["eod_token_id"].as_u64() { push(&mut ids, i as u32); }
             }
         }
@@ -335,9 +744,16 @@ impl QwenTokenizer {
             // `tools is iterable and tools | length > 0` (Naive-N0.5) raised "cannot calculate length of
             // value of type none"; `[]` reads the same as null under every guard in use (`if tools`,
             // `tools and tools is iterable and tools is not mapping`: Qwen3.8).
+            let tools_val = match tools {
+                Some(t) if crate::prefix_audit::Mode::canon_enabled() => {
+                    serde_json::Value::Array(crate::prefix_audit::canonicalize_tools(t))
+                }
+                Some(t) => serde_json::Value::Array(t.to_vec()),
+                None => serde_json::Value::Array(Vec::new()),
+            };
             let mut ctx = serde_json::json!({
                 "messages": msgs,
-                "tools": tools.map(|t| serde_json::Value::Array(t.to_vec())).unwrap_or_else(|| serde_json::Value::Array(Vec::new())),
+                "tools": tools_val,
                 "add_generation_prompt": add_generation_prompt,
             });
             // W1: `chat_template_kwargs` (the vLLM/SGLang field OpenAI clients send) is an
@@ -413,6 +829,24 @@ impl QwenTokenizer {
         }
         result.push_str("<|im_start|>assistant\n");
         Ok(result)
+    }
+
+    pub fn has_chat_template(&self) -> bool {
+        self.chat_env.is_some()
+    }
+
+    /// Render the loaded HuggingFace `chat_template.jinja` directly with a caller-built Jinja context
+    /// (used by families like `hy4` whose template enforces strict family-specific keys such as
+    /// `reasoning_effort in ['no_think', 'high']`).
+    pub fn render_with_custom_ctx(&self, ctx: &serde_json::Value) -> Result<String> {
+        let env = self
+            .chat_env
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("tokenizer has no loaded chat_template.jinja"))?;
+        env.get_template("chat")
+            .map_err(|e| anyhow::anyhow!("minijinja get_template: {}", e))?
+            .render(ctx)
+            .map_err(|e| anyhow::anyhow!("minijinja render chat template: {}", e))
     }
 }
 

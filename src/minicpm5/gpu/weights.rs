@@ -165,6 +165,10 @@ pub struct Mc5Tfq5LayerDev {
     pub up_rx2: i32,
     pub dn_rx2: i32,
     pub moe_ni_local: usize,
+    pub tier_layer: Option<usize>,
+    pub gt_word_offs: Option<CudaSlice<u64>>,
+    pub up_word_offs: Option<CudaSlice<u64>>,
+    pub dn_word_offs: Option<CudaSlice<u64>>,
 }
 
 pub struct Mc5Bf16MoeLayerDev {
@@ -210,6 +214,7 @@ pub struct MiniCpm5ModelDev {
     pub lm_head: Mc5DenseWeight,      // [vn, H]
     pub lm_head_local_bf16: Vec<u16>, // cleared after optional draft head build
     pub layers: Vec<Mc5TargetLayerDev>,
+    pub moe_tier: Option<Arc<crate::moe_tier::MoeTierManager>>,
 }
 
 fn slice_cols_bf16(mat: &[u16], rows: usize, cols: usize, c0: usize, cn: usize) -> Vec<u16> {
@@ -229,6 +234,13 @@ impl MiniCpm5ModelDev {
         opts: &MiniCpm5Options,
     ) -> Result<Self> {
         let pack_kind = cfg.pack_kind(dir);
+        let tier_opts = crate::moe_tier::MoeTierOpts::from_cli()?;
+        let can_defer_tfq5 = pack_kind == MiniCpm5PackKind::AsymTfq5
+            && tier_opts.mode != crate::moe_tier::ExpertTierMode::Vram
+            && rank.moe_ni_blk_lo == 0
+            && rank.moe_ni_local() == cfg.moe_intermediate_size
+            && (rank.world == 1 || tier_opts.ep_enabled());
+        let extra_nvme_dirs = crate::tier_io::TierIoOpts::from_opts().nvme_dirs;
         let idx = MiniCpm5Index::open(dir)?;
         let vmm = VmmArena::new(dev).ok();
         let arena = vmm.as_ref();
@@ -349,34 +361,42 @@ impl MiniCpm5ModelDev {
 
                 let (experts_tfq5, experts_bf16) = match pack_kind {
                     MiniCpm5PackKind::AsymTfq5 => {
-                        let rdr = Tfp5LayerReader::open(&dir.join(format!("moe_L{l:02}.tffp5")))?;
-                        let pk = rdr.load_layer_packed(
-                            rank.e_lo, rank.e_hi, rank.moe_ni_blk_lo, rank.moe_ni_blk_hi, true,
-                        )?;
-                        (
-                            Some(Mc5Tfq5LayerDev {
-                                gt_w: WeightBuf::upload(dev, arena, &pk.gt_w)?,
-                                gt_sc: dev.htod_copy(pk.gt_sc)?,
-                                gt_su: dev.htod_copy(pk.gt_su)?,
-                                gt_sv: dev.htod_copy(pk.gt_sv)?,
-                                up_w: WeightBuf::upload(dev, arena, &pk.up_w)?,
-                                up_sc: dev.htod_copy(pk.up_sc)?,
-                                up_su: dev.htod_copy(pk.up_su)?,
-                                up_sv: dev.htod_copy(pk.up_sv)?,
-                                dn_w: WeightBuf::upload(dev, arena, &pk.dn_w)?,
-                                dn_sc: dev.htod_copy(pk.dn_sc)?,
-                                dn_su: dev.htod_copy(pk.dn_su)?,
-                                dn_sv: dev.htod_copy(pk.dn_sv)?,
-                                gt_w_stride: pk.gt_w_stride,
-                                up_w_stride: pk.up_w_stride,
-                                dn_w_stride: pk.dn_w_stride,
-                                gt_rx2: pk.gt_rx2 as i32,
-                                up_rx2: pk.up_rx2 as i32,
-                                dn_rx2: pk.dn_rx2 as i32,
-                                moe_ni_local: pk.moe_ni_local,
-                            }),
-                            None,
-                        )
+                        if can_defer_tfq5 {
+                            (None, None)
+                        } else {
+                            let rdr = Tfp5LayerReader::open(&dir.join(format!("moe_L{l:02}.tffp5")))?;
+                            let pk = rdr.load_layer_packed(
+                                rank.e_lo, rank.e_hi, rank.moe_ni_blk_lo, rank.moe_ni_blk_hi, true,
+                            )?;
+                            (
+                                Some(Mc5Tfq5LayerDev {
+                                    gt_w: WeightBuf::upload(dev, arena, &pk.gt_w)?,
+                                    gt_sc: dev.htod_copy(pk.gt_sc)?,
+                                    gt_su: dev.htod_copy(pk.gt_su)?,
+                                    gt_sv: dev.htod_copy(pk.gt_sv)?,
+                                    up_w: WeightBuf::upload(dev, arena, &pk.up_w)?,
+                                    up_sc: dev.htod_copy(pk.up_sc)?,
+                                    up_su: dev.htod_copy(pk.up_su)?,
+                                    up_sv: dev.htod_copy(pk.up_sv)?,
+                                    dn_w: WeightBuf::upload(dev, arena, &pk.dn_w)?,
+                                    dn_sc: dev.htod_copy(pk.dn_sc)?,
+                                    dn_su: dev.htod_copy(pk.dn_su)?,
+                                    dn_sv: dev.htod_copy(pk.dn_sv)?,
+                                    gt_w_stride: pk.gt_w_stride,
+                                    up_w_stride: pk.up_w_stride,
+                                    dn_w_stride: pk.dn_w_stride,
+                                    gt_rx2: pk.gt_rx2 as i32,
+                                    up_rx2: pk.up_rx2 as i32,
+                                    dn_rx2: pk.dn_rx2 as i32,
+                                    moe_ni_local: pk.moe_ni_local,
+                                    tier_layer: None,
+                                    gt_word_offs: None,
+                                    up_word_offs: None,
+                                    dn_word_offs: None,
+                                }),
+                                None,
+                            )
+                        }
                     }
                     MiniCpm5PackKind::RawBf16 => {
                         let ni_off = rank.moe_ni_blk_lo * 128;
@@ -419,6 +439,114 @@ impl MiniCpm5ModelDev {
         let inv_freq = dev.htod_copy(cfg.rope_inv_freq())?;
         let q_to_kvh = dev.htod_copy(rank.q_to_kvh.clone())?;
         let embed_tokens = WeightBuf::upload(dev, arena, &embed_raw)?;
+        let norm = dev.htod_copy(norm_raw)?;
+
+        let mut moe_tier: Option<Arc<crate::moe_tier::MoeTierManager>> = None;
+        if can_defer_tfq5 {
+            crate::uma_mem::trim(dev);
+            let mut tfp5_layer_paths: Vec<(usize, std::path::PathBuf)> = Vec::new();
+            for l in 0..cfg.num_hidden_layers {
+                if cfg.is_moe_layer(l) {
+                    let fname = format!("moe_L{l:02}.tffp5");
+                    let p = crate::tier_io::tfp5_stream::resolve_striped_layer_path(
+                        dir,
+                        &extra_nvme_dirs,
+                        &fname,
+                    );
+                    tfp5_layer_paths.push((l, p));
+                }
+            }
+            let ep_range = if rank.e_lo > 0 || rank.e_hi < cfg.n_routed_experts {
+                Some((rank.e_lo, rank.e_hi))
+            } else {
+                None
+            };
+            if let Some((mgr, metas)) = crate::moe_tier::MoeTierManager::try_init_tfp5_ep_range(
+                dev,
+                arena,
+                &tfp5_layer_paths,
+                h,
+                cfg.moe_intermediate_size,
+                cfg.num_experts_per_tok,
+                None,
+                ep_range,
+                &tier_opts,
+            )? {
+                for meta in metas {
+                    anyhow::ensure!(
+                        !meta.gt_rx2.is_empty()
+                            && meta.gt_rx2.iter().all(|&r| r == meta.gt_rx2[0])
+                            && meta.up_rx2.iter().all(|&r| r == meta.up_rx2[0])
+                            && meta.dn_rx2.iter().all(|&r| r == meta.dn_rx2[0]),
+                        "minicpm5 moe_tier L{}: non-uniform per-expert rate_x2 not supported by scalar-rx2 kernel",
+                        meta.layer_idx
+                    );
+                    if let Mc5LayerMlpDev::Moe { ref mut experts_tfq5, .. } = layers[meta.layer_idx].mlp {
+                        *experts_tfq5 = Some(Mc5Tfq5LayerDev {
+                            gt_w: WeightBuf::upload(dev, None, &[0u32])?,
+                            gt_sc: dev.htod_copy(meta.gt_sc)?,
+                            gt_su: dev.htod_copy(meta.gt_su)?,
+                            gt_sv: dev.htod_copy(meta.gt_sv)?,
+                            up_w: WeightBuf::upload(dev, None, &[0u32])?,
+                            up_sc: dev.htod_copy(meta.up_sc)?,
+                            up_su: dev.htod_copy(meta.up_su)?,
+                            up_sv: dev.htod_copy(meta.up_sv)?,
+                            dn_w: WeightBuf::upload(dev, None, &[0u32])?,
+                            dn_sc: dev.htod_copy(meta.dn_sc)?,
+                            dn_su: dev.htod_copy(meta.dn_su)?,
+                            dn_sv: dev.htod_copy(meta.dn_sv)?,
+                            gt_w_stride: 0,
+                            up_w_stride: 0,
+                            dn_w_stride: 0,
+                            gt_rx2: meta.gt_rx2[0] as i32,
+                            up_rx2: meta.up_rx2[0] as i32,
+                            dn_rx2: meta.dn_rx2[0] as i32,
+                            moe_ni_local: cfg.moe_intermediate_size,
+                            tier_layer: Some(meta.tier_pos),
+                            gt_word_offs: Some(dev.htod_copy(meta.gt_word_offs)?),
+                            up_word_offs: Some(dev.htod_copy(meta.up_word_offs)?),
+                            dn_word_offs: Some(dev.htod_copy(meta.dn_word_offs)?),
+                        });
+                    }
+                }
+                moe_tier = Some(mgr);
+            } else {
+                // 100% resident VRAM fit -> upload full TFQ5 slabs with 0.00% overhead!
+                for l in 0..cfg.num_hidden_layers {
+                    if let Mc5LayerMlpDev::Moe { ref mut experts_tfq5, .. } = layers[l].mlp {
+                        let rdr = Tfp5LayerReader::open(&dir.join(format!("moe_L{l:02}.tffp5")))?;
+                        let pk = rdr.load_layer_packed(
+                            rank.e_lo, rank.e_hi, rank.moe_ni_blk_lo, rank.moe_ni_blk_hi, true,
+                        )?;
+                        *experts_tfq5 = Some(Mc5Tfq5LayerDev {
+                            gt_w: WeightBuf::upload(dev, arena, &pk.gt_w)?,
+                            gt_sc: dev.htod_copy(pk.gt_sc)?,
+                            gt_su: dev.htod_copy(pk.gt_su)?,
+                            gt_sv: dev.htod_copy(pk.gt_sv)?,
+                            up_w: WeightBuf::upload(dev, arena, &pk.up_w)?,
+                            up_sc: dev.htod_copy(pk.up_sc)?,
+                            up_su: dev.htod_copy(pk.up_su)?,
+                            up_sv: dev.htod_copy(pk.up_sv)?,
+                            dn_w: WeightBuf::upload(dev, arena, &pk.dn_w)?,
+                            dn_sc: dev.htod_copy(pk.dn_sc)?,
+                            dn_su: dev.htod_copy(pk.dn_su)?,
+                            dn_sv: dev.htod_copy(pk.dn_sv)?,
+                            gt_w_stride: pk.gt_w_stride,
+                            up_w_stride: pk.up_w_stride,
+                            dn_w_stride: pk.dn_w_stride,
+                            gt_rx2: pk.gt_rx2 as i32,
+                            up_rx2: pk.up_rx2 as i32,
+                            dn_rx2: pk.dn_rx2 as i32,
+                            moe_ni_local: pk.moe_ni_local,
+                            tier_layer: None,
+                            gt_word_offs: None,
+                            up_word_offs: None,
+                            dn_word_offs: None,
+                        });
+                    }
+                }
+            }
+        }
         if let Some(a) = arena {
             let (used, alloc) = a.stats_bytes();
             if used > 0 {
@@ -438,10 +566,11 @@ impl MiniCpm5ModelDev {
             inv_freq,
             q_to_kvh,
             embed_tokens,
-            norm: dev.htod_copy(norm_raw)?,
+            norm,
             lm_head,
             lm_head_local_bf16: lm_raw,
             layers,
+            moe_tier,
         })
     }
 

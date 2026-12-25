@@ -637,8 +637,8 @@ impl Ink2Kernels {
             let mut a = ArArgs { nv: vals.len() as i32, q, nq: nq as i32, d: d as i32, ..Default::default() };
             a.v[..vals.len()].copy_from_slice(vals);
             a.out[..nq].copy_from_slice(outs);
-            // decode / verify rows: one row per 8-CTA cluster (latency); prefill: one CTA per row (throughput)
-            if m <= 16 || (m <= VERIFY_MAX_ROWS && verify_class()) {
+            // decode / verify rows: one row per 8-CTA cluster (latency); prefill or non-cluster GPUs: one CTA per row
+            if self.cluster8_ok && (m <= 16 || (m <= VERIFY_MAX_ROWS && verify_class())) {
                 self.launch("ink_attnres_cl", (8, m as u32, 1), (288, 1, 1), 0, KArgs::new().v(a))
             } else {
                 self.launch("ink_attnres", (m as u32, 1, 1), (256, 1, 1), 0, KArgs::new().v(a))
@@ -648,7 +648,7 @@ impl Ink2Kernels {
             let mut a = ArArgs10 { nv: vals.len() as i32, q, nq: nq as i32, d: d as i32, ..Default::default() };
             a.v[..vals.len()].copy_from_slice(vals);
             a.out[..nq].copy_from_slice(outs);
-            if d == 4608 && (m <= 16 || (m <= VERIFY_MAX_ROWS && verify_class())) {
+            if self.cluster8_ok && d == 4608 && (m <= 16 || (m <= VERIFY_MAX_ROWS && verify_class())) {
                 self.launch("ink_attnres_cl_4608", (8, m as u32, 1), (288, 1, 1), 0, KArgs::new().v(a))
             } else {
                 self.launch("ink_attnres_10", (m as u32, 1, 1), (256, 1, 1), 0, KArgs::new().v(a))
@@ -658,6 +658,7 @@ impl Ink2Kernels {
     /// Drop 3 (#4a): Fused cluster AttnRes + RMSNorm for decode/verify widths (`d == 2304` or `4608`, `nq <= 3`).
     #[allow(clippy::too_many_arguments)]
     pub fn attnres_cl_norm(&self, vals: &[u64], q: u64, nq: usize, nw: &[u64], ob: &[u64], of: &[u64], d: usize, m: usize, eps: f32) -> Result<()> {
+        ensure!(self.cluster8_ok, "attnres_cl_norm requires 8-CTA cluster support (caller must check cluster8_ok)");
         ensure!(!vals.is_empty() && nq >= 1 && nq <= 3 && nw.len() == nq && ob.len() == nq && of.len() == nq);
         if d == 8 * 288 && vals.len() <= 6 {
             let mut ar = ArArgs { nv: vals.len() as i32, q, nq: nq as i32, d: d as i32, ..Default::default() };
@@ -789,5 +790,135 @@ impl Ink2Kernels {
         self.launch("ink_sconv_lanes", (c.div_ceil(256) as u32, n as u32, 1), (256, 1, 1), 0,
                     KArgs::new().v(x).v(ldx as i32).v(tab).v(slot as i32).v(nslots as i32).v(ri as i32).v(w).v(base).v(out)
                         .v(c as i32).v(rinfo).v(1.0f32 / 5f32.sqrt()))
+    }
+}
+
+#[cfg(test)]
+mod nvfp4_kv_tests {
+    use super::*;
+    use crate::inkling2::gpu::Ink2Kernels;
+    use crate::inkling2::tp::kern as tpk;
+    use cudarc::driver::CudaDevice;
+
+    fn cos_sim_bf16(a: &[u16], b: &[u16]) -> f64 {
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for (&x, &y) in a.iter().zip(b) {
+            let (xf, yf) = (bf16_to_f32(x) as f64, bf16_to_f32(y) as f64);
+            dot += xf * yf; na += xf * xf; nb += yf * yf;
+        }
+        dot / (na.sqrt() * nb.sqrt()).max(1e-30)
+    }
+
+    #[test]
+    fn inkling2_nvfp4_kv_prep_scalar_tc_tp_and_gqa6_parity() -> Result<()> {
+        let dev = CudaDevice::new(0)?;
+        let k = Ink2Kernels::global(&dev)?;
+        let m = 48usize;
+        let cap = 128usize;
+        let ext = 64usize;
+
+        for &(nq, gqa) in &[(24usize, 3usize), (12usize, 3usize), (48usize, 6usize)] {
+            let nkv = nq / gqa;
+            let kvw = nkv * HD;
+            let oq = 0usize;
+            let og = oq + nq * HD;
+            let orr = og + nq * HD;
+            let os = orr + nq * DREL;
+            let ok = os + nq;
+            let ov = ok + kvw;
+            let ldy = ov + kvw;
+
+            let mut st = 0x9182_7364_55aa_1234u64 ^ ((nq as u64) << 8) ^ (gqa as u64);
+            let mut nxt = || -> f32 {
+                st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((st >> 40) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+            };
+            let y_h: Vec<f32> = (0..m * ldy).map(|_| nxt()).collect();
+            let q_sc: Vec<f32> = (0..nq * HD).map(|_| 0.8 + 0.2 * nxt()).collect();
+            let r_sc: Vec<f32> = (0..nq * DREL).map(|_| 0.5 + 0.1 * nxt()).collect();
+            let cw_k: Vec<f32> = (0..4 * kvw).map(|_| 0.25 * nxt()).collect();
+            let cw_v: Vec<f32> = (0..4 * kvw).map(|_| 0.25 * nxt()).collect();
+            let proj: Vec<f32> = (0..DREL * ext).map(|_| bf16_to_f32(f32_to_bf16(0.1 * nxt()))).collect();
+
+            let d_y = dev.htod_sync_copy(&y_h)?;
+            let d_qs = dev.htod_sync_copy(&q_sc)?;
+            let d_rs = dev.htod_sync_copy(&r_sc)?;
+            let d_cwk = dev.htod_sync_copy(&cw_k)?;
+            let d_cwv = dev.htod_sync_copy(&cw_v)?;
+            let d_proj = dev.htod_sync_copy(&proj)?;
+            let d_rk = dev.alloc_zeros::<f32>(RING * kvw)?;
+            let d_rv = dev.alloc_zeros::<f32>(RING * kvw)?;
+            let d_qf = dev.alloc_zeros::<f32>(m * nq * HD)?;
+            let d_rf = dev.alloc_zeros::<f32>(m * nq * DREL)?;
+
+            let d_kc_f16 = dev.alloc_zeros::<u16>(cap * kvw)?;
+            let d_vc_f16 = dev.alloc_zeros::<u16>(cap * kvw)?;
+            let d_kc_nv4 = dev.alloc_zeros::<u16>(cap * nkv * 36)?;
+            let d_vc_nv4 = dev.alloc_zeros::<u16>(cap * nkv * 36)?;
+            let ratio = (cap * kvw * 2) as f64 / (cap * nkv * 36 * 2) as f64;
+            assert!(ratio >= 3.55, "expected >= 3.55x KV compression, got {ratio:.3}x");
+
+            let d_pm = dev.alloc_zeros::<f32>(m * nq * 16)?;
+            let d_pl = dev.alloc_zeros::<f32>(m * nq * 16)?;
+            let d_pacc = dev.alloc_zeros::<f32>(m * nq * 16 * HD)?;
+            let d_out_f16 = dev.alloc_zeros::<u16>(m * nq * HD)?;
+            let d_out_nv4_sc = dev.alloc_zeros::<u16>(m * nq * HD)?;
+            let d_out_nv4_tc = dev.alloc_zeros::<u16>(m * nq * HD)?;
+
+            let mk_prep = |kc: u64, vc: u64, ks: u64, vs: u64| PrepArgs {
+                y: dp(&d_y), ldy: ldy as i32,
+                oq: oq as i32, orr: orr as i32, ok: ok as i32, ov: ov as i32, okd: -1, ovd: -1,
+                q_scale: dp(&d_qs), r_scale: dp(&d_rs),
+                qk_clip: 22.6, rel_clip: 8.0, full: 1, log_alpha: 0.1, log_floor: 32.0,
+                cw_k: dp(&d_cwk), cw_v: dp(&d_cwv), conv_div: 1.0 / 3.0,
+                ring_k: dp(&d_rk), ring_v: dp(&d_rv), ring_mask: (RING - 1) as i32, ring_write: 0,
+                kc, vc, cap_mask: (cap - 1) as u32, eps: 1e-6,
+                qf: dp(&d_qf), rf: dp(&d_rf), p0: 0, m: m as i32, ks, vs,
+            };
+            tpk::attn_prep_gqa(k, nq, gqa, &mk_prep(dp(&d_kc_f16), dp(&d_vc_f16), 0, 0))?;
+            tpk::attn_prep_gqa(k, nq, gqa, &mk_prep(dp(&d_kc_nv4), dp(&d_vc_nv4), 1, 1))?;
+
+            let mk_attn = |kc: u64, vc: u64, ks: u64, vs: u64, out: u64| AttnArgs {
+                qf: dp(&d_qf), rf: dp(&d_rf), kc, vc, cap_mask: (cap - 1) as u32,
+                proj: dp(&d_proj), ext: ext as i32, window: 0, p0: 0, m: m as i32,
+                chunk: 0, c0: 0, y: dp(&d_y), ldy: ldy as i32, os: os as i32, og: og as i32,
+                out, pm: dp(&d_pm), pl: dp(&d_pl), pacc: dp(&d_pacc), ks, vs,
+            };
+            tpk::attn_gqa(k, nq, gqa, &mk_attn(dp(&d_kc_f16), dp(&d_vc_f16), 0, 0, dp(&d_out_f16)), true, false)?;
+            tpk::attn_gqa(k, nq, gqa, &mk_attn(dp(&d_kc_nv4), dp(&d_vc_nv4), 1, 1, dp(&d_out_nv4_sc)), true, false)?;
+            tpk::attn_gqa(k, nq, gqa, &mk_attn(dp(&d_kc_nv4), dp(&d_vc_nv4), 1, 1, dp(&d_out_nv4_tc)), true, true)?;
+            dev.synchronize()?;
+
+            let h_f16 = dev.dtoh_sync_copy(&d_out_f16)?;
+            let h_nv4_sc = dev.dtoh_sync_copy(&d_out_nv4_sc)?;
+            let h_nv4_tc = dev.dtoh_sync_copy(&d_out_nv4_tc)?;
+            let c_sc = cos_sim_bf16(&h_f16, &h_nv4_sc);
+            let c_tc = cos_sim_bf16(&h_f16, &h_nv4_tc);
+            let c_tc_vs_sc = cos_sim_bf16(&h_nv4_sc, &h_nv4_tc);
+            assert!(c_sc >= 0.96, "nq={nq} gqa={gqa} NVFP4 scalar vs FP16 cos={c_sc:.6} < 0.96");
+            assert!(c_tc >= 0.96, "nq={nq} gqa={gqa} NVFP4 TC2 vs FP16 cos={c_tc:.6} < 0.96");
+            assert!(c_tc_vs_sc >= 0.9999, "nq={nq} gqa={gqa} NVFP4 TC2 vs scalar cos={c_tc_vs_sc:.6} < 0.9999");
+
+            // Also verify decode split-KV + combine on tail row (p0 = m - 1, m = 1)
+            let d_dec_nv4 = dev.alloc_zeros::<u16>(nq * HD)?;
+            let dec_args = AttnArgs {
+                qf: dp(&d_qf) + ((m - 1) * nq * HD * 4) as u64,
+                rf: dp(&d_rf) + ((m - 1) * nq * DREL * 4) as u64,
+                kc: dp(&d_kc_nv4), vc: dp(&d_vc_nv4), cap_mask: (cap - 1) as u32,
+                proj: dp(&d_proj), ext: ext as i32, window: 0, p0: (m - 1) as i32, m: 1,
+                chunk: 0, c0: 0,
+                y: dp(&d_y) + ((m - 1) * ldy * 4) as u64, ldy: ldy as i32, os: os as i32, og: og as i32,
+                out: dp(&d_dec_nv4), pm: dp(&d_pm), pl: dp(&d_pl), pacc: dp(&d_pacc), ks: 1, vs: 1,
+            };
+            tpk::attn_gqa(k, nq, gqa, &dec_args, false, false)?;
+            dev.synchronize()?;
+            let h_dec = dev.dtoh_sync_copy(&d_dec_nv4)?;
+            let c_dec = cos_sim_bf16(&h_nv4_sc[(m - 1) * nq * HD..], &h_dec);
+            assert!(c_dec >= 0.99999, "nq={nq} gqa={gqa} NVFP4 split-KV decode vs prefill cos={c_dec:.6}");
+            println!(
+                "INK2_NVFP4_KV_OK nq={nq} gqa={gqa}: ratio={ratio:.3}x sc_vs_f16={c_sc:.6} tc2_vs_f16={c_tc:.6} tc2_vs_sc={c_tc_vs_sc:.6} dec_exact={c_dec:.6}"
+            );
+        }
+        Ok(())
     }
 }

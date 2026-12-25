@@ -21,6 +21,7 @@ pub mod fmt {
     pub const NVFP4: u32 = 21;
     pub const EXL3_BASE: u32 = 32;
     pub const fn exl3(k: u32) -> u32 { EXL3_BASE + k }
+    pub const TFQ5: u32 = 45;
 }
 
 /// The tag of a census format (None = no kernel format: a parameter or an unknown format).
@@ -35,6 +36,7 @@ pub fn tag_of(f: &crate::dsv41::census::LinearFormat) -> Option<u32> {
         L::Fp4 { block: 32, scale, scale2: false } if scale == "F8_E8M0" => fmt::MXFP4,
         L::Fp4 { block: 16, scale, scale2: true } if scale == "F8_E4M3" => fmt::NVFP4,
         L::Exl3 { k, .. } => fmt::exl3(*k as u32),
+        L::Tfq5 { .. } => fmt::TFQ5,
         _ => return None,
     })
 }
@@ -70,7 +72,7 @@ fn same(a: f32, b: f32) -> bool { (a.is_nan() && b.is_nan()) || a == b }
 /// Launch the probe on device 0 and compare everything. Returns the report lines (the last one
 /// is `DSV41_ABI_OK` only when every check holds; any mismatch is an error naming it).
 pub fn probe() -> Result<Vec<String>> {
-    let dev = CudaDevice::new(0).context("CudaDevice::new(0)")?;
+    let dev = CudaDevice::new(crate::tp::cuda_device_ordinal()).context("CudaDevice::new(crate::tp::cuda_device_ordinal())")?;
     super::load_module(&dev)?;
     let mut lines = vec![format!("gpu_dsv41 loaded: {} entry kernels, kernel build {} (handshake ok)", super::all_fns().len(), env!("KERNEL_BUILD_ID"))];
     let f = dev.get_func(super::MODULE, "d41_abi_probe").context("d41_abi_probe missing")?;

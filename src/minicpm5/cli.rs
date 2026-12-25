@@ -43,16 +43,18 @@ pub fn run_serve(args: &[String], model_path: &str) -> Result<()> {
     let opts = MiniCpm5Options::from_args(args)?;
     let _ = stage_cache::set_mode(&opts.stage_cache)?;
     let _ = crate::kelly_sched::set_from_args(args);
+    crate::dispatch_assert::init_from_opts();
+    debug_assert!(crate::elastic_pool::supports_family("minicpm5"));
     let _ = crate::thermal::start();
 
-    let world = crate::opt_or_arg(args, "--tp")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(1);
+    let world = crate::parse_tp_world(args).unwrap_or(1);
     let host = crate::arg_value(args, "--host").unwrap_or("0.0.0.0");
-    let port: u16 = crate::arg_value(args, "--port").and_then(|s| s.parse().ok()).unwrap_or(8080);
+    let port: u16 = crate::arg_value(args, "--port").and_then(|s| s.parse().ok()).unwrap_or(9000);
     let bind_addr = format!("{host}:{port}");
     let max_waiting: usize = crate::opt_or_arg(args, "--max-waiting").and_then(|s| s.parse().ok()).unwrap_or(64);
     let think_budget: Option<usize> = crate::opt_or_arg(args, "--think-budget").and_then(|s| s.parse().ok());
+    let loop_detect = crate::ling32::serve::parse_loop_detect(args)?;
+    let reasoning_defaults = crate::reasoning_opts::ServerReasoningDefaults::from_args(args);
 
     let gen_defaults = cfg.load_gen_defaults(model_dir);
     let default_max_tokens: usize = crate::arg_value(args, "--max-tokens")
@@ -64,18 +66,36 @@ pub fn run_serve(args: &[String], model_path: &str) -> Result<()> {
     } else {
         Arc::new(MiniCpm5Tokenizer::synthetic(cfg.vocab_size))
     };
-    let model_name = model_dir
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "openbmb/MiniCPM5-15B-A2.5B".to_string());
+    let model_name = crate::server::resolve_model_name(
+        crate::arg_value(args, "--model-name"),
+        crate::arg_value(args, "--served-model-name"),
+        model_path,
+    );
+    let otel_sink = crate::otel::sink_from_args(
+        args,
+        &model_name,
+        (world > 1).then_some(world as u32),
+    )?;
+    crate::tool_scrub::boot_notice();
+
+    crate::family_defaults::record_family(
+        "minicpm5",
+        world,
+        vec![
+            crate::family_defaults::resolved("max-batch", opts.max_lanes.to_string()),
+            crate::family_defaults::resolved("kv-cache", opts.kv_dtype.as_str().to_string()),
+        ],
+    );
 
     if world >= 2 {
+        crate::kv_vmm::note_tp_role();
         let head = boot_head(args, model_dir, world, &opts)?;
         // Pin critical serving & HTTP threads to GB10 Cortex-X925 big cores after model load (ST-SERV-008)!
-        let _ = crate::cpu_affinity::apply_for_serve(args, &[], "minicpm5");
+        let _ = crate::cpu_affinity::apply_for_serve(args, &[5], "minicpm5");
         log_startup_banner(
             &cfg, &opts, head.engine.model.pack_kind, head.dwarp_cfg.as_ref(), 0, world, Some(&bind_addr),
         );
+        crate::kv_vmm::bind_notice();
         let worker = MiniCpm5ServeWorker::spawn(head.engine, head.spec, head.streams, tok, model_name, max_waiting);
         serve_http(
             worker,
@@ -84,6 +104,9 @@ pub fn run_serve(args: &[String], model_path: &str) -> Result<()> {
             gen_defaults.top_p,
             default_max_tokens,
             think_budget,
+            loop_detect,
+            reasoning_defaults,
+            otel_sink,
         )
     } else {
         let dev = cudarc::driver::CudaDevice::new(0).context("CUDA device 0")?;
@@ -98,7 +121,8 @@ pub fn run_serve(args: &[String], model_path: &str) -> Result<()> {
                     &dev, dd, &drk, &model.lm_head_local_bf16, opts.draft_dtype, opts.draft_head_dtype,
                 )?;
                 let taps = dc.target_layer_ids.clone();
-                let dgpu = MiniCpm5DwarpGpu::new(&dev, ddev, opts.max_lanes, opts.top_s_loc, 1)?;
+                let mut dgpu = MiniCpm5DwarpGpu::new(&dev, ddev, opts.max_lanes, opts.top_s_loc, 1)?;
+                dgpu.init_hidraft(opts.max_seq_len)?;
                 (Some(dgpu), Some(dc), taps)
             }
             _ => (None, None, MINICPM5_DWARP_DEFAULT_TAPS.to_vec()),
@@ -107,10 +131,14 @@ pub fn run_serve(args: &[String], model_path: &str) -> Result<()> {
         model.lm_head_local_bf16.shrink_to_fit();
         crate::uma_mem::trim(&dev);
         let xport = MiniCpm5Xport::solo(cfg.hidden_size);
-        let engine = MiniCpm5GpuEngine::new(&dev, model, xport, opts.clone(), tap_layers)?;
+        let mut engine = MiniCpm5GpuEngine::new_with_vmm(&dev, model, xport, opts.clone(), tap_layers, true)?;
+        if dwarp_gpu.as_ref().is_some_and(|d| d.hidraft.is_some()) {
+            engine.ensure_hidraft()?;
+        }
         let spec = MiniCpm5SpecController::new(dwarp_gpu, opts.suffix_draft, opts.max_lanes);
-        let _ = crate::cpu_affinity::apply_for_serve(args, &[], "minicpm5");
+        let _ = crate::cpu_affinity::apply_for_serve(args, &[5], "minicpm5");
         log_startup_banner(&cfg, &opts, engine.model.pack_kind, dwarp_cfg.as_ref(), 0, 1, Some(&bind_addr));
+        crate::kv_vmm::bind_notice();
         let worker = MiniCpm5ServeWorker::spawn(engine, spec, Vec::new(), tok, model_name, max_waiting);
         serve_http(
             worker,
@@ -119,6 +147,9 @@ pub fn run_serve(args: &[String], model_path: &str) -> Result<()> {
             gen_defaults.top_p,
             default_max_tokens,
             think_budget,
+            loop_detect,
+            reasoning_defaults,
+            otel_sink,
         )
     }
 }

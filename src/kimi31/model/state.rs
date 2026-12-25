@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 /// Maximum tokens verified in one speculative forward pass (`1` base token + up to `31` drafts; 2 MMA tiles for `c=5..8`).
 pub const MAX_VERIFY: usize = 32;
-/// Maximum concurrent continuous-batching lanes (`--max-batch 1..=8`).
-pub const MAX_LANES: usize = 8;
+/// Maximum concurrent continuous-batching lanes (`--max-batch 1..=32`).
+pub const MAX_LANES: usize = 32;
 /// W4: DSA certified page-bounds pruning page granularity (256 tokens/page) & Hybrid Box+Ball stride.
 pub const DSA_PAGE_SIZE: usize = 256;
 pub const DSA_BND_STRIDE: usize = 388;
@@ -55,19 +55,65 @@ pub struct KdaLayerState {
     pub q_conv: CudaSlice<u16>,    // [3 * H_local * 128]
     pub k_conv: CudaSlice<u16>,    // [3 * H_local * 128]
     pub v_conv: CudaSlice<u16>,    // [3 * H_local * 128]
+    /// Memory-length `c(tau_h, W)^2` (`arXiv:2612.12939` §5) protection flag: when true,
+    /// `StateTier` resting prefix snapshots keep this long-memory KDA layer in lossless FP32
+    /// instead of INT8+BF16.
+    pub fp32_snap: bool,
 }
 
 pub struct DsaLayerCache {
-    pub kv_cache: Option<CudaSlice<u16>>,       // [max_seq * 576] BF16 (when Bf16)
-    pub kv_cache_bf12: Option<CudaSlice<u8>>,   // [max_seq * 864] BF12 (when Bf12)
-    pub kv_cache_nvfp4: Option<CudaSlice<u8>>,  // [max_seq * 384] NVFP4-MLA (when Nvfp4Mla)
-    pub kv_base: Option<CudaSlice<u16>>,        // [max_seq] (base_c|(base_k<<8) for Bf12; k_pe BF16 scale for Nvfp4Mla)
-    pub idx_k_cache: Option<CudaSlice<u16>>,    // [max_seq * 128] BF16 (Bf16/Bf12)
-    pub idx_k_cache_i8: Option<CudaSlice<i8>>,  // [max_seq * 128] symmetric INT8 (Nvfp4Mla)
-    pub idx_k_scale: Option<CudaSlice<u16>>,    // [max_seq] BF16 per-token scale (Nvfp4Mla)
+    pub kv_cache: Option<crate::kv_vmm::planes::KvBuf<u16>>,       // [max_seq * 576] BF16 (when Bf16)
+    pub kv_cache_bf12: Option<crate::kv_vmm::planes::KvBuf<u8>>,   // [max_seq * 864] BF12 (when Bf12)
+    pub kv_cache_nvfp4: Option<crate::kv_vmm::planes::KvBuf<u8>>,  // [max_seq * 384] NVFP4-MLA (when Nvfp4Mla)
+    pub kv_base: Option<CudaSlice<u16>>,                           // [max_seq] (tiny sidecar: 2 B/row)
+    pub idx_k_cache: Option<crate::kv_vmm::planes::KvBuf<u16>>,    // [max_seq * 128] BF16 (Bf16/Bf12)
+    pub idx_k_cache_i8: Option<crate::kv_vmm::planes::KvBuf<i8>>,  // [max_seq * 128] symmetric INT8 (Nvfp4Mla)
+    pub idx_k_scale: Option<CudaSlice<u16>>,                       // [max_seq] BF16 per-token scale (tiny sidecar: 2 B/row)
     /// W4: Per-256-token-page exact FP32 Hybrid Box `[k_min, k_max]` + Ball `(center, radius)` (`1.5 MiB/layer` @ 256K).
-    pub idx_page_bounds: CudaSlice<f32>,        // [max_pages * 388] F32
+    pub idx_page_bounds: CudaSlice<f32>,                           // [max_pages * 388] F32
     pub max_pages: usize,
+}
+
+impl DsaLayerCache {
+    /// Copy the tiny sidecars (`kv_base`, `idx_k_scale`, `idx_page_bounds`) for `[0..reuse)` from
+    /// `src_base` to `dst_base` during a `--kv-pool lazy` active-lane zero-copy fork.
+    pub fn copy_sidecars(
+        &self,
+        k: &Kimi31Kernels,
+        src_base: usize,
+        dst_base: usize,
+        reuse: usize,
+    ) -> Result<()> {
+        if reuse == 0 {
+            return Ok(());
+        }
+        if let Some(ref b) = self.kv_base {
+            k.dtod_async(
+                dp(b) + (dst_base * 2) as u64,
+                dp(b) + (src_base * 2) as u64,
+                reuse * 2,
+            )?;
+        }
+        if let Some(ref sc) = self.idx_k_scale {
+            k.dtod_async(
+                dp(sc) + (dst_base * 2) as u64,
+                dp(sc) + (src_base * 2) as u64,
+                reuse * 2,
+            )?;
+        }
+        let n_pages = reuse / DSA_PAGE_SIZE;
+        if n_pages > 0 {
+            let sp = src_base / DSA_PAGE_SIZE;
+            let dp_idx = dst_base / DSA_PAGE_SIZE;
+            let bytes = n_pages * DSA_BND_STRIDE * 4;
+            k.dtod_async(
+                dp(&self.idx_page_bounds) + (dp_idx * DSA_BND_STRIDE * 4) as u64,
+                dp(&self.idx_page_bounds) + (sp * DSA_BND_STRIDE * 4) as u64,
+                bytes,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 pub struct SeqState {
@@ -104,6 +150,32 @@ pub struct SeqState {
 }
 
 impl SeqState {
+    /// Apply memory-length `c(tau_h, W)^2` FP32 snapshot protection mask across all KDA layers.
+    pub fn apply_kda_fp32_snap_mask(&mut self, mask: &[bool]) {
+        for (k, &prot) in self.kda.iter_mut().zip(mask.iter()) {
+            k.fp32_snap = prot;
+        }
+    }
+
+    /// Bytes allocated in the shared DSA KV arena for `(trunk_kv, indexer_keys)`.
+    pub fn kv_allocated_bytes(&self) -> (u64, u64) {
+        let mut trunk = 0u64;
+        let mut idx = 0u64;
+        for d in self.dsa.iter() {
+            trunk = trunk
+                .saturating_add(d.kv_cache.as_ref().map_or(0, |s| (s.len() * 2) as u64))
+                .saturating_add(d.kv_cache_bf12.as_ref().map_or(0, |s| s.len() as u64))
+                .saturating_add(d.kv_cache_nvfp4.as_ref().map_or(0, |s| s.len() as u64))
+                .saturating_add(d.kv_base.as_ref().map_or(0, |s| (s.len() * 2) as u64));
+            idx = idx
+                .saturating_add(d.idx_k_cache.as_ref().map_or(0, |s| (s.len() * 2) as u64))
+                .saturating_add(d.idx_k_cache_i8.as_ref().map_or(0, |s| s.len() as u64))
+                .saturating_add(d.idx_k_scale.as_ref().map_or(0, |s| (s.len() * 2) as u64))
+                .saturating_add((d.idx_page_bounds.len() * 4) as u64);
+        }
+        (trunk, idx)
+    }
+
     pub fn alloc(dev: &Arc<CudaDevice>, cfg: &Kimi31Config, rank: &Rank, max_seq_len: usize) -> Result<Self> {
         Self::alloc_with_kv_mode(dev, cfg, rank, max_seq_len, DsaKvMode::Bf16)
     }
@@ -141,6 +213,7 @@ impl SeqState {
                 q_conv,
                 k_conv,
                 v_conv,
+                fp32_snap: false,
             });
         }
         let kda_base_rec = dev.alloc_zeros::<f32>((n_kda * kda_rec_elems).max(1))?;
@@ -174,27 +247,27 @@ impl SeqState {
         let mut dsa = Vec::with_capacity(n_dsa);
         for _ in 0..n_dsa {
             let (kv_cache, kv_cache_bf12, kv_cache_nvfp4, kv_base) = match kv_mode {
-                DsaKvMode::Bf16 => (Some(dev.alloc_zeros::<u16>(max_seq_len * 576)?), None, None, None),
+                DsaKvMode::Bf16 => (Some(crate::kv_vmm::planes::KvBuf::owned(dev.alloc_zeros::<u16>(max_seq_len * 576)?)), None, None, None),
                 DsaKvMode::Bf12 => (
                     None,
-                    Some(dev.alloc_zeros::<u8>(max_seq_len * 864)?),
+                    Some(crate::kv_vmm::planes::KvBuf::owned(dev.alloc_zeros::<u8>(max_seq_len * 864)?)),
                     None,
                     Some(dev.alloc_zeros::<u16>(max_seq_len)?),
                 ),
                 DsaKvMode::Nvfp4Mla => (
                     None,
                     None,
-                    Some(dev.alloc_zeros::<u8>(max_seq_len * 384)?),
+                    Some(crate::kv_vmm::planes::KvBuf::owned(dev.alloc_zeros::<u8>(max_seq_len * 384)?)),
                     Some(dev.alloc_zeros::<u16>(max_seq_len)?),
                 ),
             };
             let (idx_k_cache, idx_k_cache_i8, idx_k_scale) = match kv_mode {
                 DsaKvMode::Nvfp4Mla => (
                     None,
-                    Some(dev.alloc_zeros::<i8>(max_seq_len * 128)?),
+                    Some(crate::kv_vmm::planes::KvBuf::owned(dev.alloc_zeros::<i8>(max_seq_len * 128)?)),
                     Some(dev.alloc_zeros::<u16>(max_seq_len)?),
                 ),
-                _ => (Some(dev.alloc_zeros::<u16>(max_seq_len * 128)?), None, None),
+                _ => (Some(crate::kv_vmm::planes::KvBuf::owned(dev.alloc_zeros::<u16>(max_seq_len * 128)?)), None, None),
             };
             let max_pages = (max_seq_len + DSA_PAGE_SIZE - 1) / DSA_PAGE_SIZE;
             let idx_page_bounds = dev.alloc_zeros::<f32>(max_pages.max(1) * DSA_BND_STRIDE)?;
@@ -239,6 +312,152 @@ impl SeqState {
         })
     }
 
+    /// Allocate the shared 24-layer `DsaLayerCache` arena backed by `PlanePool` (`--kv-pool lazy|full`):
+    /// every lane `l in 0..lanes` gets a full `max_seq_len`-token slice `[l * lane_stride .. l * lane_stride + max_seq_len)`
+    /// inside the contiguous VMM slab so existing single-arena packed multi-lane kernels work with ZERO changes,
+    /// while physical 2 MiB pages are drawn lazily from ONE shared pool and page-aliased zero-copy across forks!
+    pub fn alloc_dsa_arena_on_pool(
+        dev: &Arc<CudaDevice>,
+        cfg: &Kimi31Config,
+        lanes: usize,
+        max_seq_len: usize,
+        kv_mode: DsaKvMode,
+        pool: &mut crate::kv_vmm::planes::PlanePool,
+    ) -> Result<(Arc<Vec<DsaLayerCache>>, usize)> {
+        let n_dsa = cfg.dsa.dsa_layers.len();
+        let align_step = if pool.is_lazy() && lanes > 1 {
+            match kv_mode {
+                DsaKvMode::Bf16 | DsaKvMode::Nvfp4Mla => 16_384usize,
+                DsaKvMode::Bf12 => 65_536usize,
+            }
+        } else if lanes > 1 {
+            DSA_PAGE_SIZE
+        } else {
+            1usize
+        };
+        let lane_stride = max_seq_len.div_ceil(align_step).saturating_mul(align_step);
+        let total_slots = lanes.checked_mul(lane_stride).ok_or_else(|| anyhow::anyhow!("kimi31 vmm total_slots overflow"))?;
+        let max_pages = (total_slots + DSA_PAGE_SIZE - 1) / DSA_PAGE_SIZE;
+
+        let mut dsa = Vec::with_capacity(n_dsa);
+        for _ in 0..n_dsa {
+            let (kv_cache, kv_cache_bf12, kv_cache_nvfp4, kv_base) = match kv_mode {
+                DsaKvMode::Bf16 => {
+                    let a = pool.reserve_slab_linear(1, lane_stride, 576 * 2, 1, false)?;
+                    (Some(unsafe { crate::kv_vmm::planes::KvBuf::from_vmm(dev, a, total_slots * 576) }), None, None, None)
+                }
+                DsaKvMode::Bf12 => {
+                    let a = pool.reserve_slab_linear(1, lane_stride, 864, 1, false)?;
+                    (
+                        None,
+                        Some(unsafe { crate::kv_vmm::planes::KvBuf::from_vmm(dev, a, total_slots * 864) }),
+                        None,
+                        Some(dev.alloc_zeros::<u16>(total_slots)?),
+                    )
+                }
+                DsaKvMode::Nvfp4Mla => {
+                    let a = pool.reserve_slab_linear(1, lane_stride, 384, 1, false)?;
+                    (
+                        None,
+                        None,
+                        Some(unsafe { crate::kv_vmm::planes::KvBuf::from_vmm(dev, a, total_slots * 384) }),
+                        Some(dev.alloc_zeros::<u16>(total_slots)?),
+                    )
+                }
+            };
+            let (idx_k_cache, idx_k_cache_i8, idx_k_scale) = match kv_mode {
+                DsaKvMode::Nvfp4Mla => {
+                    let a = pool.reserve_slab_linear(1, lane_stride, 128, 1, false)?;
+                    (
+                        None,
+                        Some(unsafe { crate::kv_vmm::planes::KvBuf::from_vmm(dev, a, total_slots * 128) }),
+                        Some(dev.alloc_zeros::<u16>(total_slots)?),
+                    )
+                }
+                _ => {
+                    let a = pool.reserve_slab_linear(1, lane_stride, 128 * 2, 1, false)?;
+                    (Some(unsafe { crate::kv_vmm::planes::KvBuf::from_vmm(dev, a, total_slots * 128) }), None, None)
+                }
+            };
+            let idx_page_bounds = dev.alloc_zeros::<f32>(max_pages.max(1) * DSA_BND_STRIDE)?;
+            dsa.push(DsaLayerCache {
+                kv_cache,
+                kv_cache_bf12,
+                kv_cache_nvfp4,
+                kv_base,
+                idx_k_cache,
+                idx_k_cache_i8,
+                idx_k_scale,
+                idx_page_bounds,
+                max_pages,
+            });
+        }
+        let max_pages = (max_seq_len + DSA_PAGE_SIZE - 1) / DSA_PAGE_SIZE;
+        let arena_bytes = (dsa.len() as u64).saturating_mul(
+            ((max_seq_len as u64)
+                .saturating_mul(match kv_mode {
+                    DsaKvMode::Bf16 => (576 + 128) * 2,
+                    DsaKvMode::Bf12 => 864 + 2 + 128 * 2,
+                    DsaKvMode::Nvfp4Mla => 384 + 2 + 128 + 2,
+                }))
+            .saturating_add((max_pages.max(1) * DSA_BND_STRIDE * 4) as u64),
+        );
+        let _ = arena_bytes;
+        Ok((Arc::new(dsa), lane_stride))
+    }
+
+    /// Estimate boot GPU DRAM bytes required for `lanes` serving states (KDA states + DSA KV/VMM + DSpark slots).
+    pub fn estimate_boot_lanes_bytes(
+        cfg: &Kimi31Config,
+        rank: &Rank,
+        lanes: usize,
+        max_seq_len: usize,
+        kv_mode: DsaKvMode,
+        allow_vmm: bool,
+        dspark_bytes_per_lane: &[u64],
+    ) -> u64 {
+        let nl = lanes.clamp(1, MAX_LANES) as u64;
+        let h_loc = rank.local_heads();
+        let n_kda = cfg.kda.kda_layers.len() as u64;
+        let n_dsa = cfg.dsa.dsa_layers.len() as u64;
+        let kda_vec_elems = (h_loc * 128) as u64;
+        let kda_rec_elems = (h_loc * 128 * 128) as u64;
+        let kda_conv_elems = 3u64 * kda_vec_elems;
+        let kda_per_lane = n_kda
+            .saturating_mul(kda_rec_elems * 4 * 2 + 3 * kda_conv_elems * 2)
+            .saturating_add(n_kda.saturating_mul(MAX_VERIFY as u64).saturating_mul(3 * kda_vec_elems * 4 + 3 * kda_conv_elems * 2));
+        let dsa_row_b: u64 = match kv_mode {
+            DsaKvMode::Bf16 => (576 + 128) * 2,
+            DsaKvMode::Bf12 => 864 + 2 + 128 * 2,
+            DsaKvMode::Nvfp4Mla => 384 + 2 + 128 + 2,
+        };
+        let max_pages = max_seq_len.div_ceil(DSA_PAGE_SIZE).max(1) as u64;
+        let bounds_b = n_dsa.saturating_mul(max_pages).saturating_mul((DSA_BND_STRIDE * 4) as u64);
+        let dsa_bytes = if allow_vmm && crate::kv_vmm::mode_from_opts() == Some(crate::kv_vmm::Mode::Lazy) {
+            let pool_b = crate::kv_vmm::pool_bytes_from_opts()
+                .map_or_else(
+                    || n_dsa.saturating_mul(nl).saturating_mul((4096usize.min(max_seq_len)) as u64).saturating_mul(dsa_row_b),
+                    |pb| pb as u64,
+                );
+            pool_b.saturating_add(bounds_b)
+        } else if allow_vmm && crate::kv_vmm::mode_from_opts() == Some(crate::kv_vmm::Mode::Full) {
+            n_dsa
+                .saturating_mul(nl)
+                .saturating_mul(max_seq_len as u64)
+                .saturating_mul(dsa_row_b)
+                .saturating_add(bounds_b)
+        } else {
+            n_dsa
+                .saturating_mul(max_seq_len as u64)
+                .saturating_mul(dsa_row_b)
+                .saturating_add(bounds_b)
+        };
+        let dspark_b: u64 = dspark_bytes_per_lane.iter().copied().sum();
+        nl.saturating_mul(kda_per_lane)
+            .saturating_add(dsa_bytes)
+            .saturating_add(dspark_b)
+    }
+
     /// K21: Allocate a lightweight per-lane `SeqState` (~126 MiB KDA + verify slabs) sharing ONE
     /// boot-allocated DSA KV arena (`Arc<Vec<DsaLayerCache>>`) with ZERO extra DSA KV UMA!
     pub fn alloc_lane_sharing_dsa(
@@ -275,6 +494,7 @@ impl SeqState {
                 q_conv,
                 k_conv,
                 v_conv,
+                fp32_snap: false,
             });
         }
         let kda_base_rec = dev.alloc_zeros::<f32>((n_kda * kda_rec_elems).max(1))?;
@@ -583,5 +803,6 @@ mod tests {
         assert_eq!(DsaKvMode::parse(Some("nvfp4-mla")), DsaKvMode::Nvfp4Mla);
         assert_eq!(DsaKvMode::parse(Some("bf12")), DsaKvMode::Bf12);
         assert_eq!(DsaKvMode::parse(Some("bf16")), DsaKvMode::Bf16);
+        assert_eq!(MAX_LANES, 32);
     }
 }

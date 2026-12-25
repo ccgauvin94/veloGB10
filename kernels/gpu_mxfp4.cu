@@ -45,11 +45,13 @@ extern "C" __global__ void kernel_build_id(unsigned long long* out) { *out = KER
 
 typedef __nv_bfloat16 bf16;
 
-// e2m1 nibble -> float (the 16 codes). Mirrors gpu_batch.cu's e2m1_f.
+// e2m1 nibble -> float via Blackwell sm_121a hardware cvt.rn.f16x2.e2m1x2 (0-ULP exact, zero local LUT).
 __device__ __forceinline__ float e2m1_f(uint8_t c) {
-    const float v[16] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f,
-                         -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
-    return v[c & 15];
+    uint32_t h2;
+    const uint16_t packed = (uint16_t)(c & 0xFu);
+    asm("{ .reg .b8 b0, b1; mov.b16 {b0, b1}, %1; cvt.rn.f16x2.e2m1x2 %0, b0; }"
+        : "=r"(h2) : "h"(packed));
+    return __half2float(*reinterpret_cast<const __half*>(&h2));
 }
 
 #define MMA_NW 8                       // warps per block (split the kstep chain, fixed order)

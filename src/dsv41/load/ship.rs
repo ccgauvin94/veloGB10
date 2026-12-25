@@ -110,7 +110,30 @@ pub fn rank_files(c: &Census, dir: &Path, o: &PlanOpts, sel: &RankSelection) -> 
         by_seg.entry(seg).or_default().push(piece_of(c, dir, h));
     }
     let mut files: Vec<PlanFile> = by_seg.into_iter().map(|(logical, ps)| PlanFile { logical, src: PlanSrc::Segment(ps) }).collect();
-    let tensor_bytes: u64 = sel.bytes();
+    let seg_total: u64 = files.iter().map(|f| RankPlan::file_size(f)).sum::<Result<u64>>()?;
+    let mut tfq5_ship_bytes: u64 = 0;
+    if !c.tfq5_layers.is_empty() {
+        if o.expert_split != ExpertSplit::Inner {
+            bail!("dsv41 Asym-TFQ5 shard plan requires --dsv41-expert-split inner (got {})", o.expert_split.name());
+        }
+        let pw_path = dir.join("pw_v5_tables.bin");
+        if pw_path.is_file() {
+            files.push(PlanFile { logical: "pw_v5_tables.bin".into(), src: PlanSrc::Whole(pw_path) });
+        }
+        for (&layer, info) in &c.tfq5_layers {
+            let logical = format!("moe_L{layer:02}.tffp5");
+            let src = if o.world <= 1 || info.is_presliced {
+                PlanSrc::Whole(info.path.clone())
+            } else {
+                let gen = crate::dsv41::weights::tfq5::D41Tfp5SliceGenSource::new(info, o.world, sel.rank)?;
+                PlanSrc::Generated(Arc::new(gen))
+            };
+            let pf = PlanFile { logical, src };
+            tfq5_ship_bytes += RankPlan::file_size(&pf)?;
+            files.push(pf);
+        }
+    }
+    let tensor_bytes: u64 = sel.bytes() + tfq5_ship_bytes;
     let heads = engram::heads_of_rank(c.cfg.engram_heads, o.world, sel.rank);
     let v = crate::dsv41::load::splits::vocab_range(c.cfg.vocab, o.world, sel.rank);
     let man = ShardManifest {
@@ -119,7 +142,6 @@ pub fn rank_files(c: &Census, dir: &Path, o: &PlanOpts, sel: &RankSelection) -> 
         source_model: dir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
         engram_heads: heads.collect(), vocab: [v.start, v.end], tensors: sel.holds.len(), tensor_bytes,
     };
-    let seg_total: u64 = files.iter().map(|f| RankPlan::file_size(f)).sum::<Result<u64>>()?;
     let index = serde_json::to_vec_pretty(&serde_json::json!({"metadata": {"total_size": seg_total, "gb10_shard": PLAN_VERSION}, "weight_map": weight_map}))?;
     files.push(PlanFile { logical: "model.safetensors.index.json".into(), src: PlanSrc::Bytes(index) });
     for f in crate::cluster::PACK_READ_FILES {

@@ -37,19 +37,21 @@ pub fn posture_report(c: &crate::dsv41::census::Census, world: usize, deal: &str
         let eng = engram::bytes_for_rank(&c.cfg, world, sel.rank);
         let host = boxes.map(|bx| bx[sel.rank].0.rsplit('.').next().map(|x| format!(".{x}")).unwrap_or_default()).unwrap_or_default();
         let pre = prelim.as_ref().map(|p| p[sel.rank].replicated + p[sel.rank].split + p[sel.rank].experts).map_or("-".into(), gb);
-        let inp = FitInput::planned(sel.bytes(), lanes, seq, fit::default_chunk(world), cache_mib, mem, world);
+        let tfq5_rank = c.tfq5_rank_bytes(world, sel.rank);
+        let shard_bytes = sel.bytes() + tfq5_rank;
+        let inp = FitInput::planned(fit::loaded_bytes(c, sel), lanes, seq, fit::default_chunk(world), cache_mib, mem, world);
         let fits = match fit::check(&c.cfg, &inp) {
             Ok(f) => { let tag = if f.caps.is_empty() { format!("{} / {} / {} -> {} GiB", f.lanes, f.max_seq_len, f.chunk, gib(f.total)) } else { format!("CAPPED {} / {} / {} -> {} GiB", f.lanes, f.max_seq_len, f.chunk, gib(f.total)) }; tag }
             Err(_) => "DOES NOT FIT (no cap left)".to_string(),
         };
         let _ = writeln!(s, "| {} | {host} | {} | {} | {} | {} | **{}** | {}..{} | {} | {pre} | {fits} |", sel.rank,
-                         gb(g(Bucket::Replicated)), gb(g(Bucket::Split)), gb(g(Bucket::Experts)), gb(g(Bucket::RankZero)), gb(sel.bytes()),
+                         gb(g(Bucket::Replicated)), gb(g(Bucket::Split)), gb(g(Bucket::Experts) + tfq5_rank), gb(g(Bucket::RankZero)), gb(shard_bytes),
                          heads.start, heads.end, gb(eng));
     }
     let _ = writeln!(s, "\nproofs: unique tensor bytes {} = census {} (Engram tables excluded): **{}**; bytes held over all ranks {} ({:.2}x the unique bytes: the replicated part is held {} times)",
                      uniq, census_total, if uniq == census_total { "EQUAL" } else { ok = false; "NOT EQUAL" }, held, held as f64 / uniq as f64, world);
     // the fit arithmetic of rank 0
-    let w0 = sels[0].bytes();
+    let w0 = fit::loaded_bytes(c, &sels[0]);
     let inp = FitInput::planned(w0, lanes, seq, fit::default_chunk(world), cache_mib, mem, world);
     match fit::check(&c.cfg, &inp) {
         Ok(f) => { let _ = writeln!(s, "memory fit, rank 0: {}", f.line(&c.cfg, &inp)); if let Some(n) = f.notice(&inp) { let _ = writeln!(s, "  notice: {n}"); } }

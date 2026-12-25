@@ -6,6 +6,7 @@ use super::receipts;
 use crate::dsv41::weights::exl3::Exl3Weights;
 use crate::dsv41::weights::native::NativeWeights;
 use crate::dsv41::weights::plain::PlainWeights;
+use crate::dsv41::weights::tfq5::Tfq5Weights;
 use crate::dsv41::weights::{Accum, Act, BackendKind, DenseWeight, DevPtr, Dsv41Weights, MoeWeight, Route, RowClass, Scratch};
 use anyhow::{ensure, Result};
 
@@ -15,9 +16,15 @@ pub const FNS: &[&str] = &["d41f_rope_rows", "d41f_swiglu", "d41f_add_round", "d
 static EXL3: Exl3Weights = Exl3Weights;
 static NATIVE: NativeWeights = NativeWeights;
 static PLAIN: PlainWeights = PlainWeights;
+static TFQ5: Tfq5Weights = Tfq5Weights;
 
 pub fn backend(k: BackendKind) -> &'static dyn Dsv41Weights {
-    match k { BackendKind::Exl3 => &EXL3, BackendKind::Native => &NATIVE, BackendKind::Plain => &PLAIN }
+    match k {
+        BackendKind::Exl3 => &EXL3,
+        BackendKind::Native => &NATIVE,
+        BackendKind::Plain => &PLAIN,
+        BackendKind::Tfq5 => &TFQ5,
+    }
 }
 
 /// The scratch every linear call of a forward shares (sized once for the largest call).
@@ -30,7 +37,7 @@ pub fn linear(g: &Gpu, what: &'static str, w: &(DenseWeight, BackendKind), x: &A
     ensure!(need <= s.bytes, "{}: scratch {} B < {need} B", w.0.key, s.bytes);
     let cls = b.dense(&g.l(), &w.0, x, y, acc, Scratch { ptr: DevPtr(s.ptr), bytes: s.bytes })?;
     let dfmt = match w.1 {
-        BackendKind::Exl3 => crate::dispatch_assert::FMT_NVFP4,
+        BackendKind::Exl3 | BackendKind::Tfq5 => crate::dispatch_assert::FMT_NVFP4,
         BackendKind::Native => crate::dispatch_assert::FMT_FP8_BLK,
         BackendKind::Plain => crate::dispatch_assert::FMT_BF16,
     };
@@ -47,6 +54,7 @@ pub fn moe(g: &Gpu, w: &(MoeWeight, BackendKind), x: &Act, r: &Route, y: &Act, s
     let entry = match w.1 {
         BackendKind::Exl3 => if x.rows <= 32 { "d41x_moe_{route,prep1,gemm1,act,gemm2,post2}" } else { "d41x_moe_* in 32-row chunks" },
         BackendKind::Native => if x.rows <= 32 { "d41_mx_act_quant+d41_mx_fc1_g*+d41_mx_fc2_g*" } else { "d41_mx_{plan,fc1,fc2,combine}_w" },
+        BackendKind::Tfq5 => if x.rows <= 32 { "d41_tfq5_moe_{plan_dec,prep_w13,w13_grouped,swiglu_prep_w2,w2_grouped,post_combine_f32}" } else { "d41_tfq5_moe_{plan_w64,*_fp8,post_combine_f32}" },
         BackendKind::Plain => "-" };
     receipts::count("moe.routed", w.1, entry, x.rows, cls);
     Ok(cls)
@@ -63,6 +71,7 @@ fn entry_of(b: BackendKind, rows: usize) -> &'static str {
         (BackendKind::Native, _) => "d41_fp8_act_quant+d41_fp8_gemm (tensor core)",
         (BackendKind::Plain, 0..=32) => "d41_ds_plain_r{8,16,24,32}/d41x_plain_gemv_w/d41_ds_conf",
         (BackendKind::Plain, _) => "d41x_plain_gemv_rg",
+        (BackendKind::Tfq5, _) => "d41_tfq5_moe",
     }
 }
 

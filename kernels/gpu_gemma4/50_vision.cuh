@@ -119,8 +119,8 @@ extern "C" __global__ void __launch_bounds__(32) g4_vit_attn_hd72(
         }
         const float score = g4_warp_sum(dot);
         const float m_new = fmaxf(m_max, score);
-        const float alpha = (m_max > -1e37f) ? expf(__fsub_rn(m_max, m_new)) : 0.f;
-        const float beta = expf(__fsub_rn(score, m_new));
+        const float alpha = (m_max > -1e37f) ? __expf(__fsub_rn(m_max, m_new)) : 0.f;
+        const float beta = __expf(__fsub_rn(score, m_new));
         l_sum = __fmaf_rn(l_sum, alpha, beta);
         m_max = m_new;
         if (lane < 24) {

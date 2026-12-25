@@ -5,6 +5,7 @@
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 /// Canonical CONTROL and special token IDs for `Amazon-FMR/Ergo`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +63,7 @@ pub struct ErgoTokenizer {
     pub vocab_size: usize,
     /// Parsed from `tokenizer_config.json` (`false` in `Amazon-FMR/Ergo`).
     pub add_bos_token: bool,
+    vocab_cache: OnceLock<Arc<crate::json_schema::VocabTable>>,
 }
 
 /// Load a HuggingFace `tokenizer.json` with `tokenizers 0.19`, transparently upgrading
@@ -154,6 +156,7 @@ impl ErgoTokenizer {
             ctrl,
             vocab_size,
             add_bos_token,
+            vocab_cache: OnceLock::new(),
         })
     }
 
@@ -164,7 +167,51 @@ impl ErgoTokenizer {
             ctrl: ErgoControlIds::default(),
             vocab_size: vocab_size.max(512),
             add_bos_token: false,
+            vocab_cache: OnceLock::new(),
         }
+    }
+
+    /// Cached vocabulary byte trie for `crate::json_schema` constrained decoding.
+    pub fn vocab_table(&self) -> Arc<crate::json_schema::VocabTable> {
+        self.vocab_cache
+            .get_or_init(|| {
+                let mut pieces = Vec::new();
+                match &self.backend {
+                    TokenizerBackend::Hf(tok) => {
+                        let vocab = tok.get_vocab(false);
+                        pieces.reserve(vocab.len());
+                        for (tok_s, id) in vocab {
+                            if self.is_control(id) || self.is_stop(id) || id == self.ctrl.unk {
+                                continue;
+                            }
+                            let bytes = if tok_s.len() == 6
+                                && tok_s.starts_with("<0x")
+                                && tok_s.ends_with('>')
+                            {
+                                u8::from_str_radix(&tok_s[3..5], 16)
+                                    .map(|b| vec![b])
+                                    .unwrap_or_default()
+                            } else if tok_s.contains('▁') {
+                                tok_s.replace('▁', " ").into_bytes()
+                            } else {
+                                tok.decode(&[id], true)
+                                    .map(String::into_bytes)
+                                    .unwrap_or_else(|_| tok_s.into_bytes())
+                            };
+                            if !bytes.is_empty() {
+                                pieces.push((id, bytes));
+                            }
+                        }
+                    }
+                    TokenizerBackend::SyntheticByte => {
+                        for b in 0u32..=255 {
+                            pieces.push((256 + b, vec![b as u8]));
+                        }
+                    }
+                }
+                Arc::new(crate::json_schema::VocabTable::build(pieces))
+            })
+            .clone()
     }
 
     #[inline]

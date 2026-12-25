@@ -121,6 +121,8 @@ pub struct GpuModel {
     pub expert_native: bool,
     /// FP8 E4M3 KV cache (`--kv-cache fp8`, halves KV memory and HBM traffic on target + MTP)
     pub kv_fp8: bool,
+    /// Full KV storage format (`f16` default, `fp8` E4M3, or opt-in `nvfp4` 72 B/head inline E2M1+UE4M3).
+    pub kv_fmt: KvFmt,
     /// Attention projection weight format (`bf12` lossless default, `bf16`, or opt-in `fp8`)
     pub attn_dtype: AttnDtype,
     /// S-INK2-TP2: what this rank holds (TP1: everything) and its transport / head control (None at TP1)
@@ -129,6 +131,8 @@ pub struct GpuModel {
     /// the whole unpadded vocabulary (the logits rows `logits_host` returns)
     vocab_full: usize,
     next_lane: std::cell::Cell<usize>,
+    /// Phase 3 tiered MoE expert streaming runtime (`None` = 100% VRAM resident, `0.00%` overhead).
+    pub moe_tier: Option<Arc<crate::moe_tier::MoeTierManager>>,
 }
 
 /// One sequence's device state.
@@ -138,6 +142,7 @@ pub struct Lane {
     pub pos: usize,
     pub max_ctx: usize,
     pub kv_fp8: bool,
+    pub kv_fmt: KvFmt,
     pub nkv: usize,
     kc: Vec<KvPlane>,
     vc: Vec<KvPlane>,
@@ -152,6 +157,23 @@ pub struct Lane {
 impl Lane {
     pub(super) fn pooled_planes(&self) -> impl Iterator<Item = super::kv::PoolPlane> + '_ {
         super::kv::pooled_planes(&self.kc, &self.vc, &self.cap)
+    }
+
+    /// Bytes of non-VMM device KV buffers owned directly by this lane (`KvPlane::Device` + FP8 scales).
+    pub(super) fn kv_device_bytes(&self) -> u64 {
+        use cudarc::driver::DeviceSlice;
+        let mut total = 0u64;
+        for p in self.kc.iter().chain(self.vc.iter()) {
+            if let KvPlane::Device(sl) = p {
+                total = total.saturating_add((sl.len() * std::mem::size_of::<u16>()) as u64);
+            }
+        }
+        for scales in [&self.ks, &self.vs].into_iter().flatten() {
+            for sl in scales {
+                total = total.saturating_add((sl.len() * std::mem::size_of::<f32>()) as u64);
+            }
+        }
+        total
     }
 }
 
@@ -172,10 +194,30 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 static ULYSSES_WIRE_BF16: AtomicBool = AtomicBool::new(false);
 /// Wave 2 (C27): `--inkling2-attn-dtype bf12|bf16|fp8` (`0=bf16, 1=bf12 [default, 0-ULP lossless], 2=fp8`).
 static ATTN_DTYPE: AtomicU8 = AtomicU8::new(1);
-/// FP8 KV cache (`--kv-cache fp8`, halves KV VRAM & bandwidth; default OFF unless requested or needed to fit).
-static KV_FP8: AtomicBool = AtomicBool::new(false);
+/// Target KV cache format (`0=f16 [default], 1=fp8, 2=nvfp4 [72 B/head inline E2M1+UE4M3]`).
+static KV_FMT: AtomicU8 = AtomicU8::new(0);
 /// Wave 7 (C6): `--inkling2-wfd off|on` (`0=off [default], 2=on`; opt-in 0-VRAM Pass-1 looping draft when `--mtp off`).
 static WFD_MODE: AtomicU8 = AtomicU8::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvFmt {
+    Fp16,
+    Fp8,
+    Nvfp4,
+}
+
+impl KvFmt {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fp16 => "f16",
+            Self::Fp8 => "fp8",
+            Self::Nvfp4 => "nvfp4",
+        }
+    }
+    pub fn ks_sentinel(self) -> u64 {
+        if self == Self::Nvfp4 { 1 } else { 0 }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WfdMode {
@@ -220,8 +262,19 @@ pub fn set_attn_dtype(dt: AttnDtype) {
 }
 pub fn attn_fp8() -> bool { attn_dtype() == AttnDtype::Fp8 }
 pub fn set_attn_fp8(on: bool) { set_attn_dtype(if on { AttnDtype::Fp8 } else { AttnDtype::Bf16 }); }
-pub fn kv_fp8() -> bool { KV_FP8.load(Ordering::Relaxed) }
-pub fn set_kv_fp8(on: bool) { KV_FP8.store(on, Ordering::Relaxed); }
+pub fn kv_fmt() -> KvFmt {
+    match KV_FMT.load(Ordering::Relaxed) {
+        1 => KvFmt::Fp8,
+        2 => KvFmt::Nvfp4,
+        _ => KvFmt::Fp16,
+    }
+}
+pub fn set_kv_fmt(fmt: KvFmt) {
+    let v = match fmt { KvFmt::Fp16 => 0, KvFmt::Fp8 => 1, KvFmt::Nvfp4 => 2 };
+    KV_FMT.store(v, Ordering::Relaxed);
+}
+pub fn kv_fp8() -> bool { kv_fmt() == KvFmt::Fp8 }
+pub fn set_kv_fp8(on: bool) { set_kv_fmt(if on { KvFmt::Fp8 } else { KvFmt::Fp16 }); }
 
 pub fn set_ulysses_wire_from_args(args: &[String]) -> Result<bool> {
     let v = crate::arg_value(args, "--inkling2-ulysses-wire");
@@ -404,6 +457,10 @@ pub struct Work {
     pub greedy_head: bool,
     /// the last forward's block / hidden pool indices (for `logits_rows`)
     last: (Vec<usize>, usize),
+    /// Optional UMA-HiDraft middle full-attention visit K page-mean scorer (allocated before graph capture).
+    pub hidraft: Option<crate::hidraft::HidraftTrunkScorer>,
+    /// Number of decode/verify rows scored into `hidraft.stage_scores` during the last `verify_lanes`.
+    pub hidraft_scored_rows: std::sync::atomic::AtomicUsize,
 }
 
 impl Work {
@@ -487,13 +544,43 @@ impl GpuModel {
                     out_q: st.out_q, msg_q: Vec::new(), norm: st.norm, head: st.head,
                     ldy: st.ldy, ldy_full: 0, layers: st.layers,
                     decode_tc: false, attn_single_pass: false, expert_native: native,
-                    kv_fp8: kv_fp8(), attn_dtype: attn_dt_cur, k, dev: dev.clone(), cfg,
+                    kv_fp8: kv_fp8(), kv_fmt: kv_fmt(), attn_dtype: attn_dt_cur, k, dev: dev.clone(), cfg,
                     rank: rk, tp: None, vocab_full, next_lane: std::cell::Cell::new(0),
+                    moe_tier: None,
                 };
                 eprintln!("INK2_MODEL loaded {} layers ({} visits) in {:.1}s [stage-cache]", m.cfg.layers, m.cfg.visits(), t0.elapsed().as_secs_f64());
                 return Ok(m);
             }
         }
+        // Phase 3 + 4.2: when VeloQ1 TFQ5 (either solo TP=1, or multi-GPU TP>=2 with EP-sharded
+        // L1 enabled and experts divisible by world), load ALL non-MoE weights (embed, head, norms,
+        // AttnRes queries, per-layer attention/conv/gates) FIRST and evict safetensors page cache
+        // BEFORE probing `MoeTierManager::try_init_tfp5_ep_range`, so L1 auto-sizing sees the
+        // exact post-dense free VRAM and oversized models boot seamlessly with zero duplicate
+        // experts across multi-GPU ranks!
+        let tier_opts = crate::moe_tier::MoeTierOpts::from_cli()?;
+        let defer_tfq5_moe = is_tfq5
+            && tier_opts.mode != crate::moe_tier::ExpertTierMode::Vram
+            && (solo || (tier_opts.ep_enabled() && cfg.n_experts % rk.world == 0));
+        let attn_q = (0..cfg.layers - 1).map(|i| up(&g(&format!("attn_res.attn_queries.{i}"))?)).collect::<Result<Vec<_>>>()?;
+        let mlp_q = (0..cfg.layers).map(|i| up(&g(&format!("attn_res.mlp_queries.{i}"))?)).collect::<Result<Vec<_>>>()?;
+        let msg_q = if cfg.is_looped() {
+            let qm = g("middle_cycle_cross_pass_queries")?;
+            let kvm = g("middle_cycle_cross_pass_kv_queries")?;
+            let row = |m: &[f32], r: usize| m[r * d..(r + 1) * d].to_vec();
+            // D8: [q, k, v, mlp] = [queries[2k], kv[2k], kv[2k+1], queries[2k+1]]
+            (0..cfg.loop_len()).map(|kk| up(&[row(&qm, 2 * kk), row(&kvm, 2 * kk), row(&kvm, 2 * kk + 1), row(&qm, 2 * kk + 1)].concat()))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+        let embed = dev.htod_sync_copy(&pack.st.read_u16(&format!("{P}embed.weight"))?)?;
+        let embed_norm = up(&g("embed_norm.weight")?)?;
+        let out_q = up(&g("attn_res.output_query")?)?;
+        let norm = up(&g("norm.weight")?)?;
+        let head = HeadDev::load(dev, &pack, rk.v0, rk.vn)?;
+
+        let mut deferred_dense = Vec::with_capacity(if defer_tfq5_moe { cfg.layers } else { 0 });
         for l in 0..cfg.layers {
             let p = format!("layers.{l}.");
             let a = format!("{p}attn.");
@@ -552,42 +639,98 @@ impl GpuModel {
                 }
                 Some(v)
             } else { None };
-            layers.push(LayerW {
-                sliding, oq: o[0], og: o[1], or_: o[2], os: o[3], ok: o[4], okd, ov, ovd, t1, t2, proj, wo, ulysses,
-                cw_k: up(&conv_w("k")?)?, cw_v: up(&conv_w("v")?)?,
-                attn_conv: up(&lag_major(&g(&format!("{p}attn_sconv.weight"))?, d))?,
-                mlp_conv: up(&lag_major(&g(&format!("{p}mlp_sconv.weight"))?, d))?,
-                q_scale: up(&sl_n(g(&format!("{a}q_l2_clip.scale"))?, HD, rk.h0, rk.h0 + rk.nq))?,
-                r_scale: up(&sl_n(g(&format!("{a}rel_l2_clip.scale"))?, DREL, rk.h0, rk.h0 + rk.nq))?,
-                rel_proj: up(&g(&format!("{a}rel_logits_proj.proj"))?)?,
-                norms, mlp_norm: up(&g(&format!("{p}mlp_norm.weight"))?)?, gates,
-                moe: if native {
-                    super::actq::load_layer_range(dev, &pack, l, rk.c0, rk.c1)?
-                } else {
-                    MoeLayerDev::load_for_rank_with_tfq5_luts(dev, &pack, l, &rk, tfq5_luts.clone())?
-                }, ext: cfg.rel_ext(l),
-            });
+            let cw_k = up(&conv_w("k")?)?;
+            let cw_v = up(&conv_w("v")?)?;
+            let attn_conv = up(&lag_major(&g(&format!("{p}attn_sconv.weight"))?, d))?;
+            let mlp_conv = up(&lag_major(&g(&format!("{p}mlp_sconv.weight"))?, d))?;
+            let q_scale = up(&sl_n(g(&format!("{a}q_l2_clip.scale"))?, HD, rk.h0, rk.h0 + rk.nq))?;
+            let r_scale = up(&sl_n(g(&format!("{a}rel_l2_clip.scale"))?, DREL, rk.h0, rk.h0 + rk.nq))?;
+            let rel_proj = up(&g(&format!("{a}rel_logits_proj.proj"))?)?;
+            let mlp_norm = up(&g(&format!("{p}mlp_norm.weight"))?)?;
+            if defer_tfq5_moe {
+                deferred_dense.push((
+                    l, sliding, o[0], o[1], o[2], o[3], o[4], okd, ov, ovd, t1, t2,
+                    proj, wo, ulysses, cw_k, cw_v, attn_conv, mlp_conv,
+                    q_scale, r_scale, rel_proj, norms, mlp_norm, gates, cfg.rel_ext(l),
+                ));
+            } else {
+                layers.push(LayerW {
+                    sliding, oq: o[0], og: o[1], or_: o[2], os: o[3], ok: o[4], okd, ov, ovd, t1, t2, proj, wo, ulysses,
+                    cw_k, cw_v, attn_conv, mlp_conv, q_scale, r_scale, rel_proj, norms, mlp_norm, gates,
+                    moe: if native {
+                        super::actq::load_layer_range(dev, &pack, l, rk.c0, rk.c1)?
+                    } else {
+                        MoeLayerDev::load_for_rank_with_tfq5_luts(dev, &pack, l, &rk, tfq5_luts.clone())?
+                    }, ext: cfg.rel_ext(l),
+                });
+            }
         }
-        let attn_q = (0..cfg.layers - 1).map(|i| up(&g(&format!("attn_res.attn_queries.{i}"))?)).collect::<Result<Vec<_>>>()?;
-        let mlp_q = (0..cfg.layers).map(|i| up(&g(&format!("attn_res.mlp_queries.{i}"))?)).collect::<Result<Vec<_>>>()?;
-        let msg_q = if cfg.is_looped() {
-            let qm = g("middle_cycle_cross_pass_queries")?;
-            let kvm = g("middle_cycle_cross_pass_kv_queries")?;
-            let row = |m: &[f32], r: usize| m[r * d..(r + 1) * d].to_vec();
-            // D8: [q, k, v, mlp] = [queries[2k], kv[2k], kv[2k+1], queries[2k+1]]
-            (0..cfg.loop_len()).map(|kk| up(&[row(&qm, 2 * kk), row(&kvm, 2 * kk), row(&kvm, 2 * kk + 1), row(&qm, 2 * kk + 1)].concat()))
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            Vec::new()
-        };
-        let embed = dev.htod_sync_copy(&pack.st.read_u16(&format!("{P}embed.weight"))?)?;
-        let head = HeadDev::load(dev, &pack, rk.v0, rk.vn)?;
+        let mut moe_tier: Option<Arc<crate::moe_tier::MoeTierManager>> = None;
+        if defer_tfq5_moe {
+            dev.synchronize()?;
+            pack.st.evict_page_cache();
+            crate::dsv41::tp::mem::trim(dev);
+            let tier_paths: Vec<(usize, std::path::PathBuf)> = (0..cfg.layers)
+                .map(|l| (l, crate::kimi31::tfq5::tfq5_layer_path(&pack.dir, l)))
+                .collect();
+            let vmm_arena = crate::vmm_arena::VmmArena::new(dev).ok();
+            let vram_reserve_override = discrete_post_tier_vram_reserve(&cfg, &rk, ldy, kv_fmt(), &pack.dir);
+            let ep_range = if rk.world > 1 {
+                Some((rk.e0, rk.e1))
+            } else {
+                None
+            };
+            let tier_res = crate::moe_tier::MoeTierManager::try_init_tfp5_ep_range(
+                dev,
+                vmm_arena.as_ref(),
+                &tier_paths,
+                d,
+                cfg.inter,
+                cfg.topk,
+                vram_reserve_override,
+                ep_range,
+                &tier_opts,
+            )?;
+            match tier_res {
+                Some((mgr, metas)) => {
+                    let luts = tfq5_luts.clone().expect("tfq5_luts loaded for TFQ5 pack");
+                    for ((l, sliding, oq, og, or_, os, ok, okd, ov, ovd, t1, t2,
+                          proj, wo, ulysses, cw_k, cw_v, attn_conv, mlp_conv,
+                          q_scale, r_scale, rel_proj, norms, mlp_norm, gates, ext), meta)
+                        in deferred_dense.into_iter().zip(metas.iter())
+                    {
+                        let moe = MoeLayerDev::from_tfq5_tier(dev, &pack, l, meta, Arc::clone(&luts), Arc::clone(&mgr))?;
+                        layers.push(LayerW {
+                            sliding, oq, og, or_, os, ok, okd, ov, ovd, t1, t2, proj, wo, ulysses,
+                            cw_k, cw_v, attn_conv, mlp_conv, q_scale, r_scale, rel_proj, norms, mlp_norm, gates,
+                            moe, ext,
+                        });
+                    }
+                    moe_tier = Some(mgr);
+                }
+                None => {
+                    for (l, sliding, oq, og, or_, os, ok, okd, ov, ovd, t1, t2,
+                         proj, wo, ulysses, cw_k, cw_v, attn_conv, mlp_conv,
+                         q_scale, r_scale, rel_proj, norms, mlp_norm, gates, ext)
+                        in deferred_dense
+                    {
+                        let moe = MoeLayerDev::load_for_rank_with_tfq5_luts(dev, &pack, l, &rk, tfq5_luts.clone())?;
+                        layers.push(LayerW {
+                            sliding, oq, og, or_, os, ok, okd, ov, ovd, t1, t2, proj, wo, ulysses,
+                            cw_k, cw_v, attn_conv, mlp_conv, q_scale, r_scale, rel_proj, norms, mlp_norm, gates,
+                            moe, ext,
+                        });
+                    }
+                }
+            }
+        }
         let vocab_full = cfg.unpadded_vocab;
         let m = GpuModel {
-            embed, embed_norm: up(&g("embed_norm.weight")?)?, attn_q, mlp_q, out_q: up(&g("attn_res.output_query")?)?, msg_q,
-            norm: up(&g("norm.weight")?)?, head, ldy, ldy_full, layers, decode_tc: false, attn_single_pass: false, expert_native: native,
-            kv_fp8: kv_fp8(), attn_dtype: attn_dtype(), k, dev: dev.clone(), cfg,
+            embed, embed_norm, attn_q, mlp_q, out_q, msg_q,
+            norm, head, ldy, ldy_full, layers, decode_tc: false, attn_single_pass: false, expert_native: native,
+            kv_fp8: kv_fp8(), kv_fmt: kv_fmt(), attn_dtype: attn_dtype(), k, dev: dev.clone(), cfg,
             rank: rk, tp: None, vocab_full, next_lane: std::cell::Cell::new(0),
+            moe_tier,
         };
         dev.synchronize()?;
         pack.st.evict_page_cache();
@@ -641,13 +784,86 @@ impl GpuModel {
         self.new_lane_with_pool(max_ctx, None)
     }
 
+    pub fn estimate_boot_lanes_bytes(
+        &self,
+        lanes: usize,
+        max_ctx: usize,
+        spec_on: bool,
+        is_lazy_pool: bool,
+        pool_bytes: Option<usize>,
+    ) -> u64 {
+        let c = &self.cfg;
+        let n = c.visits();
+        let full_cap = max_ctx.max(16).next_power_of_two();
+        let swa_cap = SWA_CAP.min(full_cap.max(SWA_CAP));
+        let n_sliding = (0..n)
+            .filter(|&slot| {
+                let l = if slot < c.layers {
+                    slot
+                } else {
+                    c.loop_start + (slot - c.layers) % c.loop_len()
+                };
+                c.is_sliding[l]
+            })
+            .count();
+        let n_full = n.saturating_sub(n_sliding);
+        let kvw = self.rank.kvw();
+        let kv_row_b = match self.kv_fmt {
+            KvFmt::Fp16 => kvw * 2,
+            KvFmt::Fp8 => kvw,
+            KvFmt::Nvfp4 => self.rank.nkv * 72,
+        };
+        let scale_row_b = if self.kv_fmt == KvFmt::Fp8 { self.rank.nkv * 4 } else { 0 };
+        let row_pair_b = ((kv_row_b + scale_row_b) * 2) as u64;
+        let sliding_kv = (n_sliding as u64)
+            .saturating_mul(swa_cap as u64)
+            .saturating_mul(row_pair_b);
+        let full_kv = if is_lazy_pool {
+            0
+        } else {
+            (n_full as u64)
+                .saturating_mul(full_cap as u64)
+                .saturating_mul(row_pair_b)
+        };
+        let rings = (n as u64)
+            .saturating_mul(RING as u64)
+            .saturating_mul(((2 * kvw + 2 * c.hidden) * 4) as u64);
+        let drafter_per_lane = if spec_on {
+            if let Some(ref m) = c.mtp {
+                let full_ring = full_cap
+                    .min(crate::inkling2::mtp::gpu::MTP_FULL_CAP)
+                    .max(crate::inkling2::mtp::gpu::LOCAL_CAP);
+                let local = m.local_layer_ids.len();
+                (local * crate::inkling2::mtp::gpu::LOCAL_CAP * 1024 * 4
+                    + (m.layers.saturating_sub(local)) * full_ring * 1024 * 4
+                    + c.hidden * 2) as u64
+            } else {
+                // External DFlash2 / DWarp per-lane context ring estimate (~80 MiB).
+                (5 * 4096 * 1024 * 4 + c.hidden * 2) as u64
+            }
+        } else {
+            0
+        };
+        let per_lane = sliding_kv
+            .saturating_add(full_kv)
+            .saturating_add(rings)
+            .saturating_add(drafter_per_lane);
+        let pool_b = if is_lazy_pool {
+            pool_bytes.unwrap_or(0) as u64
+        } else {
+            0
+        };
+        (lanes.max(1) as u64).saturating_mul(per_lane).saturating_add(pool_b)
+    }
+
     pub(super) fn new_lane_with_pool(&self, max_ctx: usize, mut pool: Option<&mut KvVmm>) -> Result<Lane> {
         let c = &self.cfg;
         let d = c.hidden;
         let n = c.visits();
         let dev = &self.dev;
         let full_cap = max_ctx.max(16).next_power_of_two();
-        let fp8 = self.kv_fp8;
+        let fmt = self.kv_fmt;
+        let fp8 = fmt == KvFmt::Fp8;
         let nkv = self.rank.nkv;
         let (mut kc, mut vc, mut cap, mut ring) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut ks = if fp8 { Some(Vec::with_capacity(n)) } else { None };
@@ -656,8 +872,12 @@ impl GpuModel {
             let l = if slot < c.layers { slot } else { c.loop_start + (slot - c.layers) % c.loop_len() };
             let cp = if c.is_sliding[l] { SWA_CAP.min(full_cap.max(SWA_CAP)) } else { full_cap };
             let kvw = self.rank.kvw();
-            // FP8 stores 1 byte per element inside a half-sized u16 slice (exact 2x savings vs FP16).
-            let u16_len = if fp8 { (cp * kvw) / 2 } else { cp * kvw };
+            // FP8 stores 1 B/elem (exact 2x savings vs FP16); NVFP4 stores 72 B/head inline (36 u16/head, 3.56x savings vs FP16).
+            let u16_len = match fmt {
+                KvFmt::Fp16 => cp * kvw,
+                KvFmt::Fp8 => (cp * kvw) / 2,
+                KvFmt::Nvfp4 => cp * nkv * 36,
+            };
             let backing = if c.is_sliding[l] { None } else { pool.as_deref_mut() };
             let (a, b) = KvPlane::pair(dev, u16_len, backing)?;
             kc.push(a);
@@ -683,7 +903,7 @@ impl GpuModel {
         dev.synchronize()?;
         let id = self.next_lane.get();
         self.next_lane.set(id + 1);
-        Ok(Lane { id, pos: 0, max_ctx, kv_fp8: fp8, nkv, kc, vc, ks, vs, cap, ring })
+        Ok(Lane { id, pos: 0, max_ctx, kv_fp8: fp8, kv_fmt: fmt, nkv, kc, vc, ks, vs, cap, ring })
     }
 
     pub fn new_work(&self) -> Result<Work> {
@@ -719,7 +939,15 @@ impl GpuModel {
             finn: f(MAX_OUT * d)?,
             logits: f(MAX_OUT * self.head.n)?,
             hs: HeadScratch::new(dev, &self.head)?,
-            moe: MoeScratch::new_for_pack(dev, &self.cfg, &self.rank, cm, is_exl3, is_tfq5)?,
+            moe: MoeScratch::new_for_pack_with_inter(
+                dev,
+                &self.cfg,
+                &self.rank,
+                cm,
+                is_exl3,
+                is_tfq5,
+                self.layers.first().map_or(self.rank.inner(), |l| l.moe.inner),
+            )?,
             smp_max: f(MAX_OUT * SMP_G)?,
             smp_idx: dev.htod_sync_copy(&vec![0i32; MAX_OUT * SMP_G])?,
             smp_seed: dev.htod_sync_copy(&vec![0u64; MAX_OUT])?,
@@ -757,9 +985,46 @@ impl GpuModel {
             } else { None },
             greedy_head: false,
             last: (Vec::new(), 0),
+            hidraft: None,
+            hidraft_scored_rows: std::sync::atomic::AtomicUsize::new(0),
         };
         dev.synchronize()?;
         Ok(w)
+    }
+
+    /// Initialize UMA-HiDraft middle full-attention visit page-mean scorer once at startup before graph capture.
+    pub fn ensure_hidraft(&self, ws: &mut Work, lanes: usize, max_ctx: usize) -> Result<()> {
+        if ws.hidraft.is_some() {
+            return Ok(());
+        }
+        let c = &self.cfg;
+        let mut full_slots: Vec<usize> = Vec::new();
+        for l in 0..c.loop_start {
+            if !self.layers[l].sliding { full_slots.push(c.cache_slot(l, 0)); }
+        }
+        for pass in 0..c.passes {
+            for l in c.loop_start..c.loop_end {
+                if !self.layers[l].sliding { full_slots.push(c.cache_slot(l, pass)); }
+            }
+        }
+        for l in c.loop_end..c.layers {
+            if !self.layers[l].sliding { full_slots.push(c.cache_slot(l, 0)); }
+        }
+        if full_slots.is_empty() {
+            return Ok(());
+        }
+        let mid_slot = full_slots[full_slots.len() / 2];
+        ws.hidraft = Some(crate::hidraft::HidraftTrunkScorer::new_dense(
+            &self.dev,
+            mid_slot,
+            lanes.max(1),
+            self.rank.nq,
+            self.rank.nkv,
+            HD,
+            max_ctx,
+            LANES_MAXR,
+        )?);
+        Ok(())
     }
 
     /// Run the rows of `segs` (ids concatenated in segment order) through the model; the logits of the rows in
@@ -890,7 +1155,7 @@ impl GpuModel {
                 let (off, mr, toff) = sp_ref.map_or((0u64, m, 0u64), |s| (s.off_f32, s.my_m, (s.my_r0 * ntaps * d * 2) as u64));
                 let mut vals: Vec<u64> = blocks.iter().map(|&b| dp(&ws.pool[b]) + off).collect();
                 vals.push(dp(&ws.pool[h]) + off);
-                if sp_ref.is_none() && (mr <= 16 || (mr <= super::gpu::k1::VERIFY_MAX_ROWS && super::gpu::k1::verify_class())) {
+                if k.cluster8_ok && sp_ref.is_none() && (mr <= 16 || (mr <= super::gpu::k1::VERIFY_MAX_ROWS && super::gpu::k1::verify_class())) {
                     k.attnres_cl_norm(&vals, dp(&self.out_q), 1, &[dp(&self.norm)], &[0], &[dp(&ws.mo)], d, mr, c.eps)?;
                     final_in_mo = true;
                 } else {
@@ -920,7 +1185,13 @@ impl GpuModel {
                         if row >= sp.my_r0 && row < sp.my_r1 {
                             let mut vals: Vec<u64> = blocks.iter().map(|&b| dp(&ws.pool[b]) + (row * d * 4) as u64).collect();
                             vals.push(dp(&ws.pool[h]) + (row * d * 4) as u64);
-                            k.attnres_cl_norm(&vals, dp(&self.out_q), 1, &[dp(&self.norm)], &[0], &[dp(&ws.finn) + (i * d * 4) as u64], d, 1, c.eps)?;
+                            let dst = dp(&ws.finn) + (i * d * 4) as u64;
+                            if k.cluster8_ok {
+                                k.attnres_cl_norm(&vals, dp(&self.out_q), 1, &[dp(&self.norm)], &[0], &[dst], d, 1, c.eps)?;
+                            } else {
+                                k.attnres(&vals, dp(&self.out_q), 1, &[dp(&ws.ao)], d, 1)?;
+                                k.rmsnorm(dp(&ws.ao), dp(&self.norm), 0, dst, d, 1, c.eps)?;
+                            }
                         }
                     }
                     self.reduce(dp(&ws.finn), n * d)?;
@@ -929,13 +1200,26 @@ impl GpuModel {
                     for r0 in (0..n).step_by(16) {
                         let mut vals: Vec<u64> = blocks.iter().map(|&b| dp(&ws.pool[b]) + (r0 * d * 4) as u64).collect();
                         vals.push(dp(&ws.pool[h]) + (r0 * d * 4) as u64);
-                        k.attnres_cl_norm(&vals, dp(&self.out_q), 1, &[dp(&self.norm)], &[0], &[dp(&ws.finn) + (r0 * d * 4) as u64], d, (n - r0).min(16), c.eps)?;
+                        let mr = (n - r0).min(16);
+                        let dst = dp(&ws.finn) + (r0 * d * 4) as u64;
+                        if k.cluster8_ok {
+                            k.attnres_cl_norm(&vals, dp(&self.out_q), 1, &[dp(&self.norm)], &[0], &[dst], d, mr, c.eps)?;
+                        } else {
+                            k.attnres(&vals, dp(&self.out_q), 1, &[dp(&ws.ao)], d, mr)?;
+                            k.rmsnorm(dp(&ws.ao), dp(&self.norm), 0, dst, d, mr, c.eps)?;
+                        }
                     }
                 } else {
                     for (i, &r) in out_rows.iter().enumerate() {
                         let mut vals: Vec<u64> = blocks.iter().map(|&b| dp(&ws.pool[b]) + (r * d * 4) as u64).collect();
                         vals.push(dp(&ws.pool[h]) + (r * d * 4) as u64);
-                        k.attnres_cl_norm(&vals, dp(&self.out_q), 1, &[dp(&self.norm)], &[0], &[dp(&ws.finn) + (i * d * 4) as u64], d, 1, c.eps)?;
+                        let dst = dp(&ws.finn) + (i * d * 4) as u64;
+                        if k.cluster8_ok {
+                            k.attnres_cl_norm(&vals, dp(&self.out_q), 1, &[dp(&self.norm)], &[0], &[dst], d, 1, c.eps)?;
+                        } else {
+                            k.attnres(&vals, dp(&self.out_q), 1, &[dp(&ws.ao)], d, 1)?;
+                            k.rmsnorm(dp(&ws.ao), dp(&self.norm), 0, dst, d, 1, c.eps)?;
+                        }
                     }
                 }
                 dp(&ws.finn)
@@ -978,7 +1262,7 @@ impl GpuModel {
         let slot = c.cache_slot(l, pass);
         let hp = dp(&ws.pool[h]);
         let (off_f32, off_bf16, mr) = sp.map_or((0u64, 0u64, m), |s| (s.off_f32, s.off_bf16, s.my_m));
-        let decode_fuse = sp.is_none() && (mr <= 16 || (mr <= super::gpu::k1::VERIFY_MAX_ROWS && super::gpu::k1::verify_class()));
+        let decode_fuse = k.cluster8_ok && sp.is_none() && (mr <= 16 || (mr <= super::gpu::k1::VERIFY_MAX_ROWS && super::gpu::k1::verify_class()));
         let three = msgs || !lw.sliding;
         let xb: Vec<u64> = ws.xb.iter().map(dp).collect();
         // --- attention inputs: AttnRes (1 query sliding, 3 full), MessageGates (loop passes), norms -> bf16
@@ -1029,6 +1313,16 @@ impl GpuModel {
             } else {
                 k.rmsnorm(xin[0], dp(&lw.norms[0]), xb[0] + off_bf16, 0, d, mr, c.eps)?;
             }
+        }
+        // Phase 3 pre-attention lookahead prefetch for tiered Inkling-2 TFQ5 layers:
+        // zero overhead when resident; applies `lw.mlp_norm` into dead `ws.mn` scratch and overlaps
+        // L's NVMe/L2 expert reads with attention + AttnRes (0-ULP exact, 0 graph recaptures)!
+        if sp.is_none()
+            && m <= moe::TFQ5_DEC_MAX_M
+            && self.moe_tier.as_ref().is_some_and(|t| t.lookahead_enabled())
+        {
+            k.rmsnorm(hp, dp(&lw.mlp_norm), 0, dp(&ws.mn), d, m, c.eps)?;
+            moe::prefetch_tfq5(&self.dev, &lw.moe, &ws.moe, dp(&ws.mn), m)?;
         }
         let ldy = lw.proj.n_pad();
         let use_ulysses = sp.is_some()
@@ -1095,6 +1389,28 @@ impl GpuModel {
                 kc: 0, vc: 0, cap_mask: 0, eps: c.eps, qf: dp(&ws.qf), rf: dp(&ws.rf), p0: 0, m: 1,
                 ks: 0, vs: 0,
             }, tab, slot, ns, rinfo, n)?;
+            if let Some(ref hd_tr) = ws.hidraft {
+                if slot == hd_tr.mid_layer && !lw.sliding {
+                    let st = k.stream.get();
+                    let pos_dev = rinfo + (LANES_MAXR * 4) as u64;
+                    let lane_dev = rinfo + (2 * LANES_MAXR * 4) as u64;
+                    let k_ptr = dp(&ws.y) + (lw.ok * 4) as u64;
+                    hd_tr.update_k_mean(
+                        &self.dev, st, n, k_ptr, ldy,
+                        crate::hidraft::HidraftDtype::F32, 0,
+                        crate::hidraft::HidraftNormDtype::None, 0, 0, false,
+                        c.eps, 0.0, pos_dev, lane_dev,
+                    )?;
+                    hd_tr.score_from_mean(
+                        &self.dev, st, n, dp(&ws.qf), nq * HD,
+                        crate::hidraft::HidraftDtype::F32, pos_dev, lane_dev, 0,
+                        1.0f32 / (HD as f32).sqrt(),
+                    )?;
+                    if self.tp.is_some() {
+                        self.reduce(hd_tr.stage_ptr(), hd_tr.stage_elems(n))?;
+                    }
+                }
+            }
             tpk::attn_lanes_gqa(k, nq, gqa, &AttnArgs {
                 qf: dp(&ws.qf), rf: dp(&ws.rf), kc: 0, vc: 0, cap_mask: 0, proj: dp(&lw.rel_proj), ext: lw.ext as i32,
                 window: if lw.sliding { c.sliding_window as i32 } else { 0 }, p0: 0, m: 1, chunk: 0, c0: 0,
@@ -1114,7 +1430,10 @@ impl GpuModel {
             let ring = &ln.ring[slot];
             let (ks_p, vs_p) = match (&ln.ks, &ln.vs) {
                 (Some(ksv), Some(vsv)) => (dp(&ksv[slot]), dp(&vsv[slot])),
-                _ => (0u64, 0u64),
+                _ => {
+                    let s = ln.kv_fmt.ks_sentinel();
+                    (s, s)
+                }
             };
             tpk::attn_prep_gqa(k, nq, gqa, &PrepArgs {
                 y: ybase, ldy: ldy as i32, oq: lw.oq as i32, orr: lw.or_ as i32, ok: lw.ok as i32, ov: lw.ov as i32, okd: lw.okd, ovd: lw.ovd,
@@ -1125,6 +1444,16 @@ impl GpuModel {
                 kc: ln.kc[slot].ptr(), vc: ln.vc[slot].ptr(), cap_mask: (cap - 1) as u32, eps: c.eps, qf, rf, p0: s.p0 as i32, m: s.m as i32,
                 ks: ks_p, vs: vs_p,
             })?;
+            if let Some(ref hd_tr) = ws.hidraft {
+                if slot == hd_tr.mid_layer && !lw.sliding {
+                    hd_tr.prefill_k_mean(
+                        &self.dev, k.stream.get(), s.lane, s.p0, s.m,
+                        ybase + (lw.ok * 4) as u64, ldy,
+                        crate::hidraft::HidraftDtype::F32, 0,
+                        crate::hidraft::HidraftNormDtype::None, 0, 0, false, c.eps, 0.0,
+                    )?;
+                }
+            }
             if !rw {
                 k.ring_store(ybase, ldy, lw.ok, dp(&ring[0]), self.rank.kvw(), s.p0, s.m)?;
                 k.ring_store(ybase, ldy, lw.ov, dp(&ring[1]), self.rank.kvw(), s.p0, s.m)?;
@@ -1343,8 +1672,9 @@ impl GpuModel {
                 e[1] = ln.vc[slot].ptr();
                 for r in 0..4 { e[2 + r] = dp(&ln.ring[slot][r]); }
                 e[6] = (ln.cap[slot] - 1) as u64;
-                e[7] = ln.ks.as_ref().map_or(0, |v| dp(&v[slot]));
-                e[8] = ln.vs.as_ref().map_or(0, |v| dp(&v[slot]));
+                let sent = ln.kv_fmt.ks_sentinel();
+                e[7] = ln.ks.as_ref().map_or(sent, |v| dp(&v[slot]));
+                e[8] = ln.vs.as_ref().map_or(sent, |v| dp(&v[slot]));
                 e[9] = 0;
             }
         }
@@ -1403,6 +1733,7 @@ impl GpuModel {
                 r += 1;
             }
         }
+        let graph = graph && !crate::opts::on(crate::opt!("no-decode-graphs"));
         self.mirror(|| Op::Verify { segs: segs.iter().map(|&(li, t)| (lanes[li].id, t.to_vec(), lanes[li].pos)).collect(), graph, greedy: ws.greedy_head })?;
         self.k.htod_async(dp(&ws.rinfo), &ri)?;
         let outr: Vec<usize> = (0..n).collect();
@@ -1430,7 +1761,9 @@ impl GpuModel {
         super::tp::kern::MR_TC_ACTIVE.with(|c| c.set(Some(use_mr_tc)));
         let _vc = Vc;
         if !graph {
-            return self.run(ws, &Rows::Lanes(n, runs), n, idp, &outr);
+            let res = self.run(ws, &Rows::Lanes(n, runs), n, idp, &outr);
+            ws.hidraft_scored_rows.store(if ws.hidraft.is_some() { n } else { 0 }, Ordering::Relaxed);
+            return res;
         }
         unsafe {
             if ws.graphs.stream.is_null() {
@@ -1462,6 +1795,7 @@ impl GpuModel {
             let e = sys::cuGraphLaunch(x, st);
             ensure!(e == sys::CUresult::CUDA_SUCCESS, "graph launch: {e:?}");
         }
+        ws.hidraft_scored_rows.store(if ws.hidraft.is_some() { n } else { 0 }, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1480,6 +1814,7 @@ impl GpuModel {
         ri[LANES_MAXR] = pos as i32;
         ri[2 * LANES_MAXR] = lane as i32;
         ri[3 * LANES_MAXR] = 0;
+        let graph = graph && !crate::opts::on(crate::opt!("no-decode-graphs"));
         self.mirror(|| Op::WfdStep { lane: lanes[lane].id, tok, pos, graph })?;
         self.k.htod_async(dp(&ws.rinfo), &ri)?;
         let outr = [0usize];
@@ -1890,4 +2225,235 @@ mod sp_tests {
             }
         }
     }
+
+    #[test]
+    fn discrete_post_tier_vram_reserve_sizes_inkling2_small_for_32gb_gpu() {
+        // Inkling-2-Small geometry: 48 layers (36 sliding, 12 full), H=4608, I=2304, E=384, nkv=8.
+        let ldy = 12_800usize;
+        // 4 lanes + 1 GB lazy NVFP4 KV pool + prefix off + mtp off on 1x 32 GiB RTX 5090 (18.4 GiB free post-dense).
+        let res_4 = estimate_discrete_post_tier_vram_reserve_bytes(
+            48, 48, 36, 4608, 2304, 384, 8, 32, 8, ldy,
+            KvFmt::Nvfp4, 4, 65_536, true, Some(1_000_000_000), false, false, true, 256, 512 << 20,
+        );
+        let post_dense_free = (18.38 * (1u64 << 30) as f64) as u64; // 18.38 GiB measured post-dense free VRAM on 1x RTX 5090
+        let min_moe_1x = (8.32 * (1u64 << 30) as f64) as u64; // 4.74 GiB L1 (384 slots) + 3.58 GiB 1x Tideway = 8.32 GiB
+        assert!(
+            post_dense_free.saturating_sub(res_4) >= min_moe_1x,
+            "4-lane reserve {:.2} GiB leaves {:.2} GiB < 8.32 GiB min MoE",
+            res_4 as f64 / (1u64 << 30) as f64,
+            post_dense_free.saturating_sub(res_4) as f64 / (1u64 << 30) as f64
+        );
+        // 32 lanes on 1x 32 GiB GPU must reserve > 18.4 GiB so check_tier_fit fails upfront instead of OOMing.
+        let res_32 = estimate_discrete_post_tier_vram_reserve_bytes(
+            48, 48, 36, 4608, 2304, 384, 8, 32, 8, ldy,
+            KvFmt::Nvfp4, 32, 65_536, true, Some(3_000_000_000), false, false, true, 256, 1_000_000_000,
+        );
+        assert!(
+            post_dense_free.saturating_sub(res_32) < min_moe_1x,
+            "32-lane reserve {:.2} GiB must reject upfront on 32 GiB GPU",
+            res_32 as f64 / (1u64 << 30) as f64
+        );
+    }
+}
+
+/// Pure estimator of VRAM allocated AFTER `MoeTierManager::try_init_tfp5_with_reserve` on discrete
+/// GPUs (TFQ5 pinned metadata + optional vision tower + `Work`/`Tfq5Scratch` + per-lane SWA/rings/KV
+/// + `Fit` serving/floor + CUDA-graph headroom). Ensures `--expert-tier auto` never oversizes the
+/// L1+Tideway MoE slab into OOM on 12–32 GiB discrete GPUs while keeping UMA unchanged (`None`).
+#[allow(clippy::too_many_arguments)]
+fn estimate_discrete_post_tier_vram_reserve_bytes(
+    layers: usize,
+    visits: usize,
+    n_sliding: usize,
+    hidden: usize,
+    inter: usize,
+    n_experts: usize,
+    topk: usize,
+    heads: usize,
+    nkv: usize,
+    ldy: usize,
+    kv_fmt: KvFmt,
+    lanes: usize,
+    max_ctx: usize,
+    is_lazy_pool: bool,
+    pool_bytes: Option<usize>,
+    spec_on: bool,
+    prefix_on: bool,
+    has_vision: bool,
+    image_max_tokens: usize,
+    fit_floor_bytes: u64,
+) -> u64 {
+    let kvw = nkv * HD;
+    // 1. TFQ5 pinned metadata uploaded per layer in `from_tfq5_tier` (scales + su + sv + rx2 + word_offs).
+    let b_h = (hidden / 128).max(1);
+    let b_i = (inter / 128).max(1);
+    let meta_per_expert = 3u64 * ((b_h * b_i * 3) as u64 + ((hidden + inter) * 2) as u64) + 24;
+    let tfq5_meta = (layers as u64)
+        .saturating_mul(n_experts as u64)
+        .saturating_mul(meta_per_expert);
+    // 2. Vision tower weights + scratch (~659 MB weights + ~194 KB/token scratch; ~1.45 GiB at 4096 tok).
+    let vision = if has_vision {
+        (672u64 << 20).saturating_add((image_max_tokens as u64).saturating_mul(200_000))
+    } else {
+        0
+    };
+    // 3. `Work` + `Tfq5Scratch` allocated in `GpuModel::new_work()`.
+    let cm = CHUNK as u64;
+    let d = hidden as u64;
+    let work_hidden = ((POOL + 13) as u64).saturating_mul(cm).saturating_mul(d).saturating_mul(4);
+    let work_attn = cm.saturating_mul(
+        (ldy as u64) * 4
+            + (heads * HD) as u64 * 6
+            + (heads * DREL) as u64 * 4
+            + d * 10,
+    );
+    let max_pairs = cm.saturating_mul(topk as u64);
+    let tfq5_scratch = max_pairs.saturating_mul(d * 2 + (inter as u64) * 9);
+    let work_total = work_hidden
+        .saturating_add(work_attn)
+        .saturating_add(tfq5_scratch)
+        .saturating_add(128 << 20);
+    // 4. Per-lane SWA KV + conv rings + optional eager full KV + optional lazy pool + drafter.
+    let n_full = visits.saturating_sub(n_sliding);
+    let full_cap = max_ctx.max(16).next_power_of_two();
+    let swa_cap = SWA_CAP.min(full_cap.max(SWA_CAP));
+    let kv_row_b = match kv_fmt {
+        KvFmt::Fp16 => kvw * 2,
+        KvFmt::Fp8 => kvw,
+        KvFmt::Nvfp4 => nkv * 72,
+    };
+    let scale_row_b = if kv_fmt == KvFmt::Fp8 { nkv * 4 } else { 0 };
+    let row_pair_b = ((kv_row_b + scale_row_b) * 2) as u64;
+    let sliding_kv = (n_sliding as u64)
+        .saturating_mul(swa_cap as u64)
+        .saturating_mul(row_pair_b);
+    let full_kv = if is_lazy_pool {
+        0
+    } else {
+        (n_full as u64)
+            .saturating_mul(full_cap as u64)
+            .saturating_mul(row_pair_b)
+    };
+    let rings = (visits as u64)
+        .saturating_mul(RING as u64)
+        .saturating_mul(((2 * kvw + 2 * hidden) * 4) as u64);
+    let drafter_lane = if spec_on { 96u64 << 20 } else { 0 };
+    let lanes_u64 = lanes.max(1) as u64;
+    let lanes_fixed = lanes_u64.saturating_mul(
+        sliding_kv
+            .saturating_add(full_kv)
+            .saturating_add(rings)
+            .saturating_add(drafter_lane),
+    );
+    let drafter_weights = if spec_on { 2u64 << 30 } else { 0 };
+    let pool_b = if is_lazy_pool {
+        pool_bytes.unwrap_or(0) as u64
+    } else {
+        0
+    };
+    // 5. Match `lazy::Fit` serving + floor + 256 MiB CUDA-graph / driver safety margin.
+    let snap_lane = if prefix_on {
+        (n_sliding as u64)
+            .saturating_mul(prefix::WIN as u64)
+            .saturating_mul(row_pair_b)
+            .saturating_add(rings)
+            .saturating_add(drafter_lane)
+    } else {
+        0
+    };
+    let img_lane = if has_vision {
+        (image_max_tokens as u64).saturating_mul((hidden * 4 + 4 * 4800 * 4) as u64)
+    } else {
+        0
+    };
+    let tower_cache = if has_vision { 256u64 << 20 } else { 0 };
+    let fit_serving = lanes_u64
+        .saturating_mul(snap_lane.saturating_add((3 * max_ctx * 4) as u64).saturating_add(img_lane))
+        .saturating_add(tower_cache)
+        .saturating_add(512 << 20);
+    tfq5_meta
+        .saturating_add(vision)
+        .saturating_add(work_total)
+        .saturating_add(lanes_fixed)
+        .saturating_add(drafter_weights)
+        .saturating_add(pool_b)
+        .saturating_add(fit_serving)
+        .saturating_add(fit_floor_bytes)
+        .saturating_add(768 << 20)
+}
+
+fn discrete_post_tier_vram_reserve(
+    cfg: &Inkling2Config,
+    rk: &Rank,
+    ldy: usize,
+    kv_fmt: KvFmt,
+    dir: &Path,
+) -> Option<u64> {
+    if crate::memwatch::is_integrated_uma() {
+        return None;
+    }
+    let visits = cfg.visits();
+    let n_sliding = (0..visits)
+        .filter(|&slot| {
+            let l = if slot < cfg.layers {
+                slot
+            } else {
+                cfg.loop_start + (slot - cfg.layers) % cfg.loop_len()
+            };
+            cfg.is_sliding[l]
+        })
+        .count();
+    let cli_args: Vec<String> = std::env::args().collect();
+    let lanes = crate::opt_or_arg(&cli_args, "--max-batch")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(super::serve::DEFAULT_LANES)
+        .clamp(1, super::serve::MAX_LANES);
+    let max_ctx = crate::opt_or_arg(&cli_args, "--max-seq-len")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(super::serve::DEFAULT_CTX)
+        .min(super::serve::trained_window(dir).unwrap_or(super::serve::DEFAULT_CTX));
+    let is_lazy = crate::kv_vmm::requested_mode() == Some(crate::kv_vmm::Mode::Lazy);
+    let pool_bytes = crate::kv_vmm::pool_bytes_from_opts();
+    let mtp_off = matches!(
+        crate::opt_or_arg(&cli_args, "--mtp").as_deref(),
+        Some("off" | "0" | "false" | "none")
+    );
+    let spec_on = !mtp_off
+        && (dir.join("mtp.safetensors").exists()
+            || crate::opt_or_arg(&cli_args, "--draft-dir").is_some_and(|s| !s.is_empty()));
+    let prefix_on = !matches!(
+        crate::opt_or_arg(&cli_args, "--prefix-cache").as_deref(),
+        Some("off" | "0" | "false" | "no")
+    );
+    let has_vision = super::vision::VisionCfg::load(dir).is_ok();
+    let image_max_tokens = crate::opt_or_arg(&cli_args, "--image-max-tokens")
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(super::vision::preproc::DEFAULT_MAX_TOKENS);
+    let fit_floor_bytes = crate::opt_or_arg(&cli_args, "--fit-floor-gb")
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|g| g * 1_000_000_000)
+        .unwrap_or(512 << 20);
+    Some(estimate_discrete_post_tier_vram_reserve_bytes(
+        cfg.layers,
+        visits,
+        n_sliding,
+        cfg.hidden,
+        cfg.inter,
+        cfg.n_experts / rk.world.max(1),
+        cfg.topk,
+        cfg.heads,
+        rk.nkv,
+        ldy,
+        kv_fmt,
+        lanes,
+        max_ctx,
+        is_lazy,
+        pool_bytes,
+        spec_on,
+        prefix_on,
+        has_vision,
+        image_max_tokens,
+        fit_floor_bytes,
+    ))
 }

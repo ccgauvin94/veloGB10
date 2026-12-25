@@ -389,3 +389,79 @@ extern "C" __global__ __launch_bounds__(256) void k31_pack_topk_ar(
         ar_buf[(size_t)idx * 2 + 1] = 0.0f;
     }
 }
+
+// Exact FP64 local log-softmax stats + probe logit over post-penalty/post-mask BF16 logits [M, vn]
+// covering global vocab [v0, v0 + vn). Writes 4 floats per row into `out4 [M, 4]`:
+//   [0] = local_max (-1.0e30f if entire local slice masked/non-finite)
+//   [1] = local_sum_exp_f32 (0.0f if empty)
+//   [2] = probe_logit (0.0f if not owned or masked)
+//   [3] = probe_own (1.0f if owned & finite > -1e29, else 0.0f)
+// Zero local arrays (0 bytes `.local` spill) + K31_PDL_ENTRY().
+// grid: (M, 1), block: 256
+extern "C" __global__ __launch_bounds__(256) void k31_log_softmax_stats_bf16(
+        const __nv_bfloat16* __restrict__ logits,
+        const int* __restrict__ probe_ids,
+        float* __restrict__ out4,
+        int M, int vn, int v0) {
+    K31_PDL_ENTRY();
+    const int row = blockIdx.x;
+    if (row >= M) return;
+    const int tid = threadIdx.x;
+    const __nv_bfloat16* lr = logits + (size_t)row * (size_t)vn;
+
+    __shared__ float s_max[8];
+    __shared__ double s_sum[256];
+
+    float tmax = -INFINITY;
+    for (int i = tid; i < vn; i += 256) {
+        const float v = __bfloat162float(lr[i]);
+        if (isfinite(v) && v > -1.0e29f && v > tmax) tmax = v;
+    }
+    const float wmax = k31_warp_max(tmax);
+    if ((tid & 31) == 0) s_max[tid >> 5] = wmax;
+    __syncthreads();
+    if (tid == 0) {
+        float g = -INFINITY;
+        for (int w = 0; w < 8; ++w) {
+            if (s_max[w] > g) g = s_max[w];
+        }
+        s_max[0] = g;
+    }
+    __syncthreads();
+    const float lmax = s_max[0];
+
+    double tsum = 0.0;
+    if (isfinite(lmax) && lmax > -1.0e29f) {
+        const double dlmax = (double)lmax;
+        for (int i = tid; i < vn; i += 256) {
+            const float v = __bfloat162float(lr[i]);
+            if (isfinite(v) && v > -1.0e29f) {
+                tsum += exp((double)v - dlmax);
+            }
+        }
+    }
+    s_sum[tid] = tsum;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) s_sum[tid] += s_sum[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        const size_t base = (size_t)row * 4u;
+        const bool valid = isfinite(lmax) && lmax > -1.0e29f;
+        out4[base + 0] = valid ? lmax : -1.0e30f;
+        out4[base + 1] = valid ? (float)s_sum[0] : 0.0f;
+        float pl = 0.0f;
+        float pown = 0.0f;
+        const int pid = probe_ids ? probe_ids[row] : -1;
+        if (pid >= v0 && pid < v0 + vn) {
+            const float v = __bfloat162float(lr[pid - v0]);
+            if (isfinite(v) && v > -1.0e29f) {
+                pl = v;
+                pown = 1.0f;
+            }
+        }
+        out4[base + 2] = pl;
+        out4[base + 3] = pown;
+    }
+}

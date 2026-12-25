@@ -7,14 +7,16 @@ use super::*;
 /// every naive kernel (gpu.rs `set_pdl`). Read from the head's argv on every rank, so the ranks agree.
 /// Default ON since 2026-10-20 (owner overnight: the A/B on THE POSTURE at TP4, build 9fed3324: plain step 21.2 -> 20.8 ms,
 /// every speculative cell ~1% faster, 7/7 greedy + sampled streams byte-identical, cancel PASS). `--naive-pdl=0` turns it off.
-/// The Naive server's lane cap (G1 serves 1..=4 requests per shared step).
-pub const MAX_LANES: usize = 4;
+/// Default concurrent requests when `--max-batch` and `--naive-lanes` are omitted.
+pub const DEFAULT_LANES: usize = 4;
+/// The Naive server's lane cap (1..=32 requests via `chunks(16)` plain micro-batching).
+pub const MAX_LANES: usize = 32;
 
-/// G1 concurrent requests: the standard `--max-batch` (owner 2026-10-21; absent = the generic default 8), capped at
+/// G1 concurrent requests: the standard `--max-batch` (absent = `DEFAULT_LANES`), capped at
 /// MAX_LANES; `--naive-lanes N` (N >= 1) still overrides it. Returns (lanes, what was asked). Head argv, every rank agrees.
 pub fn lanes_asked(args: &[String]) -> (usize, usize) {
     let num = |f: &str| crate::arg_value(args, f).and_then(|s| s.parse::<usize>().ok());
-    let asked = num("--naive-lanes").filter(|&n| n >= 1).or_else(|| num("--max-batch")).unwrap_or(8).max(1);
+    let asked = num("--naive-lanes").filter(|&n| n >= 1).or_else(|| num("--max-batch")).unwrap_or(DEFAULT_LANES).max(1);
     (asked.min(MAX_LANES), asked)
 }
 
@@ -45,8 +47,10 @@ pub fn head_draft_dir(args: &[String], model_dir: &str) -> Option<String> {
 /// The speculative configuration from the head's argv: `--spec-source dspark|none` (default dspark when the
 /// drafter dir exists), `--draft-dir <dir>` (default: `Naive-N0.5-Flash-FP8-Draft` next to the pack), `--spec-block B`.
 pub fn spec_cfg(args: &[String], model_dir: &str) -> Option<SpecCfg> {
-    let src = crate::arg_value(args, "--spec-source").unwrap_or("dspark");
+    let explicit_src = crate::arg_value(args, "--spec-source");
+    let src = explicit_src.unwrap_or("dspark");
     if src == "none" || src == "off" { return None; }
+    if matches!(crate::arg_value(args, "--mtp"), Some("off" | "0" | "false" | "none")) { return None; }
     let default_dir = std::path::Path::new(model_dir.trim_end_matches('/')).parent().map(|p| p.join("Naive-N0.5-Flash-FP8-Draft"));
     // `--draft-dir` is the head's path; a node rank (work item B: it loads its shard of the drafter) may not have
     // that path (the model reaches the node through the head's sync cache), so a path that does not exist on
@@ -59,6 +63,10 @@ pub fn spec_cfg(args: &[String], model_dir: &str) -> Option<SpecCfg> {
         (Some(e), None) => Some(e),
         (None, d) => d,
     };
+    let world = crate::parse_tp_world(args).unwrap_or(1);
+    if draft_dir.is_none() && explicit_src.is_none() && world == 1 {
+        return None;
+    }
     let block: usize = crate::arg_value(args, "--spec-block").and_then(|s| s.parse().ok()).unwrap_or(SPEC_BLOCK);
     // `--spec-conf T`: verify the longest prefix of drafts whose confidence head says >= T (0 = always the
     // whole block, the pre-adaptive behaviour). The drafter ships a trained confidence head for exactly this.
@@ -67,7 +75,6 @@ pub fn spec_cfg(args: &[String], model_dir: &str) -> Option<SpecCfg> {
     // prose 58.7/53.4/49.5 tok/s vs 54.8/47.1/46.5 at the old defaults (0.25, 0.8/1.1) and the C-code cell 74.3/75.9 vs
     // 73.4/65.1/63.0; conf alone (0.45 / 0.6) and the guard alone were each in between. Topology-aware: world 4 takes
     // the swept values; TP2 / world 1 keep the earlier calibration until swept. The flags override either.
-    let world = crate::arg_value(args, "--tp").and_then(|s| s.parse::<usize>().ok()).unwrap_or(1);
     // TP2 (2026-10-20 sweep at TP2 .13+.14, build 46d2bb3b, production sampling, seed 100, prose x3 / C x2): conf 0.45 alone
     // wins (prose 40.0/36.9/37.6 vs 33.2/33.2/36.1 tok/s at the old defaults, C 60.2/36.9 vs 56.6/33.9); the lower guard
     // alone does nothing there (34.7/34.1/36.5) and conf + guard is within noise of conf alone (37.4/37.6/37.3, C

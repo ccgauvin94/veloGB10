@@ -21,7 +21,7 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     pub fn load_spec_lanes(dev: Arc<CudaDevice>, pack: &NaivePack, shard: Shard, max_pos: usize, n_layers: usize, head: bool, chunk: usize,
                            spec: Option<&SpecCfg>, lanes: usize) -> Result<Engine> {
-        ensure!((1..=4).contains(&lanes), "--naive-lanes {lanes} (1..=4)");
+        ensure!((1..=MAX_LANES).contains(&lanes), "--naive-lanes {lanes} (1..={MAX_LANES})");
         if shard.world > 1 {
             crate::kv_vmm::note_tp_role();
         }
@@ -34,10 +34,13 @@ impl Engine {
         ensure!(chunk + pack.cfg.sliding_window <= SWA_RING, "--prefill-chunk {chunk} + window {} exceeds the SWA ring {SWA_RING}", pack.cfg.sliding_window);
         ensure!(n_layers >= 1 && n_layers <= pack.cfg.num_layers, "--layers {n_layers}");
         if n_layers < pack.cfg.num_layers { println!("[naive-serve] SMOKE configuration: {n_layers} of {} layers — the text is NOT the model's", pack.cfg.num_layers); }
-        let model = GpuModel::load_slice_on(dev.clone(), pack, n_layers, max_pos, SWA_RING, lanes, shard)?;
+        let model = GpuModel::load_slice_on_vmm(dev.clone(), pack, n_layers, max_pos, SWA_RING, lanes, shard, true)?;
         crate::dprintln!("[naive-serve] rank {}/{} shard loaded ({n_layers} layers, max_pos {max_pos}) in {:.1} s", shard.rank, shard.world,
                          t0.elapsed().as_secs_f64());
-        let pf_ws = Ws::new(&dev, ws_bytes(&pack.cfg, chunk, max_pos, 0))?;
+        let pf_ws = Ws::new(&dev, ws_bytes(&pack.cfg, chunk, model.max_pos, 0))?;
+        let m_ws = lanes.min(MAX_ROWS).max(spec.map_or(1, |s| s.block));
+        let step_ws = Ws::new(&dev, ws_bytes(&pack.cfg, m_ws, model.max_pos, 0))?;
+        let own_tab = lanes <= 1;
         let (mut ver, mut hs, mut pf_taps, mut block, mut conf) = (None, None, None, 1usize, 0f32);
         let mut draft_temp: f32 = SPEC_DRAFT_TEMP;
         let mut sharded = false;
@@ -80,8 +83,8 @@ impl Engine {
                                      qbuf: dev.alloc_zeros::<f32>(16 * pack.cfg.vocab_size + 2 * 1024)?,
                                      qstat: dev.alloc_zeros::<f32>(2 * (block - 1))? });
             }
-            for m in 2..block { vers.push(DecodeStep::new_with_taps(&model, m, head, taps.clone())?); }
-            ver = Some(DecodeStep::new_with_taps(&model, block, head, taps.clone())?);
+            for m in 2..block { vers.push(DecodeStep::new_with_taps_ws(&model, m, head, taps.clone(), Some(&step_ws), own_tab)?); }
+            ver = Some(DecodeStep::new_with_taps_ws(&model, block, head, taps.clone(), Some(&step_ws), own_tab)?);
             // work item C: the verify sampler's exchange pattern, identical on every rank (the doorbell sequence must match)
             batched = match sc.sampler.as_str() { "batched" => true, "rows" => false, _ => world > 1 };
             for v in vers.iter_mut() { v.set_batched(batched); }
@@ -95,20 +98,31 @@ impl Engine {
             }
             dec_taps = taps;
         }
-        let mut dec = DecodeStep::new_with_taps(&model, 1, head, dec_taps.clone())?;
-        // G1: one sampler table for every step, and the multi-request steps (each with the drafter's taps, so the
-        // request that owns the drafter context keeps feeding it while it shares a step)
-        let (mut lane_tab, mut lsteps) = (None, Vec::new());
+        let mut dec = DecodeStep::new_with_taps_ws(&model, 1, head, dec_taps.clone(), Some(&step_ws), own_tab)?;
+        // G1: one sampler table for every step, and multi-request steps up to MAX_ROWS (16);
+        // lanes 17..=32 micro-batch via `dec16`/`lsteps_hi` sharing the same `step_ws`.
+        let (mut lane_tab, mut lsteps, mut dec16, mut lsteps_hi) = (None, Vec::new(), None, Vec::new());
         if lanes > 1 {
             let tab = super::decode::LaneTab::new(&model, lanes)?;
             dec.use_lane_tab(&tab);
             for v in vers.iter_mut() { v.use_lane_tab(&tab); }
             if let Some(v) = ver.as_mut() { v.use_lane_tab(&tab); }
-            for m in 2..=lanes {
-                let mut st = DecodeStep::new_with_taps(&model, m, head, dec_taps.clone())?;
+            for m in 2..=lanes.min(MAX_ROWS) {
+                let mut st = DecodeStep::new_with_taps_ws(&model, m, head, dec_taps.clone(), Some(&step_ws), false)?;
                 st.use_lane_tab(&tab);
                 st.set_multilane(true);
                 lsteps.push(st);
+            }
+            if lanes > MAX_ROWS {
+                let mut d16 = DecodeStep::new_with_taps_ws(&model, 1, head, dec_taps.clone(), Some(&step_ws), false)?;
+                d16.use_lane_tab_at(&tab, MAX_ROWS);
+                dec16 = Some(d16);
+                for m in 2..=(lanes - MAX_ROWS) {
+                    let mut st = DecodeStep::new_with_taps_ws(&model, m, head, dec_taps.clone(), Some(&step_ws), false)?;
+                    st.use_lane_tab_at(&tab, MAX_ROWS);
+                    st.set_multilane(true);
+                    lsteps_hi.push(st);
+                }
             }
             lane_tab = Some(tab);
         }
@@ -130,13 +144,13 @@ impl Engine {
         dev.synchronize()?;
         Ok(Engine { model, max_pos, pf_ws, dec, chunk, ver, vers, spec: hs, pf_taps, xd, block, conf, draft_temp, last_width: 0, guard,
                     sp_cur: SampleParams::GREEDY, seed_cur: 0, smp_round: 0, smp_fallbacks: 0, smp_nolist: 0, sharded, batched, node_drafts: None, draft_secs: 0.0, draft_onehot: true,
-                    lanes, lane_tab, lsteps, pfx: Vec::new(), pfx_pool: crate::prefix_pool::Pool::new(0), lane_ctx, ctx_live: None, spec_id: u64::MAX, slots_cur: Vec::new() })
+                    lanes, lane_tab, lsteps, dec16, lsteps_hi, pfx: Vec::new(), pfx_pool: crate::prefix_pool::Pool::new(0), lane_ctx, ctx_live: None, spec_id: u64::MAX, slots_cur: Vec::new() })
     }
 
     /// Prefix reuse: allocate the snapshot buffers (`--prefix-cache on`), one set per KV slot (one per lane).
     pub fn enable_prefix(&mut self) -> Result<()> {
         let dev = self.model.dev.clone();
-        let (w, hd, vd) = (self.model.cfg.sliding_window, self.model.cfg.head_dim, self.model.cfg.v_head_dim);
+        let (w, hd, vd) = (self.model.cfg.sliding_window, self.model.kv_k_u16(), self.model.kv_v_u16());
         let mut sets = Vec::new();
         for _ in 0..self.model.n_slots {
             let mut swa = Vec::new();
@@ -194,6 +208,133 @@ impl Engine {
         }
     }
 
+    /// Boot digest of the shared CUDA VMM pool (`0` when `--kv-pool off`).
+    pub fn vmm_boot_digest(&self) -> u64 {
+        self.model.vmm_pool.as_ref().map_or(0, |p| p.boot_digest())
+    }
+
+    /// Execute lockstep VMM prepare on this rank (evict idle `victims`, privatize `slot` past `keep`, ensure mapped through `want`).
+    pub fn vmm_prepare_local(&mut self, slot: usize, keep: usize, want: usize, victims: &[usize]) -> Result<()> {
+        let Some(pool) = self.model.vmm_pool.as_ref().filter(|p| p.is_lazy()) else {
+            return Ok(());
+        };
+        let st = self.model.stream.stream;
+        for &v in victims {
+            pool.truncate(v, 0, st)?;
+            if let Some(ps) = self.pfx.get_mut(v) {
+                ps.toks = None;
+                ps.dr_ok = false;
+            }
+            crate::kv_vmm::EVICTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let want_c = want.min(self.model.max_pos);
+        pool.privatize_past(slot, keep, st)?;
+        pool.ensure(slot, want_c)?;
+        Ok(())
+    }
+
+    /// Lockstep solo (`lanes == 1`) VMM decode headroom check: returns `Ok(false)` if pool cannot grow (caller ends with `length`).
+    pub fn vmm_ensure_solo(&mut self, keep: usize, want: usize) -> Result<bool> {
+        let Some(pool) = self.model.vmm_pool.as_ref().filter(|p| p.is_lazy()) else {
+            return Ok(true);
+        };
+        let want_c = want.min(self.model.max_pos);
+        let need_grow = pool.mapped_rows(0) < pool.extent_rows(want_c);
+        let need_cow = pool.needs_privatize(0, keep).unwrap_or(false);
+        if !need_grow && !need_cow {
+            return Ok(true);
+        }
+        let need = pool
+            .net_pages_needed(0, want_c, keep)
+            .unwrap_or(0)
+            .max(pool.cow_pages_needed(0, keep).unwrap_or(0));
+        if need > pool.free_pages() {
+            crate::kv_vmm::LENGTH_ENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(false);
+        }
+        let st = self.model.stream.stream;
+        pool.privatize_past(0, keep, st)?;
+        pool.ensure(0, want_c)?;
+        Ok(true)
+    }
+
+    /// Execute lockstep zero-copy active-lane / warm-idle `/btw` VMM fork (`src -> dst` at `reuse` tokens):
+    /// aliases all 9 DSA layers' `kc`/`vc`/`kq` 2 MiB pages with hardware `PROT_READ`, copies tiny `ks` sidecar
+    /// (`reuse * 4 B`) and clones `self.pfx[src]` (`swa` + `dr` rings + `toks`) into `self.pfx[dst]`.
+    pub fn vmm_fork_local(&mut self, src: usize, dst: usize, reuse: usize, want: usize, victims: &[usize]) -> Result<()> {
+        let st = self.model.stream.stream;
+        if let Some(pool) = self.model.vmm_pool.as_ref().filter(|p| p.is_lazy()) {
+            for &v in victims {
+                pool.truncate(v, 0, st)?;
+                if let Some(ps) = self.pfx.get_mut(v) {
+                    ps.toks = None;
+                    ps.dr_ok = false;
+                }
+                crate::kv_vmm::EVICTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let want_c = want.min(self.model.max_pos);
+            let plan = pool.alias_fork(src, dst, reuse, st)?;
+            if let Err(e) = pool.ensure(dst, want_c) {
+                pool.alias_rollback(dst, &plan, st);
+                return Err(e);
+            }
+            pool.copy_fork_tail(&plan, st)?;
+            pool.note_fork();
+            if self.model.shard.rank == 0 {
+                crate::drprintln!(
+                    "[kv-vmm] active-lane fork (naive): slot {src} -> {dst}, reuse {reuse} tokens, \
+                     {} pages aliased, {:.1} MiB tail copied",
+                    plan.shared_pages(),
+                    plan.copy_bytes() as f64 / (1024.0 * 1024.0)
+                );
+            }
+        }
+        // Copy tiny `ks` indexer-scale sidecars (`reuse * 4 B` per DSA layer).
+        let cp = |d: u64, s: u64, bytes: usize| -> Result<()> {
+            if bytes == 0 { return Ok(()); }
+            unsafe { cudarc::driver::result::memcpy_dtod_async(d, s, bytes, st) }
+                .map_err(|e| anyhow::anyhow!("naive vmm_fork copy: {e:?}"))
+        };
+        if reuse > 0 {
+            for l in &self.model.layers {
+                if l.kind != super::config::AttnKind::Dsa { continue; }
+                if let Some(ix) = &l.idx {
+                    let ks_src = dptr(&ix.ks) + (src * self.model.max_pos * 4) as u64;
+                    let ks_dst = dptr(&ix.ks) + (dst * self.model.max_pos * 4) as u64;
+                    cp(ks_dst, ks_src, reuse * 4)?;
+                }
+            }
+        }
+        // Clone resident `PrefixSnap` (`swa` + `dr` rings + `toks`/`dr_ok`) from `src` to `dst` so
+        // `prefill_resume(dst, prompt, reuse, ...)` hits `slot_matches == true` and restores SWA+drafter rings!
+        if self.pfx_on() && src < self.pfx.len() && dst < self.pfx.len() && src != dst {
+            let swa_pairs: Vec<(u64, u64, usize)> = self.pfx[src]
+                .swa
+                .iter()
+                .zip(&self.pfx[dst].swa)
+                .flat_map(|((_, sk, sv), (_, dk, dv))| [
+                    (dptr(dk), dptr(sk), cudarc::driver::DeviceSlice::len(sk) * 2),
+                    (dptr(dv), dptr(sv), cudarc::driver::DeviceSlice::len(sv) * 2),
+                ])
+                .collect();
+            let dr_pairs: Vec<(u64, u64, usize)> = self.pfx[src]
+                .dr
+                .iter()
+                .zip(&self.pfx[dst].dr)
+                .flat_map(|((sk, sv), (dk, dv))| [
+                    (dptr(dk), dptr(sk), cudarc::driver::DeviceSlice::len(sk) * 2),
+                    (dptr(dv), dptr(sv), cudarc::driver::DeviceSlice::len(sv) * 2),
+                ])
+                .collect();
+            for (d, s, b) in swa_pairs.into_iter().chain(dr_pairs) {
+                cp(d, s, b)?;
+            }
+            self.pfx[dst].toks = self.pfx[src].toks.clone();
+            self.pfx[dst].dr_ok = self.pfx[src].dr_ok;
+        }
+        Ok(())
+    }
+
     /// Archive `slot`'s resident snapshot (`swa` + `dr` + full-attention K/V/indexer rows `[0..at)`)
     /// into `self.pfx_pool` before `slot` is overwritten by another prompt.
     fn archive_slot_to_pool(&mut self, slot: usize) -> Result<()> {
@@ -207,15 +348,30 @@ impl Engine {
         if at == 0 || self.pfx_pool.contains(&toks) {
             return Ok(());
         }
+        if let Some(pool) = self.model.vmm_pool.as_ref().filter(|p| p.is_lazy()) {
+            if pool.mapped_rows(slot) < at {
+                return Ok(());
+            }
+        }
         let dev = self.model.dev.clone();
         let s = self.model.stream.stream;
-        let (hd, vd, ihd) = (self.model.cfg.head_dim, self.model.cfg.v_head_dim, self.model.cfg.index_head_dim);
+        let (hd, vd, ihd) = (self.model.kv_k_u16(), self.model.kv_v_u16(), self.model.cfg.index_head_dim);
         let cp = |dst: u64, src: u64, bytes: usize| -> Result<()> {
             if bytes == 0 { return Ok(()); }
             unsafe { cudarc::driver::result::memcpy_dtod_async(dst, src, bytes, s) }
                 .map_err(|e| anyhow::anyhow!("prefix pool archive copy: {e:?}"))
         };
-        // Estimate exact device bytes before allocating so PFXPOOL3 `make_room` can refuse cheaply.
+        // PFXPOOL2: share leading DSA full-attention + indexer rows `[0..row_start)` from deepest cached parent.
+        let parent_cand: Option<(u64, usize)> = self
+            .pfx_pool
+            .best_parent_by_prefix(&toks, crate::prefix_pool::PFXPOOL2_MAX_DEPTH, |_| true)
+            .and_then(|(pi, plen)| {
+                (plen >= 64 && plen < at).then(|| (self.pfx_pool.get(pi).unwrap().id, plen))
+            });
+        let row_start = parent_cand.map_or(0, |(_, r)| r);
+        let keep_parent = parent_cand.map(|(pid, _)| pid);
+        let n_rows = at - row_start;
+        // Estimate exact device bytes before allocating so PFXPOOL3 `make_room_keeping` can refuse cheaply.
         let mut est: u64 = 0;
         for (_, ks, vs) in &self.pfx[slot].swa {
             est += ((cudarc::driver::DeviceSlice::len(ks) + cudarc::driver::DeviceSlice::len(vs)) * 2) as u64;
@@ -225,13 +381,13 @@ impl Engine {
         }
         for l in &self.model.layers {
             if l.kind != super::config::AttnKind::Dsa { continue; }
-            est += (l.kv_l * at * (hd + vd) * 2) as u64;
+            est += (l.kv_l * n_rows * (hd + vd) * 2) as u64;
             if l.idx.is_some() {
-                est += (at * (ihd + 4)) as u64;
+                est += (n_rows * (ihd + 4)) as u64;
             }
         }
         est = est.max(1);
-        if self.pfx_pool.make_room(est, at).is_none() {
+        if self.pfx_pool.make_room_keeping(est, at, keep_parent).is_none() {
             return Ok(());
         }
         let mut swa = Vec::with_capacity(self.pfx[slot].swa.len());
@@ -258,21 +414,33 @@ impl Engine {
         for (li, l) in self.model.layers.iter().enumerate() {
             if l.kind != super::config::AttnKind::Dsa { continue; }
             ensure!(at <= l.slots, "archive_slot_to_pool: at {at} > slots {}", l.slots);
-            let kd = dev.alloc_zeros::<u16>(l.kv_l * at * hd)?;
-            let vd_b = dev.alloc_zeros::<u16>(l.kv_l * at * vd)?;
+            let kd = dev.alloc_zeros::<u16>((l.kv_l * n_rows * hd).max(1))?;
+            let vd_b = dev.alloc_zeros::<u16>((l.kv_l * n_rows * vd).max(1))?;
             let kc_base = dptr(&l.kc) + ((slot * l.kv_l * l.slots * hd) * 2) as u64;
             let vc_base = dptr(&l.vc) + ((slot * l.kv_l * l.slots * vd) * 2) as u64;
-            for kh in 0..l.kv_l {
-                cp(dptr(&kd) + (kh * at * hd * 2) as u64, kc_base + (kh * l.slots * hd * 2) as u64, at * hd * 2)?;
-                cp(dptr(&vd_b) + (kh * at * vd * 2) as u64, vc_base + (kh * l.slots * vd * 2) as u64, at * vd * 2)?;
+            if n_rows > 0 {
+                for kh in 0..l.kv_l {
+                    cp(
+                        dptr(&kd) + (kh * n_rows * hd * 2) as u64,
+                        kc_base + ((kh * l.slots + row_start) * hd * 2) as u64,
+                        n_rows * hd * 2,
+                    )?;
+                    cp(
+                        dptr(&vd_b) + (kh * n_rows * vd * 2) as u64,
+                        vc_base + ((kh * l.slots + row_start) * vd * 2) as u64,
+                        n_rows * vd * 2,
+                    )?;
+                }
             }
             let idx_snap = if let Some(ix) = &l.idx {
-                let kq_d = dev.alloc_zeros::<u8>(at * ihd)?;
-                let ks_d = dev.alloc_zeros::<f32>(at)?;
-                let kq_src = dptr(&ix.kq) + (slot * self.max_pos * ihd) as u64;
-                let ks_src = dptr(&ix.ks) + (slot * self.max_pos * 4) as u64;
-                cp(dptr(&kq_d), kq_src, at * ihd)?;
-                cp(dptr(&ks_d), ks_src, at * 4)?;
+                let kq_d = dev.alloc_zeros::<u8>((n_rows * ihd).max(1))?;
+                let ks_d = dev.alloc_zeros::<f32>(n_rows.max(1))?;
+                if n_rows > 0 {
+                    let kq_src = dptr(&ix.kq) + ((slot * self.model.max_pos + row_start) * ihd) as u64;
+                    let ks_src = dptr(&ix.ks) + ((slot * self.model.max_pos + row_start) * 4) as u64;
+                    cp(dptr(&kq_d), kq_src, n_rows * ihd)?;
+                    cp(dptr(&ks_d), ks_src, n_rows * 4)?;
+                }
                 Some((kq_d, ks_d))
             } else {
                 None
@@ -280,46 +448,78 @@ impl Engine {
             full.push((li, kd, vd_b, idx_snap));
         }
         let dr_ok = self.pfx[slot].dr_ok;
-        self.pfx_pool.insert(toks, est, NaivePoolSnap { at, dr_ok, swa, full, dr, bytes: est });
+        let _ = self.pfx_pool.insert_marked(
+            toks,
+            est,
+            NaivePoolSnap { row_start, at, dr_ok, swa, full, dr, bytes: est },
+            Vec::new(),
+            parent_cand,
+            vec![(at, 0)],
+        );
         Ok(())
     }
 
-    /// Restore a pooled entry matching `prompt[..reuse]` into `slot` (full-attention K/V/indexer + SWA + drafter).
+    /// Restore a pooled entry matching `prompt[..reuse]` into `slot` (`PFXPOOL2` ancestor-to-leaf full-attention K/V/indexer + leaf SWA + drafter).
     fn restore_from_pool(&mut self, slot: usize, prompt: &[u32], reuse: usize, dr: bool) -> Result<bool> {
         let Some((idx, _)) = self.pfx_pool.lookup_matching(prompt, reuse, |ps| ps.at == reuse && (!dr || ps.dr_ok)) else {
             return Ok(false);
         };
         self.pfx_pool.touch(idx);
         let s = self.model.stream.stream;
-        let (hd, vd, ihd) = (self.model.cfg.head_dim, self.model.cfg.v_head_dim, self.model.cfg.index_head_dim);
+        let (hd, vd, ihd) = (self.model.kv_k_u16(), self.model.kv_v_u16(), self.model.cfg.index_head_dim);
         let cp = |dst: u64, src: u64, bytes: usize| -> Result<()> {
             if bytes == 0 { return Ok(()); }
             unsafe { cudarc::driver::result::memcpy_dtod_async(dst, src, bytes, s) }
                 .map_err(|e| anyhow::anyhow!("prefix pool restore copy: {e:?}"))
         };
+        let mut raw_parts = self
+            .pfx_pool
+            .row_parts(idx, reuse)
+            .unwrap_or_else(|| vec![(idx, 0, reuse)]);
+        raw_parts.reverse();
+        // Restore full-attention K/V and indexer rows [0..reuse) from ancestor chain -> leaf into `slot`.
+        for &(pi, lo, hi) in &raw_parts {
+            if hi <= lo { continue; }
+            let part = &self.pfx_pool.get(pi).unwrap().buf;
+            let rel = lo - part.row_start;
+            let n_rows = hi - lo;
+            let part_rows = part.at - part.row_start;
+            for (li, kd, vd_b, idx_snap) in &part.full {
+                let l = &self.model.layers[*li];
+                let kc_base = dptr(&l.kc) + ((slot * l.kv_l * l.slots * hd) * 2) as u64;
+                let vc_base = dptr(&l.vc) + ((slot * l.kv_l * l.slots * vd) * 2) as u64;
+                for kh in 0..l.kv_l {
+                    cp(
+                        kc_base + ((kh * l.slots + lo) * hd * 2) as u64,
+                        dptr(kd) + ((kh * part_rows + rel) * hd * 2) as u64,
+                        n_rows * hd * 2,
+                    )?;
+                    cp(
+                        vc_base + ((kh * l.slots + lo) * vd * 2) as u64,
+                        dptr(vd_b) + ((kh * part_rows + rel) * vd * 2) as u64,
+                        n_rows * vd * 2,
+                    )?;
+                }
+                if let (Some((kq_s, ks_s)), Some(ix)) = (idx_snap, &l.idx) {
+                    let kq_dst = dptr(&ix.kq) + ((slot * self.model.max_pos + lo) * ihd) as u64;
+                    let ks_dst = dptr(&ix.ks) + ((slot * self.model.max_pos + lo) * 4) as u64;
+                    cp(kq_dst, dptr(kq_s) + (rel * ihd) as u64, n_rows * ihd)?;
+                    cp(ks_dst, dptr(ks_s) + (rel * 4) as u64, n_rows * 4)?;
+                }
+            }
+        }
         let entry = self.pfx_pool.get(idx).unwrap();
         let ps = &entry.buf;
         let at = ps.at;
-        // Restore full-attention K/V and indexer rows [0..at) into `slot`.
-        for (li, kd, vd_b, idx_snap) in &ps.full {
-            let l = &self.model.layers[*li];
-            let kc_base = dptr(&l.kc) + ((slot * l.kv_l * l.slots * hd) * 2) as u64;
-            let vc_base = dptr(&l.vc) + ((slot * l.kv_l * l.slots * vd) * 2) as u64;
-            for kh in 0..l.kv_l {
-                cp(kc_base + (kh * l.slots * hd * 2) as u64, dptr(kd) + (kh * at * hd * 2) as u64, at * hd * 2)?;
-                cp(vc_base + (kh * l.slots * vd * 2) as u64, dptr(vd_b) + (kh * at * vd * 2) as u64, at * vd * 2)?;
-            }
-            if let (Some((kq_s, ks_s)), Some(ix)) = (idx_snap, &l.idx) {
-                let kq_dst = dptr(&ix.kq) + (slot * self.max_pos * ihd) as u64;
-                let ks_dst = dptr(&ix.ks) + (slot * self.max_pos * 4) as u64;
-                cp(kq_dst, dptr(kq_s), at * ihd)?;
-                cp(ks_dst, dptr(ks_s), at * 4)?;
-            }
-        }
         // Populate slot's resident `PrefixSnap` (`swa` + `dr`) so `prefix_copy(slot, reuse, false, dr)` restores rings identically.
         for ((_, dst_k, dst_v), (_, src_k, src_v)) in self.pfx[slot].swa.iter().zip(&ps.swa) {
             cp(dptr(dst_k), dptr(src_k), cudarc::driver::DeviceSlice::len(src_k) * 2)?;
             cp(dptr(dst_v), dptr(src_v), cudarc::driver::DeviceSlice::len(src_v) * 2)?;
+        }
+        if at > 0 {
+            if let Some(hs) = self.spec.as_ref() {
+                hs.drafter.mark_hidraft_incomplete(slot);
+            }
         }
         for ((dst_k, dst_v), (src_k, src_v)) in self.pfx[slot].dr.iter().zip(&ps.dr) {
             cp(dptr(dst_k), dptr(src_k), cudarc::driver::DeviceSlice::len(src_k) * 2)?;
@@ -374,7 +574,7 @@ impl Engine {
     /// layer's entries of [at - window, at) (per kv head, one or two runs of the ring) and the drafter's whole rings.
     fn prefix_copy(&self, slot: usize, at: usize, to_snap: bool, drafter: bool) -> Result<()> {
         let s = self.model.stream.stream;
-        let (w, hd, vd) = (self.model.cfg.sliding_window, self.model.cfg.head_dim, self.model.cfg.v_head_dim);
+        let (w, hd, vd) = (self.model.cfg.sliding_window, self.model.kv_k_u16(), self.model.kv_v_u16());
         ensure!(at >= w, "prefix snapshot at {at} < window {w}");
         let cp = |dst: u64, src: u64, bytes: usize| -> Result<()> {
             unsafe { cudarc::driver::result::memcpy_dtod_async(dst, src, bytes, s) }.map_err(|e| anyhow::anyhow!("prefix snapshot copy: {e:?}"))
@@ -480,6 +680,8 @@ impl Engine {
             let taps = self.dec.tap_view(&self.model);
             hs.ws.reset();
             hs.drafter.append_context_serve(&self.model.stream, &mut hs.ws, &taps, 1, pos, self.model.tp.as_ref())?;
+            let ln = self.ctx_live.unwrap_or(0);
+            hs.drafter.commit_hidraft_scores(&self.model.stream, &self.model, ln, &[0])?;
         }
         Ok(r)
     }
@@ -606,6 +808,9 @@ impl Engine {
         if let Some(hs) = self.spec.as_mut() {
             hs.ws.reset();
             hs.drafter.append_context_serve(&self.model.stream, &mut hs.ws, &taps, a + 1, pos, self.model.tp.as_ref())?;
+            let ln = self.ctx_live.unwrap_or(0);
+            let cols: Vec<i32> = (0..=(a as i32)).collect();
+            hs.drafter.commit_hidraft_scores(&self.model.stream, &self.model, ln, &cols)?;
         }
         Ok((committed, a, cancel))
     }
@@ -671,10 +876,18 @@ impl Engine {
     /// Record the decode graph (after the TP transport is attached: the reduces are in the graph).
     pub fn arm(&mut self) -> Result<()> {
         let t0 = std::time::Instant::now();
+        if let Some(hs) = self.spec.as_ref() {
+            hs.drafter.init_hidraft(self.lanes.max(1), self.model.max_pos)?;
+            if hs.drafter.has_hidraft() {
+                self.model.ensure_hidraft()?;
+            }
+        }
         self.dec.capture(&self.model)?;
         for v in self.vers.iter_mut() { v.capture(&self.model)?; }
         if let Some(v) = self.ver.as_mut() { v.capture(&self.model)?; }
         for v in self.lsteps.iter_mut() { v.capture(&self.model)?; }
+        if let Some(d) = self.dec16.as_mut() { d.capture(&self.model)?; }
+        for v in self.lsteps_hi.iter_mut() { v.capture(&self.model)?; }
         if let Some(hs) = self.spec.as_mut() {
             let n = self.block - 1;
             let model = &self.model;
@@ -719,49 +932,104 @@ impl Engine {
         Ok(())
     }
 
-    /// Stage JSON-schema allowed-token bitsets for `masks.len()` active lanes (fast no-op when all `None`).
-    pub fn set_schema_masks(&mut self, masks: &[Option<std::sync::Arc<Vec<u32>>>]) -> Result<()> {
+    fn step_for(&self, lane_off: usize, m: usize) -> &DecodeStep {
+        if lane_off >= MAX_ROWS {
+            if m <= 1 { self.dec16.as_ref().expect("dec16") } else { &self.lsteps_hi[m - 2] }
+        } else if m <= 1 {
+            &self.dec
+        } else {
+            &self.lsteps[m - 2]
+        }
+    }
+
+    /// Stage JSON-schema allowed-token bitsets for `masks.len()` active lanes in the step starting at `lane_off`.
+    pub fn set_schema_masks_at(&mut self, lane_off: usize, masks: &[Option<std::sync::Arc<Vec<u32>>>]) -> Result<()> {
         let m = masks.len();
-        if m <= 1 {
-            let bits = masks.first().and_then(|o| o.as_deref()).map(|v| v.as_slice());
-            self.dec.set_vmask_row(&self.model, 0, bits)?;
-        } else if m - 2 < self.lsteps.len() {
-            for (j, mo) in masks.iter().enumerate() {
-                self.lsteps[m - 2].set_vmask_row(&self.model, j, mo.as_deref().map(|v| v.as_slice()))?;
-            }
+        if m == 0 { return Ok(()); }
+        ensure!(m <= MAX_ROWS && lane_off + m <= self.lanes.max(1), "set_schema_masks_at: off={lane_off} m={m} lanes={}", self.lanes);
+        let st: &mut DecodeStep = if lane_off >= MAX_ROWS {
+            if m <= 1 { self.dec16.as_mut().expect("dec16") } else { &mut self.lsteps_hi[m - 2] }
+        } else if m <= 1 {
+            &mut self.dec
+        } else {
+            &mut self.lsteps[m - 2]
+        };
+        for (j, mo) in masks.iter().enumerate() {
+            st.set_vmask_row(&self.model, j, mo.as_deref().map(|v| v.as_slice()))?;
         }
         Ok(())
     }
 
-    /// G1: one multi-request step over `ids`/`pos` (row j = lane j, KV slot `slots[j]`) -> each lane's token.
-    /// `owner`: the lane whose request owns the drafter context; its row's taps are appended to that context
-    /// (every rank that runs the drafter does the same), so the request can speculate again when it is alone.
-    pub fn step_lanes(&mut self, ids: &[u32], pos: &[usize], slots: &[usize], owner: Option<usize>) -> Result<Vec<u32>> {
+    /// Stage JSON-schema allowed-token bitsets for `masks.len()` active lanes (<= `MAX_ROWS`).
+    pub fn set_schema_masks(&mut self, masks: &[Option<std::sync::Arc<Vec<u32>>>]) -> Result<()> {
+        if masks.len() <= MAX_ROWS {
+            return self.set_schema_masks_at(0, masks);
+        }
+        Ok(())
+    }
+
+    /// Execute one `<= MAX_ROWS (16)` micro-batch starting at logical `LaneTab` offset `lane_off`.
+    pub fn step_lanes_chunk(&mut self, lane_off: usize, ids: &[u32], pos: &[usize], slots: &[usize], owner: Option<usize>) -> Result<Vec<u32>> {
         let m = ids.len();
-        ensure!(m >= 1 && m <= self.lanes && pos.len() == m && slots.len() == m, "lane step: {m} rows of {} lanes", self.lanes);
+        ensure!(m >= 1 && m <= MAX_ROWS && lane_off + m <= self.lanes && pos.len() == m && slots.len() == m,
+                "lane chunk: off={lane_off} m={m} of {} lanes", self.lanes);
         self.set_slots(slots)?;
-        let toks = if m == 1 { vec![self.dec.step(&self.model, ids, pos)?.0] } else { self.lsteps[m - 2].step_lanes(&self.model, ids, pos)? };
+        let model = &self.model;
+        let toks = if m == 1 {
+            let st: &mut DecodeStep = if lane_off >= MAX_ROWS {
+                self.dec16.as_mut().expect("dec16")
+            } else {
+                &mut self.dec
+            };
+            vec![st.step(model, ids, pos)?.0]
+        } else {
+            let st: &mut DecodeStep = if lane_off >= MAX_ROWS {
+                &mut self.lsteps_hi[m - 2]
+            } else {
+                &mut self.lsteps[m - 2]
+            };
+            st.step_lanes(model, ids, pos)?
+        };
         if self.per_lane_ctx() && self.spec.is_some() {
             // every lane's row into ITS context (the same appends on every rank that runs the drafter)
             let h = self.model.cfg.hidden_size;
             for j in 0..m {
-                self.ctx_make_live(j)?;
-                let st: &DecodeStep = if m == 1 { &self.dec } else { &self.lsteps[m - 2] };
-                let taps: Vec<(u64, usize)> = st.tap_view(&self.model).iter().map(|(a, p)| (a + (j * h * 4) as u64, *p)).collect();
+                let lane_idx = lane_off + j;
+                self.ctx_make_live(lane_idx)?;
+                let taps: Vec<(u64, usize)> = self.step_for(lane_off, m).tap_view(&self.model).iter().map(|(a, p)| (a + (j * h * 4) as u64, *p)).collect();
                 let hs = self.spec.as_mut().unwrap();
                 hs.ws.reset();
                 hs.drafter.append_context_serve(&self.model.stream, &mut hs.ws, &taps, 1, pos[j], self.model.tp.as_ref())?;
+                hs.drafter.commit_hidraft_scores(&self.model.stream, &self.model, lane_idx, &[j as i32])?;
             }
             return Ok(toks);
         }
-        if let (Some(j), Some(hs)) = (owner, self.spec.as_mut()) {
-            let st: &DecodeStep = if m == 1 { &self.dec } else { &self.lsteps[m - 2] };
+        if let (Some(j), Some(_)) = (owner, self.spec.as_ref()) {
             let h = self.model.cfg.hidden_size;
-            let taps: Vec<(u64, usize)> = st.tap_view(&self.model).iter().map(|(a, p)| (a + (j * h * 4) as u64, *p)).collect();
+            let taps: Vec<(u64, usize)> = self.step_for(lane_off, m).tap_view(&self.model).iter().map(|(a, p)| (a + (j * h * 4) as u64, *p)).collect();
+            let hs = self.spec.as_mut().unwrap();
             hs.ws.reset();
             hs.drafter.append_context_serve(&self.model.stream, &mut hs.ws, &taps, 1, pos[j], self.model.tp.as_ref())?;
+            let ln = self.ctx_live.unwrap_or(0);
+            hs.drafter.commit_hidraft_scores(&self.model.stream, &self.model, ln, &[j as i32])?;
         }
         Ok(toks)
+    }
+
+    /// G1: one multi-request step over `ids`/`pos` (chunked by `MAX_ROWS = 16` when active > 16).
+    pub fn step_lanes(&mut self, ids: &[u32], pos: &[usize], slots: &[usize], owner: Option<usize>) -> Result<Vec<u32>> {
+        let m = ids.len();
+        ensure!(m >= 1 && m <= self.lanes && pos.len() == m && slots.len() == m, "lane step: {m} rows of {} lanes", self.lanes);
+        if m <= MAX_ROWS {
+            return self.step_lanes_chunk(0, ids, pos, slots, owner);
+        }
+        let mut out = Vec::with_capacity(m);
+        for base in (0..m).step_by(MAX_ROWS) {
+            let end = (base + MAX_ROWS).min(m);
+            let chunk_owner = owner.and_then(|o| (o >= base && o < end).then_some(o - base));
+            out.extend(self.step_lanes_chunk(base, &ids[base..end], &pos[base..end], &slots[base..end], chunk_owner)?);
+        }
+        Ok(out)
     }
 
     /// G1: every lane keeps its own drafter context (`lane_ctx`).
@@ -786,6 +1054,9 @@ impl Engine {
         if let Some(k) = self.ctx_live.take() { self.ctx_swap(k)?; }
         self.ctx_swap(j)?;
         self.ctx_live = Some(j);
+        if let Some(hs) = self.spec.as_ref() {
+            hs.drafter.set_hidraft_lane(j);
+        }
         Ok(())
     }
 
@@ -797,6 +1068,9 @@ impl Engine {
             if let Some(k) = self.ctx_live.take() { self.ctx_swap(k)?; }
             self.lane_ctx.swap(from, to);
         }
+        if let Some(hs) = self.spec.as_ref() {
+            hs.drafter.copy_hidraft_lane(&self.model.stream, from, to)?;
+        }
         Ok(())
     }
 
@@ -804,6 +1078,11 @@ impl Engine {
     pub fn prefill_feed(&mut self, ids: &[u32], start: usize, want_logits: bool, feed_drafter: bool) -> Result<Option<u64>> {
         ensure!(!ids.is_empty(), "empty prefill");
         ensure!(start + ids.len() <= self.max_pos, "prompt of {} tokens at {start} exceeds the context ({})", ids.len(), self.max_pos);
+        if feed_drafter && start == 0 {
+            if let Some(hs) = self.spec.as_ref() {
+                hs.drafter.reset_hidraft_lane(self.ctx_live.unwrap_or(0));
+            }
+        }
         let v = self.model.vl; // the logits are this rank's vocabulary SLICE (vocab-parallel head)
         let dev = self.model.dev.clone();
         let mut out = None;
@@ -840,5 +1119,34 @@ impl Engine {
     pub fn decode_step(&mut self, t: u32, pos: usize) -> Result<(u32, bool)> {
         ensure!(pos < self.max_pos, "position {pos} beyond the context ({})", self.max_pos);
         self.dec.step(&self.model, &[t], &[pos])
+    }
+
+    /// Wave D4: Exact full-vocab `T=1.0` logprob for row `row_idx` of a chunk starting at `lane_off`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_row_logprob_at(
+        &self,
+        lane_off: usize,
+        m_chunk: usize,
+        row_idx: usize,
+        lane: usize,
+        sampled_tok: u32,
+        probe_tok: u32,
+        top_n: u8,
+    ) -> Result<crate::request_opts::TokenLogprob> {
+        let st = self.step_for(lane_off, m_chunk);
+        st.compute_row_logprob(&self.model, st.logits_row(&self.model, row_idx), lane, sampled_tok, probe_tok, top_n)
+    }
+
+    /// Wave D4: Exact full-vocab `T=1.0` logprob for row `row_idx` of the most recent single-chunk decode step.
+    pub fn step_row_logprob(
+        &self,
+        m_active: usize,
+        row_idx: usize,
+        lane: usize,
+        sampled_tok: u32,
+        probe_tok: u32,
+        top_n: u8,
+    ) -> Result<crate::request_opts::TokenLogprob> {
+        self.step_row_logprob_at(0, m_active, row_idx, lane, sampled_tok, probe_tok, top_n)
     }
 }

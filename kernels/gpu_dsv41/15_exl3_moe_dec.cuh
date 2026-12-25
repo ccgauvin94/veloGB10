@@ -47,6 +47,7 @@ struct D41xMdArgs {
     int slot, ns, wreg, sms;     // ring slot stride (B), ring slots (>= 3), trellis bytes per slot (A rows follow), SMs
     float* chain;                // PV1 (19_*, stream-K): per-k-block chains of split items [KB][pair][2][inter_ld] / [KB][pair][dim]
     int ow, pad;                 // PF1: 1 = the combine overwrites y (0 + sum)
+    unsigned* dpdl_rdy;          // Decoupled PDL (`2612.16928`): optional [dim/128] per-block ready flags (null = off)
 };
 
 // PF1: the readiness block after the down arrivals in the MoeTable counters: [0, MAXS) the gate/up blocks done per slot,
@@ -741,6 +742,10 @@ __device__ __forceinline__ void d41x_md_body(const D41xMdArgs& a) {
             if (R.flag) {
                 __threadfence();
                 d41x_md_combine<(AR > 16 && KMAX > 5) ? 2 : 3>(a, R, ci.b);   // 2 keeps the K8 32-row instance spill-free
+                if (a.dpdl_rdy) {
+                    __syncthreads();
+                    if (t == 0) d41x_st_rel(a.dpdl_rdy + ci.b, 1u);
+                }
                 if (t == 0) *ctr = 0;
             }
         }

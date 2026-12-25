@@ -157,7 +157,6 @@
             ("unevaluatedProperties", r#"{"type":"object","unevaluatedProperties":false}"#),
             ("unevaluatedItems", r#"{"type":"array","unevaluatedItems":false}"#),
             // unknown keywords are refused just as loudly
-            ("title", r#"{"type":"string","title":"nope"}"#),
             ("x-vendor", r#"{"type":"string","x-vendor":true}"#),
         ];
         for (kw, js) in cases {
@@ -165,6 +164,26 @@
             assert!(e.contains(&format!("'{kw}'")), "error must name '{kw}': {e}");
             assert!(e.contains("not supported"), "error for '{kw}' must say so: {e}");
         }
+        // Standard non-constraining JSON Schema metadata annotations (Pydantic/Zod/OpenAI) ARE accepted.
+        let pydantic = serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "Answer",
+                "strict": true,
+                "schema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "title": "Answer",
+                    "description": "Structured answer object",
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "title": "Name", "description": "Item name", "default": "a", "examples": ["a"]}
+                    },
+                    "required": ["name"],
+                    "additionalProperties": false
+                }
+            }
+        });
+        assert!(compile_response_format(&pydantic).is_ok(), "Pydantic/Zod metadata keywords must be accepted");
         // ... and the message tells the caller what to do instead.
         let e = compile_err(r#"{"type":"string","pattern":"^a$"}"#);
         assert!(e.contains("V1 supports"), "must list the supported keywords: {e}");
@@ -838,4 +857,49 @@
         let none = mask(r#"{"type":"object","properties":{},"additionalProperties":false}"#);
         assert!(ok(&none, "{}"));
         assert!(walk(&none, "{\"").is_none(), "no key can ever be accepted");
+    }
+
+    #[test]
+    fn parallel_root_trie_walk_matches_sequential_bit_for_bit() {
+        // Build a synthetic 8,192-token vocabulary (> 4096 parallel threshold): IDs 0..256 are
+        // single bytes (matching `walk()` helper) followed by multi-byte tokens across many roots.
+        let mut pieces: Vec<(u32, Vec<u8>)> = Vec::with_capacity(8192);
+        for b in 0u32..256 {
+            pieces.push((b, vec![b as u8]));
+        }
+        let mut id = 256u32;
+        for &a in b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\"\\,:{}-[] " {
+            for &b in b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\"\\nrtu,:}-[] " {
+                if pieces.len() >= 8192 {
+                    break;
+                }
+                pieces.push((id, vec![a, b]));
+                id += 1;
+            }
+            if pieces.len() >= 8192 {
+                break;
+            }
+        }
+        let table = VocabTable::build(pieces);
+        let mut sm = mask(r#"{
+            "type": "object",
+            "properties": {
+                "msg": { "type": "string" },
+                "val": { "type": "integer" },
+                "items": { "type": "array", "items": { "type": "string" } }
+            },
+            "required": ["msg"]
+        }"#);
+        sm.set_vocab_table(&table);
+
+        // Verify multiple states including free-string (wide >80 alive root bytes -> parallel path).
+        for prefix in ["", "{", r#"{"msg":""#, r#"{"msg":"hello "#, r#"{"msg":"ok","val":"#, r#"{"msg":"ok","items":["a","#] {
+            let st = walk(&sm, prefix).expect("valid prefix");
+            let par_bits = sm.compute_allowed(st);
+            let stored = sm.machine(st).unwrap();
+            let mut seq_bits = vec![0u32; sm.words];
+            let mut m = (*stored).clone();
+            sm.trie_walk(&mut m, 0, &mut seq_bits);
+            assert_eq!(par_bits, seq_bits, "parallel walk_into diverged from sequential trie_walk at prefix {prefix:?}");
+        }
     }

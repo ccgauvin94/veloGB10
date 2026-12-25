@@ -326,6 +326,15 @@ pub struct ErgoRank {
 }
 
 impl ErgoRank {
+    /// True iff every TP rank in `0..world` owns the exact same number of KV heads
+    /// (required for lockstep `--kv-pool lazy` page tables across ranks).
+    pub fn kv_heads_uniform(cfg: &ErgoConfig, world: usize) -> bool {
+        if world <= 1 {
+            return true;
+        }
+        cfg.num_key_value_heads % world == 0
+    }
+
     pub fn new(rank: usize, world: usize, cfg: &ErgoConfig, layout: ErgoMoeLayout) -> Result<Self> {
         Self::new_for_pack(rank, world, cfg, layout, ErgoPackKind::Tfq5)
     }

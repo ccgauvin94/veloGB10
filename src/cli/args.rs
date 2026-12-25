@@ -49,26 +49,70 @@ pub(crate) fn cli_opts_bridge(args: &[String]) {
     }
     // KV cache format (NVFP4 formats write the kv-* internals; EXL3 formats write kv-cache).
     if let Some(v) = gb10_inference::opt_or_arg(args, "--kv-cache").as_deref() {
-        let (q4, tq, k8v4, k8v8, skv) = (opt!("kv-quant"), opt!("kv-tq"), opt!("kv-k8v4"), opt!("kv-k8v8"), opt!("kv-sealkv"));
+        let (q4, tq, k8v4, k8v8, nvfp4, skv) = (opt!("kv-quant"), opt!("kv-tq"), opt!("kv-k8v4"), opt!("kv-k8v8"), opt!("kv-nvfp4"), opt!("kv-sealkv"));
         match v {
-            "q4" => { opts::set(q4, "1"); opts::unset(tq); opts::unset(k8v4); opts::unset(k8v8); opts::unset(skv); }
-            "tq" => { opts::set(tq, "1"); opts::unset(q4); opts::unset(k8v4); opts::unset(k8v8); opts::unset(skv); }
-            "tq3" => { opts::set(tq, "3"); opts::unset(q4); opts::unset(k8v4); opts::unset(k8v8); opts::unset(skv); }
-            "k8v4" => { opts::set(k8v4, "1"); opts::unset(q4); opts::unset(tq); opts::unset(k8v8); opts::unset(skv); }
-            "k8v8" => { opts::set(k8v8, "1"); opts::unset(q4); opts::unset(tq); opts::unset(k8v4); opts::unset(skv); }
-            "sealkv" | "sealkv-k4v2" => { opts::set(skv, "k4v2"); opts::unset(q4); opts::unset(tq); opts::unset(k8v4); opts::unset(k8v8); }
-            "sealkv-k2v2" => { opts::set(skv, "k2v2"); opts::unset(q4); opts::unset(tq); opts::unset(k8v4); opts::unset(k8v8); }
-            "bf16" => { opts::unset(q4); opts::unset(tq); opts::unset(k8v4); opts::unset(k8v8); opts::unset(skv); }
+            "q4" => { opts::set(q4, "1"); opts::unset(tq); opts::unset(k8v4); opts::unset(k8v8); opts::unset(nvfp4); opts::unset(skv); }
+            "tq" => { opts::set(tq, "1"); opts::unset(q4); opts::unset(k8v4); opts::unset(k8v8); opts::unset(nvfp4); opts::unset(skv); }
+            "tq3" => { opts::set(tq, "3"); opts::unset(q4); opts::unset(k8v4); opts::unset(k8v8); opts::unset(nvfp4); opts::unset(skv); }
+            "k8v4" => { opts::set(k8v4, "1"); opts::unset(q4); opts::unset(tq); opts::unset(k8v8); opts::unset(nvfp4); opts::unset(skv); }
+            "k8v8" => { opts::set(k8v8, "1"); opts::unset(q4); opts::unset(tq); opts::unset(k8v4); opts::unset(nvfp4); opts::unset(skv); }
+            "nvfp4" => {
+                let md = parse_arg(args, "--model-dir");
+                let is_pure_exl3 = md.map_or(false, |d| {
+                    gb10_inference::exl3_serve::is_exl3_pack(d)
+                        && !gb10_inference::gemma4::serve::is_gemma4_pack(d)
+                        && !gb10_inference::glm53::serve::is_glm53_pack(d)
+                        && !gb10_inference::nemochonk::serve::is_nemochonk_pack(d)
+                        && !gb10_inference::hy4::serve::is_hy4_pack(d)
+                        && !gb10_inference::kimi31::serve::is_kimi31_pack(d)
+                        && !gb10_inference::inkling2::serve::is_inkling2_pack(d)
+                        && !gb10_inference::dsv41::serve::is_dsv41_pack(d)
+                        && !gb10_inference::flint::serve::is_flint_pack(d)
+                        && !gb10_inference::muse_glimmer::serve::is_muse_pack(d)
+                        && !gb10_inference::minicpm5::cli::is_minicpm5_pack(d)
+                        && !gb10_inference::ergo::cli::is_ergo_pack(d)
+                        && !gb10_inference::naive::config::NaiveConfig::is_naive_dir(d)
+                });
+                if md.map_or(false, gb10_inference::kimi31::serve::is_kimi31_pack) {
+                    opts::set(opt!("kv-cache"), "nvfp4-mla");
+                } else if md.map_or(false, gb10_inference::dsv41::serve::is_dsv41_pack) {
+                    // dsv41's native KV storage is already fp4+fp8; accept --kv-cache nvfp4 as an alias.
+                    opts::unset(nvfp4);
+                } else if md.map_or(false, |d| {
+                    gb10_inference::ling32::serve::is_ling32_pack(d)
+                        || gb10_inference::gemma4::serve::is_gemma4_pack(d)
+                        || gb10_inference::inkling2::serve::is_inkling2_pack(d)
+                        || gb10_inference::flint::serve::is_flint_pack(d)
+                        || gb10_inference::muse_glimmer::serve::is_muse_pack(d)
+                        || gb10_inference::glm53::serve::is_glm53_pack(d)
+                        || gb10_inference::nemochonk::serve::is_nemochonk_pack(d)
+                        || gb10_inference::hy4::serve::is_hy4_pack(d)
+                        || gb10_inference::naive::config::NaiveConfig::is_naive_dir(d)
+                        || gb10_inference::minicpm5::cli::is_minicpm5_pack(d)
+                        || gb10_inference::ergo::cli::is_ergo_pack(d)
+                }) || is_pure_exl3 {
+                    opts::set(opt!("kv-cache"), "nvfp4");
+                } else {
+                    opts::set(nvfp4, "1"); opts::unset(q4); opts::unset(tq); opts::unset(k8v4); opts::unset(k8v8); opts::unset(skv);
+                }
+            }
+            "sealkv" | "sealkv-k4v2" => { opts::set(skv, "k4v2"); opts::unset(q4); opts::unset(tq); opts::unset(k8v4); opts::unset(k8v8); opts::unset(nvfp4); }
+            "sealkv-k2v2" => { opts::set(skv, "k2v2"); opts::unset(q4); opts::unset(tq); opts::unset(k8v4); opts::unset(k8v8); opts::unset(nvfp4); }
+            "bf16" => { opts::unset(q4); opts::unset(tq); opts::unset(k8v4); opts::unset(k8v8); opts::unset(nvfp4); opts::unset(skv); }
             "bf12" => {
                 let md = parse_arg(args, "--model-dir");
                 let ok_bf12 = md.map_or(false, |d| gb10_inference::ling32::serve::is_ling32_pack(d)
                     || gb10_inference::gemma4::serve::is_gemma4_pack(d)
+                    || gb10_inference::glm53::serve::is_glm53_pack(d)
+                    || gb10_inference::nemochonk::serve::is_nemochonk_pack(d)
+                    || gb10_inference::hy4::serve::is_hy4_pack(d)
                     || gb10_inference::ergo::cli::is_ergo_pack(d)
                     || gb10_inference::minicpm5::cli::is_minicpm5_pack(d)
                     || gb10_inference::flint::serve::is_flint_pack(d)
+                    || gb10_inference::muse_glimmer::serve::is_muse_pack(d)
                     || gb10_inference::kimi31::serve::is_kimi31_pack(d));
                 if !ok_bf12 {
-                    eprintln!("--kv-cache bf12 is supported for Ling-3.2 (MLA BF16), Gemma 4 (HD=256/512 BF16), Amazon Ergo, MiniCPM5, Flint 1.1, and Kimi-K3.1 models");
+                    eprintln!("--kv-cache bf12 is supported for Ling-3.2 (MLA BF16), Gemma 4 (HD=256/512 BF16), GLM-5.3 / GLM-5.3-Flash, Amazon Ergo, MiniCPM5, Flint 1.1, Muse-Glimmer-1.5, and Kimi-K3.1 models");
                     std::process::exit(1);
                 }
                 opts::set(opt!("kv-cache"), "bf12");
@@ -95,14 +139,18 @@ pub(crate) fn cli_opts_bridge(args: &[String]) {
                 let ok_fp8_family = matches!(v, "fp8" | "f16")
                     && md.map_or(false, |d| gb10_inference::inkling2::serve::is_inkling2_pack(d)
                         || gb10_inference::ling32::serve::is_ling32_pack(d)
-                        || gb10_inference::flint::serve::is_flint_pack(d));
+                        || gb10_inference::flint::serve::is_flint_pack(d)
+                        || gb10_inference::muse_glimmer::serve::is_muse_pack(d)
+                        || gb10_inference::glm53::serve::is_glm53_pack(d)
+                        || gb10_inference::nemochonk::serve::is_nemochonk_pack(d)
+                        || gb10_inference::hy4::serve::is_hy4_pack(d));
                 if !ok_exl3 && !ok_fp8_family {
-                    eprintln!("--kv-cache {v} is an EXL3-pack format (needs an EXL3 --model-dir); NVFP4 formats are bf16|q4|tq|tq3|k8v4|k8v8|sealkv|sealkv-k4v2|sealkv-k2v2");
+                    eprintln!("--kv-cache {v} is an EXL3-pack format (needs an EXL3 --model-dir); NVFP4 formats are bf16|q4|tq|tq3|k8v4|k8v8|nvfp4|sealkv|sealkv-k4v2|sealkv-k2v2");
                     std::process::exit(1);
                 }
                 opts::set(opt!("kv-cache"), v);
             }
-            other => { eprintln!("--kv-cache must be bf16|q4|tq|tq3|k8v4|k8v8|sealkv|sealkv-k4v2|sealkv-k2v2 (NVFP4) or f32|f16|fp8|q8|q4k (EXL3) (got '{other}')"); std::process::exit(1); }
+            other => { eprintln!("--kv-cache must be bf16|q4|tq|tq3|k8v4|k8v8|nvfp4|sealkv|sealkv-k4v2|sealkv-k2v2 (NVFP4) or f32|f16|fp8|q8|q4k (EXL3) (got '{other}')"); std::process::exit(1); }
         }
     }
     // MTP: the bench-path [tp-mtp] / [tp-mtp-depth] internals from the server CLI (`--mtp=on|off`, `--mtp-depth`).

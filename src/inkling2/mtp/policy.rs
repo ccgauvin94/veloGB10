@@ -21,10 +21,31 @@
 pub const NB: usize = 20;
 const DECAY: f64 = 0.85;
 
+/// BudgetSpec (`arXiv:2612.17739`): hardware verify graph / MMA-tile buckets for Inkling-2.
+/// Dense/MoE verify executes on discrete captured CUDA-graph / 16-row MMA boundaries, so
+/// pricing `G = ceil_graph_bucket(M)` eliminates padded verify row waste at `C >= 2`.
+pub const INK2_VERIFY_BUCKETS: &[usize] = &[1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64];
+
+/// Smallest hardware graph / MMA bucket `G >= m`. Above the largest explicit bucket, snaps
+/// upward to the next 16-row tensor-core tile boundary.
+#[inline]
+pub fn ceil_graph_bucket(m: usize, buckets: &[usize]) -> usize {
+    let m = m.max(1);
+    for &b in buckets {
+        if b >= m {
+            return b;
+        }
+    }
+    m.div_ceil(16) * 16
+}
+
 #[derive(Clone, Debug)]
 pub struct Policy {
     /// per confidence bucket: (accepted, tried) with a prior
     acc: [(f64, f64); NB],
+    /// BudgetSpec per-depth acceptance calibration `cal_j = (real_acc_j / pred_acc_j)` across
+    /// draft depths `j = 0..16` (reads ONLY past completed rounds -> 100% lossless stopping rule).
+    depth_cal: [(f64, f64); 16],
     /// verify cost (ms) by rows m = 1..=16 (EMA), and the drafter's cost per round (ms)
     pub verify_ms: [f64; 17],
     pub draft_ms: f64,
@@ -55,18 +76,40 @@ impl Policy {
         }
         let mut verify_ms = [0.0; 17];
         for (m, v) in verify_ms.iter_mut().enumerate().skip(1) { *v = step_ms + row_ms * (m as f64 - 1.0); }
-        Policy { acc, verify_ms, draft_ms, v_base: step_ms, v_slope: row_ms,
+        Policy { acc, depth_cal: [(8.0, 8.0); 16], verify_ms, draft_ms, v_base: step_ms, v_slope: row_ms,
                  max_drafts: max_drafts.min(15), spec_rate: 0.0, plain_rate: 1.0 / step_ms,
                  backoff: 0, rounds: 0 }
     }
 
     pub fn est(&self, conf: f32) -> f64 { let (a, n) = self.acc[bucket(conf)]; (a / n).clamp(0.0, 1.0) }
 
+    /// Per-depth calibrated acceptance probability `est_at(conf, depth)` (BudgetSpec `cal_j`).
+    /// Depends only on `conf` and past rounds' per-depth calibration ratio (`[0.75, 1.15]`),
+    /// preserving exact Leviathan rejection sampling at `T > 0`.
+    pub fn est_at(&self, conf: f32, depth: usize) -> f64 {
+        let base = self.est(conf);
+        let (a_real, a_pred) = self.depth_cal[depth.min(15)];
+        let cal_j = (a_real / a_pred.max(1e-3)).clamp(0.75, 1.15);
+        (base * cal_j).clamp(0.0, 1.0)
+    }
+
+    /// Learned verify latency for `m` total rows priced at its hardware CUDA-graph / MMA bucket
+    /// `G = ceil_graph_bucket(m, INK2_VERIFY_BUCKETS)`.
+    pub fn verify_ms_bucketed(&self, m: usize) -> f64 {
+        let g = ceil_graph_bucket(m, INK2_VERIFY_BUCKETS);
+        if g <= 16 {
+            self.verify_ms[g]
+        } else {
+            let slope = ((self.verify_ms[16] - self.verify_ms[8]) / 8.0).clamp(0.25, 5.0);
+            self.verify_ms[16] + slope * ((g - 16) as f64)
+        }
+    }
+
     fn rate(&self, a: &[f64], c: usize) -> f64 {
         let mut e = 1.0;
         let mut pr = 1.0;
         for &x in &a[..c] { pr *= x; e += pr; }
-        e / (self.draft_ms + self.verify_ms[(c + 1).min(16)])
+        e / (self.draft_ms + self.verify_ms_bucketed(c + 1))
     }
 
     /// The count for one round from the drafter's confidences (`conf[j]` = top probability of the step drawing
@@ -83,7 +126,7 @@ impl Policy {
     pub fn more(&self, conf: &[f32], c: usize, cap: usize) -> bool {
         let cap = cap.min(self.max_drafts);
         if c >= cap || conf.len() < c + 1 { return false; }
-        let mut a: Vec<f64> = conf[..=c].iter().map(|&x| self.est(x)).collect();
+        let mut a: Vec<f64> = conf[..=c].iter().enumerate().map(|(j, &x)| self.est_at(x, j)).collect();
         let last = *a.last().unwrap();
         for i in 1..=(cap - c - 1) { a.push(last * DECAY.powi(i as i32)); }
         let r0 = self.rate(&a, c);
@@ -93,6 +136,7 @@ impl Policy {
     /// Learn from a verified round: `conf` of the verified drafts, `c` verified, `a` accepted, round time and tokens.
     pub fn learn(&mut self, conf: &[f32], c: usize, a: usize, verify_ms: f64, draft_ms: f64) {
         for j in 0..c.min(a + 1).min(conf.len()) {
+            let pred_base = self.est(conf[j]);
             let b = bucket(conf[j]);
             let e = &mut self.acc[b];
             let ok = if j < a { 1.0 } else { 0.0 };
@@ -100,6 +144,13 @@ impl Policy {
             if e.1 > 500.0 { e.0 *= 0.998; e.1 *= 0.998; }
             e.0 += ok;
             e.1 += 1.0;
+            // Per-depth calibration update `cal_j` (observed depths only -> exact stopping rule!)
+            if j < self.depth_cal.len() {
+                let dc = &mut self.depth_cal[j];
+                if dc.1 > 500.0 { dc.0 *= 0.996; dc.1 *= 0.996; }
+                dc.0 += ok;
+                dc.1 += pred_base.max(0.05);
+            }
         }
         let m = (c + 1).min(16);
         self.verify_ms[m] = 0.9 * self.verify_ms[m] + 0.1 * verify_ms;
@@ -234,7 +285,7 @@ pub fn allocate_ragged_budget(
         for l in 0..k {
             let c = chosen[l];
             if c >= caps[l] || c >= confs[l].len() { continue; }
-            let p_next = surv[l] * pols[l].est(confs[l][c]);
+            let p_next = surv[l] * pols[l].est_at(confs[l][c], c);
             if p_next > best_p {
                 best_p = p_next;
                 best_l = Some(l);
@@ -246,6 +297,82 @@ pub fn allocate_ragged_budget(
         rem -= 1;
     }
     chosen
+}
+
+/// BudgetSpec (`arXiv:2612.17739`) CUDA-graph-bucket ragged allocator (`G = ceil_bucket(M)`).
+///
+/// Builds the optimal marginal-expected-token frontier using per-depth calibrated `est_at(conf, j)`,
+/// then picks the prefix count `d* <= budget` maximizing exact throughput
+///   `(base_expected_tokens + sum_{t=1..=d} delta_tau_t) / (draft_ms + verify_ms(ceil_bucket(base_rows + d)))`.
+/// Never crosses into a larger CUDA-graph / MMA-tile bucket for low-probability tail drafts, while
+/// automatically filling FREE remaining slots inside the already-paid graph bucket!
+pub fn allocate_ragged_budget_bucketed(
+    pols: &[&Policy],
+    confs: &[&[f32]],
+    caps: &[usize],
+    base_rows: usize,
+    budget: usize,
+    min_prob: f64,
+    hw: &HwCost,
+) -> Vec<usize> {
+    let k = confs.len();
+    if k == 0 || budget == 0 {
+        return vec![0; k];
+    }
+    let mut chosen = vec![0usize; k];
+    let mut surv = vec![1.0f64; k];
+    let mut steps: Vec<(usize, f64)> = Vec::with_capacity(budget);
+
+    // 1. Greedy optimal marginal order across all lanes (exact stopping rule: inspects only frontier `c`).
+    for _ in 0..budget {
+        let mut best_l: Option<usize> = None;
+        let mut best_p = min_prob;
+        for l in 0..k {
+            let c = chosen[l];
+            if c >= caps[l] || c >= confs[l].len() { continue; }
+            let p_next = surv[l] * pols[l].est_at(confs[l][c], c);
+            if p_next > best_p {
+                best_p = p_next;
+                best_l = Some(l);
+            }
+        }
+        let Some(l) = best_l else { break; };
+        surv[l] = best_p;
+        chosen[l] += 1;
+        steps.push((l, best_p));
+    }
+
+    // 2. Price each prefix `d` at its real captured graph bucket `G = ceil_graph_bucket(base_rows + d)`.
+    let bucket_cost_ms = |tot_rows: usize| -> f64 {
+        let g = ceil_graph_bucket(tot_rows, INK2_VERIFY_BUCKETS);
+        let v_ms = if g <= 16 {
+            hw.verify_ms[g]
+        } else {
+            let slope = ((hw.verify_ms[16] - hw.verify_ms[8]) / 8.0).clamp(hw.min_slope * 0.25, 5.0);
+            hw.verify_ms[16] + slope * ((g - 16) as f64)
+        };
+        (hw.draft_ms + v_ms).max(1e-3)
+    };
+
+    let base_toks = k.max(1) as f64;
+    let mut cum_toks = base_toks;
+    let mut best_d = 0usize;
+    let mut best_rate = cum_toks / bucket_cost_ms(base_rows.max(k));
+    for (idx, &(_, delta_p)) in steps.iter().enumerate() {
+        cum_toks += delta_p;
+        let d = idx + 1;
+        let rate = cum_toks / bucket_cost_ms(base_rows + d);
+        if rate >= best_rate {
+            best_rate = rate;
+            best_d = d;
+        }
+    }
+
+    let mut out = vec![0usize; k];
+    for &(l, _) in steps.iter().take(best_d) {
+        out[l] += 1;
+    }
+    out
 }
 
 /// Host twin of the device accept (`ink6_accept` + `ink6_final_part`) on probability vectors: drafts `d[j]` drawn
@@ -599,5 +726,36 @@ mod tests {
         // Draft EMA converges immediately on first measurement
         hw.learn_draft(3.5);
         assert!((hw.draft_ms - 3.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn budgetspec_bucket_pricing_fills_free_bucket_and_avoids_low_prob_spill() {
+        let mut hw = HwCost::new(20.0, 2.5, 4.0);
+        // Realistic graph-bucket latency step: M<=16 fits in 1 MMA tile (36ms); M=24 jumps to 56ms.
+        hw.verify_ms[16] = 36.0;
+        hw.verify_ms[12] = 32.0;
+        let p = Policy::new(20.0, 2.5, 4.0, 7);
+        let pols = [&p, &p, &p, &p];
+        // 4 lanes (base_rows=4); each lane has 3 strong drafts (0.95) -> 4 + 12 = 16 rows (fills exact 16-row bucket!),
+        // plus a weak 4th draft (0.18) that would spill into the 24-row bucket (+20 ms for +0.15 tok!).
+        let c = [0.95f32, 0.95, 0.95, 0.22, 0.10];
+        let alloc = allocate_ragged_budget_bucketed(
+            &pols, &[&c, &c, &c, &c], &[5, 5, 5, 5], 4, 20, 0.15, &hw,
+        );
+        let tot_rows = 4 + alloc.iter().sum::<usize>();
+        assert_eq!(tot_rows, 16, "must fill exact 16-row graph bucket without spilling to 24: alloc={alloc:?}");
+    }
+
+    #[test]
+    fn budgetspec_per_depth_cal_tracks_heterogeneous_depth_decay() {
+        let mut pol = Policy::new(20.0, 1.5, 4.0, 7);
+        let conf = [0.90f32, 0.90, 0.90, 0.90];
+        // Depth 0 always accepts (1.0 vs pred ~0.85), depth 1 always rejects (0.0 vs pred ~0.85)
+        for _ in 0..80 {
+            pol.learn(&conf, 4, 1, 24.0, 4.0);
+        }
+        let e0 = pol.est_at(0.90, 0);
+        let e1 = pol.est_at(0.90, 1);
+        assert!(e0 > e1 + 0.12, "per-depth cal_j must separate depth 0 ({e0:.3}) from depth 1 ({e1:.3})");
     }
 }

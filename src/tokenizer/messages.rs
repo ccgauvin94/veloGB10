@@ -58,7 +58,7 @@ fn parse_content_text(v: &serde_json::Value) -> Option<String> {
                 match part {
                     serde_json::Value::String(s) => texts.push(s.clone()),
                     serde_json::Value::Object(o) => match o.get("type").and_then(|t| t.as_str()) {
-                        Some("text") => {
+                        Some("text" | "input_text" | "output_text") => {
                             if let Some(t) = o.get("text").and_then(|t| t.as_str()) {
                                 texts.push(t.to_string());
                             }
@@ -90,7 +90,7 @@ fn parse_content_layout(v: &serde_json::Value) -> Vec<Option<String>> {
                 serde_json::Value::String(s) => out.push(Some(s.clone())),
                 serde_json::Value::Object(o) => match o.get("type").and_then(|t| t.as_str()) {
                     Some("image_url") | Some("image") | Some("input_image") => out.push(None),
-                    Some("text") | None => {
+                    Some("text" | "input_text" | "output_text") | None => {
                         if let Some(t) = o.get("text").and_then(|t| t.as_str()) { out.push(Some(t.to_string())); }
                     }
                     Some(_) => {}
@@ -110,7 +110,9 @@ fn parse_content_unsupported(v: &serde_json::Value) -> Vec<String> {
         for part in parts {
             if let serde_json::Value::Object(o) = part {
                 if let Some(t) = o.get("type").and_then(|t| t.as_str()) {
-                    if !matches!(t, "text" | "image_url" | "image" | "input_image") { out.push(t.to_string()); }
+                    if !matches!(t, "text" | "input_text" | "output_text" | "image_url" | "image" | "input_image") {
+                        out.push(t.to_string());
+                    }
                 }
             }
         }
@@ -127,9 +129,16 @@ fn parse_content_images(v: &serde_json::Value) -> Vec<ImageInput> {
                 let is_img = o.get("type").and_then(|t| t.as_str())
                     .map(|t| t == "image_url" || t == "image" || t == "input_image").unwrap_or(false);
                 if is_img {
-                    let url = o.get("image_url")
+                    let url = o
+                        .get("image_url")
                         .and_then(|u| u.get("url").or(Some(u)))
-                        .and_then(|u| u.as_str());
+                        .and_then(|u| u.as_str())
+                        .or_else(|| {
+                            o.get("image")
+                                .and_then(|u| u.get("url").or(Some(u)))
+                                .and_then(|u| u.as_str())
+                        })
+                        .or_else(|| o.get("url").and_then(|u| u.as_str()));
                     imgs.push(ImageInput { url: url.map(String::from) });
                 }
             }
@@ -196,7 +205,7 @@ impl<'de> serde::Deserialize<'de> for ChatMessage {
             tool_call_id: Option<String>,
             #[serde(default, skip_serializing_if = "Option::is_none")]
             name: Option<String>,
-            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[serde(default, alias = "reasoning", skip_serializing_if = "Option::is_none")]
             reasoning_content: Option<String>,
         }
         let raw = Raw::deserialize(d)?;
@@ -293,7 +302,11 @@ impl ChatMessage {
                 let parsed = serde_json::from_str::<serde_json::Value>(&tc.function.arguments)
                     .ok().filter(|v| v.is_object());
                 let args: serde_json::Value = match parsed {
-                    Some(obj) => obj,
+                    Some(obj) => if crate::prefix_audit::Mode::canon_enabled() {
+                        crate::prefix_audit::canonicalize_json(&obj)
+                    } else {
+                        obj
+                    },
                     None if raw_tool_args => serde_json::Value::String(tc.function.arguments.clone()),
                     None => serde_json::json!({}),
                 };

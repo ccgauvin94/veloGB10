@@ -423,6 +423,78 @@ xq_gdn_step_r(__half* __restrict__ core, const __half* __restrict__ qkv,
                  slot, b, head, 1, true, nullptr);
 }
 
+// ---- ST-ATTN-069 (EXL3 C=1 decode warp-tiled occupancy upgrade, 0-ULP bitwise == xq_gdn_step_r):
+// Splits each head's 128 V-columns into 4 independent 32-column warp CTAs (grid = B * nh * 4,
+// block = 32 -> 128 CTAs at TP1 nh=32 vs 32 CTAs; 64 at TP2 vs 16; 32 at TP4 vs 8).
+// Specialized to C=1 decode: only 1,024 B SMEM (q_sh[128] + k_sh[128]), ZERO __syncthreads(),
+// 0-ULP bit-identical to xq_gdn_step / xq_gdn_step_r (--wp12-xcheck exact!).
+extern "C" __global__ void __launch_bounds__(32, 8)
+xq_gdn_step_r_w32(__half* __restrict__ core, const __half* __restrict__ qkv,
+                  float* __restrict__ state, const __half* __restrict__ b_in,
+                  const __half* __restrict__ a_in, int nh, int n_k_heads, int kd_rt, int vd,
+                  const float* __restrict__ a_log, const float* __restrict__ dt_bias,
+                  const int* __restrict__ slot_ids) {
+    XQ_PDL_ENTRY();
+    constexpr int KD = XQ_GDNR_KD, VD = XQ_GDNR_VD;
+    __shared__ __align__(16) float q_sh[KD];
+    __shared__ __align__(16) float k_sh[KD];
+    if (kd_rt != KD || vd != VD || blockDim.x != 32) __trap();
+    const int lane = threadIdx.x;
+    const int bh = blockIdx.x >> 2;
+    const int chunk = blockIdx.x & 3;
+    const int b = bh / nh;
+    const int head = bh - b * nh;
+    const int slot = slot_ids[b * 2];
+    const int col = chunk * 32 + lane;
+    const int key_head = head * n_k_heads / nh;
+    const int key_dim = n_k_heads * KD;
+    const long long qkv_stride = 2 * key_dim + nh * VD;
+    float* Sg = state + ((long long)slot * nh + head) * KD * VD + col;
+    float s[KD];
+    #pragma unroll
+    for (int a = 0; a < KD; a++) s[a] = Sg[(long long)a * VD];
+    const float scale = 1.0f / sqrtf((float)kd_rt);
+    const __half* colp = qkv + (long long)b * qkv_stride;
+    const __half* qp = colp + key_head * KD;
+    const __half* kp = colp + key_dim + key_head * KD;
+    const float v_col = xq_h2f(colp[2 * key_dim + head * VD + col]);
+    float q[4], k[4];
+    #pragma unroll
+    for (int m = 0; m < 4; m++) {
+        q[m] = xq_h2f(qp[lane + 32 * m]);
+        k[m] = xq_h2f(kp[lane + 32 * m]);
+    }
+    float beta, gt;
+    xq_gdnr_gates(xq_h2f(b_in[(long long)b * nh + head]), xq_h2f(a_in[(long long)b * nh + head]),
+                  dt_bias[head], a_log[head], beta, gt);
+    float sq = __fadd_rn(__fadd_rn(__fmul_rn(q[0], q[0]), __fmul_rn(q[2], q[2])),
+                         __fadd_rn(__fmul_rn(q[1], q[1]), __fmul_rn(q[3], q[3])));
+    float sk = __fadd_rn(__fadd_rn(__fmul_rn(k[0], k[0]), __fmul_rn(k[2], k[2])),
+                         __fadd_rn(__fmul_rn(k[1], k[1]), __fmul_rn(k[3], k[3])));
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        sq = __fadd_rn(sq, __shfl_down_sync(0xFFFFFFFFu, sq, o));
+        sk = __fadd_rn(sk, __shfl_down_sync(0xFFFFFFFFu, sk, o));
+    }
+    const float qn = rsqrtf(__fadd_rn(__shfl_sync(0xFFFFFFFFu, sq, 0), 1e-6f));
+    const float kn = rsqrtf(__fadd_rn(__shfl_sync(0xFFFFFFFFu, sk, 0), 1e-6f));
+    #pragma unroll
+    for (int m = 0; m < 4; m++) {
+        const int i = lane + 32 * m;
+        q_sh[i] = __fmul_rn(__fmul_rn(q[m], qn), scale);
+        k_sh[i] = __fmul_rn(k[m], kn);
+    }
+    __syncwarp();
+    float km = 0.0f, o_unused = 0.0f;
+    xq_gdnr_pass<false>(s, nullptr, k_sh, gt, o_unused, km);
+    __syncwarp();
+    const float delta = __fmul_rn(__fsub_rn(v_col, km), beta);
+    xq_gdnr_update(s, k_sh, delta);
+    core[(long long)b * (nh * VD) + (long long)head * VD + col] = xq_f2h(xq_gdnr_out(s, q_sh));
+    #pragma unroll
+    for (int a = 0; a < KD; a++) Sg[(long long)a * VD] = s[a];
+}
+
 // ---- S-A3-v: CHUNKWISE-PARALLEL GDN prefill scan (tensor cores, split-f16 operands).
 // The xq_gdn_step_chunk recurrence re-associated into 32-token chunks (the WY/UT form
 // of gdn_chunk_tc_b, gpu_batch.cu — same chunk math, validated there vs the sequential

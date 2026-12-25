@@ -38,6 +38,10 @@
         assert_eq!(unknown_warnings(&a(&["bin", "--max-bach", "--max-bach"])).len(), 1);
         // argv[0] (the program path) is never judged
         assert!(unknown_warnings(&a(&["/home/x/--weird-path"])).is_empty());
+        // `--flag=value` form checks the flag name too (never silently swallowed!)
+        assert_eq!(unknown_warnings(&a(&["bin", "--max-bach=4"])),
+                   vec!["unknown option --max-bach: ignored; did you mean --max-batch?"]);
+        assert!(unknown_warnings(&a(&["bin", "--max-batch=4", "--port=9000"])).is_empty());
     }
 
     /// MTPAGREE1 (public v0.7.6 report, Q3): the --otel-* options are read through a closure in
@@ -127,7 +131,7 @@
     /// whole environment is `opts::env_violations` (the startup refusal).
     #[test]
     fn no_engine_env_reads_remain() {
-        const ALLOWED: [&str; 3] = ["HOME", "CARGO_MANIFEST_DIR", "GB10_TEST_MODEL_DIR"];
+        const ALLOWED: [&str; 4] = ["HOME", "CARGO_MANIFEST_DIR", "GB10_TEST_MODEL_DIR", "BRAVE_API_KEY"];
         const CALLS: [&str; 6] = ["env::var(", "env::var_os(", "env::set_var(", "env::remove_var(", "env::vars(", "env::vars_os("];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut bad = Vec::new();
@@ -393,7 +397,7 @@
         // every one of these is a serving option with its default shown. CLIPRUNE1 split --help
         // into tiers: Vis::Day rows are the day-to-day launch set (--help); every accepted row is
         // in --help-advanced; a serving row never lives only in --help-diag.
-        for (flag, def) in [("qsa-row-regime", "[on]"), ("prefill-interleave", "[1]"), ("mtp-lanes", "[off]"),
+        for (flag, def) in [("qsa-row-regime", "[on]"), ("prefill-interleave", "[1]"), ("mtp-lanes", "[auto]"),
                             ("prefill-sched", "[cursor]"), ("mtp", "[auto]"), ("lane-order", "[rr]"), ("lane-pack", "[on]")] {
             let o = REG.iter().find(|o| o.flag == flag).unwrap_or_else(|| panic!("--{flag} is not registered"));
             assert_ne!(o.cat, Cat::Diag, "--{flag} is a serving option");
@@ -633,7 +637,7 @@
     #[test]
     fn f7_text_path_rows_never_eat_a_flag_shaped_token() {
         let rows: Vec<&Opt> = REG.iter().filter(|o| matches!(o.ty, Ty::Text | Ty::Path)).collect();
-        assert_eq!(rows.len(), 113, "67 Text + 46 Path (QWEN4/FLASH-NEXT --tfq5-sk/--decode-share/--df2-shortlist/--moe-budget/--moe-parseval/--accept-top-k/--accept-margin/--accept-soft/--accept-soft-gate (9 Text); PLE-LOCAL-CACHE --ple-cache-dir (Path); MINICPM5 --minicpm5-draft (Path); ERGO --ergo-draft (Path); DWarp --golden (Path); Wave 5 C4 --pool-backends (Text); Wave 1 C24 --tp-heavy-ranks (Text); DSV41 P6 --dsv41-markov-dyn-cache + --dsv41-engram-ram-gib (Text); DSV41 PH1 --dsv41-markov-tokens (Text); DSV41 PS3 --dsv41-spec-pit-log (Path); DSV41 PX1 --dsv41-xchg-trace (Path); DSV41 PD1 --dsv41-l2-prefetch-mib (Text); DSV41 SQ1 --dsv41-sq1-budget (Text); DSV41 SE --dsv41-engram-dump (Path); DSV41 TP --dsv41-tp-run/-tp-fixtures/-tp-prompt (Text); DSV41 Q1 --dsv41-q1-score-out (Path); DSV41 CE --dsv41-ced-chunks/-ced-parts/-score-out; DSV41 TPC --dsv41-tp-rows; DSV41 OD --dsv41-oracle-trace; fp4l-mtp-sidecar is a Choice since 2026-11-01; WIDEVERIFY1 --ids-file; COPYREC1 --copy-span-record-dir; LANEWIDE --probe-lane-wide-rows; PACKPF --packpf-lens; NIGHT1 --probe-gpu-wait-mib; DSV41 I0 five dsv41 Path rows; DSV41 KA --dsv41-kernel-fixture + --dsv41-kernel-timing)");
+        assert_eq!(rows.len(), 124, "74 Text + 50 Path (+ COGNITIVE-LOOKUP --cognitive-classifier-dir (Path) + --cognitive-lookup-endpoint (Text); COGNITIVE-MAX-THINK --cognitive-max-think (Text); DF2-REC-HEAD --df2-rec-head-path (Path); MOE-TIER Phase 2 --expert-vram-gb/--expert-ram-gb (2 Text); TIER-IO Phase 1 --tier-nvme-dirs/--engram-ram-gb (2 Text); --tp-ipc-id Text; GLM53-M1 --glm53-litetree-dir/--glm53-log-litetree (2 Path); QWEN4/FLASH-NEXT --tfq5-sk/--decode-share/--df2-shortlist/--moe-budget/--moe-parseval/--accept-top-k/--accept-margin/--accept-soft/--accept-soft-gate (9 Text); PLE-LOCAL-CACHE --ple-cache-dir (Path); MINICPM5 --minicpm5-draft (Path); ERGO --ergo-draft (Path); DWarp --golden (Path); Wave 5 C4 --pool-backends (Text); Wave 1 C24 --tp-heavy-ranks (Text); DSV41 P6 --dsv41-markov-dyn-cache + --dsv41-engram-ram-gib (Text); DSV41 PH1 --dsv41-markov-tokens (Text); DSV41 PS3 --dsv41-spec-pit-log (Path); DSV41 PX1 --dsv41-xchg-trace (Path); DSV41 PD1 --dsv41-l2-prefetch-mib (Text); DSV41 SQ1 --dsv41-sq1-budget (Text); DSV41 SE --dsv41-engram-dump (Path); DSV41 TP --dsv41-tp-run/-tp-fixtures/-tp-prompt (Text); DSV41 Q1 --dsv41-q1-score-out (Path); DSV41 CE --dsv41-ced-chunks/-ced-parts/-score-out; DSV41 TPC --dsv41-tp-rows; DSV41 OD --dsv41-oracle-trace; fp4l-mtp-sidecar is a Choice since 2026-11-01; WIDEVERIFY1 --ids-file; COPYREC1 --copy-span-record-dir; LANEWIDE --probe-lane-wide-rows; PACKPF --packpf-lens; NIGHT1 --probe-gpu-wait-mib; DSV41 I0 five dsv41 Path rows; DSV41 KA --dsv41-kernel-fixture + --dsv41-kernel-timing)");
         let args = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
         for o in rows {
             let id = lookup(o.flag).unwrap();
@@ -651,6 +655,19 @@
                 assert!(parse_cli(&args(&[&format!("{f}=--tp")])).is_err(), "{f}");
                 assert!(parse_cli(&args(&[&f, "ON", "--tp", "2"])).is_ok(), "{f}");
                 assert_eq!(crate::opts::var(id).as_deref(), Ok("on"), "{f}");
+                crate::opts::test_set(id, None);
+                continue;
+            }
+            if o.flag == "cognitive-max-think" {
+                let e = parse_cli(&args(&[&f, "-x"])).unwrap_err();
+                assert!(e.starts_with("--cognitive-max-think"), "{e}");
+                assert!(parse_cli(&args(&[&format!("{f}=--tp")])).is_err(), "{f}");
+                assert!(parse_cli(&args(&[&f, "75%", "--tp", "2"])).is_ok(), "{f}");
+                assert_eq!(crate::opts::var(id).as_deref(), Ok("%75"), "{f}");
+                assert!(parse_cli(&args(&[&f, "10000", "--tp", "2"])).is_ok(), "{f}");
+                assert_eq!(crate::opts::var(id).as_deref(), Ok("10000"), "{f}");
+                assert!(parse_cli(&args(&[&f, "off", "--tp", "2"])).is_ok(), "{f}");
+                assert_eq!(crate::opts::var(id).as_deref(), Ok("off"), "{f}");
                 crate::opts::test_set(id, None);
                 continue;
             }

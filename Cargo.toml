@@ -1,7 +1,16 @@
 [package]
 name = "gb10_inference"
-version = "0.8.6"
+version = "0.9.0"
 edition = "2021"
+default-run = "velo_inference"
+
+[lib]
+name = "gb10_inference"
+path = "src/lib.rs"
+
+[[bin]]
+name = "velo_inference"
+path = "src/main.rs"
 
 [dependencies]
 # CUDA bindings - required, driver API for sm_121 control
@@ -24,7 +33,7 @@ half = { version = "2.4", features = ["bytemuck"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 base64 = "0.22"
 # preserve_order: tool definitions are rendered by the chat template's `tojson` filter and the
-# reference (transformers/vLLM) preserves the request's key insertion order (Python dicts).
+# reference Python dict serializer (transformers) preserves the request's key insertion order.
 # Without this serde_json sorts keys and our <tools> block diverged from the reference at
 # byte 83 on every tool-using turn (RENDER_AUDIT.md 2.1: -345/-1,346 tokens on 12/52 tools).
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
@@ -33,10 +42,11 @@ bytemuck = "1.14"
 rand = "0.8"
 # Tokenizer
 tokenizers = "0.19"
+regex = "1"
 # Chat template rendering (loads each model's own chat_template.jinja)
 # preserve_order: same reason as serde_json above - minijinja's internal ValueMap must keep the
 # insertion order of the JSON it was built from, or `tool | tojson` re-sorts the schema keys.
-minijinja = { version = "2.21", features = ["preserve_order"] }
+minijinja = { version = "2.21", features = ["preserve_order", "loop_controls"] }
 # HTTP server
 axum = { version = "0.7", features = ["ws"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -61,7 +71,10 @@ tokio = { version = "1", features = ["full", "test-util"] }
 cc = "1.0"
 
 [features]
-default = []
+default = ["rdma"]
+# Enable native ConnectX / libibverbs + libmlx5 RDMA transport (`native/net_shim.c`).
+# Build with `--no-default-features` for TP=1 workstations without RDMA dev libraries.
+rdma = []
 
 # Fast incremental dev/test profile (opt-level=2 + incremental + 64 CGUs); keep `--release` for final deploy/bench.
 [profile.fast]

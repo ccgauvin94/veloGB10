@@ -39,7 +39,7 @@ pub fn encode(tok: &QwenTokenizer, msg: &str, thinking: bool) -> Result<Vec<u32>
     let msgs = vec![jx::obj(vec![("role", jx::s("user")), ("content", jx::s(msg))])];
     let mode = if thinking { render::ThinkingMode::Thinking } else { render::ThinkingMode::Chat };
     let enc = render::encode_messages(&msgs, &render::EncodeOptions::new(mode)).map_err(|e| anyhow::anyhow!("{e}"))?;
-    tok.encode(&enc.prompt, false)
+    tok.encode_with_special_spans(&enc.prompt, &enc.special_spans)
 }
 
 /// The 4K agent fixture's prompt (rank 0 reads it; the other ranks receive it).

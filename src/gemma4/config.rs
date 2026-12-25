@@ -154,6 +154,7 @@ pub struct QuantConfig {
     pub quant_method: String,
     pub codebook: String,
     pub version: String,
+    pub brand: Option<String>,
     pub bits: Option<f64>,
     pub head_bits: Option<usize>,
     pub vision_bits: Option<usize>,
@@ -167,6 +168,9 @@ impl QuantConfig {
         self.quant_method.eq_ignore_ascii_case("nvfp4")
             || self.quant_method.eq_ignore_ascii_case("modelopt")
             || self.quant_method.eq_ignore_ascii_case("compressed-tensors")
+    }
+    pub fn is_veloq1(&self) -> bool {
+        self.brand.as_deref().map_or(false, |b| b.eq_ignore_ascii_case("VeloQ1"))
     }
 }
 
@@ -305,7 +309,17 @@ impl Gemma4Config {
         };
 
         let vision = v.get("vision_config").filter(|x| x.is_object()).map(parse_vision_config).transpose()?;
-        let quant = qc_file.or_else(|| v.get("quantization_config")).filter(|x| x.is_object()).map(parse_quant_config);
+        let mut quant = qc_file.or_else(|| v.get("quantization_config")).filter(|x| x.is_object()).map(parse_quant_config);
+        // Merge VeloQ1 `brand` and `achieved_bpw` from `config.json::quantization_config` when
+        // an auxiliary `hf_quant_config.json` shadowed it (ModelOpt `hf_quant_config.json` omits top-level `brand`).
+        if let (Some(ref mut q), Some(cfg_qc)) = (&mut quant, v.get("quantization_config").filter(|x| x.is_object())) {
+            if q.brand.is_none() {
+                q.brand = cfg_qc.get("brand").and_then(Value::as_str).map(str::to_string);
+            }
+            if q.bits.is_none() {
+                q.bits = cfg_qc.get("bits").or_else(|| cfg_qc.get("achieved_bpw")).and_then(Value::as_f64);
+            }
+        }
 
         let boi_token_id = v.get("boi_token_id").and_then(Value::as_u64).unwrap_or(255_999) as u32;
         let image_token_id = v.get("image_token_id").and_then(Value::as_u64).unwrap_or(258_880) as u32;
@@ -466,11 +480,20 @@ fn parse_quant_config(qc: &Value) -> QuantConfig {
             codebook = fmt.to_string();
         }
     }
+    let mut brand = qc.get("brand").and_then(Value::as_str).map(str::to_string);
+    if brand.is_none() {
+        if let Some(ver) = qc.pointer("/producer/version").and_then(Value::as_str) {
+            if ver.to_ascii_lowercase().contains("veloq1") {
+                brand = Some("VeloQ1".to_string());
+            }
+        }
+    }
     QuantConfig {
         quant_method,
         codebook,
         version: qc.get("version").and_then(Value::as_str).unwrap_or("").to_string(),
-        bits: qc.get("bits").and_then(Value::as_f64),
+        brand,
+        bits: qc.get("bits").or_else(|| qc.get("achieved_bpw")).and_then(Value::as_f64),
         head_bits: qc.get("head_bits").and_then(Value::as_u64).map(|x| x as usize),
         vision_bits: qc.get("vision_bits").and_then(Value::as_u64).map(|x| x as usize),
     }
@@ -556,5 +579,25 @@ mod tests {
         assert!(cfg.text.bidirectional_vision_attn);
         assert_eq!(cfg.vision.as_ref().unwrap().grid_multiple(), 48);
         assert!(cfg.quant.as_ref().unwrap().is_exl3());
+    }
+
+    #[test]
+    fn merges_veloq1_brand_and_bpw_with_hf_quant_config() {
+        let mut v = sample_31b_json();
+        v["quantization_config"] = serde_json::json!({
+            "quant_method": "modelopt",
+            "quant_algo": "NVFP4",
+            "brand": "VeloQ1",
+            "achieved_bpw": 4.49
+        });
+        let hf_qc = serde_json::json!({
+            "producer": { "name": "modelopt", "version": "velo_quant-veloq1" },
+            "quantization": { "quant_algo": "NVFP4", "group_size": 16 }
+        });
+        let cfg = Gemma4Config::from_json(&v, Some(&hf_qc), None).unwrap();
+        let q = cfg.quant.as_ref().unwrap();
+        assert!(q.is_veloq1());
+        assert!(q.is_nvfp4());
+        assert!((q.bits.unwrap() - 4.49).abs() < 1e-6);
     }
 }

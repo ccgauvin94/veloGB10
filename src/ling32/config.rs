@@ -167,7 +167,13 @@ impl Ling32Config {
         let raw = std::fs::read(dir.join("config.json"))
             .with_context(|| format!("read {}/config.json", dir.display()))?;
         let root: Value = serde_json::from_slice(&raw).context("parse ling32 config.json")?;
-        Self::from_json(&root)
+        let mut cfg = Self::from_json(&root)?;
+        for id in crate::request_opts::load_eos_token_ids(dir, &[]) {
+            if !cfg.eos_token_ids.contains(&id) {
+                cfg.eos_token_ids.push(id);
+            }
+        }
+        Ok(cfg)
     }
 
     pub fn from_json(root: &Value) -> Result<Self> {

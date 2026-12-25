@@ -14,9 +14,10 @@ use tokenizers::Tokenizer;
 use anyhow::Result;
 use std::path::Path;
 
-mod jinja;
+pub(crate) mod jinja;
 mod messages;
 mod qwen;
+mod qwen4_encode;
 mod stream;
 
 use self::jinja::*;
@@ -53,11 +54,22 @@ pub struct QwenTokenizer {
     /// True when the loaded chat template uses the Qwen4 reasoning-effort vocabulary
     /// (`('xhigh', 'high', 'low', 'off')`, where `high` and `off` are native and `medium` is invalid).
     pub qwen4_effort_vocab: bool,
+    /// True when the loaded chat template uses the `['low', 'high']` (default `'max'`)
+    /// `Reasoning Effort:` header vocabulary (e.g. Naive-N0.5), where `"high"` and `"max"` are
+    /// native and rewriting `"high"` to `"xhigh"` would fall through to `"max"`.
+    pub naive_effort_vocab: bool,
     /// WP01: vocab-derived tables built ONCE at load (think markers, eos, vocab size, the stream
     /// decoder's id->bytes/special tables). `None` only under `--wp01-off=1`, which restores the
     /// legacy per-call rebuilds (a 248K-entry `get_vocab(true)` HashMap per call + a 12.8 MB
     /// tokenizer.json re-parse per stream) for A/B and bisect.
     cache: Option<TokCache>,
+    /// Lazy-built literal tokenizer (`added_tokens = []`) + full `added_tokens` content->id map,
+    /// used by `encode_with_special_spans` so literal control strings inside user/tool text never
+    /// encode into added-token IDs even when marked `"special": false` in `tokenizer.json`.
+    literal_no_added: std::sync::OnceLock<std::result::Result<(Tokenizer, std::collections::HashMap<String, u32>), String>>,
+    /// Lazy-verified `(safe_no_special, safe_with_special)` flags for exact newline-boundary
+    /// parallel BPE chunking across the persistent big-core worker pool.
+    parallel_bpe_safe: std::sync::OnceLock<(bool, bool)>,
 }
 
 /// WP01 load-time cache. Every field is the value the legacy per-call expression computes; the
@@ -121,7 +133,10 @@ impl ThinkingMode {
 pub fn resolve_enable_thinking(kwarg: Option<bool>, effort: Option<&str>,
                                server: ThinkingMode) -> Option<bool> {
     kwarg
-        .or_else(|| match effort { Some("off") | Some("no_think") => Some(false), _ => None })
+        .or_else(|| match effort {
+            Some("off") | Some("no_think") | Some("none") | Some("0") | Some("disabled") => Some(false),
+            _ => None,
+        })
         .or(server.as_option())
 }
 

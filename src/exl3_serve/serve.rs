@@ -180,7 +180,7 @@ pub(super) fn vision_boot(model_dir: &str, fail_first_gemm: bool) -> (Option<Arc
         Ok(t) => Arc::new(t),
         Err(e) => { println!("[exl3-serve] vision: tower load failed ({e:#}) — text-only"); return (None, None, None); }
     };
-    let gpu = match cudarc::driver::CudaDevice::new(0).map_err(anyhow::Error::from)
+    let gpu = match cudarc::driver::CudaDevice::new(crate::tp::cuda_device_ordinal()).map_err(anyhow::Error::from)
         .and_then(|d| crate::vision_gpu::GpuVisualTower::new_with_drill(d, &tower, fail_first_gemm)) {
         Ok(g) => g,
         Err(e) => { crate::dprintln!("[exl3-serve] vision: GPU tower unavailable ({e:#}) — text-only"); return (None, None, None); }
@@ -263,7 +263,9 @@ pub(super) fn serve_http(parts: ServeParts, tp_ctl: Option<Vec<std::net::TcpStre
             });
         }
     }
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all()
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
         .build().context("tokio runtime")?;
     rt.block_on(async move {
         // v0.7.3 ("tel"): run_sender is fully async (timed connect/write/read) — a slow or

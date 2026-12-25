@@ -96,9 +96,15 @@ impl GpuModel {
     /// seeds (and any changed params) into bufs before calling.
     pub fn replay_decode_sample(&self, bufs: &DecodeBuffers, graph: &CudaGraph, batch: usize) -> Vec<u32> {
         graph.launch();
+        let ticket = {
+            let mut ring = self.dma_ring().lock();
+            let mut rb = ring.begin_readback(&self.stream);
+            rb.push_dev(*bufs.token_ids_dev.device_ptr() as u64, batch * 4).expect("rb decode sample tok");
+            rb.commit().expect("rb decode sample commit")
+        };
         self.sync_stream();
-        self.dev.dtoh_sync_copy(&bufs.token_ids_dev).unwrap()
-            .into_iter().take(batch).map(|x| x as u32).collect()
+        let ids: Vec<i32> = self.dma_ring().lock().readback_vec(&ticket, 0);
+        ids.into_iter().map(|x| x as u32).collect()
     }
 
     /// Capture a CUDA graph for the decode forward pass at a specific batch size and max_pc.
@@ -197,9 +203,15 @@ impl GpuModel {
     /// Replay a captured graph and read back token IDs.
     pub fn replay_decode(&self, bufs: &DecodeBuffers, graph: &CudaGraph, batch: usize) -> Vec<u32> {
         graph.launch();
+        let ticket = {
+            let mut ring = self.dma_ring().lock();
+            let mut rb = ring.begin_readback(&self.stream);
+            rb.push_dev(*bufs.token_ids_dev.device_ptr() as u64, batch * 4).expect("rb decode tok");
+            rb.commit().expect("rb decode commit")
+        };
         self.sync_stream();
-        self.dev.dtoh_sync_copy(&bufs.token_ids_dev).unwrap()
-            .into_iter().take(batch).map(|x| x as u32).collect()
+        let ids: Vec<i32> = self.dma_ring().lock().readback_vec(&ticket, 0);
+        ids.into_iter().map(|x| x as u32).collect()
     }
 }
 
@@ -217,6 +229,13 @@ impl GpuModel {
         let _xchain_guard = XchainCaptureGuard::new();
         use cudarc::driver::sys;
         let stream = self.stream.stream;
+        // Wave 7 + Light-First DFS tree verify + Chain RO: pre-allocate fixed-address GDN replay buffers BEFORE stream capture!
+        let is_chain_ro = is_verify_mode_chain_ro(tree2_a_len);
+        let is_tree2_ro = tree2_a_len > 0 && !is_verify_mode_forest(tree2_a_len) && !is_chain_ro;
+        if (is_verify_mode_forest_ro(tree2_a_len) || is_chain_ro || is_tree2_ro) && self.gdn_forest_replay_enabled() {
+            let _ = self.gdn_forest_replay();
+        }
+        let _ = self.ensure_hidraft_trunk(kv_stride, state.kv_slots);
 
         // I8/Q4 tripwire (TP=2): the barrier protocol must be QUIESCED at capture time.
         if self.tp_world == 2 && self.tp_fabric.is_none() && self.tp_gpu_recv_on() {
@@ -320,6 +339,13 @@ impl GpuModel {
         let _xchain_guard = XchainCaptureGuard::new();
         use cudarc::driver::sys;
         let stream = self.stream.stream;
+        // Wave 7 + Light-First DFS tree verify + Chain RO: pre-allocate fixed-address GDN replay buffers BEFORE stream capture!
+        let is_chain_ro = is_verify_mode_chain_ro(tree2_a_len);
+        let is_tree2_ro = tree2_a_len > 0 && !is_verify_mode_forest(tree2_a_len) && !is_chain_ro;
+        if (is_verify_mode_forest_ro(tree2_a_len) || is_chain_ro || is_tree2_ro) && self.gdn_forest_replay_enabled() {
+            let _ = self.gdn_forest_replay();
+        }
+        let _ = self.ensure_hidraft_trunk(kv_stride, state.kv_slots);
 
         if self.tp_world == 2 && self.tp_fabric.is_none() && self.tp_gpu_recv_on() {
             let mut epoch = crate::net::traced_device_epoch();
@@ -333,9 +359,11 @@ impl GpuModel {
             assert_eq!(epoch, ready, "verify sample graph capture with TP barrier in flight");
         }
 
-        let is_tree2 = tree2_a_len > 0 && tree2_a_len != VERIFY_MODE_FOREST;
-        // rq_cand_k == 1 encodes q=1 block verify (`verify_forward_sample`), >= 16 encodes real-q DWarp block verify.
-        let use_blk_graph = rq_cand_k > 0 && !is_tree2 && self.spec_verify_block_enabled();
+        let is_tree2 = is_tree2_ro;
+        // rq_cand_k == 1 encodes q=1 block verify (`verify_forward_sample`), == 2 encodes ctree dist verify,
+        // >= 16 encodes real-q DWarp block verify.
+        let use_blk_graph = (rq_cand_k == 2)
+            || (rq_cand_k > 0 && !is_tree2 && self.spec_verify_block_enabled());
         if use_blk_graph {
             let _ = self.sv_block_bufs();
         }
@@ -392,13 +420,8 @@ impl GpuModel {
             }
             VerifyLogitsInt::Full(VerifyLogits::B16(l)) => {
                 if use_blk_graph {
-                    let blk = self.sv_block_bufs();
                     let (_, greedy_k) = self.spec_relax_packed();
-                    let dk_packed = ((greedy_k as i32) << 16) | (n as i32);
-                    blaunch!(self, "spec_verify_dist_b", (n as u32,1,1), (256,1,1), 0,
-                        (*blk.dist_packed.device_ptr() as u64, *blk.dist_n.device_ptr() as u64,
-                         d(&l), qprob_ptr, temps_ptr, topk_ptr, topp_ptr,
-                         vocab as i32, dk_packed));
+                    self.launch_spec_verify_dist_bf16(d(&l), qprob_ptr, temps_ptr, topk_ptr, topp_ptr, vocab, n, greedy_k);
                 } else if rq_cand_k >= 16 {
                     let mut depth_packed = if rq_cand_k == 16 { n as i32 } else { ((rq_cand_k as i32) << 16) | (n as i32) };
                     if is_tree2 { depth_packed |= 1 << 30; }

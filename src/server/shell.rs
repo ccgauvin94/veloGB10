@@ -80,16 +80,22 @@ pub fn models_list_response(card: serde_json::Value) -> Response {
     )
 }
 
-/// Uniform `GET /v1/models/*id` response: 200 model card when `requested_id == served_id`, else 404.
+/// Uniform `GET /v1/models/*id` response: 200 model card when `requested_id == served_id`, else OpenAI JSON 404.
 pub fn model_one_response(requested_id: &str, served_id: &str, card: serde_json::Value) -> Response {
     if requested_id == served_id {
         return json_response(200, card.to_string());
     }
-    let mut r = Response::new(Body::from(format!(
-        "Model '{requested_id}' not found. Available: {served_id}"
-    )));
-    *r.status_mut() = StatusCode::NOT_FOUND;
-    r
+    json_response(
+        404,
+        serde_json::json!({
+            "error": {
+                "message": format!("Model '{requested_id}' not found. Available: {served_id}"),
+                "type": "invalid_request_error",
+                "code": "model_not_found",
+            }
+        })
+        .to_string(),
+    )
 }
 
 /// Attach shared operational routes (`/v1/copy-record`), permissive CORS, and the 128 MiB body

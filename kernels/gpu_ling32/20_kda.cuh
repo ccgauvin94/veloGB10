@@ -346,9 +346,9 @@ extern "C" __global__ __launch_bounds__(128) void ling32_kda_chunk_prep(
         }
     }
     const float g_last = g_cum;
-    gl_dst[d] = expf(g_last);
+    gl_dst[d] = expf(fminf(0.0f, g_last));
     for (int t = 0; t < L32_KDA_CHUNK; ++t) {
-        const float ke = (t < L) ? (__half2float(kn_dst[t * 128 + d]) * expf(g_last - gc_dst[t * 128 + d])) : 0.0f;
+        const float ke = (t < L) ? (__half2float(kn_dst[t * 128 + d]) * expf(fminf(0.0f, g_last - gc_dst[t * 128 + d]))) : 0.0f;
         ke_dst[d * L32_KDA_CHUNK + t] = __float2half_rn(ke);
     }
 }
@@ -407,7 +407,7 @@ extern "C" __global__ __launch_bounds__(128) void ling32_kda_chunk_mat(
         #pragma unroll
         for (int u = 0; u < 4; ++u) {
             const int d = lane + u * 32;
-            const float dec = expf(gt[d] - gj[d]);
+            const float dec = expf(fminf(0.0f, gt[d] - gj[d]));
             const float kjd = __half2float(kj[d]) * dec;
             acc_qk = fmaf(__half2float(qt[d]), kjd, acc_qk);
             if (j < t) {

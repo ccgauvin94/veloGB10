@@ -85,7 +85,8 @@ __device__ __forceinline__ void ika_attn_mr_body(const InkAttnArgs& a, const int
     const int lo = (int)max((long long)kmin, cs);
     const int hi = (int)min((long long)P1 + 1, cs + a.chunk);       // exclusive
     const float scale = rsqrtf((float)IKA_HD);
-    const bool fp8_kv = a.ks != nullptr;
+    const bool fp16_kv = a.ks == nullptr;
+    const bool nvfp4_kv = (uintptr_t)a.ks == IKA_NVFP4_SENTINEL;
 
     float m_run[IKA_QPW], l_run[IKA_QPW], acc[IKA_QPW][4];
     #pragma unroll
@@ -138,14 +139,16 @@ __device__ __forceinline__ void ika_attn_mr_body(const InkAttnArgs& a, const int
             *reinterpret_cast<__half2*>(dstV + r * IKA_HD + 4 * w4 + 2) = v23;
         }
     };
-    if (!fp8_kv && kb0 < hi) stage_kv_fp16(kb0, 0);
+    if (fp16_kv && kb0 < hi) stage_kv_fp16(kb0, 0);
     int stage = 0;
     for (int kb = kb0; kb < hi; kb += IKA_SUB, stage ^= 1) {
         const bool has_next = (kb + IKA_SUB) < hi;
-        if (!fp8_kv) {
+        if (fp16_kv) {
             if (has_next) stage_kv_fp16(kb + IKA_SUB, stage ^ 1);
             if (has_next) asm volatile("cp.async.wait_group 1;" ::: "memory");
             else asm volatile("cp.async.wait_group 0;" ::: "memory");
+        } else if (nvfp4_kv) {
+            ika_stage_kv_nvfp4<IKA_KSTR, IKA_HD, 256>(stage ? sK1 : sK0, stage ? sV1 : sV0, a.kc, a.vc, a.cap_mask, 1024 / IKA_HD, kvh, kb, lo, hi);
         } else {
             stage_kv_fp8(kb, stage);
         }
@@ -262,7 +265,8 @@ __device__ __forceinline__ void ika_attn_mr_tc_body(const InkAttnArgs& a, const 
     const int P0 = a.p0, P1 = P0 + mt - 1;
     const int Pa = P0 + qa / 3, Pb = P0 + qb / 3;
     const float scale = rsqrtf((float)IKA_HD);
-    const bool fp8_kv = a.ks != nullptr;
+    const bool fp16_kv = a.ks == nullptr;
+    const bool nvfp4_kv = (uintptr_t)a.ks == IKA_NVFP4_SENTINEL;
 
     // 101,120 B (SP=false) / 88,832 B (SP=true) dynamic smem:
     // sK[2][64][136] + sV[2][64][136] + sPJ[80][24] + sB[3][16][80] (+ sQl[3][16][128] if !SP)
@@ -365,14 +369,16 @@ __device__ __forceinline__ void ika_attn_mr_tc_body(const InkAttnArgs& a, const 
         }
     };
 
-    if (!fp8_kv && kb0 < hi) stage_kv_fp16(kb0, 0);
+    if (fp16_kv && kb0 < hi) stage_kv_fp16(kb0, 0);
     int stage = 0;
     for (int kb = kb0; kb < hi; kb += IKA_SUB, stage ^= 1) {
         const bool has_next = (kb + IKA_SUB) < hi;
-        if (!fp8_kv) {
+        if (fp16_kv) {
             if (has_next) stage_kv_fp16(kb + IKA_SUB, stage ^ 1);
             if (has_next) asm volatile("cp.async.wait_group 1;" ::: "memory");
             else asm volatile("cp.async.wait_group 0;" ::: "memory");
+        } else if (nvfp4_kv) {
+            ika_stage_kv_nvfp4<IKT_KS, IKT_KS, 96>(stage ? sK1 : sK0, stage ? sV1 : sV0, a.kc, a.vc, a.cap_mask, 1024 / IKA_HD, kvh, kb, lo, hi);
         } else {
             stage_kv_fp8(kb, stage);
         }

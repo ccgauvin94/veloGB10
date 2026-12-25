@@ -118,3 +118,21 @@
         // the gauge is rendered (the count itself is a process global other tests may bump)
         assert!(crate::metrics::render(true).contains("velogb10_graph_cache_mixed_step_entries "));
     }
+
+    /// 32-lane support (WS-7): EXL3 supports 32 lanes, partitions all 32 slots with dense rows first,
+    /// and chunks active plain steps by 16 so forward_step keeps its <=16 kernel and graph bounds.
+    #[test]
+    fn thirty_two_lanes_regime_order_and_plain_chunks_16() {
+        assert_eq!(EXL3_MAX_LANES, 32);
+        assert_eq!(SPEC_RATE_NMAX, 32);
+        let slots: Vec<usize> = (0..32).collect();
+        let pos = |s: usize| if s % 2 == 0 { 128 } else { 4096 };
+        let ordered = regime_ordered_slots(&slots, pos, LIM);
+        assert_eq!(ordered.len(), 32);
+        let chunks: Vec<&[usize]> = ordered.chunks(16).collect();
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks[0].iter().all(|&s| pos(s) <= LIM));
+        assert!(chunks[1].iter().all(|&s| pos(s) > LIM));
+        let chunks17: Vec<&[usize]> = ordered[..17].chunks(16).collect();
+        assert_eq!((chunks17.len(), chunks17[0].len(), chunks17[1].len()), (2, 16, 1));
+    }

@@ -32,6 +32,17 @@ const TOOL_GUIDELINES: &str = "\n</tools>\n\nTool usage guidelines:\n\
 <function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n\
 - param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param>";
 
+fn sanitize_user_control_tokens(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains("<|im_") && !s.contains("<|endoftext|>") {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let out = s
+        .replace("<|im_start|>", "<| im_start |>")
+        .replace("<|im_end|>", "<| im_end |>")
+        .replace("<|endoftext|>", "<| endoftext |>");
+    std::borrow::Cow::Owned(out)
+}
+
 /// Render OpenAI messages + tools into exact MiniCPM5 ChatML prompt (including `<s>` BOS
 /// and `<|im_start|>assistant\n<think>\n` or `<think>\n\n</think>\n\n` per `enable_thinking`).
 pub fn render_chat_prompt(
@@ -48,7 +59,14 @@ pub fn render_chat_prompt(
         let mut tool_defs = String::from(
             "# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>",
         );
-        for t in tools {
+        let canon_tools;
+        let tools_slice: &[Value] = if crate::prefix_audit::Mode::canon_enabled() {
+            canon_tools = crate::prefix_audit::canonicalize_tools(tools);
+            &canon_tools
+        } else {
+            tools
+        };
+        for t in tools_slice {
             tool_defs.push('\n');
             tool_defs.push_str(&serde_json::to_string(t).unwrap_or_default());
         }
@@ -80,7 +98,11 @@ pub fn render_chat_prompt(
             out.push_str("<|im_start|>");
             out.push_str(&msg.role);
             out.push('\n');
-            out.push_str(content);
+            if msg.role == "user" {
+                out.push_str(&sanitize_user_control_tokens(content));
+            } else {
+                out.push_str(content);
+            }
             out.push_str("<|im_end|>\n");
         } else if msg.role == "assistant" {
             let (reas, body) = if let Some(ref rc) = msg.reasoning_content {
@@ -137,7 +159,7 @@ pub fn render_chat_prompt(
                             out.push_str("\">");
                             if val_str.contains('<') || val_str.contains('&') || val_str.contains('\n') {
                                 out.push_str("<![CDATA[");
-                                out.push_str(&val_str);
+                                out.push_str(&val_str.replace("]]>", "]]]]><![CDATA[>"));
                                 out.push_str("]]>");
                             } else {
                                 out.push_str(&val_str);
@@ -156,7 +178,7 @@ pub fn render_chat_prompt(
                 out.push_str("<|im_start|>user");
             }
             out.push_str("\n<tool_response>\n");
-            out.push_str(content);
+            out.push_str(&sanitize_user_control_tokens(content));
             out.push_str("\n</tool_response>");
             if !next_is_tool {
                 out.push_str("<|im_end|>\n");

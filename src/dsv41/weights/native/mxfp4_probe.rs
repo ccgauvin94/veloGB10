@@ -241,7 +241,7 @@ fn check_trait(dev: &Arc<CudaDevice>, stream: u64, gen: &[OwnedExpert], r: &mut 
                       out: out as u64, inn: inn as u64, shard, tensors }
     };
     let mw = MoeWeight { layer: 1, n_experts: n, local: 0..n, top_k: 6, dim: DIM, inter: INTER, swiglu_limit: 10.0,
-                         experts: (0..n).map(|e| [dw(e, 0), dw(e, 1), dw(e, 2)]).collect() };
+                         experts: (0..n).map(|e| [dw(e, 0), dw(e, 1), dw(e, 2)]).collect(), tfq5: None };
     // PK2: the trait's wide path (rows > 32: act_quant_p, plan, FC1 / FC2 on 128-route tiles, combine) against the same
     // trait called in <= 32-row pieces (the grouped kernels), bit for bit: exercises the Rust launch sequence of `wide`.
     let wide = {

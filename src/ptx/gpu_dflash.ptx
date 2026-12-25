@@ -7,7 +7,7 @@
 //
 
 .version 9.0
-.target sm_121
+.target sm_120f
 .address_size 64
 
 	// .globl	kernel_build_id
@@ -23,7 +23,7 @@
 
 	ld.param.u64 	%rd1, [kernel_build_id_param_0];
 	cvta.to.global.u64 	%rd2, %rd1;
-	mov.b64 	%rd3, 603869788028277484;
+	mov.b64 	%rd3, -8761094728919678223;
 	st.global.u64 	[%rd2], %rd3;
 	ret;
 
@@ -509,11 +509,8 @@ $L__BB2_2:
 	.reg .b16 	%rs<9>;
 	.reg .b32 	%r<110>;
 	.reg .b32 	%f<119>;
-	.reg .b64 	%rd<42>;
+	.reg .b64 	%rd<46>;
 
-	ld.param.u64 	%rd8, [dflash_attn_b_param_0];
-	ld.param.u64 	%rd9, [dflash_attn_b_param_1];
-	ld.param.u64 	%rd10, [dflash_attn_b_param_2];
 	ld.param.u64 	%rd11, [dflash_attn_b_param_3];
 	ld.param.u32 	%r24, [dflash_attn_b_param_4];
 	ld.param.u32 	%r25, [dflash_attn_b_param_5];
@@ -521,18 +518,20 @@ $L__BB2_2:
 	ld.param.u32 	%r27, [dflash_attn_b_param_7];
 	ld.param.u32 	%r28, [dflash_attn_b_param_8];
 	ld.param.u32 	%r29, [dflash_attn_b_param_9];
-	ld.param.u64 	%rd12, [dflash_attn_b_param_10];
 	mov.u32 	%r1, %ctaid.x;
 	div.s32 	%r2, %r1, %r25;
 	setp.ge.s32 	%p1, %r2, %r29;
 	@%p1 bra 	$L__BB3_38;
+	ld.param.u64 	%rd45, [dflash_attn_b_param_10];
+	ld.param.u64 	%rd44, [dflash_attn_b_param_2];
+	ld.param.u64 	%rd43, [dflash_attn_b_param_1];
 	rem.s32 	%r30, %r1, %r25;
-	cvta.to.global.u64 	%rd13, %rd9;
-	cvta.to.global.u64 	%rd14, %rd10;
-	shr.u64 	%rd15, %rd12, 33;
+	cvta.to.global.u64 	%rd13, %rd43;
+	cvta.to.global.u64 	%rd14, %rd44;
+	shr.u64 	%rd15, %rd45, 33;
 	cvt.u32.u64 	%r31, %rd15;
 	and.b32  	%r32, %r31, 8191;
-	cvt.u32.u64 	%r33, %rd12;
+	cvt.u32.u64 	%r33, %rd45;
 	div.s32 	%r34, %r25, %r26;
 	div.s32 	%r35, %r30, %r34;
 	mov.u32 	%r36, %tid.x;
@@ -567,7 +566,7 @@ $L__BB2_2:
 	max.s32 	%r40, %r39, -1;
 	add.s32 	%r41, %r40, 1;
 	selp.b32 	%r108, 0, %r41, %p2;
-	and.b64  	%rd24, %rd12, 4294967296;
+	and.b64  	%rd24, %rd45, 4294967296;
 	setp.eq.s64 	%p3, %rd24, 0;
 	add.s32 	%r42, %r28, -1;
 	selp.b32 	%r43, %r42, %r38, %p3;
@@ -663,7 +662,6 @@ $L__BB3_12:
 	mov.u32 	%r106, %r108;
 $L__BB3_14:
 	mov.u32 	%r16, %r106;
-	setp.ne.s32 	%p18, %r5, 0;
 	cvt.u64.u32 	%rd29, %r16;
 	mad.lo.s64 	%rd30, %rd29, %rd1, %rd4;
 	shl.b64 	%rd31, %rd30, 1;
@@ -694,7 +692,7 @@ $L__BB3_14:
 	shfl.sync.bfly.b32	%r79|%p23, %r78, 1, 31, -1;
 	mov.b32 	%f57, %r79;
 	add.f32 	%f12, %f56, %f57;
-	@%p18 bra 	$L__BB3_16;
+	@%p5 bra 	$L__BB3_16;
 	st.shared.f32 	[%r8], %f12;
 $L__BB3_16:
 	setp.gt.u32 	%p24, %r65, 31;
@@ -781,10 +779,10 @@ $L__BB3_26:
 	@%p31 bra 	$L__BB3_28;
 	st.shared.f32 	[%r8], %f20;
 $L__BB3_28:
-	setp.gt.u32 	%p37, %r65, 31;
 	bar.sync 	0;
-	@%p37 bra 	$L__BB3_36;
-	setp.ge.u32 	%p38, %r65, %r4;
+	@%p24 bra 	$L__BB3_36;
+	cvt.u32.u64 	%r98, %rd4;
+	setp.ge.u32 	%p38, %r98, %r4;
 	mov.f32 	%f118, 0f00000000;
 	@%p38 bra 	$L__BB3_31;
 	ld.shared.f32 	%f118, [%r9];
@@ -802,7 +800,8 @@ $L__BB3_33:
 	mov.u32 	%r109, %r22;
 	@%p41 bra 	$L__BB3_33;
 $L__BB3_34:
-	setp.ne.s32 	%p42, %r65, 0;
+	cvt.u32.u64 	%r101, %rd4;
+	setp.ne.s32 	%p42, %r101, 0;
 	@%p42 bra 	$L__BB3_36;
 	mul.f32 	%f88, %f1, %f118;
 	st.shared.f32 	[%r11], %f88;
@@ -845,11 +844,12 @@ $L__BB3_36:
 	add.s32 	%r108, %r20, 1;
 	setp.ne.s32 	%p43, %r20, %r7;
 	@%p43 bra 	$L__BB3_26;
+	ld.param.u64 	%rd42, [dflash_attn_b_param_0];
 	// begin inline asm
 	{  cvt.rn.bf16.f32 %rs8, %f115;}
 
 	// end inline asm
-	cvta.to.global.u64 	%rd39, %rd8;
+	cvta.to.global.u64 	%rd39, %rd42;
 	add.s64 	%rd41, %rd39, %rd22;
 	st.global.u16 	[%rd41], %rs8;
 $L__BB3_38:

@@ -473,10 +473,8 @@ pub fn load_quantized(dir: &str) -> Result<(LoadedArtifact, QuantArtifact), anyh
     // DFLASH2-GEN: geometry from the baked artifact config (same source of truth as the
     // BF16 loader; idempotent if the funnel already installed it).
     super::geom::install_geom_from_dir(dir)?;
-    // The hi-prec side: same reader, same asserts, kept-subset inventory.
-    let weights = load_kept(dir)?;
     let fmt = baked_fmt(dir).ok_or_else(|| anyhow::anyhow!("config.json: df2_quant is neither nvfp4 nor fp8 — not a baked artifact"))?;
-    // The packed side.
+    // The packed side (read first so optional OPQSpec protected BF16 linears are resolved strictly).
     let path = Path::new(dir).join(if fmt == "fp8" { "fp8.safetensors" } else { "nvfp4.safetensors" });
     let buf = std::fs::read(&path).map_err(|e| anyhow::anyhow!("read {}: {e}", path.display()))?;
     let st = SafeTensors::deserialize(&buf).map_err(|e| anyhow::anyhow!("parse safetensors: {e}"))?;
@@ -490,7 +488,13 @@ pub fn load_quantized(dir: &str) -> Result<(LoadedArtifact, QuantArtifact), anyh
 
     let inv = quantized_inventory();
     let mut tensors = Vec::with_capacity(inv.len());
+    let mut present_quant: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(inv.len());
     for (name, m, k) in &inv {
+        let wp_key = format!("{name}.weight_packed");
+        if st.tensor(&wp_key).is_err() {
+            // Optional OPQSpec protected BF16 linear: validated strictly in `load_kept` below.
+            continue;
+        }
         let get = |suffix: &str| -> Result<safetensors::tensor::TensorView, anyhow::Error> {
             let full = format!("{name}.{suffix}");
             let view = st.tensor(&full)
@@ -531,15 +535,18 @@ pub fn load_quantized(dir: &str) -> Result<(LoadedArtifact, QuantArtifact), anyh
                 m: *m, k: *k,
             }));
         }
+        present_quant.insert(name.clone());
     }
-    anyhow::ensure!(tensors.len() == inv.len(), "packed tensor count {} != {}", tensors.len(), inv.len());
+    anyhow::ensure!(!tensors.is_empty(), "baked sidecar {path:?} holds 0 recognized quantized tensors");
+    // The hi-prec side: same reader, same asserts, exact complement of `present_quant` + prime twins.
+    let weights = load_kept(dir, &present_quant)?;
     Ok((weights, QuantArtifact { tensors, source_sha256: source_sha, recipe }))
 }
 
-/// The BF16 reader for the KEPT subset (hi-prec tensors + the prime twins).
+/// The BF16 reader for the KEPT subset (hi-prec tensors + protected BF16 linears + prime twins).
 /// Same per-tensor asserts as [`load`], but the inventory is the kept set, not
-/// all 81 names.
-fn load_kept(dir: &str) -> Result<LoadedArtifact, anyhow::Error> {
+/// all 81/97 names.
+fn load_kept(dir: &str, present_quant: &std::collections::HashSet<String>) -> Result<LoadedArtifact, anyhow::Error> {
     let path = Path::new(dir).join("model.safetensors");
     let buf = std::fs::read(&path).map_err(|e| anyhow::anyhow!("read {}: {e}", path.display()))?;
     let file_size = buf.len() as u64;
@@ -550,14 +557,12 @@ fn load_kept(dir: &str) -> Result<LoadedArtifact, anyhow::Error> {
 
     let st = SafeTensors::deserialize(&buf).map_err(|e| anyhow::anyhow!("parse safetensors: {e}"))?;
 
-    // Kept = hi-prec (norms/base_kernels/codebooks/hp — everything in the 81-tensor
-    // inventory EXCEPT the quantized linears) + the BF16 prime twins.
-    let quant: std::collections::HashSet<String> =
-        quantized_inventory().into_iter().map(|(n, _, _)| n).collect();
+    // Kept = hi-prec + any OPQSpec protected BF16 linears (everything in the inventory
+    // EXCEPT the quantized linears present in the sidecar) + the BF16 prime twins.
     let twins = bf16_twin_inventory();
     let mut kept: Vec<(String, Vec<usize>)> = Vec::new();
     for (n, s) in inventory() {
-        if !quant.contains(&n) { kept.push((n.to_string(), s.to_vec())); }
+        if !present_quant.contains(&n) { kept.push((n.to_string(), s.to_vec())); }
     }
     for (n, m, k) in &twins {
         kept.push((n.clone(), vec![*m, *k]));

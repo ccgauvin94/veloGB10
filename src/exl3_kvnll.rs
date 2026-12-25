@@ -132,6 +132,98 @@ pub(crate) fn q4k_dequant_row(row: &[u8], hd: usize) -> Vec<f32> {
     }).collect()
 }
 
+fn nvfp4_e2m1_f(c: u8) -> f32 {
+    let e = ((c >> 1) & 0x3) as u32;
+    let m = (c & 0x1) as u32;
+    let sign = ((c & 0x8) as u32) << 28;
+    let bits = if e != 0 {
+        sign | ((e + 126) << 23) | (m << 22)
+    } else {
+        sign | if m != 0 { 0x3F00_0000 } else { 0 }
+    };
+    f32::from_bits(bits)
+}
+
+fn nvfp4_e2m1_code(x: f32) -> u8 {
+    let a = x.abs();
+    let mag = (a > 0.25) as u8 + (a >= 0.75) as u8 + (a > 1.25) as u8 + (a >= 1.75) as u8
+        + (a > 2.5) as u8 + (a >= 3.5) as u8 + (a > 5.0) as u8;
+    mag | if x < 0.0 && mag != 0 { 8 } else { 0 }
+}
+
+fn nvfp4_e4m3_f(b: u8) -> f32 {
+    let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = ((b >> 3) & 0x0F) as i32;
+    let mant = (b & 0x07) as f32;
+    if exp == 0 {
+        sign * mant * 2.0f32.powi(-9)
+    } else if exp == 15 && mant == 7.0 {
+        f32::NAN
+    } else {
+        sign * (1.0 + mant / 8.0) * 2.0f32.powi(exp - 7)
+    }
+}
+
+fn nvfp4_f32_to_e4m3(f: f32) -> u8 {
+    if f.is_nan() { return 0x7F; }
+    let sgn = if f.is_sign_negative() { 0x80u8 } else { 0u8 };
+    let a = f.abs();
+    if a == 0.0 { return sgn; }
+    if a >= 448.0 { return sgn | 0x7E; }
+    // Subnormal territory: smallest normal is 2^-6 = 0.015625; step is 2^-9 = 1/512
+    if a < 2.0f32.powi(-6) {
+        let q = (a * 512.0).round_ties_even() as u32;
+        if q >= 8 { return sgn | 0x08; } // rounds up to smallest normal (E=1, m=0)
+        return sgn | (q as u8);
+    }
+    let bits = a.to_bits();
+    let exp_unbiased = ((bits >> 23) & 0xFF) as i32 - 127;
+    let mut e = exp_unbiased + 7;
+    let frac = (bits & 0x7F_FFFF) as u32; // 23 bits -> top 3 bits are m3, bottom 20 bits round ties-to-even
+    let mut m3 = frac >> 20;
+    let rem = frac & 0xF_FFFF;
+    if rem > 0x8_0000 || (rem == 0x8_0000 && (m3 & 1) == 1) {
+        m3 += 1;
+        if m3 == 8 {
+            m3 = 0;
+            e += 1;
+        }
+    }
+    if e > 15 || (e == 15 && m3 >= 7) {
+        return sgn | 0x7E;
+    }
+    sgn | (((e as u8) << 3) | (m3 as u8))
+}
+
+/// One K/V row -> NVFP4 cache row bytes: `[hd/2 E2M1 nibbles][hd/16 UE4M3 scales]` padded to 16 B.
+pub(crate) fn nvfp4_quant_row(x: &[f32]) -> Vec<u8> {
+    let hd = x.len();
+    assert!(hd % 16 == 0, "nvfp4 rows need hd % 16 == 0");
+    let mut row = vec![0u8; kv_rowbytes(KV_NVFP4, hd)];
+    for (b, blk) in x.chunks_exact(16).enumerate() {
+        let amax = blk.iter().fold(0.0f32, |m, &a| m.max(a.abs()));
+        let sc = if amax > 0.0 { nvfp4_f32_to_e4m3(amax / 6.0) } else { 0 };
+        let s = if sc != 0 { nvfp4_e4m3_f(sc) } else { 0.0 };
+        let inv_s = if s > 0.0 { 1.0 / s } else { 0.0 };
+        for j in 0..8 {
+            let lo = nvfp4_e2m1_code(blk[2 * j] * inv_s);
+            let hi = nvfp4_e2m1_code(blk[2 * j + 1] * inv_s);
+            row[b * 8 + j] = lo | (hi << 4);
+        }
+        row[hd / 2 + b] = sc;
+    }
+    row
+}
+
+/// NVFP4 cache row -> f32 values (unrotated model basis).
+pub(crate) fn nvfp4_dequant_row(row: &[u8], hd: usize) -> Vec<f32> {
+    (0..hd).map(|d| {
+        let s = nvfp4_e4m3_f(row[hd / 2 + (d >> 4)]);
+        let code = (row[d >> 1] >> ((d & 1) * 4)) & 0xF;
+        nvfp4_e2m1_f(code) * s
+    }).collect()
+}
+
 // ---------------------------------------------------------------------------------------------
 // --probe-exl3-kvq: device helpers vs host reference, no model
 // ---------------------------------------------------------------------------------------------
@@ -178,7 +270,7 @@ pub fn probe_kv_q8_selftest() -> Result<()> {
     let x = kvq_rows(n, hd);
     let x_d = dev.htod_sync_copy(&x)?;
     let mut all_ok = true;
-    for fmt in [KV_F32, KV_F16, KV_FP8, KV_Q8, KV_Q4X, KV_Q4K] {
+    for fmt in [KV_F32, KV_F16, KV_FP8, KV_Q8, KV_Q4X, KV_Q4K, KV_NVFP4] {
         let rb = kv_rowbytes(fmt, hd);
         let mut rows_d = dev.alloc_zeros::<u8>(n * rb)?;
         let mut deq_d = dev.alloc_zeros::<f32>(n * hd)?;
@@ -242,6 +334,24 @@ pub fn probe_kv_q8_selftest() -> Result<()> {
                     let mut hrec = hdq.clone();
                     h32r(&mut hrec);
                     rec_ne += bits_ne(&hrec, &rec[r * hd..(r + 1) * hd]);
+                }
+                ok &= byte_ne == 0 && deq_ne == 0 && rec_ne == 0;
+                let zero_ok = rec[..hd].iter().all(|&v| v == 0.0);
+                ok &= zero_ok;
+                extra = format!("host-ref mismatches: bytes {byte_ne} deq {deq_ne} rec {rec_ne}; zero-row exact {zero_ok}");
+            }
+            KV_NVFP4 => {
+                let (mut byte_ne, mut deq_ne, mut rec_ne) = (0usize, 0usize, 0usize);
+                for r in 0..n {
+                    let xr = &x[r * hd..(r + 1) * hd];
+                    let href = nvfp4_quant_row(xr);
+                    let drow = &rows[r * rb..(r + 1) * rb];
+                    byte_ne += href[..hd / 2 + hd / 16].iter()
+                        .zip(&drow[..hd / 2 + hd / 16]).filter(|(a, b)| a != b).count();
+                    let hdq = nvfp4_dequant_row(drow, hd);
+                    deq_ne += bits_ne(&hdq, &deq[r * hd..(r + 1) * hd]);
+                    // NVFP4 is unrotated: xq_kv_rot must be identity (rec == deq)
+                    rec_ne += bits_ne(&hdq, &rec[r * hd..(r + 1) * hd]);
                 }
                 ok &= byte_ne == 0 && deq_ne == 0 && rec_ne == 0;
                 let zero_ok = rec[..hd].iter().all(|&v| v == 0.0);
@@ -917,6 +1027,50 @@ mod tests {
         let r = q4k_quant_row(&[0.0f32; 256]);
         let d = q4k_dequant_row(&r, 256);
         assert!(d.iter().all(|&v| v == 0.0), "f16(1e-10) underflows: scale 0 -> exact zeros");
+    }
+
+    #[test]
+    fn nvfp4_layout_roundtrip_and_gpu_selftest() {
+        assert_eq!(kv_rowbytes(KV_NVFP4, 256), 144);
+        assert_eq!(kv_rowbytes(KV_NVFP4, 128), 80);
+        let z = nvfp4_quant_row(&[0.0f32; 256]);
+        assert!(nvfp4_dequant_row(&z, 256).iter().all(|&v| v == 0.0));
+        let x = rows(8, 256);
+        let r = nvfp4_quant_row(&x[5 * 256..6 * 256]);
+        let d = nvfp4_dequant_row(&r, 256);
+        let snr = snr_db(&x[5 * 256..6 * 256], &d);
+        assert!(snr > 14.0, "NVFP4 CPU roundtrip SNR too low: {snr:.2} dB");
+        // Live GPU kernel parity: xq_kv_put / xq_kv_ld / xq_kv_ld8 / xq_kv_rot (identity!)
+        let dev = CudaDevice::new(0).expect("CUDA device 0");
+        crate::exl3_bench::load_module_pub(&dev).expect("load exl3_bench");
+        let f = dev.get_func(MODULE, "xq_kv_selftest").expect("xq_kv_selftest");
+        let (n, hd) = (64usize, 256usize);
+        let gx = kvq_rows(n, hd);
+        let gx_d = dev.htod_sync_copy(&gx).unwrap();
+        let rb = kv_rowbytes(KV_NVFP4, hd);
+        let mut rows_d = dev.alloc_zeros::<u8>(n * rb).unwrap();
+        let mut deq_d = dev.alloc_zeros::<f32>(n * hd).unwrap();
+        let mut deq8_d = dev.alloc_zeros::<f32>(n * hd).unwrap();
+        let mut rec_d = dev.alloc_zeros::<f32>(n * hd).unwrap();
+        let cfg = LaunchConfig { grid_dim: (n as u32, 1, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
+        unsafe {
+            f.launch(cfg, (&mut rows_d, &mut deq_d, &mut deq8_d, &mut rec_d, &gx_d, hd as i32, KV_NVFP4 as i32))
+        }.expect("launch xq_kv_selftest NVFP4");
+        dev.synchronize().unwrap();
+        let rows_h = dev.dtoh_sync_copy(&rows_d).unwrap();
+        let deq_h = dev.dtoh_sync_copy(&deq_d).unwrap();
+        let deq8_h = dev.dtoh_sync_copy(&deq8_d).unwrap();
+        let rec_h = dev.dtoh_sync_copy(&rec_d).unwrap();
+        assert_eq!(deq_h, deq8_h, "xq_kv_ld8 must match xq_kv_ld bitwise for KV_NVFP4");
+        assert_eq!(deq_h, rec_h, "xq_kv_rot must be identity for KV_NVFP4 (unrotated)");
+        for row_i in 0..n {
+            let xr = &gx[row_i * hd..(row_i + 1) * hd];
+            let href = nvfp4_quant_row(xr);
+            let drow = &rows_h[row_i * rb..(row_i + 1) * rb];
+            assert_eq!(&href[..hd / 2 + hd / 16], &drow[..hd / 2 + hd / 16], "row {row_i} bytes mismatch");
+            let hdq = nvfp4_dequant_row(drow, hd);
+            assert_eq!(&hdq[..], &deq_h[row_i * hd..(row_i + 1) * hd], "row {row_i} deq mismatch");
+        }
     }
 
     #[test]

@@ -243,7 +243,10 @@ impl Config {
         let vocab_size = tc["vocab_size"].as_u64().unwrap_or(248320) as usize;
         let rms_eps = tc["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32;
         let max_position_embeddings = tc["max_position_embeddings"].as_u64().unwrap_or(262144) as usize;
-        let eos_token_id = tc["eos_token_id"].as_u64().unwrap_or(248044) as u32;
+        let mut cfg_eos = Vec::new();
+        crate::request_opts::parse_eos_value(tc.get("eos_token_id"), &mut cfg_eos);
+        crate::request_opts::parse_eos_value(root.get("eos_token_id"), &mut cfg_eos);
+        let eos_token_id = cfg_eos.first().copied().unwrap_or(248044);
 
         // YARN1: config.json rope_scaling auto-detect — `{"type": "yarn", "factor": f,
         // "original_max_position_embeddings": n}` enables YaRN at f over the native window n

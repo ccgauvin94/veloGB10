@@ -174,6 +174,9 @@ pub struct GpuModel {
     pub dspark_freelong: bool,
     pub prefill_wire_q8: bool,
     pub ep_rankcast_prefill: bool,
+    /// Memory-length `c(tau_h, W)^2` (`arXiv:2612.12939` §5) FP32 snapshot protection mask
+    /// indexed by KDA slot (`0..cfg.kda.kda_layers.len()`).
+    pub kda_fp32_snap_mask: Vec<bool>,
 }
 
 /// Per-chunk vision embedding splice for Zero-TCP RDMA Vision Prefill:
@@ -248,8 +251,47 @@ impl GpuModel {
         } else {
             DEFAULT_PREFILL_CHUNK
         };
-        let scratch = Scratch::alloc(dev, &cfg, &rank, prefill_chunk, max_seq_len)?;
+        let scratch = Scratch::alloc_with_i_moe(
+            dev,
+            &cfg,
+            &rank,
+            prefill_chunk,
+            max_seq_len,
+            if cfg.pack_format.is_tfq5() {
+                Some(weights.tfq5_i_local())
+            } else {
+                None
+            },
+        )?;
         let graphs_on = !crate::opts::on(crate::opt!("no-decode-graphs"));
+        // Compute global memory-length `c(tau_h, W)^2` (`arXiv:2612.12939` §5) FP32 snapshot
+        // protection mask across all KDA layers (reading global `A_log`/`dt_bias` -> TP-identical).
+        let kda_fp32_snap_mask: Vec<bool> = {
+            let mut profiles = Vec::with_capacity(cfg.kda.kda_layers.len());
+            for (ki, &li) in cfg.kda.kda_layers.iter().enumerate() {
+                let p = format!("language_model.model.layers.{li}.self_attn");
+                if let (Ok(al), Ok(db)) = (
+                    pack.read_f32(&format!("{p}.A_log")),
+                    pack.read_f32(&format!("{p}.dt_bias")),
+                ) {
+                    profiles.push(crate::state_mem_weight::LayerMemProfile::from_weights(
+                        ki,
+                        &al,
+                        &db,
+                        crate::state_mem_weight::DEFAULT_CALIB_W,
+                        crate::state_mem_weight::DEFAULT_TARGET_L,
+                        crate::state_mem_weight::DEFAULT_LONG_MEM_TAU,
+                    ));
+                }
+            }
+            crate::state_mem_weight::select_fp32_protected_layers(
+                cfg.kda.kda_layers.len(),
+                &profiles,
+                false,
+                0.20,
+                crate::state_mem_weight::DEFAULT_LONG_MEM_TAU,
+            )
+        };
         Ok(Self {
             dev: dev.clone(),
             k,
@@ -270,6 +312,7 @@ impl GpuModel {
                     .as_deref(),
                 Some("prefill")
             ),
+            kda_fp32_snap_mask,
         })
     }
 
@@ -401,6 +444,7 @@ impl GpuModel {
 
     pub fn alloc_state_with_kv_mode(&self, max_seq_len: usize, kv_mode: DsaKvMode) -> Result<SeqState> {
         let mut st = SeqState::alloc_with_kv_mode(&self.dev, &self.cfg, &self.weights.rank, max_seq_len, kv_mode)?;
+        st.apply_kda_fp32_snap_mask(&self.kda_fp32_snap_mask);
         if let Some(ref dw) = self.dspark {
             st.dspark = Some(DsparkState::alloc(
                 &self.dev,
@@ -447,18 +491,126 @@ impl GpuModel {
                 block_cap,
                 kv_mode,
             )?;
+            st.apply_kda_fp32_snap_mask(&self.kda_fp32_snap_mask);
             if let Some(ref dw) = self.dspark {
-                st.dspark = Some(DsparkState::alloc(
+                st.dspark = Some(DsparkState::alloc_for_slot(
                     &self.dev,
                     dw,
                     self.weights.rank.vocab_local(),
                     self.scratch.max_m,
                     block_cap,
+                    l,
                 )?);
             }
             out.push(st);
         }
         Ok(out)
+    }
+
+    /// Serving lane allocator supporting `--kv-pool lazy|full` (`PlanePool` backing the 24-layer
+    /// DSA KV + indexer slabs across all `lanes`, each lane getting full `max_seq_len` capacity!).
+    /// Falls back bit-identically to [`Self::alloc_lane_states_with_kv_mode`] when `--kv-pool off`.
+    pub fn boot_lanes_bytes(
+        &self,
+        lanes: usize,
+        max_seq_len: usize,
+        kv_mode: DsaKvMode,
+        allow_vmm: bool,
+    ) -> u64 {
+        let lanes = lanes.clamp(1, state::MAX_LANES);
+        let dspark_bytes: Vec<u64> = if let Some(ref dw) = self.dspark {
+            let is_vmm = allow_vmm && crate::kv_vmm::mode_from_opts().is_some();
+            let raw_block_cap = (max_seq_len / lanes).max(1);
+            let block_cap = if raw_block_cap >= state::DSA_PAGE_SIZE {
+                (raw_block_cap / state::DSA_PAGE_SIZE) * state::DSA_PAGE_SIZE
+            } else {
+                raw_block_cap
+            };
+            (0..lanes)
+                .map(|l| {
+                    let slot_ctx = if is_vmm || l == 0 { max_seq_len } else { block_cap };
+                    DsparkState::estimate_slot_bytes(
+                        dw,
+                        self.weights.rank.vocab_local(),
+                        self.scratch.max_m,
+                        slot_ctx,
+                        l,
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        SeqState::estimate_boot_lanes_bytes(
+            &self.cfg,
+            &self.weights.rank,
+            lanes,
+            max_seq_len,
+            kv_mode,
+            allow_vmm,
+            &dspark_bytes,
+        )
+    }
+
+    pub fn alloc_lane_states_on_vmm(
+        &self,
+        lanes: usize,
+        max_seq_len: usize,
+        kv_mode: DsaKvMode,
+        allow_vmm: bool,
+    ) -> Result<(Vec<SeqState>, Option<crate::kv_vmm::planes::PlanePool>, usize)> {
+        let lanes = lanes.clamp(1, state::MAX_LANES);
+        if allow_vmm && self.weights.rank.world > 1 {
+            crate::kv_vmm::note_tp_role();
+            // Kimi-K3.1 DSA KV + indexer caches are 100% replicated across all TP ranks `{1,2,4,8}`.
+            crate::kv_vmm::note_tp_shards(true);
+        }
+        let est_bytes = self.boot_lanes_bytes(lanes, max_seq_len, kv_mode, allow_vmm);
+        crate::memwatch::check_boot_kv_fit(
+            "kimi31",
+            lanes,
+            max_seq_len,
+            est_bytes,
+            crate::memwatch::default_boot_headroom_bytes(self.weights.rank.world <= 1),
+        )?;
+        let mut vmm_pool = if allow_vmm {
+            let floor = 4096usize.min(max_seq_len);
+            crate::kv_vmm::planes::PlanePool::from_opts(self.dev.clone(), lanes, max_seq_len, floor)?
+        } else {
+            None
+        };
+        let Some(ref mut pool) = vmm_pool else {
+            let states = self.alloc_lane_states_with_kv_mode(lanes, max_seq_len, kv_mode)?;
+            return Ok((states, None, max_seq_len));
+        };
+        let (shared_dsa, lane_stride) =
+            SeqState::alloc_dsa_arena_on_pool(&self.dev, &self.cfg, lanes, max_seq_len, kv_mode, pool)?;
+        pool.seal_and_map_floor()?;
+        let mut out = Vec::with_capacity(lanes);
+        for l in 0..lanes {
+            let mut st = SeqState::alloc_lane_sharing_dsa(
+                &self.dev,
+                &self.cfg,
+                &self.weights.rank,
+                Arc::clone(&shared_dsa),
+                l * lane_stride,
+                max_seq_len,
+                kv_mode,
+            )?;
+            st.apply_kda_fp32_snap_mask(&self.kda_fp32_snap_mask);
+            if let Some(ref dw) = self.dspark {
+                st.dspark = Some(DsparkState::alloc_for_slot(
+                    &self.dev,
+                    dw,
+                    self.weights.rank.vocab_local(),
+                    self.scratch.max_m,
+                    max_seq_len,
+                    l,
+                )?);
+            }
+            out.push(st);
+        }
+        Ok((out, vmm_pool, lane_stride))
     }
 
     /// Execute a forward pass on `tokens` (`1..=max_m`) starting at `state.seq_len`, returning
@@ -3391,6 +3543,53 @@ impl GpuModel {
         }
     }
 
+    /// Compute exact full-vocab FP64 `logsumexp` (at `T = 1.0`, excluding schema-masked `-1e32`)
+    /// and optional `probe_ids[row]` logit over `self.scratch.logits_bf16[0..rows, 0..vn]` across TP1..8.
+    pub fn gather_log_softmax_stats(&self, rows: usize, probe_ids: &[i32]) -> Result<Vec<(f64, Option<f32>)>> {
+        ensure!(
+            rows >= 1 && rows <= crate::kimi31::model::state::MAX_VERIFY && probe_ids.len() == rows,
+            "kimi31 gather_log_softmax_stats invalid rows={rows}"
+        );
+        let vn = self.weights.rank.vocab_local();
+        let v0 = self.weights.rank.v0;
+        let mut local4 = vec![0.0f32; rows * 4];
+        if vn > 0 {
+            self.k.htod_async(probe_ids, dp(&self.scratch.topk_idx))?;
+            self.k.launch(
+                "k31_log_softmax_stats_bf16",
+                (rows as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(dp(&self.scratch.logits_bf16))
+                    .v(dp(&self.scratch.topk_idx))
+                    .v(dp(&self.scratch.topk_val))
+                    .v(rows as i32)
+                    .v(vn as i32)
+                    .v(v0 as i32),
+            )?;
+            self.k.sync()?;
+            self.dev
+                .dtoh_sync_copy_into(&self.scratch.topk_val.slice(0..rows * 4), &mut local4)?;
+        } else {
+            for r in 0..rows {
+                local4[r * 4] = -1.0e30f32;
+            }
+        }
+        if let Some(ref tp) = self.tp {
+            tp.reduce_log_softmax_stats(&local4, rows)
+        } else {
+            let mut out = Vec::with_capacity(rows);
+            for r in 0..rows {
+                let lse = crate::request_opts::merge_lse_shards(&[(local4[r * 4], local4[r * 4 + 1])]);
+                let pl = (local4[r * 4 + 3] > 0.5 && local4[r * 4 + 2].is_finite() && local4[r * 4 + 2] > -1.0e29)
+                    .then_some(local4[r * 4 + 2]);
+                out.push((lse, pl));
+            }
+            Ok(out)
+        }
+    }
+
     /// Launch the complete 93-layer forward pass + vocab head onto `self.k.stream`.
     /// 100% CUDA-Graph-capturable when `capturing == true` (zero host syncs, zero dynamic allocs!).
     /// When `verify_mode == true`, saves per-step KDA snapshots and runs `lm_head` on all `m` rows.
@@ -3604,6 +3803,54 @@ impl GpuModel {
             )?;
             if let (Some(tmr), Some(a)) = (phase_tmr.as_mut(), ev0) {
                 tmr.push("1_attnres_ar", a, Tier3PhaseTimer::mark(self.k.stream));
+            }
+            // Zero-retrain pre-attention lookahead prefetch for tiered TFQ5 MoE (world == 1; 0-ULP, CUDA-Graph safe).
+            if m <= state::MAX_VERIFY && self.weights.rank.world == 1 {
+                if let (MlpWeights::LatentMoe(mw), Some(ref mgr)) =
+                    (&self.weights.layers[l].mlp, &self.weights.moe_tier)
+                {
+                    if mgr.lookahead_enabled() {
+                        if let RoutedExpertsBank::Tfq5 {
+                            e0: tfq_e0,
+                            e1: tfq_e1,
+                            tier_layer: Some(tier_pos),
+                            ..
+                        } = &mw.experts
+                        {
+                            let rtr_buf = dp(&self.scratch.moe_lat_router_bf16);
+                            let topk = self.cfg.num_experts_per_token;
+                            self.run_linear(&mw.gate_w, dp(&self.scratch.norm_out), rtr_buf, m)?;
+                            self.k.launch(
+                                "k31_moe_router_topk",
+                                (m as u32, 1, 1),
+                                (256, 1, 1),
+                                0,
+                                KArgs::new()
+                                    .v(rtr_buf)
+                                    .v(dp(&mw.gate_bias))
+                                    .v(dp(&self.scratch.topk_ids))
+                                    .v(dp(&self.scratch.topk_w))
+                                    .v(m as i32)
+                                    .v(self.cfg.num_experts as i32)
+                                    .v(topk as i32)
+                                    .v(self.cfg.routed_scaling_factor),
+                            )?;
+                            self.k.launch(
+                                "k31_tfq5_tier_prefetch",
+                                (1, 1, 1),
+                                (256, 1, 1),
+                                0,
+                                KArgs::new()
+                                    .v(mgr.doorbell_dev_ptr())
+                                    .v(dp(&self.scratch.topk_ids))
+                                    .v((m * topk) as i32)
+                                    .v(*tier_pos as u32)
+                                    .v(*tfq_e0 as i32)
+                                    .v((*tfq_e1 - *tfq_e0) as u32),
+                            )?;
+                        }
+                    }
+                }
             }
 
             // 2b. Attention (KDA or Gated NoPE MLA + Lightning Indexer) -> local delta_bf16
@@ -4079,6 +4326,18 @@ impl GpuModel {
                         dispatch_ar(s, lr_ptr, m_s * (d_lat + n_exp))?;
                     }
                     // Stage 2: wait AR1 -> router_topk + TFQ5 MoE -> AR2(moe_out) on `comm_stream`
+                    let pp_tier_grant = if let (
+                        RoutedExpertsBank::Tfq5 {
+                            tier_layer: Some(tier_pos),
+                            ..
+                        },
+                        Some(ref mgr),
+                    ) = (&mw.experts, &self.weights.moe_tier)
+                    {
+                        Some((mgr, mgr.acquire_prefill_layer(*tier_pos, self.k.stream)?))
+                    } else {
+                        None
+                    };
                     for (s, &(row_off, m_s)) in slices.iter().enumerate() {
                         let ev_w1 = phase_tmr.as_ref().map(|_| Tier3PhaseTimer::mark(self.k.stream));
                         self.k.wait_comm_done(s)?;
@@ -4092,10 +4351,14 @@ impl GpuModel {
                             m_s,
                             lr_ptr,
                             mo_ptr,
+                            pp_tier_grant.as_ref().map(|(_, g)| *g),
                             phase_tmr.as_mut(),
                             ep_stats.as_mut(),
                         )?;
                         dispatch_ar(s, mo_ptr, m_s * d_lat)?;
+                    }
+                    if let Some((mgr, g)) = pp_tier_grant {
+                        mgr.release_prefill_layer(g.vram_buf_slot, self.k.stream)?;
                     }
                     // Stage 3: wait AR2 -> routed_norm + routed_up + shared_experts -> AR3(delta) on `comm_stream`
                     for (s, &(row_off, m_s)) in slices.iter().enumerate() {
@@ -6890,6 +7153,7 @@ impl GpuModel {
         // 3. EP-owned routed experts [e0, e1) -> moe_out_f32 [M, 3584] (deterministic, zero-memset, zero-atomic!)
         let e0 = self.weights.rank.e0 as i32;
         let e1 = self.weights.rank.e1 as i32;
+        let mut dpdl_slices_lat = 0usize;
         match &w.experts {
             RoutedExpertsBank::Exl3 {
                 codebook,
@@ -7150,6 +7414,7 @@ impl GpuModel {
                 i_local,
                 e0: tfq_e0,
                 e1: tfq_e1,
+                tier_layer,
                 w1_w_slab,
                 w1_word_offs,
                 w1_rx2,
@@ -7173,9 +7438,15 @@ impl GpuModel {
                 let e0_eff = *tfq_e0 as i32;
                 let e1_eff = *tfq_e1 as i32;
                 let n_loc = (*tfq_e1).saturating_sub(*tfq_e0);
+                let tier_ctx = tier_layer.and_then(|tp| self.weights.moe_tier.as_ref().map(|mgr| (tp, mgr)));
                 if m <= state::MAX_VERIFY {
                     // Decode / Verify path (`M = 1..32`, FP16 TC `m16n8k16`, 0-ULP batch invariant!)
-                    // W1: TP-sharded TFQ5 (`e0=0..896`, `i_eff = 3072/W = 384`) eliminates 1.6-2.1x EP stragglers!
+                    let (w1_ptr, w3_ptr, w2_ptr) = if let Some((_, mgr)) = tier_ctx {
+                        let base = mgr.l1_base_ptr();
+                        (base, base, base)
+                    } else {
+                        (dp(w1_w_slab), dp(w3_w_slab), dp(w2_w_slab))
+                    };
                     let lut16 = self
                         .weights
                         .tfq5_lut_fp16
@@ -7186,11 +7457,6 @@ impl GpuModel {
                     } else {
                         total_pairs.min(n_loc + total_pairs / 16)
                     };
-                    // Saturate all 48 GB10 SMs (3 CTAs/SM = 144 CTAs/wave) even when i_eff/128 == 3 (TP=8):
-                    //   prep_w13 (28*2=56 in x*z) -> grid_tiles_prep <= 16 (896 CTAs)
-                    //   w13_grouped (i_eff/128*2=6 in x*z) -> grid_tiles_w13 <= 48 (288 CTAs = 2 full waves!)
-                    //   situ_prep_w2 (i_eff/128=3 in x) -> grid_tiles_situ <= 64 (192 CTAs)
-                    //   w2_grouped (28 in x) -> grid_tiles_w2 <= 16 (448 CTAs)
                     let grid_tiles_prep = max_tiles.min(if m <= 2 { 8 } else { 16 });
                     let grid_tiles_w13 = max_tiles.min(if m <= 2 {
                         16
@@ -7218,6 +7484,24 @@ impl GpuModel {
                             .v(e1_eff)
                             .v(max_tiles as i32),
                     )?;
+                    if let Some((tier_pos, mgr)) = tier_ctx {
+                        self.k.launch(
+                            "k31_tfq5_tier_doorbell",
+                            (1, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            KArgs::new()
+                                .v(mgr.doorbell_dev_ptr())
+                                .v(dp(&self.scratch.moe_tile_loc))
+                                .v(dp(&self.scratch.moe_ntiles))
+                                .v(dp(w1_word_offs))
+                                .v(dp(w3_word_offs))
+                                .v(dp(w2_word_offs))
+                                .v(tier_pos as u32)
+                                .v(n_loc as u32),
+                        )?;
+                        mgr.drain_if_eager(self.k.stream)?;
+                    }
                     self.k.launch(
                         "k31_tfq5_moe_prep_w13",
                         ((d_lat / 128) as u32, grid_tiles_prep as u32, 2),
@@ -7245,11 +7529,11 @@ impl GpuModel {
                         (256, 1, 1),
                         0,
                         KArgs::new()
-                            .v(dp(w1_w_slab))
+                            .v(w1_ptr)
                             .v(dp(w1_word_offs))
                             .v(dp(w1_rx2))
                             .v(dp(w1_scales))
-                            .v(dp(w3_w_slab))
+                            .v(w3_ptr)
                             .v(dp(w3_word_offs))
                             .v(dp(w3_rx2))
                             .v(dp(w3_scales))
@@ -7296,7 +7580,7 @@ impl GpuModel {
                         (256, 1, 1),
                         0,
                         KArgs::new()
-                            .v(dp(w2_w_slab))
+                            .v(w2_ptr)
                             .v(dp(w2_word_offs))
                             .v(dp(w2_rx2))
                             .v(dp(w2_scales))
@@ -7335,15 +7619,28 @@ impl GpuModel {
                         t.push("5a_tfq5_prep", a, Tier3PhaseTimer::mark(self.k.stream));
                     }
                 } else {
-                    // W3 Super-Batched L2-Hot Q14.17 TFQ5 Prefill (`M > 32`, up to `M = 2048`):
-                    //   - Partitions `896` experts into `8` super-batches of `112` experts (`~12 MiB`
-                    //     contiguous slot-indexed `g_raw/u_raw/mid_fp8` hot inside GB10's 24 MiB L2!)
-                    //   - Fuses `W2 -> FWHT-128 -> *w2_sv * topk_w -> Q14.17 -> red.global.add.s32`
-                    //     straight into `moe_out_q1417`, ELIMINATING `moe_w2_raw` (896 MiB/layer DRAM!).
-                    // W7b: 8 super-batches (halves planner scans & kernel launches at M=4096, full scratch headroom),
-                    // fused 1-pass `prep_w13_fp8_sb` (`grid.z = 1`), and native Blackwell `red.global.add.noftz.f16x2`
-                    // for wide prefill (`m > 512`, 2x smaller L2 buffer + 2x fewer atomics, <0.5 BF16 ULP!),
-                    // keeping 100% bit-exact Q14.17 for `32 < m <= 512`!
+                    let prefill_grant = match tier_ctx {
+                        Some((tier_pos, mgr)) => Some((mgr, mgr.acquire_prefill_layer(tier_pos, self.k.stream)?)),
+                        None => None,
+                    };
+                    let (w1_ptr, w1_offs_ptr, w3_ptr, w3_offs_ptr, w2_ptr, w2_offs_ptr) = match &prefill_grant {
+                        Some((_, g)) => (
+                            g.weights_base_ptr,
+                            g.gt_word_offs_ptr,
+                            g.weights_base_ptr,
+                            g.up_word_offs_ptr,
+                            g.weights_base_ptr,
+                            g.dn_word_offs_ptr,
+                        ),
+                        None => (
+                            dp(w1_w_slab),
+                            dp(w1_word_offs),
+                            dp(w3_w_slab),
+                            dp(w3_word_offs),
+                            dp(w2_w_slab),
+                            dp(w2_word_offs),
+                        ),
+                    };
                     let lut8 = self
                         .weights
                         .tfq5_lut_e4m3
@@ -7356,7 +7653,7 @@ impl GpuModel {
                     } else {
                         1usize
                     };
-                    let use_f16x2 = m > 512;
+                    let use_f16x2 = m > 512 && !crate::numerics::numerics_bitwise();
                     let w2_narrow_name = if use_f16x2 {
                         "k31_tfq5_moe_w2_narrow_fp8_f16x2_sb"
                     } else {
@@ -7426,12 +7723,12 @@ impl GpuModel {
                             (256, 1, 1),
                             0,
                             KArgs::new()
-                                .v(dp(w1_w_slab))
-                                .v(dp(w1_word_offs))
+                                .v(w1_ptr)
+                                .v(w1_offs_ptr)
                                 .v(dp(w1_rx2))
                                 .v(dp(w1_scales))
-                                .v(dp(w3_w_slab))
-                                .v(dp(w3_word_offs))
+                                .v(w3_ptr)
+                                .v(w3_offs_ptr)
                                 .v(dp(w3_rx2))
                                 .v(dp(w3_scales))
                                 .v(dp(lut8))
@@ -7454,12 +7751,12 @@ impl GpuModel {
                             (256, 1, 1),
                             0,
                             KArgs::new()
-                                .v(dp(w1_w_slab))
-                                .v(dp(w1_word_offs))
+                                .v(w1_ptr)
+                                .v(w1_offs_ptr)
                                 .v(dp(w1_rx2))
                                 .v(dp(w1_scales))
-                                .v(dp(w3_w_slab))
-                                .v(dp(w3_word_offs))
+                                .v(w3_ptr)
+                                .v(w3_offs_ptr)
                                 .v(dp(w3_rx2))
                                 .v(dp(w3_scales))
                                 .v(dp(lut8))
@@ -7504,8 +7801,8 @@ impl GpuModel {
                             (256, 1, 1),
                             0,
                             KArgs::new()
-                                .v(dp(w2_w_slab))
-                                .v(dp(w2_word_offs))
+                                .v(w2_ptr)
+                                .v(w2_offs_ptr)
                                 .v(dp(w2_rx2))
                                 .v(dp(w2_scales))
                                 .v(dp(w2_sv))
@@ -7530,8 +7827,8 @@ impl GpuModel {
                             (256, 1, 1),
                             0,
                             KArgs::new()
-                                .v(dp(w2_w_slab))
-                                .v(dp(w2_word_offs))
+                                .v(w2_ptr)
+                                .v(w2_offs_ptr)
                                 .v(dp(w2_rx2))
                                 .v(dp(w2_scales))
                                 .v(dp(w2_sv))
@@ -7551,21 +7848,45 @@ impl GpuModel {
                                 .v(17i32),
                         )?;
                     }
+                    if let Some((mgr, g)) = prefill_grant {
+                        mgr.release_prefill_layer(g.vram_buf_slot, self.k.stream)?;
+                    }
                     if let (Some(t), Some(a)) = (tmr.as_deref_mut(), ev_tfq_prep) {
                         t.push("5b_tfq5_gemm", a, Tier3PhaseTimer::mark(self.k.stream));
                     }
                     let ev_post = tmr.as_ref().map(|_| Tier3PhaseTimer::mark(self.k.stream));
                     let n_lat_elem = m * d_lat;
-                    self.k.launch(
-                        if use_f16x2 { "k31_f16_to_bf16_zero" } else { "k31_q1417_to_bf16_zero" },
-                        ((((n_lat_elem / 4) + 255) / 256) as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        KArgs::new()
-                            .v(dp(&self.scratch.moe_out_q1417))
-                            .v(dp(&self.scratch.moe_out_bf16))
-                            .v(n_lat_elem as i32),
-                    )?;
+                    let n_post_blocks = ((n_lat_elem / 4) + 255) / 256;
+                    let dpdl_rdy_post = if self.cfg.latent_moe_use_norm {
+                        self.tp.as_ref().and_then(|tp| tp.xport.dpdl_rdy_for_k31_resnorm(d_lat, m, n_post_blocks))
+                    } else {
+                        None
+                    };
+                    if let Some(rdy) = dpdl_rdy_post {
+                        self.k.launch(
+                            if use_f16x2 { "k31_f16_to_bf16_zero_dpdl" } else { "k31_q1417_to_bf16_zero_dpdl" },
+                            (n_post_blocks as u32, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            KArgs::new()
+                                .v(dp(&self.scratch.moe_out_q1417))
+                                .v(dp(&self.scratch.moe_out_bf16))
+                                .v(rdy)
+                                .v(n_lat_elem as i32),
+                        )?;
+                        dpdl_slices_lat = n_post_blocks;
+                    } else {
+                        self.k.launch(
+                            if use_f16x2 { "k31_f16_to_bf16_zero" } else { "k31_q1417_to_bf16_zero" },
+                            (n_post_blocks as u32, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            KArgs::new()
+                                .v(dp(&self.scratch.moe_out_q1417))
+                                .v(dp(&self.scratch.moe_out_bf16))
+                                .v(n_lat_elem as i32),
+                        )?;
+                    }
                     if let (Some(t), Some(a)) = (tmr.as_deref_mut(), ev_post) {
                         t.push("5a_tfq5_prep", a, Tier3PhaseTimer::mark(self.k.stream));
                     }
@@ -7583,7 +7904,7 @@ impl GpuModel {
             if self.cfg.latent_moe_use_norm {
                 let (pf_up_ptr, pf_up_bytes) = w.routed_up.weight_prefetch_span(2 << 20);
                 let fused = if let Some(ref tp) = self.tp {
-                    tp.xport.all_reduce_k31_resnorm_raw(
+                    tp.xport.all_reduce_k31_resnorm_dpdl_raw(
                         self.k.stream,
                         dp(&self.scratch.latent_norm),
                         0,
@@ -7595,6 +7916,7 @@ impl GpuModel {
                         true,
                         pf_up_ptr,
                         pf_up_bytes,
+                        dpdl_slices_lat,
                     )?
                 } else {
                     false
@@ -7749,6 +8071,7 @@ impl GpuModel {
         m: usize,
         lat_router_ptr: u64,
         moe_out_ptr: u64,
+        tier_grant: Option<crate::moe_tier::PrefillLayerGrant>,
         mut tmr: Option<&mut Tier3PhaseTimer>,
         mut ep_stats: Option<&mut Tier3EpStats>,
     ) -> Result<()> {
@@ -7822,6 +8145,7 @@ impl GpuModel {
             i_local,
             e0: tfq_e0,
             e1: tfq_e1,
+            tier_layer: _,
             w1_w_slab,
             w1_word_offs,
             w1_rx2,
@@ -7844,6 +8168,24 @@ impl GpuModel {
         else {
             anyhow::bail!("run_latent_moe_stage2_tfq5 called on non-TFQ5 experts");
         };
+        let (w1_ptr, w1_offs_ptr, w3_ptr, w3_offs_ptr, w2_ptr, w2_offs_ptr) = match tier_grant {
+            Some(g) => (
+                g.weights_base_ptr,
+                g.gt_word_offs_ptr,
+                g.weights_base_ptr,
+                g.up_word_offs_ptr,
+                g.weights_base_ptr,
+                g.dn_word_offs_ptr,
+            ),
+            None => (
+                dp(w1_w_slab),
+                dp(w1_word_offs),
+                dp(w3_w_slab),
+                dp(w3_word_offs),
+                dp(w2_w_slab),
+                dp(w2_word_offs),
+            ),
+        };
         let i_eff = *i_local;
         let e0_eff = *tfq_e0 as i32;
         let e1_eff = *tfq_e1 as i32;
@@ -7860,7 +8202,7 @@ impl GpuModel {
         } else {
             1usize
         };
-        let use_f16x2 = m > 512;
+        let use_f16x2 = m > 512 && !crate::numerics::numerics_bitwise();
         let w2_narrow_name = if use_f16x2 {
             "k31_tfq5_moe_w2_narrow_fp8_f16x2_sb"
         } else {
@@ -7930,12 +8272,12 @@ impl GpuModel {
                 (256, 1, 1),
                 0,
                 KArgs::new()
-                    .v(dp(w1_w_slab))
-                    .v(dp(w1_word_offs))
+                    .v(w1_ptr)
+                    .v(w1_offs_ptr)
                     .v(dp(w1_rx2))
                     .v(dp(w1_scales))
-                    .v(dp(w3_w_slab))
-                    .v(dp(w3_word_offs))
+                    .v(w3_ptr)
+                    .v(w3_offs_ptr)
                     .v(dp(w3_rx2))
                     .v(dp(w3_scales))
                     .v(dp(lut8))
@@ -7958,12 +8300,12 @@ impl GpuModel {
                 (256, 1, 1),
                 0,
                 KArgs::new()
-                    .v(dp(w1_w_slab))
-                    .v(dp(w1_word_offs))
+                    .v(w1_ptr)
+                    .v(w1_offs_ptr)
                     .v(dp(w1_rx2))
                     .v(dp(w1_scales))
-                    .v(dp(w3_w_slab))
-                    .v(dp(w3_word_offs))
+                    .v(w3_ptr)
+                    .v(w3_offs_ptr)
                     .v(dp(w3_rx2))
                     .v(dp(w3_scales))
                     .v(dp(lut8))
@@ -8008,8 +8350,8 @@ impl GpuModel {
                 (256, 1, 1),
                 0,
                 KArgs::new()
-                    .v(dp(w2_w_slab))
-                    .v(dp(w2_word_offs))
+                    .v(w2_ptr)
+                    .v(w2_offs_ptr)
                     .v(dp(w2_rx2))
                     .v(dp(w2_scales))
                     .v(dp(w2_sv))
@@ -8034,8 +8376,8 @@ impl GpuModel {
                 (256, 1, 1),
                 0,
                 KArgs::new()
-                    .v(dp(w2_w_slab))
-                    .v(dp(w2_word_offs))
+                    .v(w2_ptr)
+                    .v(w2_offs_ptr)
                     .v(dp(w2_rx2))
                     .v(dp(w2_scales))
                     .v(dp(w2_sv))

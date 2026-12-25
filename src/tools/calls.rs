@@ -178,21 +178,94 @@ pub(crate) fn parse_xml_calls_ctx(body: &str, tools: Option<&[Value]>, pairing: 
     calls
 }
 
-/// Coerce one text value to the type its schema declares. Unknown/absent schema, or a value that does
-/// not parse as the declared type, stays a string — never guess a type the schema did not ask for.
+/// Coerce one text value to the type its schema declares. Supports plain `"type"`, nullable union
+/// arrays (`"type": ["integer", "null"]`), and `anyOf`/`oneOf` schemas. Unknown/absent schema, or
+/// a value that does not parse as the declared type, stays a string — never guess a type the
+/// schema did not ask for.
 pub(super) fn coerce(raw: &str, schema: Option<&Value>) -> Value {
-    let ty = schema.and_then(|s| s.get("type")).and_then(Value::as_str);
-    match ty {
-        Some("integer") => raw.trim().parse::<i64>().map(Value::from).unwrap_or_else(|_| Value::String(raw.to_string())),
-        Some("number")  => raw.trim().parse::<f64>().map(Value::from).unwrap_or_else(|_| Value::String(raw.to_string())),
-        Some("boolean") => match raw.trim().to_ascii_lowercase().as_str() {
-            "true" => Value::Bool(true),
-            "false" => Value::Bool(false),
-            _ => Value::String(raw.to_string()),
-        },
-        // The template serialises objects/arrays with `| tojson`, so they come back as JSON text.
-        Some("object") | Some("array") =>
-            serde_json::from_str(raw.trim()).unwrap_or_else(|_| Value::String(raw.to_string())),
-        _ => Value::String(raw.to_string()),
+    let Some(s) = schema else {
+        return Value::String(raw.to_string());
+    };
+    let mut allowed: Vec<&str> = Vec::new();
+    match s.get("type") {
+        Some(Value::String(ty)) => allowed.push(ty.as_str()),
+        Some(Value::Array(arr)) => {
+            for v in arr {
+                if let Some(ty) = v.as_str() {
+                    allowed.push(ty);
+                }
+            }
+        }
+        _ => {}
+    }
+    for key in ["anyOf", "oneOf"] {
+        if let Some(Value::Array(variants)) = s.get(key) {
+            for v in variants {
+                if let Some(ty) = v.get("type").and_then(Value::as_str) {
+                    if !allowed.contains(&ty) {
+                        allowed.push(ty);
+                    }
+                }
+            }
+        }
+    }
+    let trimmed = raw.trim();
+    if allowed.contains(&"null") && trimmed.eq_ignore_ascii_case("null") {
+        return Value::Null;
+    }
+    for ty in allowed {
+        match ty {
+            "integer" => {
+                if let Ok(n) = trimmed.parse::<i64>() {
+                    return Value::from(n);
+                }
+            }
+            "number" => {
+                if let Ok(f) = trimmed.parse::<f64>() {
+                    if f.is_finite() {
+                        return Value::from(f);
+                    }
+                }
+            }
+            "boolean" => match trimmed.to_ascii_lowercase().as_str() {
+                "true" => return Value::Bool(true),
+                "false" => return Value::Bool(false),
+                _ => {}
+            },
+            // The template serialises objects/arrays with `| tojson`, so they come back as JSON text.
+            "object" | "array" => {
+                if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                    return v;
+                }
+            }
+            _ => {}
+        }
+    }
+    Value::String(raw.to_string())
+}
+
+#[cfg(test)]
+mod coerce_union_tests {
+    use super::coerce;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn nullable_and_union_schema_coerce() {
+        let s_arr = json!({"type": ["integer", "null"]});
+        assert_eq!(coerce("42", Some(&s_arr)), json!(42));
+        assert_eq!(coerce("null", Some(&s_arr)), Value::Null);
+        assert_eq!(coerce("abc", Some(&s_arr)), json!("abc"));
+
+        let s_anyof = json!({"anyOf": [{"type": "number"}, {"type": "null"}]});
+        assert_eq!(coerce("3.5", Some(&s_anyof)), json!(3.5));
+        assert_eq!(coerce("NULL", Some(&s_anyof)), Value::Null);
+
+        let s_bool = json!({"oneOf": [{"type": "boolean"}, {"type": "null"}]});
+        assert_eq!(coerce("true", Some(&s_bool)), json!(true));
+        assert_eq!(coerce("null", Some(&s_bool)), Value::Null);
+
+        // Non-nullable schema MUST NOT coerce literal "null" into JSON null.
+        let s_strict = json!({"type": "string"});
+        assert_eq!(coerce("null", Some(&s_strict)), json!("null"));
     }
 }

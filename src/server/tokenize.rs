@@ -24,12 +24,16 @@ use super::*;
 // text (verified against `transformers`), so true==false on those families BY REFERENCE and raw
 // counts match vLLM's false default anyway; a tokenizer whose post-processor injects specials
 // (Llama-3-style BOS) gets them with `true` (proven by tests/tokenize_golden_test.rs fixture).
-pub(super) async fn tokenize(State(state): State<AppState>, Json(body): Json<serde_json::Value>) -> Response {
+pub(super) async fn tokenize(State(state): State<AppState>, body_str: String) -> Response {
     // The engine's standard error body (same shape as the context_length_exceeded 400 above).
     let bad = |msg: String| -> Response {
         (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": {
             "message": msg, "type": "invalid_request_error", "code": "invalid_request_error",
         }}))).into_response()
+    };
+    let body: serde_json::Value = match serde_json::from_str(&body_str) {
+        Ok(v) => v,
+        Err(e) => return bad(format!("invalid JSON: {e}")),
     };
 
     // `model`: required; must name the served model (must match GET /v1/models).
@@ -71,7 +75,7 @@ pub(super) async fn tokenize(State(state): State<AppState>, Json(body): Json<ser
         // (string or content-array, null content, tool_calls), same optional tools passthrough,
         // same reasoning_effort family normalization — then encode. Any divergence here would show
         // up as tokenize(messages) != usage.prompt_tokens for the same conversation.
-        let msgs: Vec<ChatMessage> = match serde_json::from_value(body["messages"].clone()) {
+        let mut msgs: Vec<ChatMessage> = match serde_json::from_value(body["messages"].clone()) {
             Ok(m) => m,
             Err(e) => return bad(format!("'messages' is not a valid chat array: {e}")),
         };
@@ -80,6 +84,17 @@ pub(super) async fn tokenize(State(state): State<AppState>, Json(body): Json<ser
             Some(serde_json::Value::Array(a)) => Some(a.clone()),
             Some(_) => return bad("'tools' must be an array".into()),
         };
+        if let Err(e) = validate_tool_choice(body.get("tool_choice")) {
+            return bad(e);
+        }
+        let (tools_for_template, force_line, _) = tool_choice_decision(
+            body.get("tool_choice"),
+            tools.as_deref(),
+            crate::opts::var(crate::opt!("keep-tools-when-tool-choice-none")).is_ok(),
+        );
+        if let Some(line) = force_line {
+            apply_force_line(&mut msgs, &line);
+        }
         // W1: the messages mode of /v1/tokenize renders EXACTLY like chat_completions, including
         // `chat_template_kwargs` and nested `reasoning` — otherwise tokenize(messages) diverges from usage.prompt_tokens.
         let mut kw = match body.get("chat_template_kwargs") {
@@ -98,17 +113,33 @@ pub(super) async fn tokenize(State(state): State<AppState>, Json(body): Json<ser
             Ok(e) => e,
             Err(e) => return bad(e),
         };
-        if let Some(et) = parsed_reasoning.enable_thinking {
+        let (ctk_think_sw, _) = match take_ctk_thinking_switch(kw.as_mut()) {
+            Ok(pair) => pair,
+            Err(e) => return bad(e),
+        };
+        let top_think = ctk_think_sw
+            .or(match crate::reasoning_opts::parse_thinking_switch(body.get("thinking")) {
+                Ok((sw, _)) => sw,
+                Err(e) => return bad(e),
+            })
+            .or_else(|| body.get("enable_thinking").and_then(|v| v.as_bool()))
+            .or(parsed_reasoning.enable_thinking);
+        if let Some(et) = top_think {
             let ctk = kw.get_or_insert_with(|| serde_json::json!({}));
             if let Some(obj) = ctk.as_object_mut() {
                 obj.entry("enable_thinking".to_string()).or_insert(serde_json::Value::Bool(et));
             }
         }
-        let raw_effort = body.get("reasoning_effort")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_ascii_lowercase())
-            .or(parsed_reasoning.effort)
-            .or(ctk_effort);
+        let top_effort = match body.get("reasoning_effort") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => match crate::reasoning_opts::normalize_effort_value_to_str(v) {
+                Ok(s) => s,
+                Err(e) => return bad(e),
+            },
+        };
+        let raw_effort = ctk_effort
+            .or(top_effort)
+            .or(parsed_reasoning.effort);
         if let Some(e) = raw_effort.as_deref() {
             if !is_valid_reasoning_effort(e) {
                 return bad(format!("reasoning_effort must be one of none|minimal|low|medium|high|xhigh|max (got '{e}')"));
@@ -117,16 +148,14 @@ pub(super) async fn tokenize(State(state): State<AppState>, Json(body): Json<ser
         let effort = resolve_reasoning_effort(&state.tokenizer,
                                               raw_effort.as_deref(),
                                               state.reasoning_effort.as_deref());
-        let rendered = match state.tokenizer.apply_chat_template(
-            &msgs, tools.as_deref(), effort.as_deref(), kw.as_ref(), state.thinking) {
-            Ok(p) => p,
-            Err(e) => return bad(format!("chat template failed: {e}")),
-        };
         // The model's ACTUAL resident tokenizer — token-identity with the reference is the
-        // whole point of this endpoint. Never a naive split.
-        match encode_off_thread(&state.tokenizer, &rendered, add_special).await {
-            Ok(t) => t,
-            Err(e) => return bad(format!("tokenization failed: {e}")),
+        // whole point of this endpoint. Uses segmented Qwen4 encoding when applicable.
+        match encode_chat_off_thread(
+            &state.tokenizer, &msgs, tools_for_template, effort.as_deref(), kw.as_ref(),
+            state.thinking, add_special,
+        ).await {
+            Ok((_, t)) => t,
+            Err(e) => return bad(format!("chat template/tokenization failed: {e}")),
         }
     } else {
         match body.get("prompt") {
@@ -164,11 +193,11 @@ pub(super) async fn tokenize(State(state): State<AppState>, Json(body): Json<ser
     // chat request would 400. `code: context_length_exceeded` is the machine-readable signal
     // distinguishing "too long" from transient errors; truncate_prompt_tokens is the escape hatch
     // (it runs BEFORE this check — cap to any n that fits).
-    if tokens.len() >= state.max_seq_len {
+    if generation_room(state.max_seq_len, tokens.len(), state.decode_headroom).is_none() {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": {
             "message": format!("This model's maximum context length is {} tokens, but the prompt \
-                came to {} tokens. Shorten the input, or pass truncate_prompt_tokens to keep the \
-                last n tokens.", state.max_seq_len, tokens.len()),
+                came to {} tokens (with {} reserved decode positions). Shorten the input, or pass \
+                truncate_prompt_tokens to keep the last n tokens.", state.max_seq_len, tokens.len(), state.decode_headroom),
             "type": "invalid_request_error", "code": "context_length_exceeded",
         }}))).into_response();
     }
@@ -198,11 +227,15 @@ pub(super) async fn tokenize(State(state): State<AppState>, Json(body): Json<ser
 // PURE TOKENIZER: one whole-sequence `QwenTokenizer::decode` — the byte-level BPE decoder handles
 // multi-byte characters split across tokens correctly when the FULL id list is decoded at once
 // (the StreamByteDecoder exists only for incremental streaming chunks).
-pub(super) async fn detokenize(State(state): State<AppState>, Json(body): Json<serde_json::Value>) -> Response {
+pub(super) async fn detokenize(State(state): State<AppState>, body_str: String) -> Response {
     let bad = |msg: String| -> Response {
         (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": {
             "message": msg, "type": "invalid_request_error", "code": "invalid_request_error",
         }}))).into_response()
+    };
+    let body: serde_json::Value = match serde_json::from_str(&body_str) {
+        Ok(v) => v,
+        Err(e) => return bad(format!("invalid JSON: {e}")),
     };
 
     // `model`: required; must name the served model (must match GET /v1/models).

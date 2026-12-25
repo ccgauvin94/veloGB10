@@ -3,7 +3,7 @@
 //! `Dyn-EP`/`StaticEp`/`InnerTp` rank slicers, exact CPU FP32 reference `tfq5_gemv_f32`,
 //! `expert_routing_profile.json` reader, and synthetic `Asym-TFQ5` pack generator.
 //!
-//! Verified directly against `/models/MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw`:
+//! Verified directly against `doth4580/MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw`:
 //!   - `pw_v5_tables.bin`: `PWV5` v5 (`lut_fp16[2048]` + `lut_e4m3[2048]`)
 //!   - `moe_L{01..27}.tffp5`: `480` tensors = `160` experts × `{eNNN.gate (rx2=5), eNNN.up (rx2=6), eNNN.down (rx2=7)}`,
 //!     `flags = 0x3` (`HAS_SU | HAS_SV`), `XXH64` per tensor.
@@ -296,35 +296,31 @@ impl Tfp5LayerReader {
         let nbr = (m.r as usize) / TFQ5_BLOCK;
         let nbc = (m.c as usize) / TFQ5_BLOCK;
         let n_sc = nbr * nbc;
-        let mut sc_b = vec![0u8; n_sc * 2];
-        pread_exact(&self.file, self.hdr.off_scales + (m.sc_off as u64) * 2, &mut sc_b)?;
-        let sc: Vec<u16> = sc_b.chunks_exact(2).map(|x| u16::from_le_bytes([x[0], x[1]])).collect();
+        let mut sc = vec![0u16; n_sc];
+        crate::load_pf::pread_u16_into(&self.file, self.hdr.off_scales + (m.sc_off as u64) * 2, &mut sc, PREAD_CHUNK_BYTES)?;
 
         let su = if (m.flags & TFP5_FLAG_HAS_SU) != 0 && m.su_off != TFP5_NO_VEC {
-            let mut b = vec![0u8; (m.c as usize) * 2];
-            pread_exact(&self.file, self.hdr.off_su_sv + (m.su_off as u64) * 2, &mut b)?;
-            b.chunks_exact(2).map(|x| u16::from_le_bytes([x[0], x[1]])).collect()
+            let mut v = vec![0u16; m.c as usize];
+            crate::load_pf::pread_u16_into(&self.file, self.hdr.off_su_sv + (m.su_off as u64) * 2, &mut v, PREAD_CHUNK_BYTES)?;
+            v
         } else {
             vec![f32_to_f16_rne(1.0); m.c as usize]
         };
         let sv = if (m.flags & TFP5_FLAG_HAS_SV) != 0 && m.sv_off != TFP5_NO_VEC {
-            let mut b = vec![0u8; (m.r as usize) * 2];
-            pread_exact(&self.file, self.hdr.off_su_sv + (m.sv_off as u64) * 2, &mut b)?;
-            b.chunks_exact(2).map(|x| u16::from_le_bytes([x[0], x[1]])).collect()
+            let mut v = vec![0u16; m.r as usize];
+            crate::load_pf::pread_u16_into(&self.file, self.hdr.off_su_sv + (m.sv_off as u64) * 2, &mut v, PREAD_CHUNK_BYTES)?;
+            v
         } else {
             vec![f32_to_f16_rne(1.0); m.r as usize]
         };
 
-        let mut wb = vec![0u8; (m.word_count as usize) * 4];
-        pread_exact(&self.file, self.hdr.off_weights + m.word_off * 4, &mut wb)?;
+        let mut words = vec![0u32; m.word_count as usize];
+        crate::load_pf::pread_u32_into(&self.file, self.hdr.off_weights + m.word_off * 4, &mut words, PREAD_CHUNK_BYTES)?;
         if verify_xxh && m.weight_xxh64 != 0 {
-            let got = xxh64(&wb, 0);
+            let got = xxh64(bytemuck::cast_slice(&words), 0);
             ensure!(got == m.weight_xxh64, "TFQ5 XXH64 mismatch for `{name}` in {}: got 0x{got:016x} != 0x{:016x}",
                     self.path.display(), m.weight_xxh64);
         }
-        let words: Vec<u32> = wb.chunks_exact(4)
-            .map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]))
-            .collect();
         Ok(Tfq5MatrixHost {
             r: m.r as usize,
             c: m.c as usize,
@@ -371,6 +367,7 @@ impl Tfp5LayerReader {
         let up_stride = local_ni_blks * h_blks * up_blk_w;
         let dn_stride = h_blks * local_ni_blks * dn_blk_w;
 
+        let sc_per_e = local_ni_blks * h_blks;
         let mut out = Tfq5LayerPacked {
             n_local,
             hidden,
@@ -379,53 +376,97 @@ impl Tfp5LayerReader {
             gt_w_stride: gt_stride as u64,
             up_w_stride: up_stride as u64,
             dn_w_stride: dn_stride as u64,
-            gt_w: Vec::with_capacity(n_local * gt_stride),
-            gt_sc: Vec::with_capacity(n_local * local_ni_blks * h_blks),
-            gt_su: Vec::with_capacity(n_local * hidden),
-            gt_sv: Vec::with_capacity(n_local * local_ni),
-            up_w: Vec::with_capacity(n_local * up_stride),
-            up_sc: Vec::with_capacity(n_local * local_ni_blks * h_blks),
-            up_su: Vec::with_capacity(n_local * hidden),
-            up_sv: Vec::with_capacity(n_local * local_ni),
-            dn_w: Vec::with_capacity(n_local * dn_stride),
-            dn_sc: Vec::with_capacity(n_local * h_blks * local_ni_blks),
-            dn_su: Vec::with_capacity(n_local * local_ni),
-            dn_sv: Vec::with_capacity(n_local * hidden),
+            gt_w: vec![0u32; n_local * gt_stride],
+            gt_sc: vec![0u16; n_local * sc_per_e],
+            gt_su: vec![0u16; n_local * hidden],
+            gt_sv: vec![0u16; n_local * local_ni],
+            up_w: vec![0u32; n_local * up_stride],
+            up_sc: vec![0u16; n_local * sc_per_e],
+            up_su: vec![0u16; n_local * hidden],
+            up_sv: vec![0u16; n_local * local_ni],
+            dn_w: vec![0u32; n_local * dn_stride],
+            dn_sc: vec![0u16; n_local * sc_per_e],
+            dn_su: vec![0u16; n_local * local_ni],
+            dn_sv: vec![0u16; n_local * hidden],
         };
 
-        for e in e_lo..e_hi {
-            let gm = self.read_tensor(&format!("e{e:03}.gate"), verify_xxh)?;
-            let um = self.read_tensor(&format!("e{e:03}.up"), verify_xxh)?;
-            let dm = self.read_tensor(&format!("e{e:03}.down"), verify_xxh)?;
-            ensure!(gm.rate_x2 == gt_rx2 && um.rate_x2 == up_rx2 && dm.rate_x2 == dn_rx2,
-                    "mixed rate_x2 inside layer {}", self.path.display());
+        let n_workers = crate::load_pf::tfq5_io_workers(n_local);
+        let band = n_local.div_ceil(n_workers);
+        std::thread::scope(|sc| -> Result<()> {
+            let mut gt_w_r = out.gt_w.as_mut_slice();
+            let mut gt_sc_r = out.gt_sc.as_mut_slice();
+            let mut gt_su_r = out.gt_su.as_mut_slice();
+            let mut gt_sv_r = out.gt_sv.as_mut_slice();
+            let mut up_w_r = out.up_w.as_mut_slice();
+            let mut up_sc_r = out.up_sc.as_mut_slice();
+            let mut up_su_r = out.up_su.as_mut_slice();
+            let mut up_sv_r = out.up_sv.as_mut_slice();
+            let mut dn_w_r = out.dn_w.as_mut_slice();
+            let mut dn_sc_r = out.dn_sc.as_mut_slice();
+            let mut dn_su_r = out.dn_su.as_mut_slice();
+            let mut dn_sv_r = out.dn_sv.as_mut_slice();
+            let mut handles = Vec::with_capacity(n_workers);
+            for b in 0..n_workers {
+                let lo = b * band;
+                let hi = (lo + band).min(n_local);
+                if lo >= hi { break; }
+                let cnt = hi - lo;
+                let (gt_wb, r) = gt_w_r.split_at_mut(cnt * gt_stride); gt_w_r = r;
+                let (gt_scb, r) = gt_sc_r.split_at_mut(cnt * sc_per_e); gt_sc_r = r;
+                let (gt_sub, r) = gt_su_r.split_at_mut(cnt * hidden); gt_su_r = r;
+                let (gt_svb, r) = gt_sv_r.split_at_mut(cnt * local_ni); gt_sv_r = r;
+                let (up_wb, r) = up_w_r.split_at_mut(cnt * up_stride); up_w_r = r;
+                let (up_scb, r) = up_sc_r.split_at_mut(cnt * sc_per_e); up_sc_r = r;
+                let (up_sub, r) = up_su_r.split_at_mut(cnt * hidden); up_su_r = r;
+                let (up_svb, r) = up_sv_r.split_at_mut(cnt * local_ni); up_sv_r = r;
+                let (dn_wb, r) = dn_w_r.split_at_mut(cnt * dn_stride); dn_w_r = r;
+                let (dn_scb, r) = dn_sc_r.split_at_mut(cnt * sc_per_e); dn_sc_r = r;
+                let (dn_sub, r) = dn_su_r.split_at_mut(cnt * local_ni); dn_su_r = r;
+                let (dn_svb, r) = dn_sv_r.split_at_mut(cnt * hidden); dn_sv_r = r;
+                handles.push(sc.spawn(move || -> Result<()> {
+                    for k in 0..cnt {
+                        let e = e_lo + lo + k;
+                        let gm = self.read_tensor(&format!("e{e:03}.gate"), verify_xxh)?;
+                        let um = self.read_tensor(&format!("e{e:03}.up"), verify_xxh)?;
+                        let dm = self.read_tensor(&format!("e{e:03}.down"), verify_xxh)?;
+                        ensure!(gm.rate_x2 == gt_rx2 && um.rate_x2 == up_rx2 && dm.rate_x2 == dn_rx2,
+                                "mixed rate_x2 inside layer {}", self.path.display());
 
-            // Gate: row-blocks [ni_blk_lo..ni_blk_hi) × all h_blks
-            let g_off = ni_blk_lo * h_blks * gt_blk_w;
-            out.gt_w.extend_from_slice(&gm.words[g_off..g_off + gt_stride]);
-            out.gt_sc.extend_from_slice(&gm.sc[ni_blk_lo * h_blks..ni_blk_hi * h_blks]);
-            out.gt_su.extend_from_slice(&gm.su);
-            out.gt_sv.extend_from_slice(&gm.sv[ni_blk_lo * TFQ5_BLOCK..ni_blk_hi * TFQ5_BLOCK]);
+                        let g_off = ni_blk_lo * h_blks * gt_blk_w;
+                        gt_wb[k * gt_stride..(k + 1) * gt_stride].copy_from_slice(&gm.words[g_off..g_off + gt_stride]);
+                        gt_scb[k * sc_per_e..(k + 1) * sc_per_e].copy_from_slice(&gm.sc[ni_blk_lo * h_blks..ni_blk_hi * h_blks]);
+                        gt_sub[k * hidden..(k + 1) * hidden].copy_from_slice(&gm.su);
+                        gt_svb[k * local_ni..(k + 1) * local_ni].copy_from_slice(&gm.sv[ni_blk_lo * TFQ5_BLOCK..ni_blk_hi * TFQ5_BLOCK]);
 
-            // Up: row-blocks [ni_blk_lo..ni_blk_hi) × all h_blks
-            let u_off = ni_blk_lo * h_blks * up_blk_w;
-            out.up_w.extend_from_slice(&um.words[u_off..u_off + up_stride]);
-            out.up_sc.extend_from_slice(&um.sc[ni_blk_lo * h_blks..ni_blk_hi * h_blks]);
-            out.up_su.extend_from_slice(&um.su);
-            out.up_sv.extend_from_slice(&um.sv[ni_blk_lo * TFQ5_BLOCK..ni_blk_hi * TFQ5_BLOCK]);
+                        let u_off = ni_blk_lo * h_blks * up_blk_w;
+                        up_wb[k * up_stride..(k + 1) * up_stride].copy_from_slice(&um.words[u_off..u_off + up_stride]);
+                        up_scb[k * sc_per_e..(k + 1) * sc_per_e].copy_from_slice(&um.sc[ni_blk_lo * h_blks..ni_blk_hi * h_blks]);
+                        up_sub[k * hidden..(k + 1) * hidden].copy_from_slice(&um.su);
+                        up_svb[k * local_ni..(k + 1) * local_ni].copy_from_slice(&um.sv[ni_blk_lo * TFQ5_BLOCK..ni_blk_hi * TFQ5_BLOCK]);
 
-            // Down: all h_blks × col-blocks [ni_blk_lo..ni_blk_hi)
-            for br in 0..h_blks {
-                for bc in ni_blk_lo..ni_blk_hi {
-                    let bidx = br * full_ni_blks + bc;
-                    let w0 = bidx * dn_blk_w;
-                    out.dn_w.extend_from_slice(&dm.words[w0..w0 + dn_blk_w]);
-                    out.dn_sc.push(dm.sc[bidx]);
-                }
+                        let mut dw_pos = k * dn_stride;
+                        let mut dsc_pos = k * sc_per_e;
+                        for br in 0..h_blks {
+                            for bc in ni_blk_lo..ni_blk_hi {
+                                let bidx = br * full_ni_blks + bc;
+                                let w0 = bidx * dn_blk_w;
+                                dn_wb[dw_pos..dw_pos + dn_blk_w].copy_from_slice(&dm.words[w0..w0 + dn_blk_w]);
+                                dw_pos += dn_blk_w;
+                                dn_scb[dsc_pos] = dm.sc[bidx];
+                                dsc_pos += 1;
+                            }
+                        }
+                        dn_sub[k * local_ni..(k + 1) * local_ni].copy_from_slice(&dm.su[ni_blk_lo * TFQ5_BLOCK..ni_blk_hi * TFQ5_BLOCK]);
+                        dn_svb[k * hidden..(k + 1) * hidden].copy_from_slice(&dm.sv);
+                    }
+                    Ok(())
+                }));
             }
-            out.dn_su.extend_from_slice(&dm.su[ni_blk_lo * TFQ5_BLOCK..ni_blk_hi * TFQ5_BLOCK]);
-            out.dn_sv.extend_from_slice(&dm.sv);
-        }
+            for h in handles {
+                h.join().map_err(|_| anyhow::anyhow!("minicpm5 tfq5 reader thread panicked"))??;
+            }
+            Ok(())
+        })?;
         Ok(out)
     }
 }

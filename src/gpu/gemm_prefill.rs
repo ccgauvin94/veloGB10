@@ -142,9 +142,106 @@ impl GpuModel {
         }
     }
 
+    /// Native SM121a 2x-rate W8A8 INT8_g128 (`IMMA.16832.S8.S8`) prefill GEMM for `W::Int8Grp`.
+    /// Reads unified `k32` panels directly (`0 B` duplication, zero `deq_scratch`, +10 dB over E4M3).
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_i8g128_prefill(&self, w: &W, x: &B, out: &mut B, inn: usize, outn: usize, batch: usize, trace: bool) {
+        let (data, grp_scale, k32) = match w {
+            W::Int8Grp { data, grp_scale, k32, .. } => (data, grp_scale, *k32),
+            _ => unreachable!(),
+        };
+        let dev = &self.dev;
+        let panels = if k32 {
+            *data.device_ptr() as u64
+        } else {
+            let wptr = *data.device_ptr() as u64;
+            {
+                let mut map = self.fp8e_map.lock().unwrap();
+                if !map.contains_key(&wptr) {
+                    let buf = dev.alloc_zeros::<u8>(outn * inn).unwrap();
+                    dev.synchronize().unwrap();
+                    blaunch!(self, "fp8_repack_e_b", (2048, 1, 1), (256, 1, 1), 0,
+                        (wptr, *buf.device_ptr() as u64, outn as i32, inn as i32));
+                    if trace { crate::reprintln!("[pi8-g128] repacked {outn}x{inn} -> k32 panels"); }
+                    map.insert(wptr, buf);
+                }
+            }
+            *self.fp8e_map.lock().unwrap()[&wptr].device_ptr() as u64
+        };
+
+        let tp = batch.div_ceil(64) * 64;
+        let bq_bytes = tp * inn;
+        let xs_elems = tp * (inn / 128);
+        {
+            let mut sc = self.fp8e_scratch.lock().unwrap();
+            if sc.as_ref().map_or(true, |(b, s)| b.len() < bq_bytes || s.len() < xs_elems) {
+                if sc.is_some() { self.sync_stream(); }
+                *sc = None;
+                *sc = Some((dev.alloc_zeros::<u8>(bq_bytes).unwrap(),
+                            dev.alloc_zeros::<f32>(xs_elems).unwrap()));
+                dev.synchronize().unwrap();
+            }
+        }
+        let (bq, xs) = self.fp8e_scratch.lock().unwrap().as_ref()
+            .map(|(b, s)| (*b.device_ptr() as u64, *s.device_ptr() as u64)).unwrap();
+
+        let kspans = (inn / 128) as i32;
+        let jobs = (tp / 8) * (inn / 128) * 32;
+        blaunch!(self, "i8g128_quant_pack_b", ((jobs as u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
+            (d(x), bq, xs, batch as i32, inn as i32, kspans, tp as i32));
+        let blocks = (outn.div_ceil(128) * (tp / 64)) as u32;
+        blaunch!(self, "gemm_i8g128_prefill_b", (blocks, 1, 1), (256, 1, 1), 4 * 6144,
+            (panels, bq, xs, d(grp_scale), d(out), outn as i32, tp as i32, batch as i32, inn as i32));
+    }
+
+    /// Native SM120/SM121 hardware block-scaled W8A8 OCP MXFP8 (`mma_mxfp8_k32_ab`) prefill GEMM
+    /// for `W::Mx8`. Reads unified `k32` panels + `[M/16, K/32, 16]` UE8M0 scales directly (`0 B`
+    /// duplication, zero `deq_scratch`, 0-ULP weight fidelity, 2x BF16 TC rate!).
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_mx8_prefill(&self, w: &W, x: &B, out: &mut B, inn: usize, outn: usize, batch: usize) {
+        let (data, blk_scale) = match w {
+            W::Mx8 { data, blk_scale, .. } => (data, blk_scale),
+            _ => unreachable!(),
+        };
+        let dev = &self.dev;
+        let tp = batch.div_ceil(128) * 128;
+        let bq_bytes = tp * inn;
+        let xs_elems = tp * (inn / 128);
+        {
+            let mut sc = self.fp8e_scratch.lock().unwrap();
+            if sc.as_ref().map_or(true, |(b, s)| b.len() < bq_bytes || s.len() < xs_elems) {
+                if sc.is_some() { self.sync_stream(); }
+                *sc = None;
+                *sc = Some((dev.alloc_zeros::<u8>(bq_bytes).unwrap(),
+                            dev.alloc_zeros::<f32>(xs_elems).unwrap()));
+                dev.synchronize().unwrap();
+            }
+        }
+        let (bq, xs) = self.fp8e_scratch.lock().unwrap().as_ref()
+            .map(|(b, s)| (*b.device_ptr() as u64, *s.device_ptr() as u64)).unwrap();
+
+        let kspans = (inn / 128) as i32;
+        let jobs = (tp / 8) * (inn / 128) * 32;
+        blaunch!(self, "fp8_quant_pack_mx8_b", ((jobs as u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
+            (d(x), bq, xs, batch as i32, inn as i32, kspans));
+        let blocks = (outn.div_ceil(128) * (tp / 128)) as u32;
+        blaunch!(self, "gemm_mx8_prefill_b", (blocks, 1, 1), (256, 1, 1), 4 * 8448,
+            (*data.device_ptr() as u64, *blk_scale.device_ptr() as u64, bq, xs, d(out),
+             outn as i32, tp as i32, batch as i32, inn as i32));
+    }
+
     /// Phase P2: Fused prefill `hc.up` W8A8 FP8 E4M3 SM121a GEMM + `hc_mix_b` stream reduction.
     /// Returns `true` if handled via the zero-`uu` fused path, `false` to fall back to `gemm_act` + `hc_mix_b`.
     #[allow(clippy::too_many_arguments)]
+    fn int8_prefill_mode() -> u8 {
+        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| match crate::opts::var(crate::opt!("int8-prefill")).as_deref() {
+            Ok("w8a8") => 2,
+            Ok("hybrid") => 1,
+            _ => 0, // default: w8a16 (exact BF16 activations + vectorized k32 dequant)
+        })
+    }
+
     pub(super) fn gemm_fp8_hc_up_mix_prefill(
         &self,
         w: &W,
@@ -158,11 +255,13 @@ impl GpuModel {
     ) -> bool {
         static PF8_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let enabled = *PF8_ON.get_or_init(|| crate::opts::var(crate::opt!("fp8-prefill")).map_or(true, |v| v != "0"));
-        if !enabled || batch < 64 || h % 64 != 0 || lr % 128 != 0 || lr > 256 || self.is_rotated(w) {
+        if !enabled || batch <= MAX_VERIFY || h % 64 != 0 || lr % 128 != 0 || lr > 256 || self.is_rotated(w) {
             return false;
         }
-        let (data, row_scale, k32) = match w {
-            W::Fp8 { data, row_scale, k32, .. } => (data, row_scale, *k32),
+        let (data, scale_ptr, k32, kind) = match w {
+            W::Fp8 { data, row_scale, k32, .. } => (data, d(row_scale), *k32, 0u8),
+            W::Int8Grp { data, grp_scale, k32, .. } if Self::int8_prefill_mode() == 2 => (data, d(grp_scale), *k32, 1u8),
+            W::Mx8 { data, blk_scale, .. } => (data, *blk_scale.device_ptr() as u64, true, 2u8),
             _ => return false,
         };
         let rw = h * hc;
@@ -203,18 +302,30 @@ impl GpuModel {
         let kspans = (lr / 128) as i32;
         let jobs = (tp64 / 8) * (lr / 128) * 32;
         let blocks = ((h / 64) * (tp64 / 64)) as u32;
-        if use_mx8 {
+        if kind == 1 {
+            blaunch!(self, "i8g128_quant_pack_b", ((jobs as u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
+                (d(dd), bq, xs, batch as i32, lr as i32, kspans, tp64 as i32));
+            let smem = ((lr / 32) * 2048 + 4096 + 64 * 72 * 2) as u32;
+            blaunch!(self, "hc_up_mix_prefill_i8g128_b", (blocks, 1, 1), (256, 1, 1), smem,
+                (panels, bq, xs, scale_ptr, hn_ptr, out_ptr, h as i32, hc as i32, tp64 as i32, batch as i32, lr as i32));
+        } else if kind == 2 {
+            blaunch!(self, "fp8_quant_pack_mx8_b", ((jobs as u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
+                (d(dd), bq, xs, batch as i32, lr as i32, kspans));
+            let smem = ((lr / 32) * (2048 + 64) + 4096 + 128 + 64 * 72 * 2) as u32;
+            blaunch!(self, "hc_up_mix_mx8_w_b", (blocks, 1, 1), (256, 1, 1), smem,
+                (panels, scale_ptr, bq, xs, hn_ptr, out_ptr, h as i32, hc as i32, tp64 as i32, batch as i32, lr as i32));
+        } else if use_mx8 {
             blaunch!(self, "fp8_quant_pack_mx8_b", ((jobs as u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
                 (d(dd), bq, xs, batch as i32, lr as i32, kspans));
             let smem = ((lr / 32) * (2048 + 64) + 4096 + 64 * 72 * 2) as u32;
             blaunch!(self, "hc_up_mix_mx8_b", (blocks, 1, 1), (256, 1, 1), smem,
-                (panels, bq, xs, d(row_scale), hn_ptr, out_ptr, h as i32, hc as i32, tp64 as i32, batch as i32, lr as i32));
+                (panels, bq, xs, scale_ptr, hn_ptr, out_ptr, h as i32, hc as i32, tp64 as i32, batch as i32, lr as i32));
         } else {
             blaunch!(self, "fp8_quant_pack_b", ((jobs as u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
                 (d(dd), bq, xs, batch as i32, lr as i32, kspans));
             let smem = ((lr / 32) * 2048 + 4096 + 64 * 72 * 2) as u32;
             blaunch!(self, "hc_up_mix_prefill_fp8_b", (blocks, 1, 1), (256, 1, 1), smem,
-                (panels, bq, xs, d(row_scale), hn_ptr, out_ptr, h as i32, hc as i32, tp64 as i32, batch as i32, lr as i32));
+                (panels, bq, xs, scale_ptr, hn_ptr, out_ptr, h as i32, hc as i32, tp64 as i32, batch as i32, lr as i32));
         }
         true
     }
@@ -235,11 +346,13 @@ impl GpuModel {
     ) -> bool {
         static PF8_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let enabled = *PF8_ON.get_or_init(|| crate::opts::var(crate::opt!("fp8-prefill")).map_or(true, |v| v != "0"));
-        if !enabled || batch < 64 || lr % 32 != 0 || rw % 128 != 0 || self.is_rotated(w) {
+        if !enabled || batch <= MAX_VERIFY || lr % 32 != 0 || rw % 128 != 0 || self.is_rotated(w) {
             return false;
         }
-        let (data, row_scale, k32) = match w {
-            W::Fp8 { data, row_scale, k32, .. } => (data, row_scale, *k32),
+        let (data, scale_ptr, k32, kind) = match w {
+            W::Fp8 { data, row_scale, k32, .. } => (data, d(row_scale), *k32, 0u8),
+            W::Int8Grp { data, grp_scale, k32, .. } if Self::int8_prefill_mode() == 2 => (data, d(grp_scale), *k32, 1u8),
+            W::Mx8 { data, blk_scale, .. } => (data, *blk_scale.device_ptr() as u64, true, 2u8),
             _ => return false,
         };
         let dev = &self.dev;
@@ -280,16 +393,26 @@ impl GpuModel {
         let jobs = (tp64 / 8) * (rw / 128) * 32;
         let blocks = ((lr / 32) * (tp64 / 64)) as u32;
         let inv_div = 1.0f32 / (hc as f32);
-        if use_mx8 {
+        if kind == 1 {
+            blaunch!(self, "i8g128_quant_pack_b", ((jobs as u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
+                (d(hn), bq, xs, batch as i32, rw as i32, kspans, tp64 as i32));
+            blaunch!(self, "hc_down_silu_i8g128_b", (blocks, 1, 1), (256, 1, 1), 4 * 3072,
+                (panels, bq, xs, scale_ptr, d(dd), lr as i32, tp64 as i32, batch as i32, rw as i32, inv_div));
+        } else if kind == 2 {
+            blaunch!(self, "fp8_quant_pack_mx8_b", ((jobs as u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
+                (d(hn), bq, xs, batch as i32, rw as i32, kspans));
+            blaunch!(self, "hc_down_silu_mx8_w_b", (blocks, 1, 1), (256, 1, 1), 4 * 3168,
+                (panels, scale_ptr, bq, xs, d(dd), lr as i32, tp64 as i32, batch as i32, rw as i32, inv_div));
+        } else if use_mx8 {
             blaunch!(self, "fp8_quant_pack_mx8_b", ((jobs as u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
                 (d(hn), bq, xs, batch as i32, rw as i32, kspans));
             blaunch!(self, "hc_down_silu_mx8_b", (blocks, 1, 1), (256, 1, 1), 4 * 3136,
-                (panels, bq, xs, d(row_scale), d(dd), lr as i32, tp64 as i32, batch as i32, rw as i32, inv_div));
+                (panels, bq, xs, scale_ptr, d(dd), lr as i32, tp64 as i32, batch as i32, rw as i32, inv_div));
         } else {
             blaunch!(self, "fp8_quant_pack_b", ((jobs as u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
                 (d(hn), bq, xs, batch as i32, rw as i32, kspans));
             blaunch!(self, "hc_down_silu_prefill_fp8_b", (blocks, 1, 1), (256, 1, 1), 4 * 3072,
-                (panels, bq, xs, d(row_scale), d(dd), lr as i32, tp64 as i32, batch as i32, rw as i32, inv_div));
+                (panels, bq, xs, scale_ptr, d(dd), lr as i32, tp64 as i32, batch as i32, rw as i32, inv_div));
         }
         true
     }
@@ -315,22 +438,28 @@ impl GpuModel {
         static PF8_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let enabled = *PF8_ON.get_or_init(|| crate::opts::var(crate::opt!("fp8-prefill")).map_or(true, |v| v != "0"));
         let use_mx8 = true;
-        if !enabled || !use_mx8 || batch < 64 || h > 2048 || h % 256 != 0 || hcn != 4
+        if !enabled || !use_mx8 || batch <= MAX_VERIFY || h > 2048 || h % 256 != 0 || hcn != 4
             || lr % 128 != 0 || lr > 256 || self.is_rotated(&hc.down) || self.is_rotated(&hc.up)
         {
             return false;
         }
-        let (dw, ds, dk32) = match &hc.down {
-            W::Fp8 { data, row_scale, k32, .. } => (data, row_scale, *k32),
-            _ => return false,
-        };
-        let (uw, us, uk32) = match &hc.up {
-            W::Fp8 { data, row_scale, k32, .. } => (data, row_scale, *k32),
+        let (dw, ds_ptr, dk32, uw, us_ptr, uk32, kind) = match (&hc.down, &hc.up) {
+            (W::Fp8 { data: dw, row_scale: ds, k32: dk32, .. }, W::Fp8 { data: uw, row_scale: us, k32: uk32, .. }) => {
+                (dw, d(ds), *dk32, uw, d(us), *uk32, 0u8)
+            }
+            (W::Int8Grp { data: dw, grp_scale: ds, k32: dk32, .. }, W::Int8Grp { data: uw, grp_scale: us, k32: uk32, .. })
+                if Self::int8_prefill_mode() == 2 =>
+            {
+                (dw, d(ds), *dk32, uw, d(us), *uk32, 1u8)
+            }
+            (W::Mx8 { data: dw, blk_scale: ds, .. }, W::Mx8 { data: uw, blk_scale: us, .. }) => {
+                (dw, *ds.device_ptr() as u64, true, uw, *us.device_ptr() as u64, true, 2u8)
+            }
             _ => return false,
         };
         let rw = h * hcn;
         let dev = &self.dev;
-        let get_panels = |data: &cudarc::driver::CudaSlice<u8>, k32: bool, m: usize, k: usize| -> u64 {
+        let get_panels = |data: &crate::vmm_arena::WeightBuf<u8>, k32: bool, m: usize, k: usize| -> u64 {
             if k32 {
                 *data.device_ptr() as u64
             } else {
@@ -367,32 +496,61 @@ impl GpuModel {
         let (bq_hn, xs_hn) = self.fp8e_scratch.lock().unwrap().as_ref()
             .map(|(b, s)| (*b.device_ptr() as u64, *s.device_ptr() as u64)).unwrap();
 
-        // Tiny pool-backed MXFP8 scratch for `dd` (`tp64 * lr` bytes <= 192 KiB + `tp64 * lr / 32` B scales).
         let bq_dd_bf16 = (tp64 * lr) / 2;
         let xs_dd_f32 = tp64 * (lr / 128);
         let bq_dd = pool.get_bf16(bq_dd_bf16);
         let xs_dd = pool.get(xs_dd_f32);
         let winj_ptr = hc.inject.as_ref().map(d).unwrap_or(0);
-
-        // 1. Fused resid-inject + grouped RMSNorm + winj + MXFP8 quant/pack of `hn` (1 pass!).
         let h_hc = (h as i32) | ((hcn as i32) << 16);
-        blaunch!(self, "hc_inj_norm_winj_mx8_b", (tp64 as u32, 1, 1), (256, 1, 1), 0,
-            (hn_ptr, resid_ptr, y_ptr, inj_ptr, d(&hc.norm), winj_ptr, bq_hn, xs_hn,
-             h_hc, batch as i32, tp64 as i32, fbits(self.cfg.rms_eps)));
-
-        // 2. Fused `hc.down` MXFP8 GEMM + SiLU/hc + MXFP8 quant/pack of `dd` (zero `dd` BF16 buffer!).
         let blocks_dn = ((lr / 32) * (tp64 / 64)) as u32;
         let inv_div = 1.0f32 / (hcn as f32);
-        blaunch!(self, "hc_down_silu_mx8_out_b", (blocks_dn, 1, 1), (256, 1, 1), 4 * 3136,
-            (down_panels, bq_hn, xs_hn, d(ds), d(&bq_dd), d(&xs_dd),
-             lr as i32, tp64 as i32, batch as i32, rw as i32, inv_div));
-
-        // 3. Fused `hc.up` MXFP8 GEMM + stream mix directly from L2-hot `hn`!
         let blocks_up = ((h / 64) * (tp64 / 64)) as u32;
-        let smem_up = ((lr / 32) * (2048 + 64) + 4096 + 64 * 72 * 2) as u32;
-        blaunch!(self, "hc_up_mix_mx8_b", (blocks_up, 1, 1), (256, 1, 1), smem_up,
-            (up_panels, d(&bq_dd), d(&xs_dd), d(us), hn_ptr, out_ptr,
-             h as i32, hcn as i32, tp64 as i32, batch as i32, lr as i32));
+
+        if kind == 1 {
+            let dd = pool.get_bf16(lr * batch);
+            blaunch!(self, "hc_inj_norm_winj_i8g128_b", (tp64 as u32, 1, 1), (256, 1, 1), 0,
+                (hn_ptr, resid_ptr, y_ptr, inj_ptr, d(&hc.norm), winj_ptr, bq_hn, xs_hn,
+                 h_hc, batch as i32, tp64 as i32, fbits(self.cfg.rms_eps)));
+            blaunch!(self, "hc_down_silu_i8g128_b", (blocks_dn, 1, 1), (256, 1, 1), 4 * 3072,
+                (down_panels, bq_hn, xs_hn, ds_ptr, d(&dd),
+                 lr as i32, tp64 as i32, batch as i32, rw as i32, inv_div));
+            let kspans_lr = (lr / 128) as i32;
+            let jobs_lr = (tp64 / 8) * (lr / 128) * 32;
+            blaunch!(self, "i8g128_quant_pack_b", ((jobs_lr as u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
+                (d(&dd), d(&bq_dd), d(&xs_dd), batch as i32, lr as i32, kspans_lr, tp64 as i32));
+            let smem_up = ((lr / 32) * 2048 + 4096 + 64 * 72 * 2) as u32;
+            blaunch!(self, "hc_up_mix_prefill_i8g128_b", (blocks_up, 1, 1), (256, 1, 1), smem_up,
+                (up_panels, d(&bq_dd), d(&xs_dd), us_ptr, hn_ptr, out_ptr,
+                 h as i32, hcn as i32, tp64 as i32, batch as i32, lr as i32));
+            pool.release_bf16(dd, lr * batch);
+        } else if kind == 2 {
+            blaunch!(self, "hc_inj_norm_winj_mx8_b", (tp64 as u32, 1, 1), (256, 1, 1), 0,
+                (hn_ptr, resid_ptr, y_ptr, inj_ptr, d(&hc.norm), winj_ptr, bq_hn, xs_hn,
+                 h_hc, batch as i32, tp64 as i32, fbits(self.cfg.rms_eps)));
+            blaunch!(self, "hc_down_silu_mx8_w_out_b", (blocks_dn, 1, 1), (256, 1, 1), 4 * 3168,
+                (down_panels, ds_ptr, bq_hn, xs_hn, d(&bq_dd), d(&xs_dd),
+                 lr as i32, tp64 as i32, batch as i32, rw as i32, inv_div));
+            let smem_up = ((lr / 32) * (2048 + 64) + 4096 + 128 + 64 * 72 * 2) as u32;
+            blaunch!(self, "hc_up_mix_mx8_w_b", (blocks_up, 1, 1), (256, 1, 1), smem_up,
+                (up_panels, us_ptr, d(&bq_dd), d(&xs_dd), hn_ptr, out_ptr,
+                 h as i32, hcn as i32, tp64 as i32, batch as i32, lr as i32));
+        } else {
+            // 1. Fused resid-inject + grouped RMSNorm + winj + MXFP8 quant/pack of `hn` (1 pass!).
+            blaunch!(self, "hc_inj_norm_winj_mx8_b", (tp64 as u32, 1, 1), (256, 1, 1), 0,
+                (hn_ptr, resid_ptr, y_ptr, inj_ptr, d(&hc.norm), winj_ptr, bq_hn, xs_hn,
+                 h_hc, batch as i32, tp64 as i32, fbits(self.cfg.rms_eps)));
+
+            // 2. Fused `hc.down` MXFP8 GEMM + SiLU/hc + MXFP8 quant/pack of `dd` (zero `dd` BF16 buffer!).
+            blaunch!(self, "hc_down_silu_mx8_out_b", (blocks_dn, 1, 1), (256, 1, 1), 4 * 3136,
+                (down_panels, bq_hn, xs_hn, ds_ptr, d(&bq_dd), d(&xs_dd),
+                 lr as i32, tp64 as i32, batch as i32, rw as i32, inv_div));
+
+            // 3. Fused `hc.up` MXFP8 GEMM + stream mix directly from L2-hot `hn`!
+            let smem_up = ((lr / 32) * (2048 + 64) + 4096 + 64 * 72 * 2) as u32;
+            blaunch!(self, "hc_up_mix_mx8_b", (blocks_up, 1, 1), (256, 1, 1), smem_up,
+                (up_panels, d(&bq_dd), d(&xs_dd), us_ptr, hn_ptr, out_ptr,
+                 h as i32, hcn as i32, tp64 as i32, batch as i32, lr as i32));
+        }
 
         pool.release_bf16(bq_dd, bq_dd_bf16);
         pool.release(xs_dd, xs_dd_f32);
@@ -454,7 +612,7 @@ impl GpuModel {
                 // one-shot evidence dump: exact inputs + fast-path output for offline replay
                 if let W::Fp8Blk { data, blk_scale, nb_k, m, k } = w {
                     let (xh, wh, sh) = (self.dev.dtoh_sync_copy(x).unwrap(),
-                                        self.dev.dtoh_sync_copy(data).unwrap(),
+                                        data.copy_to_host(&self.dev).unwrap(),
                                         self.dev.dtoh_sync_copy(blk_scale).unwrap());
                     let oh = self.dev.dtoh_sync_copy(out).unwrap();
                     let hdr = format!("{outn} {inn} {batch} {} {} {}\n", *m, *k, *nb_k);
@@ -504,6 +662,88 @@ impl GpuModel {
             ROW_MARK.call_once(|| crate::reprintln!("[pf8-row] W8A8 per-row FP8 E4M3 SM121a prefill GEMM ENGAGED (zero dequant)"));
             let trace = *PF8_TRACE.get_or_init(|| crate::opts::var(crate::opt!("pf8-trace")).is_ok());
             self.gemm_fp8_row_prefill_e(w, x, out, inn, outn, batch, trace);
+            return;
+        }
+        // Native SM121a 2x-rate W8A8 INT8_g128 (`IMMA.16832.S8.S8`) prefill for `W::Int8Grp`.
+        // Controlled by `--int8-prefill`: `w8a16` (default: exact BF16 activations + fast vectorized
+        // k32 dequant), `hybrid` (W8A8 IMMA except high-outlier `gdn.out_proj`/`attn.o_proj` & HC-4),
+        // or `w8a8` (all dense projections + HC-4).
+        let i8_mode = Self::int8_prefill_mode();
+        let i8_shape_ok = match i8_mode {
+            2 => true,
+            1 => !(outn == 2048 && inn == 4096),
+            _ => false,
+        };
+        let pi8_on = allow_pf4
+            && *PF8_ON.get_or_init(|| crate::opts::var(crate::opt!("fp8-prefill")).map_or(true, |v| v != "0"))
+            && i8_shape_ok
+            && matches!(w, W::Int8Grp { .. })
+            && inn % 128 == 0
+            && outn % 16 == 0
+            && batch >= 64
+            && out.len() >= batch * outn;
+        if pi8_on {
+            static I8_MARK: std::sync::Once = std::sync::Once::new();
+            I8_MARK.call_once(|| crate::reprintln!("[pi8-g128] W8A8 INT8_g128 SM121a IMMA prefill GEMM ENGAGED (zero dequant)"));
+            let trace = *PF8_TRACE.get_or_init(|| crate::opts::var(crate::opt!("pf8-trace")).is_ok());
+            let check = *PF8_CHECK.get_or_init(|| crate::opts::var(crate::opt!("pf8-check")).is_ok());
+            let c = PF8_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if check && c < 8 {
+                let mut ref_out = out.clone();
+                self.gemm_quant_prefill_slow(w, x, &mut ref_out, inn, outn, batch);
+                self.gemm_i8g128_prefill(w, x, out, inn, outn, batch, trace);
+                self.dev.synchronize().unwrap();
+                let a = self.dev.dtoh_sync_copy(out).unwrap();
+                let b = self.dev.dtoh_sync_copy(&ref_out).unwrap();
+                let mut num = 0f64;
+                let mut den = 0f64;
+                for i in 0..batch * outn {
+                    let av = half::bf16::to_f32(a[i]) as f64;
+                    let bv = half::bf16::to_f32(b[i]) as f64;
+                    num += (av - bv) * (av - bv);
+                    den += bv * bv;
+                }
+                eprintln!("[pi8-check #{c}] outn={outn} inn={inn} batch={batch} rel-L2 = {:.3e}",
+                          (num / den.max(1e-300)).sqrt());
+                return;
+            }
+            self.gemm_i8g128_prefill(w, x, out, inn, outn, batch, trace);
+            return;
+        }
+        // Native SM120/SM121 hardware block-scaled W8A8 OCP MXFP8 prefill for `W::Mx8`.
+        // Escape hatch: `--fp8-prefill 0` restores exact W8A16 (`dequant_mx8_k32_b` + cuBLAS BF16).
+        let pmx8_on = allow_pf4
+            && *PF8_ON.get_or_init(|| crate::opts::var(crate::opt!("fp8-prefill")).map_or(true, |v| v != "0"))
+            && matches!(w, W::Mx8 { .. })
+            && inn % 128 == 0
+            && outn % 16 == 0
+            && batch >= 64
+            && out.len() >= batch * outn;
+        if pmx8_on {
+            static MX8_MARK: std::sync::Once = std::sync::Once::new();
+            MX8_MARK.call_once(|| crate::reprintln!("[pmx8] W8A8 hardware-scaled OCP MXFP8 SM120/SM121 prefill GEMM ENGAGED (zero dequant)"));
+            let check = *PF8_CHECK.get_or_init(|| crate::opts::var(crate::opt!("pf8-check")).is_ok());
+            let c = PF8_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if check && c < 8 {
+                let mut ref_out = out.clone();
+                self.gemm_quant_prefill_slow(w, x, &mut ref_out, inn, outn, batch);
+                self.gemm_mx8_prefill(w, x, out, inn, outn, batch);
+                self.dev.synchronize().unwrap();
+                let a = self.dev.dtoh_sync_copy(out).unwrap();
+                let b = self.dev.dtoh_sync_copy(&ref_out).unwrap();
+                let mut num = 0f64;
+                let mut den = 0f64;
+                for i in 0..batch * outn {
+                    let av = half::bf16::to_f32(a[i]) as f64;
+                    let bv = half::bf16::to_f32(b[i]) as f64;
+                    num += (av - bv) * (av - bv);
+                    den += bv * bv;
+                }
+                eprintln!("[pmx8-check #{c}] outn={outn} inn={inn} batch={batch} rel-L2 = {:.3e}",
+                          (num / den.max(1e-300)).sqrt());
+                return;
+            }
+            self.gemm_mx8_prefill(w, x, out, inn, outn, batch);
             return;
         }
         // NVFP4 W4A4 prefill (src/w4a4.rs): enabled tensors above the verify width run the
@@ -909,8 +1149,43 @@ impl GpuModel {
                     (ptr, *buf.device_ptr() as u64, *esc_off.device_ptr() as u64,
                      *esc_kv.device_ptr() as u64, *e_base, outn as i32, inn as i32));
             }
+            W::Int8Grp { data, grp_scale, k32, .. } => {
+                if *k32 {
+                    blaunch!(self, "dequant_i8g128_k32_b",
+                        ((outn / 16) as u32, (inn / 32).div_ceil(8) as u32, 1), (256, 1, 1), 0,
+                        (ptr, *data.device_ptr() as u64, d(grp_scale), outn as i32, inn as i32));
+                } else {
+                    blaunch!(self, "dequant_i8g128_tiled_b", (grid, 1, 1), (256, 1, 1), 0,
+                        (ptr, *data.device_ptr() as u64, d(grp_scale), outn as i32, inn as i32));
+                }
+            }
+            W::Mx8 { data, blk_scale, .. } => {
+                blaunch!(self, "dequant_mx8_k32_b",
+                    ((outn / 16) as u32, (inn / 32).div_ceil(8) as u32, 1), (256, 1, 1), 0,
+                    (ptr, *data.device_ptr() as u64, *blk_scale.device_ptr() as u64, outn as i32, inn as i32));
+            }
+            W::Q2 { codes, scales, .. } => {
+                blaunch!(self, "dequant_q2_tiled_b", (grid, 1, 1), (256, 1, 1), 0,
+                    (ptr, *codes.device_ptr() as u64, *scales.device_ptr() as u64, outn as i32, inn as i32));
+            }
             W::Nvfp4Raw { .. } => unreachable!("Nvfp4Raw is MoE-experts-only"),
             W::Bf16(_) => unreachable!(),
+        }
+        if crate::numerics::numerics_bitwise() {
+            use cudarc::cublaslt::sys as ltsys;
+            crate::numerics::cublaslt_gemm_canonical(
+                self.stream.stream,
+                OP::CUBLAS_OP_T, OP::CUBLAS_OP_N,
+                outn as i32, batch as i32, inn as i32,
+                1.0,
+                *buf.device_ptr() as u64, ltsys::cudaDataType_t::CUDA_R_16BF, inn as i64, 0,
+                d(x), ltsys::cudaDataType_t::CUDA_R_16BF, inn as i64, 0,
+                0.0,
+                d(out), ltsys::cudaDataType_t::CUDA_R_16BF, outn as i64, 0,
+                1,
+                ltsys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+            ).expect("canonical gemm dequant prefill");
+            return;
         }
         let cfg = GemmConfig::<half::bf16> {
             transa: OP::CUBLAS_OP_T, transb: OP::CUBLAS_OP_N,
@@ -940,38 +1215,42 @@ impl GpuModel {
             None => return,
         };
         let rotated = &self.rotated;
+        let vmm_arena = self.vmm_arena.as_ref();
         let mut count = 0usize;
         let mut total_bytes = 0usize;
 
         let mut unify_one = |w: &mut W| {
-            if let W::Fp8 { data, m, k, k32, .. } = w {
-                if *k32 || *m == 0 || *k == 0 || *m % 16 != 0 || *k % 32 != 0 {
-                    return;
-                }
-                let old_ptr = *data.device_ptr() as u64;
-                if rotated.contains(&old_ptr) {
-                    return;
-                }
-                let nbytes = (*m) * (*k);
-                let buf = dev.alloc_zeros::<u8>(nbytes).expect("fp8 k32 unify alloc");
-                dev.synchronize().expect("fp8 k32 unify pre-sync");
-                let new_ptr = *buf.device_ptr() as u64;
-                unsafe {
-                    repack_fn.clone().launch_on_stream(
-                        stream,
-                        LaunchConfig { grid_dim: (2048, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
-                        (old_ptr, new_ptr, *m as i32, *k as i32),
-                    ).expect("fp8_repack_e_b unify launch");
-                }
-                unsafe {
-                    let r = cudarc::driver::sys::cuStreamSynchronize(stream.stream);
-                    assert!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "fp8 k32 unify post-sync: {r:?}");
-                }
-                *data = buf; // drops old k16 buffer immediately -> peak overhead = 1 tensor
-                *k32 = true;
-                count += 1;
-                total_bytes += nbytes;
+            let (data, m, k, k32) = match w {
+                W::Fp8 { data, m, k, k32, .. } | W::Int8Grp { data, m, k, k32, .. } => (data, m, k, k32),
+                _ => return,
+            };
+            if *k32 || *m == 0 || *k == 0 || *m % 16 != 0 || *k % 32 != 0 {
+                return;
             }
+            let old_ptr = *data.device_ptr() as u64;
+            if rotated.contains(&old_ptr) {
+                return;
+            }
+            let nbytes = (*m) * (*k);
+            let buf = crate::vmm_arena::WeightBuf::<u8>::alloc_uninit(&dev, vmm_arena, nbytes)
+                .expect("fp8 k32 unify alloc");
+            dev.synchronize().expect("fp8 k32 unify pre-sync");
+            let new_ptr = *buf.device_ptr() as u64;
+            unsafe {
+                repack_fn.clone().launch_on_stream(
+                    stream,
+                    LaunchConfig { grid_dim: (2048, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                    (old_ptr, new_ptr, *m as i32, *k as i32),
+                ).expect("fp8_repack_e_b unify launch");
+            }
+            unsafe {
+                let r = cudarc::driver::sys::cuStreamSynchronize(stream.stream);
+                assert!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "fp8 k32 unify post-sync: {r:?}");
+            }
+            *data = buf; // drops old k16 buffer immediately -> peak overhead = 1 tensor
+            *k32 = true;
+            count += 1;
+            total_bytes += nbytes;
         };
 
         for layer in &mut self.layers {
@@ -1016,8 +1295,25 @@ impl GpuModel {
                 unify_one(&mut ple.value_proj);
             }
         }
+        if let Some(hcm) = &mut self.hc_mixer {
+            unify_one(&mut hcm.down);
+            unify_one(&mut hcm.up);
+        }
+        if let Some(lh) = &mut self.lm_head {
+            unify_one(lh);
+        }
         if let Some(mtp) = &mut self.mtp {
             unify_one(&mut mtp.fc);
+            if let Some(q4) = &mut mtp.q4 {
+                unify_one(&mut q4.fc_embedding);
+                unify_one(&mut q4.fc_hidden);
+                unify_one(&mut q4.hc.0.down);
+                unify_one(&mut q4.hc.0.up);
+                unify_one(&mut q4.hc.1.down);
+                unify_one(&mut q4.hc.1.up);
+                unify_one(&mut q4.mixer.down);
+                unify_one(&mut q4.mixer.up);
+            }
             match &mut mtp.fa.qkv {
                 AttnIn::Fused(w) => unify_one(w),
                 AttnIn::Split { q, k, v } => { unify_one(q); unify_one(k); unify_one(v); }
@@ -1041,7 +1337,7 @@ impl GpuModel {
         if count > 0 {
             self.fp8e_map.lock().unwrap().clear();
             crate::reprintln!(
-                "[fp8-k32] unified {count} per-row FP8 weights ({:.2} GiB) in-place in {:.0} ms (0 B duplication; eliminates lazy fp8e_map)",
+                "[fp8-k32] unified {count} per-row FP8 / INT8_g128 weights ({:.2} GiB) in-place in {:.0} ms (0 B duplication; eliminates lazy fp8e_map)",
                 total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                 t0.elapsed().as_secs_f64() * 1e3,
             );

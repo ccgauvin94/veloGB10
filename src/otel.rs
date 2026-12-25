@@ -620,7 +620,7 @@ pub fn otlp_logs_json(sink: &OtelSink, records: &[Record]) -> String {
     let logs = serde_json::json!({
         "resourceLogs": [{
             "resource": {"attributes": [
-                attr_string("service.name", "gb10_inference"),
+                attr_string("service.name", "velo_inference"),
             ]},
             "scopeLogs": [{
                 "scope": {"name": "gb10.generation.emitter", "version": env!("CARGO_PKG_VERSION")},

@@ -124,6 +124,8 @@ extern "C" __global__ __launch_bounds__(96) void ink_attn_tc(const InkAttnArgs a
                 ika_cp16(sV + r * IKT_KS + 8 * ch, a.vc + g, ok);
             }
             asm volatile("cp.async.commit_group;" ::: "memory");
+        } else if ((uintptr_t)a.ks == IKA_NVFP4_SENTINEL) {
+            ika_stage_kv_nvfp4<IKT_KS, IKT_KS, 96>(sK, sV, a.kc, a.vc, a.cap_mask, 1024 / IKA_HD, kvh, kb, lo, hi);
         } else {
             const uint8_t* kc8 = reinterpret_cast<const uint8_t*>(a.kc);
             const uint8_t* vc8 = reinterpret_cast<const uint8_t*>(a.vc);
@@ -399,6 +401,8 @@ __device__ __forceinline__ void ika_attn_tc2_body(const InkAttnArgs& a) {
                 ika_cp16(sV + r * IKT_KS + 8 * ch, a.vc + g, ok);
             }
             asm volatile("cp.async.commit_group;" ::: "memory");
+        } else if ((uintptr_t)a.ks == IKA_NVFP4_SENTINEL) {
+            ika_stage_kv_nvfp4<IKT_KS, IKT_KS, 192>(sK, sV, a.kc, a.vc, a.cap_mask, 1024 / IKA_HD, kvh, kb, lo, hi);
         } else {
             const uint8_t* kc8 = reinterpret_cast<const uint8_t*>(a.kc);
             const uint8_t* vc8 = reinterpret_cast<const uint8_t*>(a.vc);

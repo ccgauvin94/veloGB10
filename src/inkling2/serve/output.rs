@@ -213,6 +213,36 @@ fn call_json(index: Option<usize>, id: &str, name: &str, arguments: &str) -> Val
     c
 }
 
+/// The non-streamed reply body with optional exact logprobs (`choices[0].logprobs`).
+#[allow(clippy::too_many_arguments)]
+pub fn chat_json_full_lp(
+    id: &str,
+    created: i64,
+    model: &str,
+    deltas: &[Delta],
+    end: End,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    reasoning_tokens: usize,
+    cached_tokens: usize,
+    logprobs: Option<Value>,
+) -> Value {
+    let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), Vec::new());
+    for d in deltas { match d {
+        Delta::Reasoning(s) => reasoning.push_str(s), Delta::Content(s) => content.push_str(s),
+        Delta::Call { id, name, arguments, .. } => calls.push(call_json(None, id, name, arguments)),
+    } }
+    let mut msg = json!({"role": "assistant", "content": if content.is_empty() && !calls.is_empty() { Value::Null } else { Value::String(content) }});
+    if !reasoning.is_empty() { msg["reasoning_content"] = Value::String(reasoning); }
+    let fr = finish_reason(end, calls.len());
+    if !calls.is_empty() { msg["tool_calls"] = Value::Array(calls); }
+    let mut choice = json!({"index": 0, "message": msg, "logprobs": logprobs.unwrap_or(Value::Null), "finish_reason": fr});
+    if let Some(sr) = stop_reason(end) { choice["stop_reason"] = json!(sr); }
+    json!({"id": id, "object": "chat.completion", "created": created, "model": model,
+           "choices": [choice],
+           "usage": usage_json_ex(prompt_tokens, completion_tokens, reasoning_tokens, cached_tokens)})
+}
+
 /// The non-streamed reply body (with reasoning_tokens, cached_tokens & WP08 stop_reason).
 #[allow(clippy::too_many_arguments)]
 pub fn chat_json_full(
@@ -226,20 +256,7 @@ pub fn chat_json_full(
     reasoning_tokens: usize,
     cached_tokens: usize,
 ) -> Value {
-    let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), Vec::new());
-    for d in deltas { match d {
-        Delta::Reasoning(s) => reasoning.push_str(s), Delta::Content(s) => content.push_str(s),
-        Delta::Call { id, name, arguments, .. } => calls.push(call_json(None, id, name, arguments)),
-    } }
-    let mut msg = json!({"role": "assistant", "content": if content.is_empty() && !calls.is_empty() { Value::Null } else { Value::String(content) }});
-    if !reasoning.is_empty() { msg["reasoning_content"] = Value::String(reasoning); }
-    let fr = finish_reason(end, calls.len());
-    if !calls.is_empty() { msg["tool_calls"] = Value::Array(calls); }
-    let mut choice = json!({"index": 0, "message": msg, "finish_reason": fr});
-    if let Some(sr) = stop_reason(end) { choice["stop_reason"] = json!(sr); }
-    json!({"id": id, "object": "chat.completion", "created": created, "model": model,
-           "choices": [choice],
-           "usage": usage_json_ex(prompt_tokens, completion_tokens, reasoning_tokens, cached_tokens)})
+    chat_json_full_lp(id, created, model, deltas, end, prompt_tokens, completion_tokens, reasoning_tokens, cached_tokens, None)
 }
 
 /// The non-streamed reply body (with reasoning_tokens details & WP08 stop_reason).
@@ -262,19 +279,26 @@ pub fn chat_json(id: &str, created: i64, model: &str, deltas: &[Delta], end: End
     chat_json_ex(id, created, model, deltas, end, prompt_tokens, completion_tokens, 0)
 }
 
-fn chunk_sr(id: &str, created: i64, model: &str, delta: Value, finish: Option<&str>, sr: Option<&str>) -> String {
+fn chunk_sr_lp(id: &str, created: i64, model: &str, delta: Value, finish: Option<&str>, sr: Option<&str>, logprobs: Option<Value>) -> String {
     let mut choice = json!({"index": 0, "delta": delta, "finish_reason": finish});
+    if let Some(lp) = logprobs { choice["logprobs"] = lp; }
     if let Some(r) = sr { choice["stop_reason"] = json!(r); }
     format!("data: {}\n\n", json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [choice]}))
 }
+fn chunk_sr(id: &str, created: i64, model: &str, delta: Value, finish: Option<&str>, sr: Option<&str>) -> String {
+    chunk_sr_lp(id, created, model, delta, finish, sr, None)
+}
 pub fn role_chunk(id: &str, created: i64, model: &str) -> String { chunk_sr(id, created, model, json!({"role": "assistant", "content": ""}), None, None) }
-pub fn delta_chunk(id: &str, created: i64, model: &str, d: &Delta) -> String {
+pub fn delta_chunk_lp(id: &str, created: i64, model: &str, d: &Delta, logprobs: Option<Value>) -> String {
     let delta = match d {
         Delta::Reasoning(s) => json!({"reasoning_content": s}),
         Delta::Content(s) => json!({"content": s}),
         Delta::Call { index, id: cid, name, arguments } => json!({"tool_calls": [call_json(Some(*index), cid, name, arguments)]}),
     };
-    chunk_sr(id, created, model, delta, None, None)
+    chunk_sr_lp(id, created, model, delta, None, None, logprobs)
+}
+pub fn delta_chunk(id: &str, created: i64, model: &str, d: &Delta) -> String {
+    delta_chunk_lp(id, created, model, d, None)
 }
 pub fn finish_chunk(id: &str, created: i64, model: &str, end: End, calls: usize) -> String {
     chunk_sr(id, created, model, json!({}), Some(finish_reason(end, calls)), stop_reason(end))
@@ -291,23 +315,35 @@ pub fn usage_chunk(id: &str, created: i64, model: &str, prompt: usize, completio
 }
 
 // `/v1/completions` (`text_completion`) builders
-pub fn text_delta_chunk(id: &str, created: i64, model: &str, text: &str) -> String {
+pub fn text_delta_chunk_lp(id: &str, created: i64, model: &str, text: &str, logprobs: Option<Value>) -> String {
     format!("data: {}\n\n", json!({"id": id, "object": "text_completion", "created": created, "model": model,
-        "choices": [{"text": text, "index": 0, "logprobs": null, "finish_reason": null}]}))
+        "choices": [{"text": text, "index": 0, "logprobs": logprobs.unwrap_or(Value::Null), "finish_reason": null}]}))
+}
+pub fn text_delta_chunk(id: &str, created: i64, model: &str, text: &str) -> String {
+    text_delta_chunk_lp(id, created, model, text, None)
 }
 pub fn text_finish_chunk(id: &str, created: i64, model: &str, end: End) -> String {
     let mut choice = json!({"text": "", "index": 0, "logprobs": null, "finish_reason": finish_reason(end, 0)});
     if let Some(sr) = stop_reason(end) { choice["stop_reason"] = json!(sr); }
     format!("data: {}\n\n", json!({"id": id, "object": "text_completion", "created": created, "model": model, "choices": [choice]}))
 }
-pub fn text_usage_chunk(id: &str, created: i64, model: &str, prompt: usize, completion: usize) -> String {
+pub fn text_usage_chunk_cached(id: &str, created: i64, model: &str, prompt: usize, completion: usize, cached_tokens: usize) -> String {
     format!("data: {}\n\n", json!({"id": id, "object": "text_completion", "created": created, "model": model, "choices": [],
-        "usage": usage_json(prompt, completion, 0)}))
+        "usage": usage_json_ex(prompt, completion, 0, cached_tokens)}))
 }
-pub fn text_completion_json(id: &str, created: i64, model: &str, text: &str, end: End, prompt: usize, completion: usize) -> Value {
-    let mut choice = json!({"text": text, "index": 0, "logprobs": null, "finish_reason": finish_reason(end, 0)});
+pub fn text_usage_chunk(id: &str, created: i64, model: &str, prompt: usize, completion: usize) -> String {
+    text_usage_chunk_cached(id, created, model, prompt, completion, 0)
+}
+pub fn text_completion_json_lp_cached(id: &str, created: i64, model: &str, text: &str, end: End, prompt: usize, completion: usize, cached_tokens: usize, logprobs: Option<Value>) -> Value {
+    let mut choice = json!({"text": text, "index": 0, "logprobs": logprobs.unwrap_or(Value::Null), "finish_reason": finish_reason(end, 0)});
     if let Some(sr) = stop_reason(end) { choice["stop_reason"] = json!(sr); }
     json!({"id": id, "object": "text_completion", "created": created, "model": model, "choices": [choice],
-        "usage": usage_json(prompt, completion, 0)})
+        "usage": usage_json_ex(prompt, completion, 0, cached_tokens)})
+}
+pub fn text_completion_json_lp(id: &str, created: i64, model: &str, text: &str, end: End, prompt: usize, completion: usize, logprobs: Option<Value>) -> Value {
+    text_completion_json_lp_cached(id, created, model, text, end, prompt, completion, 0, logprobs)
+}
+pub fn text_completion_json(id: &str, created: i64, model: &str, text: &str, end: End, prompt: usize, completion: usize) -> Value {
+    text_completion_json_lp(id, created, model, text, end, prompt, completion, None)
 }
 pub const DONE: &str = "data: [DONE]\n\n";

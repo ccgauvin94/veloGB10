@@ -4,9 +4,20 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
   SERVING
     --aux-stream-overlap <on|off>      Wave 1 (C21/C39) opt-in intra-graph auxiliary-stream overlap (overlaps independent MoE activation quantization with router+route+gamma inside CUDA graphs; 100% bit-exact, default off on Inkling-2 since 48-CTA fused router saturates all 48 GB10 SMs)  [off]
     --chunked-prefill <auto|sarathi>   Wave 7 (C32a) chunked-prefill interleaving policy: auto (default: peak prefill throughput with 512/1024-token chunks) or sarathi (opt-in low-ITL-jitter mode: tightens to 256/128-token chunks + decode piggybacking while decode lanes run, cutting p99 ITL stutter by ~2.75x; 100% lossless)  [auto]
+    --cognitive-anti-spin <off|on>     Universal zero-VRAM dual-mode semantic spin-loop detector inside <think> across all families, 32 lanes, and TP topologies: off (default, zero overhead) or on (micro-stutter pivot + macro 2-stage commit/close on long-range echo or compulsive re-checking).  [off]
+    --cognitive-classifier-dir <PATH>  Optional path (or local Hugging Face repo ID) to the epistemic classifier bundle (config.json, calibration.json, tokenizer.json, model.safetensors). When omitted with --cognitive-lookup active, auto-discovers binary-relative share/epistemic-classifier/, local HF cache for doth4580/velo-epistemic-classifier-electra-13m, or default NAS path; exits gracefully if not found.  [] (per box)
+    --cognitive-lookup <off|brave|endpoint|on>
+                                       Native mid-thought epistemic web lookup inside <think>: off (default, zero overhead), brave|on (Brave Search via BRAVE_API_KEY), or endpoint (custom JSON search URL via --cognitive-lookup-endpoint).  [off] (per box)
+    --cognitive-lookup-endpoint <TEXT> Custom HTTP(S) JSON search endpoint URL for --cognitive-lookup endpoint (supports {query} placeholder or appends ?q=...&format=json).  [] (per box)
+    --cognitive-lookup-max <N>         Maximum mid-thought epistemic web lookups per request (1..=8, default 2).  [2] (per box)
+    --cognitive-lookup-threshold <X>   Calibrated EPISTEMIC_LOOKUP probability threshold in (0, 1) to trigger mid-thought web retrieval (default 0.55).  [0.55] (per box)
+    --cognitive-lookup-visible <on|off>
+                                       Stream injected [Web evidence ...] blocks visibly inside reasoning_content (on/off, default on).  [on] (per box)
+    --cognitive-max-think <TEXT>       Universal reasoning-length limiter across all families and TP topologies: off (default, zero overhead), %1..=%95 (percent of effective max_tokens), or N (absolute token cap). Skipped when max_tokens < 500; injects a visible wrap-up nudge at 85%, forces close at 100%, and blocks <think> reopen.  [off]
     --color <auto|always|never>        ANSI color in terminal output: auto (default) = color when stdout/stderr is a TTY (plain when piped or redirected); always = force ANSI color even over pipes; never = plain text  [auto]
     --cpu-sample                       sample on the CPU instead of the GPU  [off]
     --decode-share <TEXT>              Time-budgeted prefill/decode interleaving share (0.0 = default prefill-first with 1 decode step per concurrent prefill chunk for fast C=4/C=8 batching and <=0.7s gap; 0.5 = 50/50 wall-clock decode bias)  [0.0]
+    --dma-bypass <auto|on|off>         zero-copy pinned DEVICEMAP step-input/output staging: replaces per-step pageable cuMemcpyHtoDAsync/DtoH metadata transfers with one 1-CTA kernel launch, eliminating DMA copy-engine head-of-line stalls under concurrent weight/KV PCIe transfers. auto (default) / on = enabled; off = legacy async memcpy  [auto] (per box)
     --exec-mode <symmetric|elastic-pool>
                                        Cluster execution topology: symmetric (default single TP group across all boxes) or elastic-pool (C4: split boxes into DP independent TP sub-clusters of --pool-tp boxes behind a prefix-affinity streaming HTTP router)  [symmetric]
     --exit-on-fatal <on|off>           sticky CUDA error / scheduler panic: exit 70 so a supervisor restarts (default; off = engine DEAD, /health 503)  [on]
@@ -27,6 +38,7 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --lane-reserve-patience <N>        a waiting request may take a lane that is reserved for another conversation after waiting this many seconds (the queue must never be starved by an idle reservation); needs --lane-reserve > 0  [150]
     --lane-reserve-swap <N>            at most one forced take (a queue head older than --lane-reserve-patience taking a reserved lane) per this many seconds, so conversations swap lanes in runs of hot calls instead of every call cold; 0 = no rate limit; needs --lane-reserve > 0  [60]
     --log-level <normal|debug>         boot output: normal = lean uniform report (stage lines + one SERVING line + warnings/errors/notices); debug = everything the boot printed before OUT1, verbatim, plus the new lines  [normal]
+    --max-lanes <N>                    Alias for --max-batch on Ergo and MiniCPM5 servers (unset = family default)  [unset]
     --max-seq-len <N>                  max context / KV depth (the DSV4 TP paths honour it as the override)  [per mode]
     --max-waiting <N>                  LR-4: refuse with 503 + Retry-After at N or more requests waiting beyond the lanes (counts handler lifetime via the in-flight guard, not just queue wait; a burst can overshoot by the requests admitted between check and send; 0 = unlimited)  [256]
     --no-decode-graphs                 disable decode CUDA graphs (diagnostic)  [off]
@@ -40,6 +52,7 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --prefill-pack-wait <off|on>       --prefill-pack: while lanes decode, also hold a queue shorter than --prefill-pack-min so passes fill up (throughput mode; costs the held requests time to first token)  [off]
     --prefill-pack-wait-ms <N>         --prefill-pack: the longest (ms since arrival) a request is held for a fuller pass  [1000]
     --prefill-sched <cursor|inline>    NVFP4 server: how a joining prompt's prefill is scheduled against the requests already generating. cursor (default) = the prefill advances one window per scheduler step, between decode steps, so running streams keep moving; inline = the whole prompt prefills inside admission and every running stream waits for it (the earlier schedule; A/B and emergency escape). Schedule only: the prefill windows and the output are unchanged. Not read by the EXL3 server (see --prefill-interleave). Rides TpConfig  [cursor]
+    --prefix-audit <off|warn|canon>    prefix-cache divergence auditor and canonicalizer: off = disabled (default, byte-identical); warn = when a long prompt (>= 2048 tokens) misses prefix reuse (< 5% cached) despite matching a recent conversation anchor, log the earliest byte/token divergence offset and classified cause to stderr and increment velogb10_prefix_break_total{reason=...}; canon = warn plus deterministic sorting of tool definitions and nested JSON object keys across chat renderers so unordered client maps do not invalidate the KV prefix  [off]
     --reasoning-config <TEXT>          vLLM-compatible reasoning settings for the per-request thinking_token_budget, as vLLM's JSON object: {"reasoning_end_str": "..."} = the text the server emits when a request's budget is reached (it must contain </think>; a transition phrase before it, e.g. "\n\nConsidering the limited time, I have to give the solution based on the thinking directly now.\n</think>\n\n", helps the model answer from what it has), {"reasoning_start_str": "..."} = the start marker. Default: </think> alone, as in vLLM. Other keys (reasoning_parser) are accepted and ignored. EXL3 server  []
     --rope-yarn-factor <X>             trunk YaRN rope factor: >1 rescales the trunk rope tables to factor x native window with the vLLM per-dim ramp + mscale (EXL3 and NVFP4 trunks; the drafts keep native rope and GDN layers take no rope). Wins over the pack config's rope_scaling block; rides TpConfig so every TP rank builds identical tables  [1.0]
     --scheduler <kelly-stall|fifo>     Wave 7 (C42) request admission and prefill-lane policy: kelly-stall (default: shortest-remaining-work with quadratic stall-area aging so short chats never queue behind 64K prompts and long prompts never starve; 100% lossless) or fifo (strict arrival order)  [kelly-stall]
@@ -54,6 +67,8 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --thermal-guard <on|off>           pace GPU work by the box's temperature (on, default): the hottest board thermal zone is read every 250 ms; from --thermal-soft-c (acting on the temperature 2 s ahead at the current rise rate) GPU work is paused in proportion (inside every prefill pass every 4 layers, and after every scheduler step; the GPU duty cycle falls to 15% at --thermal-hard-c), and at --thermal-hard-c new work waits until the box is 2 C cooler (at most 2 s per pause). A root clock cap paces far more cheaply (scripts/gb10_thermal_clocks.sh). GB10 boxes cut their power near 95-96 C under sustained prefill while the GPU never throttles itself. Output is unchanged; only timing. off = never paced (one boot line warns). Each rank reads its own box under TP. /metrics velogb10_thermal_*  [on]
     --thermal-hard-c <X>               --thermal-guard: the board temperature (C) where new GPU work waits for the box to cool (capped at 95: GX10 boxes have powered off at 95-96)  [90]
     --thermal-soft-c <X>               --thermal-guard: the board temperature (C, hottest ACPI zone) where pacing starts (85: on the hottest GX10 the board keeps climbing 3-5 C after the GPU slows down)  [85]
+    --think-budget <N>                 Default server-wide thinking token budget cap when a request omits thinking_token_budget (unset = unlimited)  [unset]
+    --tok-reuse <on|off>               multi-turn prompt tokenization prefix reuse: cache recent rendered chat prompt tokens and reuse exact token prefixes up to the latest special-token turn boundary so only the new suffix is BPE-encoded (100% token-for-token identical; off = re-tokenize full prompt every turn)  [on]
     --tool-block-end <after-function|first>
                                        XML tool calls: where a <tool_call> block ends. after-function (default; the popular engines' rule: in vLLM's Qwen3 parser the only thing that ends a call inside its arguments is </function>, and </tool_call> is looked for only after it) = a </tool_call> ends the block only where the call has ended: the text before it must end with </function> or </parameter> (a block that starts with {: with }), and it must not close a quoted <tool_call> that the block itself opened (a quoted complete block inside an argument is text; when that leaves no close, the quoted openers are ignored and only the first condition applies). A </tool_call> that follows prose inside an argument is text, so a file that explains the format is written whole. When no close qualifies, the first one ends the block as before; a block that never closes is dropped under both settings (counted: velogb10_toolcall_unclosed_total). first = the next </tool_call> in the text (v0.7.3): an argument that contains the text </tool_call> loses everything after it and the rest of the call comes back as prose (a JSON-bodied block already ends at the first close that follows }, under both settings). WHAT after-function STILL GETS WRONG (each pinned by a test): a value that says to end every block with </tool_call> and then quotes two calls returns the cut call AND a phantom call made of the quoted text unless --tool-quote-pairing on or cost reads the value (first cut the block at the mention and lost the content instead); a value that ends with a quoted </function> and a quoted </tool_call> and then nothing more is indistinguishable from a real call  [after-function]
     --tool-quote-pairing <off|on|cost> XML tool calls: how the end of an argument value is found when the value itself contains tool-call tags (an agent writing a file ABOUT tool calls). off = the rule of v0.7.3, byte-identical: a </parameter> ends the value when a <parameter=, a call tag, </function> or the end of the block follows it. Under off an argument that quotes a complete call with two or more parameters is cut at the first quoted </parameter>, and an argument that quotes two calls can come back as two calls, the second one made of the quoted text. on = first pair the tags of quoted calls: inside a value, after a <function= tag, every <parameter= with a non-blank value is owed one </parameter>, which is then content. The paired close is used only when nothing opens again between the last such close and it, and, when the request's tools are known, unless the catalogue contradicts it (what follows it is a parameter this tool does not declare or was already given, or a call to a tool that is not offered, while what follows the v0.7.3 close fits); otherwise the v0.7.3 rule decides. on returns such arguments whole and does not return the quoted calls. on is WRONG where off is right for a value that opens more quoted parameters than it closes (a sentence that mentions the tags is enough), in a block where a later value holds a lone </parameter> (a close tag that no quoted open tag accounts for): the value runs on to that close, and the arguments or the call in between are lost. cost = read the whole block: every </parameter> that could end a value is scored together with everything that follows from it (a value that ends in a close tag after prose, a close tag with no open before it inside a value, an empty value, a parameter given twice or not declared, a call to a tool that is not offered, an extra call, a required parameter missing; passing over a close that the v0.7.3 rule would accept costs too) and the cheapest reading of the block wins, ties going to fewer calls and then to the v0.7.3 close (a block above the model's work budget is read by the v0.7.3 rule and counted in velogb10_toolcall_cost_declined_total). cost reads what on reads wrongly in a quoted document and what on never sees (a quoted call that is not balanced), and it loses in its own cases: it cannot tell apart an argument that holds a lone open tag followed by a real second call (the open tag and the first call's real close look like a balanced quotation, so the second call can be read as part of the first argument), nor a value that quotes the close of a parameter next to a quoted parameter that is not complete (old_string = a quoted '</parameter>' line, new_string = another) from two quoted values read as one, nor a value that ends with a forged close and call from two real calls. Under every setting a value that ends in a forged closing sequence is indistinguishable from two real calls, and a quoted call whose last argument is blank lets a quoted call after it through as a call: the format has no escaping. A well-formed block whose values hold no tool-call tags parses the same under every setting (a malformed block, with text between a close tag and the next tag, can differ)  [off]
@@ -69,6 +84,8 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
 
   TENSOR PARALLEL
     --adamoe-mass <X>                  --moe-prune adamoe: cumulative routing weight fraction [0.5..1.0] required before pruning tail experts (default 0.92)  [0.92]
+    --cuda-device <N>                  CUDA GPU ordinal for this process (default 0; use --cuda-device 0..W-1 without isolating CUDA_VISIBLE_DEVICES to enable direct GPU-to-GPU ipc-p2p BAR1 rings)  [0] (per box)
+    --dsv41-dpdl <on|off>              Velo-Fabric Decoupled PDL (arXiv:2612.16928 §3.3): overlap MoE down/combine epilogue tails with Velo-Fabric RDMA staging and early dual-rail NIC doorbells via per-slice release/acquire ready flags (0-ULP bit-identical, 100% CUDA-graph safe; off = standard PDL stage A/B)  [on]
     --dsv41-dual-rail <on|off|auto>    DeepSeek-V4.1 TP (legs TX1 / OPT1): split every decode / verify exchange of at least --dsv41-dual-rail-min-kib in two 16 B-aligned halves, one on each RDMA rail (rail 1 and rail 2 of --rdma-dev; a second ctx per link with its own proxy thread), done when both halves land. Same bytes, same per-element sum: bit-identical. auto (default) = on at world 2 and world 4 when EVERY rank has a usable second RDMA device (agreed over the primary link; otherwise the boot prints one line and every rank runs on rail 1); on = the same, the line names that it was asked for; off = rail 1 only. Needs the dsv41 PDL exchange pair (--dsv41-xchg pdl)  [auto]
     --dsv41-dual-rail-min-kib <N>      DeepSeek-V4.1 TP (leg TX1): the smallest exchange (KiB per epoch) that --dsv41-dual-rail splits over both rails; smaller ones stay on rail 1 (a 1-row frame is 20 KiB: split it gains 14 %, 2-6 rows 21-28 %, 12 rows 24 %: Sparks smoke, leg TX1)  [16]
     --dsv41-tp-pipe-min-kib <N>        DeepSeek-V4.1 TP: reduce frames larger than this many KiB take the pipelined multi-block transport (16 blocks copy and add); smaller ones the K1 / K2 pair (one block adds). Bit-identical either way (the same per-element sum)  [32]
@@ -79,6 +96,7 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --dsv41-wire-bf16 <on|off>         DeepSeek-V4.1 TP (Phase A, opt-in A/B): compress decode/verify single-stage and world-2 all-reduce payloads to BF16 on the wire (halving RDMA bytes and Grace C2C read bandwidth), accumulating in FP32 in canonical order on every rank (including rounding the local partial to BF16 so all ranks remain bit-identical to each other). off (default) = full FP32 wire (bit-exact to reference)  [off]
     --dsv41-xchg <pdl|legacy>          DeepSeek-V4.1 TP at world 2 and (leg PX2) world 4: the exchange kernels (leg PX1). pdl (default) = the dsv41 pair (at world 4 on the single-stage ctx, the sum (p0 + p2) + (p1 + p3); with --tp-gpu-recv on the shared GPU-validated collect stays): the stage waits for its producer and releases the collect at once, the collect releases its consumer at once, polls the receive gate without sleeping and copies out over several blocks (with --dsv41-pdl on); every frame up to one ring slot is one exchange. legacy = the shared K1m / K2 pair (one block adds; frames above --dsv41-tp-pipe-min-kib pipe). Same wire bytes and the same per-element sum: bit-identical either way  [pdl]
     --ep-deal <interleave|contig|freq> EXL3 TP static expert deal; freq = committed per-layer frequency-balanced table (world 2 and world 4; opt-in, output-changing)  [interleave]
+    --ep-mirror                        Enable circulant buddy-rank EP mirroring for --moe-layout ep on TP>=3 (eliminates cross-rank hot-expert skew)  [off]
     --ep-rankcast <off|prefill>        Opt-in zero-RAM dynamic RankCast EP load balancing (arXiv:2611.33542): off (default, 100% lossless) or prefill (steers tail 4/16 slots at M>=64)  [off]
     --ergo-dense-dtype <bf12|bf16|mxfp8|nvfp4>
                                        Amazon Ergo dense matrix storage format (wqkv, wo, layer-0 FFN, shared expert): bf12 (lossless -25% default), bf16 (exact 16-bit), mxfp8 (opt-in W8A8), or nvfp4 (opt-in 4/6-MSE W4A16)  [bf12]
@@ -114,15 +132,18 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --kimi-pingpong-comm-blocks <N>    Kimi-K3.1-Pro ping-pong prefill RDMA comm_stream SM block count (default 12)  [12]
     --kimi-prefill-pingpong <on|off>   Kimi-K3.1-Pro wide streaming ping-pong prefill overlapping Q8_128 RDMA AllReduce on comm_stream (on/off; default on)  [on]
     --kimi-prefill-wire <q8|bf16>      Kimi-K3.1-Pro wide prefill Direct RS+AG wire format: q8 (default RHT32+INT8 1.97x smaller, ~49 dB SNR, 0 bf16<->f32) or bf16  [q8]
-    --lm-head-dtype <bf12|bf16>        LM head unembed weight storage: bf12 (default, 100% lossless 0-ULP B32 packing, -25% VRAM/BW) or bf16 (raw BF16)  [bf12]
+    --lm-head-dtype <auto|bf12|bf16|mxfp8|fp8|nvfp4>
+                                       LM head unembed weight storage: auto (default: pack-native, lossless bf12 for BF16/Inkling-2, per-row FP8 for ModelOpt/TFQ5 BF16 heads), bf12 (lossless 0-ULP B32 packing, -25% VRAM/BW), bf16 (raw BF16), fp8 (per-row E4M3), or nvfp4 (4/6-MSE NVFP4)  [auto]
     --minicpm5-dense-dtype <fp8|bf16|bf12>
                                        MiniCPM5-15B-A2.5B dense weight format (wqkv, wo, L0 FFN, shared experts): fp8 (default Blackwell hardware E4M3 W8A16), bf16 (exact reference), or bf12 (lossless -25%)  [fp8]
-    --minicpm5-head-dtype <bf16|bf12>  MiniCPM5-15B-A2.5B target lm_head storage format: bf16 (default exact) or bf12 (lossless -25%)  [bf16]
+    --minicpm5-head-dtype <auto|bf12|bf16>
+                                       MiniCPM5-15B-A2.5B target lm_head storage format: bf12 (default lossless -25%), auto, or bf16 (exact)  [bf12]
     --minicpm5-moe-layout <dyn-ep|static-ep|ep|inner-tp>
                                        MiniCPM5-15B-A2.5B multi-node MoE execution layout: dyn-ep (default replicated-weights deterministic LPT with zero straggler), static-ep / ep (expert-sharded), or inner-tp (inner-channel split)  [dyn-ep]
     --minicpm5-stage-cache <auto|on|off>
                                        Post-repack flat binary NVMe stage cache per rank for MiniCPM5: auto (default), on, or off  [auto]
     --minicpm5-wire-fp32 <on|off>      Force FP32 Velo-Fabric AllReduce wire for MiniCPM5 parity auditing (off = default dual-rail BF16 wire)  [off]
+    --moe-layout <inner-tp|ep|ep2d>    MoE expert sharding layout across TP ranks: inner-tp (default column/row sharded), ep (expert-parallel sharded across ranks), or ep2d (2D EP-by-TP2 hybrid at TP=4/6/8)  [inner-tp]
     --moe-prune <off|adamoe>           Opt-in dynamic MoE tail-expert pruning: off (default, exact all top-K) or adamoe (skip low-weight tail experts past --adamoe-mass cumulative weight, min 4 experts; changes outputs)  [off]
     --naive-lane-ctx <on|off>          Naive --naive-lanes > 1 with speculation (2026-10-21): on (default) = every lane keeps its own drafter context (each shared step feeds every lane's row, ~0.7 ms per extra lane at TP4), so any request left alone speculates; off = one context, fed only by the request admitted into an idle engine (the only one that can speculate)  [on]
     --naive-lanes <N>                  Naive TP=2/TP=4 concurrent requests (G1): 0 (default) = follow --max-batch (owner 2026-10-21), capped at 4; N >= 1 overrides it (1 = one request at a time). Up to N requests share each step (one row each, N KV slots); shared steps do not speculate, a request left alone does  [0]
@@ -151,6 +172,7 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --tp-gpu-recv <on|off>             NVFP4 TP GPU-direct all-reduce receive (on / off; unset = the shipped config). Naive TP=4 (lever 1b): `on` makes the single-stage reduce ctx's K2 validate every peer's NIC-written tail itself (the proxy skips its CPU receive stage); unset/off = the CPU bounce. Not GPUDirect RDMA: the payload lands in pinned host memory either way  [auto (TpConfig)]
     --tp-graph                         NVFP4 TP decode graphs  [off]
     --tp-heavy-ranks <TEXT>            Wave 1 (C24) optional comma-separated rank list (e.g. 1,3,6,7) assigning MoE remainder blocks to the fastest calibrated non-head boxes on heterogeneous or binned clusters (must list exact remainder count)  [unset]
+    --tp-ipc-id <TEXT>                 namespace token for single-host IPC transport (/dev/shm/velo_tp_ipc_<id>_p<port>) so concurrent jobs never collide  [default] (per box)
     --tp-k2-prefetch <on|off>          EXL3 TP=2/TP=4 decode (TP-4Z2): while a reduce's K2 waits for the peer, its idle threads pull the NEXT hc mixer's int8 weights into L2 (bitwise: a prefetch hint, no data path). on (default) | off  [on]
     --tp-ks-target <N>                 EXL3 TP split-K target  [auto]
     --tp-lockstep-timeout-ms <N>       EXL3 TP world > 2: per-wait lockstep deadline in ms (peer alive but not progressing -> abort code 12); 0 = unbounded  [30000 at world > 2 (unused at world 2)]
@@ -167,6 +189,8 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --tp-shared-repl                   EXL3 TP replicated shared expert (diagnostic A/B)  [off]
     --tp-spin-us <N>                   TP transport spin microseconds  [built-in]
     --tp-sync-only                     B32: sync every node (blob cache), print the bytes each node needed and its cache footprint, then exit (head and nodes) — no model load. Rides TpConfig.sync_only  [off]
+    --tp-transport <auto|rdma|ipc-shm|ipc-p2p>
+                                       TP data-plane transport: auto (rdma across hosts; ipc-p2p on single-host when peer GPUs are visible and P2P-capable via --cuda-device, else ipc-shm), rdma (ConnectX RoCEv2), ipc-shm (POSIX shm + CUDA pinned), or ipc-p2p (direct GPU-to-GPU BAR1 VRAM rings via CUDA IPC)  [auto] (per box)
     --tp-vp-head <on|off>              EXL3 TP vocab-parallel lm_head for greedy rows  [on]
     --tp-vp-sampled <TEXT>             EXL3 TP=2/TP=4 vocab-parallel lm_head for sampled / penalized / ratio-rule rows (on|off; default on at world 2 and 4)  [on]
     --tp-xport-blocks <N>              EXL3 TP prefill transport blocks  [16]
@@ -175,14 +199,15 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --velo-tp8-hier-min-kib <N>        Velo-Fabric TP=8 2x4 hierarchical medium-frame collective (Phase 1d #10): FP32 frames >= this many KiB (and below RS+AG) run Hop 1 (rank^2, 1F) + Hop 2 (4-group rank&2, 3F) = 4F wire instead of 7F (-43% wire, 2 RTTs, bit-exact ((p0+p2)+(p4+p6))+((p1+p3)+(p5+p7))). Default 64 KiB; 0 = off  [64]
 
   KV / PREFIX CACHE
-    --ergo-kv-dtype <bf12|bf16|fp8|sealkv|sealkv-k4v2|sealkv-k2v2>
-                                       Amazon Ergo KV cache format across 48 local SWA-512 + 16 global layers: bf12 (compact -24.6% default), bf16 (exact), fp8 (-50%), sealkv / sealkv-k4v2 (delayed-seal RHT-128 + BMS + L=10 trellis K4V2, 3.3x smaller than bf12 & L2-resident at 128K), or sealkv-k2v2 (2.7 bpw ultra-compact)  [bf12]
+    --ergo-kv-dtype <bf12|bf16|fp8|nvfp4|sealkv|sealkv-k4v2|sealkv-k2v2>
+                                       Amazon Ergo KV cache format across 48 local SWA-512 + 16 global layers: bf12 (compact -24.6% default), bf16 (exact), fp8 (-50%), nvfp4 (inline E2M1+UE4M3 block-16, 3.56x vs bf16), sealkv / sealkv-k4v2 (delayed-seal RHT-128 + BMS + L=10 trellis K4V2, 3.3x smaller than bf12 & L2-resident at 128K), or sealkv-k2v2 (2.7 bpw ultra-compact)  [bf12]
     --frontier-replay <auto|on|off>    FrontierReplay state-only GDN+PLE replay from nearest 512-aligned ring checkpoint to any arbitrary prefix match point without full-model re-prefill (requires --prefix-cache on; auto/on = enabled, off = disabled)  [auto]
     --gdn-state <fp32|ruiz|q8ef>       GDN recurrent state storage on layers > 0 (layer 0 stays FP32): fp32 (default), ruiz (INT8 + bilateral Ruiz row/col scaling, ~3.46x smaller), or q8ef (INT8 + 8-bit error-feedback residual, ~1.86x smaller, ~15-bit precision)  [fp32]
     --kv-mirror-budget <N>             packed-KV mirror budget (positions)  [32768]
     --kv-parallel <auto|heads|helix>   MLA KV-cache sharding across TP ranks (Ling-3.2): auto (default: enables 16-token striped Helix sequence-sharded KV when TP>=2 and --max-seq-len>=65536, cutting per-box MLA KV RAM and KV DRAM reads by Wx with 100% exact online-softmax merge), heads (legacy replicated KV), or helix (always sequence-shard when TP>=2)  [auto]
-    --kv-pool <off|full|lazy>          EXL3 (TP=1 and uniform-KV-shard TP) and single-box FP16-KV Inkling-2: back per-lane position planes with CUDA virtual memory drawing physical pages from ONE shared pool. off (default) = standard per-lane allocation. full = map every page at boot (proves VMM plumbing). lazy = map pages on demand from --kv-pool-gb (required on Inkling-2; up to 8 lanes), evicting idle lanes when full and ending a running lane with finish=length if the pool cannot grow it. Unsupported topologies/models fall back with one notice (velogb10_kv_vmm_fallback). Contributed by @AbsolomBane (#43/#55) and @ccgauvin94 (#66/#67)  [off]
-    --kv-pool-gb <N>                   Size of the shared physical page pool for --kv-pool lazy (whole decimal GB). Required on Inkling-2. On EXL3, unset allocates enough for every lane's full window  [unset]
+    --kv-pool <off|full|lazy>          All serving families (Trunk/Qwen4, EXL3/FP4L, Inkling-2, Gemma-4, Flint, Muse-Glimmer-1.5, MiniCPM-5, Ergo, GLM-5.3, Ling-3.2, DeepSeek-V4.1, Kimi-K3.1, NemoChonk, Naive) on TP=1 and uniform-KV-shard TP (full on any TP): back per-lane position planes with CUDA virtual memory drawing physical pages from ONE shared pool. off (default) = standard per-lane allocation. full = map every page at boot (proves VMM plumbing). lazy = map pages on demand from --kv-pool-gb, evicting idle lanes when full and ending a running lane with finish=length if the pool cannot grow it. Same-prefix requests fork from an active or warm-idle lane by aliasing its completely filled immutable 2 MiB pages (protected read-only in hardware). Unsupported topologies fall back with one notice (velogb10_kv_vmm_fallback). Contributed by @AbsolomBane (#43/#55), @ccgauvin94 (#66/#67), and @jeffpeng3 (#77)  [off]
+    --kv-pool-gb <N>                   Size of the shared physical page pool for --kv-pool lazy (whole decimal GB). Required on Inkling-2 and Qwen4; when unset on other families, allocates enough for every lane's full window  [unset]
+    --kv-prefix-cache <on|off>         Hy4 prefix-cache and active-lane VMM alias_fork toggle (default on)  [on]
     --minicpm5-cp-kv-min <N>           Minimum KV length to activate Subgroup CP-KV sequence parallelism on TP=4/8 for MiniCPM5 (0 = off; default 65536)  [65536]
     --minicpm5-kv-dtype <sealkv-k4v2|sealkv|sealkv-k2v2|bf16>
                                        MiniCPM5-15B-A2.5B KV cache format across all 28 layers: sealkv-k4v2 / sealkv (default 3.69 bpw RHT-128 + L=10 trellis, unlocks 512K & c=32), sealkv-k2v2 (2.69 bpw), or bf16 (exact)  [sealkv-k4v2]
@@ -193,9 +218,14 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --prefix-grid-reuse <on|off>       prefix-cache grid reuse  [on]
     --prefix-pool-floor-gb <N>         the free memory (MemAvailable, GiB) the prefix pool always leaves on every machine: a copy that would go below it first shifts the older half of the pool out, and is not kept if that is still not enough. Default 20 (the lab's TP=4 headroom rule)  [20]
     --prefix-pool-gb <N>               prefix pool (EXL3 server): when a new conversation takes over a lane, copy the old conversation's prompt state (the rows its prompt uses plus the recurrent state) into a pool in GPU memory shared by all lanes; a later prompt that starts with a kept prompt (the same prompt again, the next turn of that conversation, a longer prompt built on it) is restored from it with one memory copy instead of being read again. Up to N GiB per machine, cost-weighted eviction (ascending depth; shallower entrants never displace deeper ones); a copy never takes the machine below --prefix-pool-floor-gb of free memory (it shifts older entries out first, else it is not kept). Text and image prompts; prompts under 256 tokens are not kept. Default 32; 0 = off (each lane keeps only its own last prompt, as before). Needs --prefix-cache on. Under TP every machine keeps its own share and the machines agree on every copy  [32]
+    --prefix-pool-host-floor-gb <N>    minimum free host RAM (MemAvailable, GiB) kept on TP=1 when the Host-RAM Tier-2 prefix pool is active; older Host-RAM entries are evicted before approaching this floor. Default 6  [6]
+    --prefix-pool-host-gb <N>          Host-RAM Tier-2 prefix pool cap in GiB using flat pinned Host-RAM slabs and double-buffered 32 MiB GPU stage-then-scatter (0 B VRAM per archived session): -1 = auto (off on integrated UMA where GPU prefix pool already uses unified memory; auto-enabled on discrete GPUs up to min(--prefix-pool-gb, Host MemAvailable - --prefix-pool-host-floor-gb)); 0 = off; N > 0 = cap at N GiB  [-1]
+    --prefix-pool-mib <N>              Hy4 prefix-cache cap in MiB (default 4096)  [4096]
     --prefix-pool-sys <on|off>         prefix pool (EXL3 server): on a fresh prompt that begins with a multi-message prefix (e.g. a system + tool catalogue ending at the first stop/message-end token, >= 256 tokens) not yet in the pool, capture that prefix boundary into the shared prefix pool so later sessions sharing the same system/tool prompt skip re-prefilling it. Default on; off disables the boundary split  [on]
     --prefix-tail-ckpt <0|1|2>         tail (message-boundary) prefix checkpoints (tunable prefix.tail_ckpt override; owner default 1)  [1]
     --qsa-adindex <auto|on|off>        AttnEx fused streaming SMEM Top-K + ADIndex G=16 query-group page-bank sharing for long-context QSA prefill (auto = engage when ctx > 8K; on = always when QSA active; off = legacy cuBLAS + DRAM scores)  [auto]
+    --qsa-fused-topk <on|off>          Fused in-register QSA Score+Top-K for decode and verify (on/off, default on; eliminates score-buffer DRAM round-trip, 0-ULP exact)  [on]
+    --qsa-idx-dtype <auto|bf16|q8>     QSA pooled block-key plane dtype: auto (q8 under --kv-cache nvfp4, bf16 otherwise), bf16 (256 B/block, 0-ULP exact), or q8 (128 B/block + f32 scale, 2x smaller)  [auto]
     --turn-resume <on|off>             EXL3 server: keep a second recurrent state per lane next to the prompt-end snapshot - the lane's state with the last reply already read in the form the next request sends it back (the answer without its reasoning, its tool calls, the closing tokens; filled by --next-turn-prefill) - and resume a follow-up from whichever kept state its prompt starts with deepest. A prompt that leaves the kept state early (an edited reply, a branch, another conversation) resumes exactly as without this flag. OUTPUT-CHANGING like every prefix-cache resume (a different chunk grid). Costs one recurrent state per lane of device memory (one boot line says how much); no room = off with one line, never a refusal. Needs --prefix-cache on; TP=1 only in this build (under TP it stays off with one line). Default off  [off]
     --wp16-off                         WP16 prefix-cache checkpoint escape  [off]
 
@@ -222,10 +252,23 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --copy-span-start-w <N>            copy-span drafting: the start ramp. The first round of a copy proposes at most N tokens; each following round of the same copy doubles that (N, 2N, ...) up to --copy-span-max-w; a copy that breaks starts at N again. A copy the model rejects at its first tokens then pays for a narrow verify instead of a full-width one. A value >= --copy-span-max-w = full width from the first round. Deterministic from agreed round outcomes (identical on every TP rank). Read by --copy-span and --probe-copy-span-replay. Counter velogb10_copy_span_narrow_proposals_total  [4]
     --copy-span-yield-gate <on|off>    copy-span drafting: per request, a search may start a NEW copy only while that request's copy rounds emit enough tokens per round against its neural speculative rounds (integer moving averages of agreed round outcomes; identical on every TP rank); every 16th held-back start runs as a probe; a running copy is never held back. off (default: its benefit on agent-style output was not demonstrated, WIDEVERIFY1 report section 6) = every established match starts a copy. Read by --copy-span. Counters velogb10_copy_span_yield_gate_*  [off]
     --df2-cpa <auto|on|off>            DWarp CPA (Co-Parallel All-Pairs) 64x64 Viterbi (T=0) + Backward-LSE CRF (T>0, exact lossless Leviathan) selector walk (auto = enabled for DWarp-v3; on = enable for any Top-64 DWarp artifact; off = greedy/autoregressive walk)  [auto]
+    --df2-ctree <auto|on|off>          Single-pass conditional beam-search draft tree (Phase B: fused O(B*M*r) conditional tree + lossless SpecTree T>0 / argmax T=0 verify; auto = on for high-SM discrete Blackwell at N=10..12, off on bandwidth-bound GB10; on/off)  [auto]
+    --df2-ctree-beam <N>               Beam width (1..=8, default 4) for single-pass conditional draft tree expansion (--df2-ctree)  [4]
+    --df2-ctree-nodes <N>              Total verify columns (root + draft nodes, 0=auto [10..12 high-SM, 5..8 GB10], 4..=32) for single-pass conditional draft tree (--df2-ctree)  [0]
     --df2-dfly2 <auto|on|off>          DWarp-v3 DFly2 QSA selected-KV sharing hook (auto = enabled for DWarp-v3; on/off = force)  [auto]
     --df2-mirror-threads <N>           DFlash2 mirror worker threads  [auto]
     --df2-qhead                        DFlash2: plain-q head borrow (bf16 borrow only)  [off]
+    --df2-rec-head <auto|on|off>       Shortlist-restricted gated recurrent selector sidecar (r=256 FP8 lookup tables; auto = engage when <draft-dir>/rec_shortlist_head.safetensors or --df2-rec-head-path exists; on = require; off = disable)  [auto]
+    --df2-rec-head-path <PATH>         Explicit path to a recurrent shortlist selector sidecar .safetensors file (overrides <draft-dir>/rec_shortlist_head.safetensors)  [unset]
     --df2-shortlist <TEXT>             NVFP4 draft-only lm_head shortlist row count for DWarp/DFlash2 (auto = 131072 rows = top 130560 BPE + all 512 special tokens on vocab>=200K single-rank, cutting draft lm_head traffic 509 MiB -> 136 MiB with 100% lossless full-vocab target verification; 0 = full vocab)  [auto]
+    --dflash-block <auto|4|8|16>       DFlash v1 speculative verification block size: auto (default: adaptive 4/8/16 from live acceptance EMA, starting at 8 on block=16 drafters to avoid wasted verify columns on prose while bursting to 16 on code/JSON), or fixed 4|8|16  [auto]
+    --dfly-adapt <on|off>              Hy4 DWarp adaptive verify width M=2..6 via HwCost + online calibration (default on; bypassed if --dfly-block set)  [on]
+    --dfly-block <N>                   Hy4 DFly2 speculative block size override (default adaptive 2..6 up to config block_size=6)  [6]
+    --dfly-causal <on|off>             Hy4 DFly2 causal block attention toggle (default off = full non-causal block diffusion)  [off]
+    --dfly-conf-thresh <X>             Hy4 DFly2 confidence-head early cutoff threshold (default 0.0)  [0.0]
+    --dfly-nvfp4 <on|off>              Hy4 load-time weight-only NVFP4 quantization of DFly2 5-layer drafter backbone (default off)  [off]
+    --dfly-pack-batch <on|off>         Hy4 DWarp packed multi-lane speculative verify for c=2..4 concurrent slots (default on)  [on]
+    --dfly-tree <on|off>               Hy4 DWarp zero-retrain lossless 2-branch Pivot-Tree (Tree-6) at T>0 (default on)  [on]
     --dhead-bits <1|2|4>               DHEAD screen bits  [2]
     --dhead-delta <X>                  DHEAD rescore margin  [4.0]
     --dhead-off                        DHEAD escape: the full draft head  [off]
@@ -294,6 +337,9 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --gaad-tools <auto|on|off>         GaaD structural XML/JSON tool-call boilerplate drafting verified losslessly via Leviathan rejection sampling (auto/on = enabled, off = disabled)  [auto]
     --gemma4-draft-dtype <auto|nvfp4|bf16>
                                        Gemma-4 DFlash/DFlash2 drafter backbone & draft-only lm_head precision: auto/nvfp4 (default) = load-time 4/6-MSE NVFP4 Blackwell OMMA (3.55x smaller weights, grouped QKV/gate-up + fused SiLU-quant, 100% lossless BF16 target verify); bf16 = original BF16 drafter weights  [auto]
+    --glm53-litetree <auto|on|off>     GLM-5.3 LiteTree dynamic M<=8 branching tree bolt-on: auto (enable when <draft-dir>/litetree/ or --glm53-litetree-dir exists), on (force enable; falls back to zero-init identity head for exploratory logging), or off  [auto]
+    --glm53-litetree-dir <PATH>        Explicit path to GLM-5.3 LiteTree head directory containing config.json and head.safetensors  [unset]
+    --hidraft <auto|on|off>            UMA-HiDraft long-context SWA-2048 drafter retrieval (cudaMalloc FP8 pre-RoPE archive + P=64/R=512/Q=8 middle-layer page selection + contiguous slot RoPE re-positioning, 100% lossless at T>0): auto (active when context > 2048), on (always allocate archive), or off  [auto]
     --history-drafts <on|off>          Inkling-2 cross-request CopyRecord output history ring (on = default, 100% lossless exact target verification on repeated/multi-turn spans; off = single-request context CopySpan only)  [on]
     --inkling2-dwarp-dtype <auto|fp8|bf16|nvfp4>
                                        Inkling-2 DWarp-v1 backbone linear precision: auto (dwarp_nvfp4.safetensors if present else fp8), fp8, bf16 (exact parity), or nvfp4 (Phase 2 4/6-MSE)  [auto]
@@ -314,6 +360,7 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --lane-wide-draft <batched|serial> --lane-wide-verify: how the requests of a wide round draft: batched (default) = one MTP head pass per depth for all of them, fixed depth per request; serial = each request's own lone draft chain in turn (with its confidence stop), for comparison  [batched]
     --lane-wide-rows-max <N>           --lane-wide-verify: the most rows (bonus tokens + drafts of all requests) one wide pass verifies; each request's draft depth is capped so its rows fit  [128]
     --lane-wide-verify <off|on|always> EXL3 server, TP=1: with two or more busy speculating requests, ONE prefill-class pass verifies every eligible request's bonus token and MTP drafts (the drafts of all requests run as one batched head pass per depth); each request keeps its own agreeing prefix and only those rows are committed. on = with three or more eligible requests, the load-adaptive policy takes this arm only while its MEASURED aggregate tokens/s beats today's arms (serial / packed speculation, the shared plain step) at the same number of busy requests (short probe windows keep both rates fresh); always = every step with two or more eligible requests takes it (diagnostic); off (default) = today's arms only. A lone request never takes it. Penalized, logprob and image requests and requests past the sparse-attention switch keep today's rounds (counted in velogb10_lane_wide_fallback_total). Output may differ on near-ties from the same request served without it (prefill-class kernels). Pairs well with --exl3-dense-resident on  [off]
+    --minicpm5-block-verify <on|off>   MiniCPM5 DWarp-v1 sampled block verification (on = default Sun et al. optimal block verify, off = token Leviathan)  [on]
     --minicpm5-draft <PATH>            Path to MiniCPM5-15B-A2.5B-DotH-DWarp-v1 (or stock DSpark) draft checkpoint directory for block-16 speculative decoding  [unset]
     --minicpm5-draft-block <N>         MiniCPM5 DWarp-v1 draft block width: 0 (default adaptive B=8/B=16 and concurrency-safe c=1..32 cap) or explicit 1..=16  [0]
     --minicpm5-draft-dtype <nvfp4|bf12|bf16>
@@ -329,9 +376,12 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --moe-keep <N>                     Guaranteed per-token top-K routed experts preserved under --moe-budget (dynamically clamped to keep_eff = clamp(2*budget/rows, 2, keep) when batch grows)  [4]
     --moe-parseval <TEXT>              Parseval/James-Stein weight renormalization beta for --moe-budget: total = (1-beta)*sum_topk + beta*sum_kept (-0.25 default; off = plain sum_kept renorm)  [-0.25]
     --mtp <auto|on|off>                Multi-token (MTP) speculative decoding. off = plain decoding only, on every server: no draft head runs and the boot banner says 'MTP OFF (--mtp off)' (the EXL3 server of v0.7.3 and earlier ignored this option). auto (default) = speculation on with the profitability control (NVFP4: calibrated at boot and re-picked live; EXL3: the per-request auto-off and re-probe). on = force it (NVFP4, benchmarking; on EXL3 the same as auto). Greedy verification is lossless (a draft is kept only when it is the model's own next token) and sampled requests stay distribution-exact. Older spellings still accepted: 1 / true = on, 0 / false = off, and the EXL3-only --exl3-no-mtp = off. Rides to the TP nodes  [auto]
+    --mtp-conf-stop <X>                Confidence-gated MTP early-stop cumulative probability threshold (default 0.25; 0.0 disables early-stop and always drafts full depth)  [0.25]
     --mtp-curvek <auto|on|off>         CurveK online EWMA survival-curve depth selector for native MTP.0 (auto/on = decaying EWMA adapts to workload shifts, off = cumulative hazards)  [auto]
+    --mtp-depth-mode <dynamic|fixed>   Per-request MTP draft depth controller: dynamic (default; starts at 3 and promotes up to --mtp-depth 1..7 on high acceptance or demotes to 1 on high entropy) or fixed (always draft full --mtp-depth)  [dynamic]
     --mtp-graph <on|off>               Capture Inkling-2 MTP drafter (draft_multi) into CUDA graphs per active lane count with batched MtpCommitBatch (default on; 100% lossless)  [on]
-    --mtp-lanes <on|off>               NVFP4 server, EXPERIMENTAL: batched MTP verify across lanes — the draft chains of several concurrent greedy requests are packed into ONE verify instead of one verify per request (lossless; needs the full verify checkpoint region). off (default) = each request verifies alone. Not read by the EXL3 server, whose lanes are scheduled by --spec-lanes-max and --lane-order. Rides TpConfig  [off]
+    --mtp-lanes <auto|on|off>          NVFP4 server: batched MTP verify across concurrent lanes (T=0 and T>0 lossless Sun Algorithm 2, CUDA-graphed) — packs up to 16 concurrent lanes' draft chains into ONE verify pass (width up to MAX_VERIFY=64). auto (default) = enabled when --max-batch >= 2 and MTP is active; on = force enabled; off = each request verifies alone. Not read by the EXL3 server, whose lanes are scheduled by --spec-lanes-max and --lane-order. Rides TpConfig  [auto]
+    --mtp-prec <auto|bf12|nvfp4>       Bundled MTP drafter dense projection precision: auto (matches trunk dense-dtype), bf12 (lossless), or nvfp4 (4/6-MSE NVFP4 drafter, 100% lossless output via exact trunk verify)  [auto]
     --mtp-reprobe <auto|off>           What happens after the per-request speculation auto-off (the profitability control that compares speculative cost against plain decoding): auto = the request's draft head stays primed and speculation re-arms for a short probe window after a doubling plain-step backoff (256 doubling to 4096; reset on a successful probe), so a stretch of hard-to-predict text no longer ends speculation for the whole request; off = the off decision is final for that request (the previous behaviour)  [auto]
     --naive-draft-dtype <auto|nvfp4|f16>
                                        Naive DSpark drafter backbone weight precision (Wave 4): auto (default) = 4/6-MSE NVFP4 (3.55x smaller, in-CTA split-K, 100% lossless target verify); f16 = original FP16 weights  [auto]
@@ -340,6 +390,7 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --no-df2-graph                     DFlash2: no round graph (escape)  [off]
     --no-df2-inject-graph              DFlash2: no inject graph (escape)  [off]
     --no-df2-q2stage                   DFlash2: no q2 staging (escape)  [off]
+    --numerics <auto|bitwise>          Numerics contract: auto (default) = standard fast paths; bitwise = run-, prefix-, and load-invariant SEEDED sampling (on EXL3 serve and Qwen4/Flash-Next batch scheduler): sampled draws are keyed by absolute emitted token position so speculative output matches plain decoding for the same seed, prefill uses a fixed chunk grid with deterministic FP32 MoE combine and grid-only prefix reuse. Refuses --spec-sampling ratio, --spec-profile fast, --moe-budget, --accept-*, --cpu-sample, and unsupported families  [auto]
     --ragged-spec-budget <on|off>      Ragged P <= 48 multi-user speculative draft allocator by descending survival probability across lanes (default on; 100% lossless exact stopping rule)  [on]
     --self-spec-sparse-kv <auto|off|512|1024|2048|4096>
                                        Wave 5 (C2) lossless sparse-KV drafting (Sink(64)+Recent(W)) verified against exact full KV: auto (default: W=1024 for Ling32 MTP L42 drafting when ctx>1088), off (full KV draft), or 512|1024|2048|4096 (custom MTP sparse window; 100% exact target verify)  [auto]
@@ -522,6 +573,7 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --gdn-oldstage                     NVFP4 GDN old staging kernel  [off]
     --gdn-rollback-d2d                 NVFP4 GDN rollback via D2D copies (escape)  [off]
     --gdn-split                        NVFP4 split chunked GDN prefill (diagnostic variant)  [off]
+    --int8-prefill <w8a16|w8a8|hybrid> INT8_g128 dense prefill mode: w8a16 (default, lossless BF16 activations via vectorized dequant + cuBLAS), hybrid (W8A8 on low-outlier projections, W8A16 on HC/gdn.out), or w8a8 (all IMMA.16832.S8.S8)  [w8a16]
     --moe-fold                         E12 fold the shared expert into the grouped MoE launches (opt-in)  [off]
     --moe-grouped-min <N>              NVFP4 grouped MoE min rows  [built-in]
     --moe-grouped-wide <on|off>        NVFP4 wide grouped MoE  [on]
@@ -549,6 +601,7 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --q4-dense-attn                    NVFP4 q4 dense attention  [off]
     --qsa-scalar                       NVFP4 scalar QSA  [off]
     --qsa-sel-v1                       NVFP4 QSA select v1  [off]
+    --qsa-tc-fused <on|off>            zero-gbuf exact BF16 tensor-core QSA prefill scorer (default on)  [on]
     --seed-prefill <auto|on|off>       SEED shallow prefill emitters (L0..cut -> L(cut+1)..39) when <model-dir>/seed_emitters.safetensors is present (auto = engage for plen >= 512; on = engage for plen >= 64; off = disabled)  [auto]
     --splitk-gemm [N]                  NVFP4 serving-GEMM split-K (bare = per-shape auto; 0 = off; N>=2 forces N, single-node only)  [off]
     --state-tap <on|off>               NVFP4 state tap  [on]
@@ -637,26 +690,44 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
 
   LOADING / MEMORY
     --bf16-pack <auto|bf12|raw>        Lossless bf12 (16b->12b, exact -25% VRAM, 0-ULP bit-identical to BF16) packing for stock BF16 weights & PLE: auto (enabled on qwen4_exp BF16), bf12 (force on), or raw (plain 16-bit BF16)  [auto]
-    --dense-dtype <auto|bf16|nvfp4|fp8-gdn|fp8-attn>
-                                       Load-time non-MoE dense weight precision for BF16/Asym-TFQ5 checkpoints: auto (fp8-gdn on Asym-TFQ5/ModelOpt, bf16 on raw HF), bf16 (lossless), fp8-gdn (FP8 GDN+QSA+HC+shared+PLE+LM-head), fp8-attn (FP8 QSA+HC+PLE+LM-head + 4/6-MSE NVFP4 GDN/shared), or nvfp4 (4/6-MSE NVFP4 dense + FP8 LM-head)  [auto]
+    --cold-expert-cpu <auto|on|off>    Discrete-GPU x86_64 AVX-512/AVX2 host CPU co-execution for cold L2-RAM MoE experts (auto|on|off; hard-disabled on UMA)  [auto]
+    --dense-dtype <auto|bf12|bf16|mxfp8|int8-g128|nvfp4|nvfp4-safe|fp8-gdn|fp8-attn|fp8-all>
+                                       Load-time non-MoE dense weight precision for BF16/Asym-TFQ5/NemoChonk checkpoints: auto (model default: bf12 lossless on GLM-5.3/NemoChonk, fp8-gdn on Qwen Asym-TFQ5), bf12/bf16 (lossless), mxfp8 (Block-32 W8A16), int8-g128 (group-128 symmetric INT8, BF12-class quality at FP8 BW), fp8-gdn, fp8-attn (FP8 attention+shared), fp8-all (+FP8 lm_head), or nvfp4 / nvfp4-safe  [auto]
     --dequant-at-load                  dequantize weights at load  [off]
+    --drafter-dtype <auto|nvfp4|bf12|bf16>
+                                       GLM-5.3 speculative drafter weight precision: auto/nvfp4 (default: 4/6-MSE NVFP4 drafter + draft lm_head, lossless via exact target verify) or bf12/bf16  [auto]
+    --engram-ram <auto|on|off>         Hy4 external Engram host RAM placement: auto (pinned CLOCK cache), on (load resident RAM), or off (O_DIRECT io_uring)  [auto]
+    --engram-ram-gb <TEXT>             Host-RAM budget in GiB for SlackTier deadline-driven Engram/PLE placement (auto, or float GiB; prioritizes early L0/L1 layers)  [auto]
+    --expert-lookahead <auto|on|off>   Zero-retrain pre-attention MoE expert lookahead prefetch over TierDoorbell (auto|on|off; 0-ULP exact, 0 graph recaptures)  [auto]
+    --expert-ram-gb <TEXT>             Host-RAM budget in GiB for discrete-GPU L2 MoE expert cache (auto, 0=off, or float GiB; hard-disabled on UMA)  [auto] (per box)
+    --expert-spec-gov <auto|on|off>    Offload-aware lossless speculation depth governor for tiered MoE streaming (auto|on|off; active for T > 0 and greedy)  [auto]
+    --expert-split <auto|on|off>       Vertical expert split (MoEpic) overlapping down-proj H2D with gate+up+SwiGLU on cold misses (auto|on|off; 0-ULP exact)  [auto]
+    --expert-tier <auto|vram|ram|ssd>  Tiered MoE expert placement (auto=resident when model fits, vram=force resident, ram=L1+L2 discrete DDR5, ssd=L1+L3 NVMe)  [auto]
+    --expert-tier-ep <auto|on|off>     Multi-GPU EP-sharded L1 hot cache for tiered MoE streaming on TP >= 2 (auto|on|off; zero duplicate cached experts across GPUs)  [auto]
+    --expert-tier-verify <on|off>      Verify exact XXH64 checksum on every MoE expert streamed from NVMe (default off)  [off] (per box)
+    --expert-vram-gb <TEXT>            VRAM budget in GiB for tiered MoE L1 hot expert cache + Tideway prefill staging (auto, or float GiB)  [auto] (per box)
     --fit-floor-gb <N>                 EXL3 and Inkling-2 Lazy serve fit: the free memory (GB) the boot plan keeps after weights, tables, lanes and the KV pool. Default 20 (the serving-headroom bar); never below --mem-watchdog-gb  [20] (per box)
     --fp8-moe-pf-e4m3 <auto|on|off>    Native SM121a FP8 m16n8k32 prefill MoE kernel for stock 128x128 FP8 (auto/off = faster 8-warp BF16-HMMA on 256-expert bandwidth-bound prefill; on = opt-in native E4M3 prefill)  [auto]
     --load-force <1|unsafe>            bypass the load memory guard (unsafe = also on qwen4_exp)  [off]
     --load-pipe-cap-gb <N>             load pipeline cap (GB)  [built-in]
     --load-sync-upload                 load: synchronous uploads  [off]
-    --load-workers <N>                 load worker threads  [8]
+    --load-workers <N>                 load parallelism 1..16 for shard upload, MoE layer reads, qwen4 PLE reads; 1 = serial  [8]
     --mem-watchdog-gb <X>              host-memory watchdog floor in GB (0 = off)  [5] (per box)
+    --moe-nvfp4-compact <on|off>       Compact active-tile fused Blackwell HW NVFP4 MoE kernel for M=1..127 decode/verify/batched steps (deduplicates shared experts across tokens/drafts and fuses gate+up+SiLU in registers; on = default, off = legacy per-slot gemm_moe_mma_fp4)  [on]
     --ple-cache-dir <PATH>             Local NVMe directory for staged PLE tables (default: <tp-cache>/ple_v1, i.e. ~/.cache/gb10_tp/ple_v1)  [unset] (per box)
     --ple-headroom-per-lane-gb <X>     Opt-in: extra --ple-ram auto headroom, this many GiB per ADDITIONAL decode lane on top of the 16 GiB base (e.g. 2 with --max-batch 10 -> 16 + 2*9 = 34 GiB). Default 0 = the pre-port fixed 16 GiB decision, bit-identical  [0]
     --ple-local-cache <auto|on|off>    Local NVMe staging for SSD-streamed PLE tables (--ple-offload ssd / --ple-ram ssd|auto): auto (default) automatically copies the PLE table once to local NVMe under --ple-cache-dir when --model-dir is on NAS (NFS/SMB/CIFS/FUSE) or a rotational HDD (automatic LRU eviction preserves 25 GiB headroom; no-op on local NVMe); on = always stage to local NVMe; off = stream directly from --model-dir  [auto] (per box)
-    --ple-offload <auto|ssd|none|off|gpu>
-                                       qwen4_exp: keep the PLE n-gram table on SSD (ssd), device-resident (none), or auto (device-resident when it fits, else SSD with automatic local NVMe staging when --model-dir is on NAS/HDD)  [none]
+    --ple-offload <auto|ram|ssd|none|off|gpu>
+                                       qwen4_exp: keep the PLE n-gram table in device VRAM (none/gpu), Host DDR5 RAM (ram; zero-copy CUDA-graph DEVICEMAP on discrete RTX with pageable fallback), SSD (ssd), or auto (device VRAM when it fits, else Host RAM on discrete GPUs with sufficient RAM headroom, else SSD with automatic local NVMe staging)  [none]
     --ple-ram <auto|ram|ssd|on|off>    EXL3 n-gram (PLE) table location: ram = load it into memory (~31 GB on Qwen3.8-Flash-Next 3.05); ssd = read rows from disk through the page cache (frees that memory for lanes / context; identical output, ~1-2% slower decode); auto = decide after the boot has allocated everything else: RAM iff the table + 16 GiB stay free. on/off = old spellings of ram/ssd  [auto]
     --ple-ssd-cache-rows <N>           PLE SSD row cache capacity  [262144]
     --ple-ssd-threads <N>              PLE SSD reader threads  [32]
     --tfq5-pf-fp16                     Force Asym-TFQ5 prefill onto legacy BM=16 FP16 Tensor-Core kernels instead of the default wide BM=64 FP8 E4M3 m16n8k32 prefill (A/B diagnostics; decode/verify always use exact FP16 BM=16)  [off]
+    --tfq5-prefill <fp8|fp4|fp16>      Asym-TFQ5/VeloQ1 wide MoE prefill Tensor-Core precision: fp8 (default SM121a mxf8f6f4 m16n8k32), fp4 (opt-in TFQ6-E2M1 native mxf4nvf4 m16n8k64 2x TC rate with gain-matched lut_e2m1 + per-32 UE4M3 micro-scaling), or fp16 (legacy BM=16 FP16 HMMA)  [fp8]
     --tfq5-sk <TEXT>                   Fixed split-K factor for Asym-TFQ5 MoE decode/verify (auto = topology-optimal fixed sk_n, or 1/2/4; constant across batch 1..=MAX_VERIFY for 0.0000000 binv)  [auto]
+    --tier-bulk-chunk-kib <N>          Ring B bulk O_DIRECT sub-read chunk size in KiB (default 256; adapts down to 128 KiB under Ring A load)  [256] (per box)
+    --tier-bulk-inflight-mib <N>       Per-NVMe in-flight bulk streaming cap on Ring B in MiB (protects Ring A Engram/PLE tail latency; default 4)  [4] (per box)
+    --tier-nvme-dirs <TEXT>            Comma-separated local NVMe directories for multi-NVMe striped .tffp5 expert streaming (Phase 1 tier_io)  [unset] (per box)
 
   PERPLEXITY TOOL (--perplexity)
     --max-windows <N>                  --perplexity: stop after this many windows (a trailing partial window of >= 2 tokens counts as one)  [8] (per box)
@@ -677,7 +748,7 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --accept-debug                     NVFP4 MTP: print per-step acceptance / draft details  [off]
     --attn-e-debug                     NVFP4 attention-E path debug prints  [off]
     --bench-logits-hash                bench: print a logits hash per step  [off]
-    --binv-section <wp18|moe_pf|pf_hc|gdn_tc>
+    --binv-section <all|wp18|moe_pf|pf_hc|gdn_tc>
                                        EXL3 --probe-binv: run only this section  [all]
     --bisect-len <N>                   DSV4 TP bench: pad/truncate the prompt to exactly N tokens  [unset]
     --bmtp-diag <plain|noprime>        EXL3 bench-mtp diagnostic mode  [unset]
@@ -691,6 +762,7 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --df2-gate-dump                    DF2 gate dump  [off]
     --df2-step-log                     DFlash2 per-step log  [off]
     --dflash-attn-eager                DFlash v1: eager (untiled) drafter attention  [off]
+    --dflash-bf16                      Keep DFlash v1 drafter weights in BF16 (disable load-time NVFP4-MMA quantization and draft shortlist head for A/B diagnostics)  [off]
     --dflash-debug                     DFlash v1 debug prints  [off]
     --dflash-step-log                  DFlash v1 per-step log  [off]
     --dflash-tapdump <PATH>            DFlash v1: dump the trunk taps to this path  [unset]
@@ -790,6 +862,18 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --fold-xchain-dump <PATH>          NVFP4 fold cross-chain dump path  [unset]
     --gdn-time                         NVFP4 GDN per-layer timing (syncs)  [off]
     --gdn-xcheck                       NVFP4 GDN eager cross-check  [off]
+    --glm53-adaptive-k <on|off>        GLM-5.3 adaptive speculative draft depth K (default on)  [on]
+    --glm53-batch-neural-max-b <N>     GLM-5.3 max concurrent batch size for neural drafter speculation (default 3)  [3]
+    --glm53-batch-spec <on|off>        GLM-5.3 multi-slot batched speculative verify (default on)  [on]
+    --glm53-drafter-2bit-head <on|off> GLM-5.3 drafter 2-bit head compression (default on)  [on]
+    --glm53-drafter-bf12 <on|off>      GLM-5.3 drafter lossless BF12 linear packing (default on)  [on]
+    --glm53-drafter-graphs <on|off>    GLM-5.3 drafter CUDA graph capture (default on)  [on]
+    --glm53-kda-jflush <N>             GLM-5.3 KDA journal flush threshold (default 256)  [256]
+    --glm53-l2-paced <on|off>          GLM-5.3 L2-paced MoE kernel launch (default on)  [on]
+    --glm53-log-litetree <PATH>        Log GLM-5.3 draft + verifier top-64 training tuples to a binary GLMLT001 file for offline LiteTree training  [unset] (per box)
+    --glm53-moe-w128                   GLM-5.3 BM=128 cooperative-decode MoE prefill diagnostic (default off)  [off]
+    --glm53-pf-profile                 GLM-5.3 per-subsystem prefill timing breakdown diagnostic (default off)  [off]
+    --glm53-shared-first <on|off>      GLM-5.3 serialized shared-first MoE execution diagnostic (default off)  [off]
     --golden <PATH>                    Diagnostic path to a golden reference .safetensors bundle (e.g. for --probe-inkling2-dwarp)  [] (per box)
     --gpu-wait-trace                   log every stream wait (call site, prediction, time taken, time slept): the --gpu-wait diagnostic  [off] (per box)
     --graph-debug                      DSV4 graph debug prints  [off]
@@ -826,6 +910,7 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --mtp-reprobe-drill                TEST DRILL (identity and stress runs only; never for serving): shrink the auto-off round gates and the re-probe backoff to a few steps so a short run crosses many off/re-arm transitions; affects draft scheduling only — greedy output is byte-identical  [off]
     --mxfp4-prefill-check              MXFP4 prefill A/B check  [off]
     --mxfp4-xchain-capture             MXFP4 cross-chain capture hooks (the probes arm it)  [off]
+    --no-cuda-graph                    Alias for --no-decode-graphs (disable decode CUDA graph capture/replay)  [off]
     --p1-time-all                      EXL3 bench: time every chunk size  [off]
     --pack3-family                     PACK3: --probe-exl3-pack3 also captures + gates the R_pad {2..16} packed graph family with 1-GB-cap accounting  [off]
     --pack3-graphs                     PACK3: --probe-exl3-packstate replays the packed verify through the R_pad CUDA-graph family (probe-only; default boot unchanged)  [off]
@@ -989,6 +1074,8 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --cached-stage-list
     --cached-stage-remove
     --cached-stage-remove-all
+    --calib-count <value>
+    --calib-start <value>
     --capture-layers
     --chat
     --chat-template <value>
@@ -1014,16 +1101,23 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --df2-bake-fp8
     --df2-bake-nvfp4
     --df2-block <value>
+    --df2-cand-sel <value>
     --df2-carry <value>
+    --df2-dtype <value>
     --df2-dual-block <value>
+    --df2-dump-calib <value>
     --df2-edit <value>
+    --df2-full-head
     --df2-k <value>
     --df2-mask-override <value>
+    --df2-norm-tap <value>
     --df2-prose-lane <value>
     --df2-quant-fidelity
     --df2-round-shard <value>
     --df2-step-dump <value>
+    --df2-tap-mode <value>
     --df2-trace
+    --df2-tree <value>
     --df2-tree-adapt <value>
     --df2-tree-pass2 <value>
     --dflash-dir <value>
@@ -1049,6 +1143,7 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --dump-weights <value>
     --embed <value>
     --embed-from <value>
+    --engram-cache-mib <value>
     --engram-dir <value>
     --engram-force
     --engram-heads <value>
@@ -1093,6 +1188,7 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --gen-dflash2-synth <value>
     --gen-dspark-synth <value>
     --gid <value>
+    --glm53-core-view <value>
     --golden <value>
     --gpu
     --gpu-only
@@ -1104,7 +1200,9 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --help-advanced
     --help-diag
     --hf-cache <value>
+    --hy4-gen-synth
     --ids <value>
+    --image <value>
     --imatrix <value>
     --in-x <value>
     --inject-delay-us-max
@@ -1173,6 +1271,8 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --model-name <value>
     --module <value>
     --mtp-depth <value>
+    --muse-df2-weights <value>
+    --muse-stock-weights <value>
     --net-test
     --ngram <value>
     --ngram-draft <value>
@@ -1182,8 +1282,12 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --nll-rows <value>
     --nll-tokens <value>
     --no-chat
+    --no-mtp
+    --no-pdl
     --no-shard-mixers
+    --no-spec
     --no-update-check
+    --no-vision
     --node   [day-to-day]
     --nodes <value>
     --nvfp4-dir <value>
@@ -1284,6 +1388,13 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --probe-gemm
     --probe-gemma4-binv
     --probe-gemma4-pack
+    --probe-glm53-cpu
+    --probe-glm53-pack
+    --probe-glm53-shard-plan
+    --probe-hy4-cpu
+    --probe-hy4-gpu
+    --probe-hy4-pack
+    --probe-hy4-shard-plan
     --probe-inkling2-actq
     --probe-inkling2-cpu
     --probe-inkling2-full
@@ -1301,6 +1412,12 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --probe-minicpm5-gpu
     --probe-moe
     --probe-moe-gemm
+    --probe-muse-binv
+    --probe-muse-df2
+    --probe-muse-pack
+    --probe-muse-shard-plan
+    --probe-muse-tp-loopback
+    --probe-muse-vision
     --probe-mxfp4
     --probe-mxfp4-fused
     --probe-mxfp4-xchain
@@ -1342,6 +1459,7 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --probe-spec-sampling
     --probe-splitk
     --probe-state
+    --probe-tier-io
     --probe-tp-gemv
     --probe-tq <value>
     --probe-verify-m8
@@ -1420,6 +1538,10 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --temperature <value>
     --thinking <value>   [day-to-day]
     --thinking-on
+    --tier-io-dir <value>
+    --tier-io-experts <value>
+    --tier-io-mb <value>
+    --tier-io-sec <value>
     --time-widths <value>
     --tmp <value>
     --tokenizer <value>

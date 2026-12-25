@@ -232,7 +232,7 @@ impl DsparkRound {
             "dspark max_c {max_c} out of the packed-arg range (1024..={}); \
              larger contexts need the ntot_dev arm", (1 << 21) - BLOCK - 9);
 
-        let dev = CudaDevice::new(0).context("CudaDevice")?;
+        let dev = CudaDevice::new(crate::tp::cuda_device_ordinal()).context("CudaDevice")?;
         let stream = fork_blocking_stream(&dev);
 
         // ---- modules (the DF2 round's name lists, minus its selector/tree extras, plus ours)
@@ -242,7 +242,7 @@ impl DsparkRound {
         // serving; DF2's list carries the same name).
         let bfnames = ["rmsnorm_b", "rmsnorm_perhead_b", "rope_b", "gather_rope_b",
             "write_kv_b", "add_residual_b", "silu_mul_b", "kernel_build_id",
-            "embed_gather_b", "gemm_binv_b", "gemm_mma_fp4_b"].to_vec();
+            "embed_gather_b", "gemm_binv_b", "gemm_mma_fp4_b", "gemm_mma_mx8_k32_b"].to_vec();
         dev.load_ptx(bptx, "gpu_batch", &bfnames)?;
         crate::gpu::GpuModel::assert_kernel_build_id(&dev, "gpu_batch")?;
         let kptx = cudarc::nvrtc::Ptx::from_src(crate::ptx_embed::GPU_KERNELS);
@@ -509,11 +509,11 @@ impl DsparkRound {
 
     fn embed_gather(&self) {
         match self.embed.expect("embed ptrs") {
-            BorrowedW::TwoStage { .. } | BorrowedW::ShortlistNvfp4 { .. } => {
-                panic!("TwoStage/ShortlistNvfp4 borrow on the embed (contract violation)");
+            BorrowedW::TwoStage { .. } | BorrowedW::ShortlistNvfp4 { .. } | BorrowedW::Screen2Bit(_) => {
+                panic!("TwoStage/ShortlistNvfp4/Screen2Bit borrow on the embed (contract violation)");
             }
-            BorrowedW::Fp8 { .. } => {
-                panic!("Fp8 borrow on the embed (contract violation)");
+            BorrowedW::Fp8 { .. } | BorrowedW::Mx8 { .. } => {
+                panic!("Fp8/Mx8 borrow on the embed (contract violation)");
             }
             BorrowedW::Nvfp4(p) => {
                 klaunch!(self, "embed_gather_fp4_tiled_b", grid(HIDDEN * BLOCK), (256, 1, 1), 0,
@@ -579,7 +579,7 @@ impl DsparkRound {
         match self.head.expect("head ptrs") {
             BorrowedW::TwoStage { q, bf16_ptr } => {
                 // Stage 1: coarse NVFP4 pass over the full vocab (0.68 GB) on h_final cols 0..6.
-                let persistent = (crate::gpu::GB10_SMS * 6).min(VOCAB / 16) as u32;
+                let persistent = (crate::gpu::device_sm_count() * 6).min(VOCAB / 16) as u32;
                 klaunch!(self, "gemm_mma_fp4_b", (persistent, 1, 1), (256, 1, 1), 0,
                     (d(&self.logits), q.qweight, q.scales, q.gs,
                      d(&self.h_final), VOCAB as i32, HIDDEN as i32, BLOCK as i32, 0u64, 0i32));
@@ -592,11 +592,11 @@ impl DsparkRound {
                     (d(&self.logits), d(&self.coarse_idx), bf16_ptr,
                      d(&self.h_final), VOCAB as i32, HIDDEN as i32, BLOCK as i32));
             }
-            BorrowedW::ShortlistNvfp4 { .. } => {
-                panic!("ShortlistNvfp4 borrow is DF2-only (not used by DSpark)");
+            BorrowedW::ShortlistNvfp4 { .. } | BorrowedW::Screen2Bit(_) => {
+                panic!("ShortlistNvfp4/Screen2Bit borrow is DF2-only (not used by DSpark)");
             }
             BorrowedW::Nvfp4(p) => {
-                let persistent = (crate::gpu::GB10_SMS * 6).min(VOCAB / 16) as u32;
+                let persistent = (crate::gpu::device_sm_count() * 6).min(VOCAB / 16) as u32;
                 klaunch!(self, "gemm_mma_fp4_b", (persistent, 1, 1), (256, 1, 1), 0,
                     (d(&self.logits), p.qweight, p.scales, p.gs,
                      d(&self.h_final), VOCAB as i32, HIDDEN as i32, BLOCK as i32, 0u64, 0i32));
@@ -604,6 +604,11 @@ impl DsparkRound {
             BorrowedW::Fp8 { data, row_scale } => {
                 klaunch!(self, "gemm_mma_fp8_b", ((VOCAB / 16) as u32, 1, 1), (256, 1, 1), 0,
                     (d(&self.logits), data, row_scale, d(&self.h_final),
+                     VOCAB as i32, HIDDEN as i32, BLOCK as i32, 0u64));
+            }
+            BorrowedW::Mx8 { data, blk_scale } => {
+                klaunch!(self, "gemm_mma_mx8_k32_b", ((VOCAB / 16) as u32, 1, 1), (256, 1, 1), 0,
+                    (d(&self.logits), data, blk_scale, d(&self.h_final),
                      VOCAB as i32, HIDDEN as i32, BLOCK as i32, 0u64));
             }
             BorrowedW::Bf16 { ptr } => {

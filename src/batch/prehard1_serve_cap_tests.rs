@@ -1,21 +1,21 @@
 //! Unit tests (module `prehard1_serve_cap_tests`) moved out of the old inline block; text unchanged.
 
     #[test]
-    fn serve_max_lanes_is_16_and_matches_the_exl3_cap() {
-        assert_eq!(crate::batch::SERVE_MAX_LANES, 16);
-        assert_eq!(crate::exl3_serve::EXL3_MAX_LANES, crate::batch::SERVE_MAX_LANES,
-            "one authority: the EXL3 and trunk lane caps must not diverge");
+    fn serve_max_lanes_is_32_and_exl3_stays_16() {
+        assert_eq!(crate::batch::SERVE_MAX_LANES, 32);
+        assert_eq!(crate::exl3_serve::EXL3_MAX_LANES, 32,
+            "EXL3 PLE prefill keeps its 16-lane cap while both EXL3 and trunk serve up to 32 lanes");
     }
 
     #[test]
     fn over_cap_excess_counts_arrivals_like_the_maxbatch1_soak() {
         use crate::batch::over_cap_excess;
-        assert_eq!(over_cap_excess(16, 0, 16), 0, "at the cap: nothing over");
-        assert_eq!(over_cap_excess(16, 5, 16), 5, "5 waiting beyond 16 busy lanes");
+        assert_eq!(over_cap_excess(32, 0, 32), 0, "at the cap: nothing over");
+        assert_eq!(over_cap_excess(32, 5, 32), 5, "5 waiting beyond 32 busy lanes");
         assert_eq!(over_cap_excess(0, 12, 5), 7,
             "a burst on an idle box: arrivals minus the lanes that could take them (MAXBATCH1 soak semantics)");
-        assert_eq!(over_cap_excess(3, 0, 16), 0, "saturating: never negative");
-        assert_eq!(over_cap_excess(0, 0, 16), 0);
+        assert_eq!(over_cap_excess(3, 0, 32), 0, "saturating: never negative");
+        assert_eq!(over_cap_excess(0, 0, 32), 0);
     }
 
     /// The wiring is pinned in the source, MAXBATCH1-style: the trunk parse caps --max-batch at

@@ -63,6 +63,9 @@ pub const KV_Q4X: u32 = 4;
 /// 4-bit packed K/V (docs/KV_CACHE_Q4K.md): the q8 H32 basis with one f16 scale per
 /// 32-dim group and a 4-bit midpoint grid, two dims per byte. 144 B per row at hd=256.
 pub const KV_Q4K: u32 = 5;
+/// Unrotated 4-bit E2M1 K/V with per-16 UE4M3 scales (`--kv-cache nvfp4`):
+/// `[hd/2 E2M1 nibble bytes][hd/16 E4M3 scale bytes]` padded to 16 B (`144 B` @ `hd=256`, `80 B` @ `hd=128`).
+pub const KV_NVFP4: u32 = 6;
 /// The format when neither --kv-cache nor [kv-cache] names one. Owner decision 2026-09-26:
 /// q8 becomes the default AFTER the WP25 GPU quality gate passes — it passed on .14 (quality
 /// holds vs the noise floor), so the default is now the reference implementation's q8 cache. `--kv-cache f32`
@@ -76,9 +79,10 @@ pub fn kv_fmt_from_opts() -> u32 {
         Ok("q8") => KV_Q8,
         Ok("q4x") => KV_Q4X,
         Ok("q4k") => KV_Q4K,
+        Ok("nvfp4") => KV_NVFP4,
         Ok("") | Err(_) => KV_FMT_DEFAULT,
         Ok(other) => {
-            crate::deprintln!("[exl3] [kv-cache]={other} is not f32|f16|fp8|q8|q4k; using the default {}",
+            crate::deprintln!("[exl3] [kv-cache]={other} is not f32|f16|fp8|q8|q4k|nvfp4; using the default {}",
                       kv_fmt_name(KV_FMT_DEFAULT));
             KV_FMT_DEFAULT
         }
@@ -92,6 +96,7 @@ pub fn kv_fmt_name(fmt: u32) -> &'static str {
         KV_Q8 => "q8",
         KV_Q4X => "q4x",
         KV_Q4K => "q4k",
+        KV_NVFP4 => "nvfp4",
         _ => "q4x",
     }
 }
@@ -99,14 +104,14 @@ pub fn kv_fmt_name(fmt: u32) -> &'static str {
 /// with the same per-32-group f16 scales, so its readers take a row's scale offset (hd/2) and a
 /// packed slice (4 code bytes for 8 dims) instead of q8's byte-per-dim.
 pub fn kv_is_packed4(fmt: u32) -> bool {
-    fmt == KV_Q4K
+    fmt == KV_Q4K || fmt == KV_NVFP4
 }
 pub fn kv_rowbytes(fmt: u32, hd: usize) -> usize {
     match fmt {
         KV_F32 => 4 * hd,
         KV_F16 => 2 * hd,
         KV_FP8 => hd + 16,
-        KV_Q4K => (hd / 2 + hd / 16).next_multiple_of(16),
+        KV_Q4K | KV_NVFP4 => (hd / 2 + hd / 16).next_multiple_of(16),
         _ => hd + (hd / 16).next_multiple_of(16),
     }
 }

@@ -7,7 +7,7 @@ use super::*;
 impl BatchScheduler {
     pub fn new(gpu: GpuModel, max_batch: usize, kv_stride: usize, eos: Vec<u32>,
                rx: mpsc::UnboundedReceiver<BatchRequest>,
-               mtp: MtpPolicy, prefix_cache: bool, ngram_draft: usize, tree_draft: bool, mtp_lanes: bool) -> Self {
+               mtp: MtpPolicy, prefix_cache: bool, ngram_draft: usize, tree_draft: bool, mtp_lanes: bool) -> anyhow::Result<Self> {
         BatchScheduler::with_df2(gpu, max_batch, kv_stride, eos, rx, mtp, prefix_cache,
                                  ngram_draft, tree_draft, mtp_lanes,
                                  None, None, None, None, None, None, None)
@@ -15,6 +15,16 @@ impl BatchScheduler {
 
     /// P11 W5a: the --prefill-sched inline escape (default false = the cursor schedule).
     pub fn set_pf_inline(&mut self, on: bool) { self.pf_inline = on; }
+
+    /// Wave D2: install model thinking-budget markers (SPMD-synced via `TpConfig`).
+    pub fn set_think_markers(&mut self, m: Option<crate::think_budget::Markers>) {
+        self.think_markers = m;
+    }
+
+    /// Wave D2: install streaming loop detector config `(window, min_reps)` (SPMD-synced via `TpConfig`).
+    pub fn set_loop_detect(&mut self, ld: Option<(usize, usize)>) {
+        self.loop_detect = ld;
+    }
 
     /// P3(b) L1: set the prose-lane routing (default `false` = rq sampled selector; `true` =
     /// greedy drafts for General-domain requests under `DFlash2Auto`).
@@ -47,7 +57,14 @@ impl BatchScheduler {
                     mut dspark: Option<crate::dspark::round::DsparkRound>,
                     dspark_sink: Option<std::sync::Arc<crate::dflash2::capture::Df2TapSink>>,
                     dspark_prime: Option<std::sync::Arc<crate::dflash2::capture::Df2PrimeSink>>,
-                    step_dump: Option<crate::dflash2::stepdump::StepDump>) -> Self {
+                    step_dump: Option<crate::dflash2::stepdump::StepDump>) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        let abort_tp = |res: anyhow::Result<()>| -> anyhow::Result<()> {
+            if res.is_err() && gpu.tp_world() > 1 {
+                crate::net::abort_link();
+            }
+            res
+        };
         // When MTP is on, reserve one extra physical slot as a shared GDN-rollback snapshot target
         // (MTP lanes run one at a time, so a single snapshot slot suffices). It is never assigned to
         // a lane; `copy_gdn_slot(state, phys, snapshot_slot)` snapshots before verify, the reverse
@@ -60,12 +77,10 @@ impl BatchScheduler {
         // would be silently overrun the moment it went deeper.
         let mtp_depth = crate::gpu::MAX_AUTO_DEPTH;
         // ONE checkpoint slot per verify column we might roll back to: nacc can be 0..depth-2, so
-        // we need depth-1 of them, contiguous from `mtp_snapshot_slot`. The GDN kernels write
-        // column t's post-state into slot (mtp_snapshot_slot + t) via a derived stride.
-        //
-        // A single slot is only correct at depth 2. With depth >= 3 it silently rolled the recurrent
-        // state back past accepted drafts, which is why greedy MTP was not lossless above depth 2.
-        let mtp_snapshot_slot = max_batch;
+        // we need depth-1 of them, contiguous from `mtp_snapshot_slot`. Placed AFTER live lanes +
+        // optional prefix/ring/audit slots so zero-checkpoint read-only GDN verify (`gdn_ro`) can
+        // omit the trailing verify-only `s_state` band while keeping identical slot indices for all
+        // live, prompt-ckpt, ring-ckpt, and audit slots!
         // PLAN/25 Phase 1: the DFlash2 TREE lane can engage lazily on any scheduler that carries
         // the DF2 round (e.g. the lossless probe switches sources per job), and its verify writes
         // per-column GDN checkpoints for up to MAX_VERIFY columns — size the band for that
@@ -94,68 +109,208 @@ impl BatchScheduler {
         // COPY27B: resolve --copy-span for this trunk boot (one line; off = None and nothing below
         // changes). A copy round verifies up to MAX_VERIFY columns, so it needs the full checkpoint band.
         let copy_arm = crate::exl3_serve::copy_span_resolve_trunk(
-            (gpu.tp_world().max(1)) as usize, (mtp_has_head || df2.is_some()) && mtp.active());
+            (gpu.tp_world().max(1)) as usize, (mtp_has_head || df2.is_some()) && mtp.ext_active());
         // ULTRA2: --copy-span-lanes is EXL3-only; asked here = one boot line + velogb10_copy_span_lanes_state 5 and
         // the fallback counter (never a refusal). Not asked = nothing (no state, no line).
         let _ = crate::copy_lanes::resolve_other_server();
-        let n_ckpt = if mtp_has_head || dflash_v1 {
-            if df2.is_some() || tree_draft || mtp_lanes || src_is_tree || dflash_v1 || copy_arm.is_some() {
-                crate::gpu::MAX_VERIFY
-            } else {
-                mtp_depth.saturating_sub(1).max(1)
-            }
-        } else { 0 };
-        // One PROMPT checkpoint slot per lane, after the MTP snapshot slots. These hold the GDN state
-        // as it stood at the END OF PREFILL — see `prompt_ckpt_slot`. They are pure state: no KV, and
-        // none at all when prefix caching is off (51 MB/slot on 9B, 154 MB on 27B).
-        let prompt_ckpt_slot = max_batch + n_ckpt;
-        let ring_ckpt_slot = prompt_ckpt_slot + max_batch;
-        // A6: the periodic ring checkpoints add max_batch*RING_CKPT_K state slots (154 MB/slot
-        // class on 27B; K=16 x stride 512 keeps the same 8K coverage window as the old K=4 x
-        // 2048 at 4x finer boundaries → ~2.5 GB per lane; the cached-turn slack drops from a
-        // 2047-token re-prefill (~3.2 s at the mid-M lane) to <=511 tokens. b=1 deployments.)
-        let n_state_slots = max_batch + n_ckpt
-            + if prefix_cache { max_batch * (1 + RING_CKPT_K) } else { 0 };
-        // ---- S-B16: the env-gated in-server lossless auditor (--mtp-lossless-audit=1) ----
-        // A lockstep shadow decode of the greedy MTP lane's committed stream (bench_mtp_steps'
-        // slot-1 ground truth, moved into the serving path) that pins the FIRST divergence to an
-        // exact (request, emitted-index, position). DIAGNOSTIC ONLY: one extra plain decode
-        // forward per emitted token roughly halves serving throughput while on; off, it is one
-        // bool. TP>1 refuses the audit — see the field doc above.
+        let copy_rec = if crate::suffix_draft::enabled()
+            && crate::opts::choice(crate::opt!("history-drafts")) != "off"
+            && gpu.tp_world() <= 1
+        {
+            let ident = crate::copy_record::Identity::from_tokenizer_bytes(
+                gpu.cfg().vocab_size.to_le_bytes().as_slice(),
+                gpu.cfg().vocab_size as u32,
+            );
+            Some(crate::copy_record::CopyRecord::memory(ident, 16 << 20, false))
+        } else {
+            None
+        };
+        // Dynamic verify checkpoint sizing: `MAX_VERIFY = 128` allows 32 concurrent lanes x d=4
+        // (and 16 concurrent DWarp-v2 lanes up to d=8), while low-concurrency (`max_batch <= 2`)
+        // keeps `n_ckpt = 16` (or 32 for tree) so it pays ZERO extra GDN state VRAM.
+        let min_verify_live = if df2.is_some() && src_is_tree {
+            32usize.min(crate::gpu::MAX_VERIFY)
+        } else {
+            16usize.min(crate::gpu::MAX_VERIFY)
+        };
+        let per_lane_cap = if df2.is_some() { mtp_depth.max(8) } else { mtp_depth.max(4) };
+        let max_verify_live_init = if mtp_lanes || (df2.is_some() && max_batch >= 2) {
+            (max_batch * per_lane_cap).clamp(min_verify_live, crate::gpu::MAX_VERIFY)
+        } else {
+            min_verify_live
+        };
+        let uses_full_ckpt_band = df2.is_some() || dspark.is_some() || tree_draft || mtp_lanes
+            || src_is_tree || dflash_v1 || copy_arm.is_some();
+        let has_spec_ckpt = mtp_has_head || dflash_v1 || df2.is_some() || dspark.is_some() || copy_arm.is_some();
+        let ring_ckpt_k = ring_ckpt_k_for_batch(max_batch);
         let audit_on = crate::opts::var(crate::opt!("mtp-lossless-audit")).is_ok();
         let audit_on = if audit_on && gpu.tp_world() > 1 {
             crate::reprintln!("[lossless-audit] REFUSED under TP={} — the shadow decode is single-node SPMD; run the audit at TP=1",
                       gpu.tp_world());
             false
         } else { audit_on };
-        let audit_slot = n_state_slots; // one extra state slot appended after the normal band
-        let n_state_slots = n_state_slots + if audit_on { 1 } else { 0 };
-        if prefix_cache {
-            eprintln!("[cache] prefix cache ON — prompt ckpt + ring {RING_CKPT_K}x{RING_CKPT_STRIDE} \
-                       GDN checkpoints per slot ({n_state_slots} state slots)");
+        let kv_pool_req = super::kv_pool::kv_pool_resolve(&gpu, audit_on);
+        let defer_mtp_kv = mtp_has_head
+            && df2.is_some()
+            && is_df2_src(mtp.spec_source());
+        let boot_headroom = crate::memwatch::default_boot_headroom_bytes(gpu.tp_world() <= 1);
+        // Zero-checkpoint read-only GDN verify (`gdn_ro` + deferred rank-1 journal): covers all
+        // serving chain, 2-branch Pivot-Tree, and uniform/ragged forest verify paths (DWarp-v2,
+        // MTP, GaaD, copy-span, DSpark, DFlash v1), letting `s_state` omit the trailing `n_ckpt`
+        // verify-only checkpoint band (`~3.84 GiB` reclaimed at `n_ckpt = 64` on 35B -> unlocks
+        // full `max_verify_live = 64` packed `c=16x4` / `c=32x2` on 32 GiB discrete GPUs!).
+        let s_state_ro_only = gpu.gdn_forest_replay_enabled()
+            && !audit_on
+            && step_dump.is_none()
+            && !tree_draft
+            && !src_is_tree;
+        let layout_for = |mv: usize| -> (usize, usize, usize, usize, usize, usize, usize, usize, u64) {
+            let n_ckpt = if has_spec_ckpt {
+                if uses_full_ckpt_band { mv } else { mtp_depth.saturating_sub(1).max(1) }
+            } else { 0 };
+            let prompt_ckpt_slot = max_batch;
+            let ring_ckpt_slot = prompt_ckpt_slot + max_batch;
+            let prefix_slots = if prefix_cache { max_batch * (1 + ring_ckpt_k) } else { 0 };
+            let audit_slot = max_batch + prefix_slots;
+            let s_base_slots = audit_slot + if audit_on { 1 } else { 0 };
+            let mtp_snapshot_slot = s_base_slots;
+            let n_state_slots = mtp_snapshot_slot + n_ckpt;
+            let n_s_state_slots = if s_state_ro_only { s_base_slots } else { n_state_slots };
+            let kv_alloc_slots = if audit_on { n_state_slots } else { max_batch };
+            let need = gpu.estimate_boot_state_bytes_split(
+                kv_alloc_slots,
+                n_state_slots,
+                n_s_state_slots,
+                kv_stride,
+                kv_pool_req,
+                mtp_has_head,
+                defer_mtp_kv,
+                max_batch,
+            );
+            (n_ckpt, mtp_snapshot_slot, prompt_ckpt_slot, ring_ckpt_slot, n_state_slots, n_s_state_slots, audit_slot, kv_alloc_slots, need)
+        };
+        // On discrete GPUs, if the full 128-slot speculative checkpoint band overflows usable VRAM,
+        // step `max_verify_live` down cleanly (128 -> 64 -> 32 -> 16) while preserving ALL requested
+        // concurrent lanes (`max_batch` untouched) and full single/multi-lane DWarp + MTP speculation.
+        // SPMD min-agreed across TP ranks.
+        let mut max_verify_live = max_verify_live_init;
+        if !crate::memwatch::is_integrated_uma() && uses_full_ckpt_band && max_verify_live_init > min_verify_live {
+            if let Some(avail) = crate::memwatch::device_available_bytes() {
+                let usable = avail.saturating_sub(boot_headroom);
+                let mut local_mv = max_verify_live_init;
+                for cand in [max_verify_live_init, 64, 32, min_verify_live] {
+                    if cand > max_verify_live_init || cand < min_verify_live { continue; }
+                    let need = layout_for(cand).8;
+                    local_mv = cand;
+                    if need <= usable {
+                        break;
+                    }
+                }
+                max_verify_live = Self::tp_verify_live_min_agree(&gpu, local_mv, min_verify_live)?;
+                if max_verify_live < max_verify_live_init {
+                    let saved_gib = layout_for(max_verify_live_init).8.saturating_sub(layout_for(max_verify_live).8) as f64 / (1024.0 * 1024.0 * 1024.0);
+                    crate::boot_report::notice(&format!(
+                        "discrete VRAM: sized speculative verify checkpoint band {max_verify_live_init} -> {max_verify_live} \
+                         ({saved_gib:.2} GiB saved; all {max_batch} concurrent lanes preserved)"
+                    ));
+                }
+            }
         }
-        crate::memwatch::phase(&format!("sched:pre-state slots={n_state_slots} kv_stride={kv_stride} max_batch={max_batch}"));
-        // S-B16: the auditor's shadow slot lives at index audit_slot in the STATE band, and KV
-        // rows are addressed as base + slot*k_bytes — so the KV cache must span that slot INDEX,
-        // not just max_batch. (v2/v3 bug: with kv_slots = max_batch = 1 the shadow's KV writes
-        // landed ~8 slots past the allocation — silent corruption in v2 (the bogus 99% accept),
-        // a wedged first request in v3.) Diagnostic-only: kv_slots = n_state_slots costs a few
-        // GB of extra KV allocation on an audit boot; the serving layout is UNCHANGED when off.
-        let kv_alloc_slots = if audit_on { n_state_slots } else { max_batch };
-        let mut state = gpu.new_batch_state(kv_alloc_slots, n_state_slots, kv_stride);
+        let (n_ckpt, mtp_snapshot_slot, prompt_ckpt_slot, ring_ckpt_slot, n_state_slots, n_s_state_slots, audit_slot, kv_alloc_slots, boot_need_bytes) =
+            layout_for(max_verify_live);
+        if s_state_ro_only && n_ckpt > 0 {
+            let full_bytes = gpu.estimate_boot_state_bytes(
+                kv_alloc_slots, n_state_slots, kv_stride, kv_pool_req, mtp_has_head, defer_mtp_kv, max_batch,
+            );
+            let saved_gib = full_bytes.saturating_sub(boot_need_bytes) as f64 / (1024.0 * 1024.0 * 1024.0);
+            if saved_gib >= 0.05 {
+                crate::reprintln!(
+                    "[gdn-ro] zero-checkpoint read-only GDN verify ON: s_state={n_s_state_slots} slots \
+                     (conv/ple={n_state_slots}, max_verify_live={max_verify_live}, net {saved_gib:.2} GiB VRAM reclaimed)"
+                );
+            }
+        }
+        if prefix_cache {
+            eprintln!("[cache] prefix cache ON — prompt ckpt + ring {ring_ckpt_k}x{RING_CKPT_STRIDE} \
+                       GDN checkpoints per slot ({n_s_state_slots} s_state / {n_state_slots} conv slots)");
+        }
+        crate::memwatch::phase(&format!("sched:pre-state slots={n_state_slots} s_slots={n_s_state_slots} kv_stride={kv_stride} max_batch={max_batch}"));
+        abort_tp(crate::memwatch::check_boot_kv_fit(
+            "trunk",
+            max_batch,
+            kv_stride,
+            boot_need_bytes,
+            boot_headroom,
+        ))?;
+        let mut state = match gpu.new_batch_state_pooled_split(kv_alloc_slots, n_state_slots, n_s_state_slots, kv_stride, kv_pool_req) {
+            Ok(s) => s,
+            Err(e) => {
+                if gpu.tp_world() > 1 { crate::net::abort_link(); }
+                return Err(e);
+            }
+        };
+        // Report the serving allocation's KV bytes once, from the buffers that were just
+        // allocated (excludes throwaway calibration/probe states). Under --kv-pool lazy,
+        // report the PHYSICAL pool size (+ stock SealKV sink/tail rings) instead of the
+        // reserved virtual address space.
+        {
+            use cudarc::driver::DeviceSlice;
+            if let Some(p) = state.kv_pool.as_ref().filter(|p| p.lazy()) {
+                let pool_b = p.vmm.lock().unwrap().pool_bytes() as u64;
+                let rings_b: u64 = state.sealkv_layers.iter().flatten()
+                    .map(|l| (l.k_sink.len() + l.v_sink.len() + l.k_tail.len() + l.v_tail.len()) as u64 * 2)
+                    .sum();
+                let qsa_aux_b: u64 = state.qsa_keys.iter().flatten().map(|s| s.len() as u64 * 2).sum::<u64>()
+                    + state.qsa_pool_sc.iter().flatten().map(|s| s.len() as u64 * 4).sum::<u64>()
+                    + state.qsa_ckpt_tail.iter().flatten().map(|s| s.len() as u64 * 2).sum::<u64>();
+                crate::metrics::kv_pool_add_bytes(0, pool_b.saturating_add(rings_b));
+                crate::metrics::kv_pool_add_bytes(1, qsa_aux_b);
+            } else {
+                let kv_bytes: u64 = state.k_cache.iter().chain(state.v_cache.iter()).flatten()
+                    .map(|s| s.len() as u64 * 2).sum::<u64>()
+                    + state.sealkv_layers.iter().flatten()
+                        .map(|l| l.sealed_buf.len() as u64
+                            + (l.k_sink.len() + l.v_sink.len() + l.k_tail.len() + l.v_tail.len()) as u64 * 2)
+                        .sum::<u64>();
+                let qsa_bytes: u64 = state.qsa_keys.iter().flatten().map(|s| s.len() as u64 * 2).sum::<u64>()
+                    + state.qsa_pool.iter().flatten().map(|s| s.len() as u64 * 2).sum::<u64>()
+                    + state.qsa_pool_q8.iter().flatten().map(|s| s.len() as u64).sum::<u64>()
+                    + state.qsa_pool_sc.iter().flatten().map(|s| s.len() as u64 * 4).sum::<u64>()
+                    + state.qsa_ckpt_tail.iter().flatten().map(|s| s.len() as u64 * 2).sum::<u64>();
+                crate::metrics::kv_pool_add_bytes(0, kv_bytes);
+                crate::metrics::kv_pool_add_bytes(1, qsa_bytes);
+            }
+        }
         if prefix_cache {
             gpu.enable_frontier_replay(&mut state, max_batch);
         }
-        gpu.dev().synchronize().unwrap(); // ensure state allocs visible to non-blocking stream
+        abort_tp(gpu.dev().synchronize().context("sync state allocs"))?; // ensure state allocs visible to non-blocking stream
+        // Tier 2B (TP shared KV pool): verify every rank agreed on boot state + pool mode + geometry
+        // (no single-rank fallback to stock) and absorb allocation/cuMemCreate latency skew BEFORE
+        // `capture_decode_graph`'s first RDMA all-reduce hits the 10 s per-step watchdog.
+        Self::tp_kv_pool_boot_agree(&gpu, &state, max_batch, kv_stride)?;
         let mut pool = Pool::new(gpu.dev().clone());
-        let mut bufs = gpu.new_decode_buffers(max_batch);
+        let mut bufs = match gpu.new_decode_buffers(max_batch) {
+            Ok(b) => b,
+            Err(e) => {
+                if gpu.tp_world() > 1 { crate::net::abort_link(); }
+                return Err(e);
+            }
+        };
         crate::memwatch::phase("sched:post-state+bufs");
         // The auditor's shadow decode buffers: batch 2 like the bench's slot-1 ground truth, with
         // slot_ids preloaded so every shadow step reads/writes ONLY the audit slot's KV + GDN
         // state (mirror of bench_mtp_steps' [1, 0] preload on its slot-1 bufs2).
         let audit_bufs = if audit_on {
-            let mut ab = gpu.new_decode_buffers(2);
-            gpu.dev().htod_sync_copy_into(&[audit_slot as i32, 0i32], &mut ab.slot_ids_dev).unwrap();
+            let mut ab = match gpu.new_decode_buffers(2) {
+                Ok(b) => b,
+                Err(e) => {
+                    if gpu.tp_world() > 1 { crate::net::abort_link(); }
+                    return Err(e);
+                }
+            };
+            abort_tp(gpu.dev().htod_sync_copy_into(&[audit_slot as i32, 0i32], &mut ab.slot_ids_dev)
+                .context("upload audit slot_ids"))?;
             crate::reprintln!("[lossless-audit] ARMED slot={audit_slot} — one shadow decode per emitted token (throughput halves)");
             Some(ab)
         } else {
@@ -198,7 +353,10 @@ impl BatchScheduler {
         // Wave 4D: Attach `df2_sink_tree` BEFORE `capture_decode_graph`/`capture_decode_sample_graph`
         // so Phase-B `batched_decode` CUDA graphs at `b > df2::block()` also capture causal taps!
         let df2_sink_tree = if df2.is_some()
-            && (matches!(mtp.spec_source(), SpecSource::DFlash2Tree) || copy_arm.is_some() || max_batch > 1)
+            && (matches!(mtp.spec_source(), SpecSource::DFlash2Tree)
+                || copy_arm.is_some()
+                || max_batch > 1
+                || crate::opts::var(crate::opt!("df2-ctree")).map(|v| v != "off").unwrap_or(false))
         {
             let ws = std::sync::Arc::new(crate::dflash2::capture::Df2TapSink::new_cols(gpu.dev(), crate::gpu::MAX_VERIFY));
             gpu.set_df2_capture_tree(ws.clone());
@@ -207,6 +365,14 @@ impl BatchScheduler {
         // Phase P3: Unify all per-row `W::Fp8` weights in-place to single `k32` panels BEFORE
         // capturing decode CUDA graphs (0 B duplication, eliminates lazy `fp8e_map` ~3.1 GiB!).
         gpu.unify_fp8_k32_inplace();
+        // Zero-floor lazy KV pool (`try_kv_pool`) only maps slot 0 at boot when pool headroom is
+        // tight; route all boot capture warmups (`b = 1..=max_batch`) through slot 0 so warmups
+        // never dereference unmapped idle slots `1..max_batch`. Restored after capture below.
+        if gpu.kv_pool_lazy(&state) {
+            gpu.dev().htod_sync_copy_into(&vec![0i32; max_batch], &mut bufs.slot_ids_dev)
+                .context("zero slot_ids_dev for lazy-pool boot capture")?;
+            gpu.dev().synchronize().context("sync slot_ids_dev before boot capture")?;
+        }
         let mut graphs = std::collections::HashMap::new();
         if smem_bytes <= 48 * 1024 {
             if crate::boot_report::debug() {
@@ -222,7 +388,7 @@ impl BatchScheduler {
             }
             // Graph capture (and its warmup) advanced the stateful GDN recurrent state — reset.
             gpu.zero_state(&mut state);
-            gpu.dev().synchronize().unwrap(); // ensure zeroed state visible to non-blocking stream
+            gpu.dev().synchronize().context("sync after decode graph capture")?; // ensure zeroed state visible to non-blocking stream
             if ok {
                 if crate::boot_report::debug() {
                     println!("captured (smem {} KB).", smem_bytes / 1024);
@@ -230,6 +396,12 @@ impl BatchScheduler {
             } else {
                 graphs.clear();
                 println!("unsupported (legacy stream); using non-graph decode.");
+            }
+        } else if smem_bytes == usize::MAX {
+            // usize::MAX is the "graphs off" sentinel set above (--no-decode-graphs, or an
+            // SSD-resident PLE table, which already printed its reason) — not a shared-memory size.
+            if crate::opts::var(crate::opt!("no-decode-graphs")).is_ok() {
+                crate::boot_report::notice("Skipping CUDA graphs: --no-decode-graphs. Using non-graph decode.");
             }
         } else {
             crate::boot_report::notice(&format!("Skipping CUDA graphs: attention smem {} KB > 48 KB. Using non-graph decode.",
@@ -249,10 +421,15 @@ impl BatchScheduler {
                 }
             }
             gpu.zero_state(&mut state);
-            gpu.dev().synchronize().unwrap();
+            gpu.dev().synchronize().context("sync after sample graph capture")?;
             if crate::boot_report::debug() {
                 println!("captured {} GPU-sample graph(s).", sample_graphs.len());
             }
+        }
+        if gpu.kv_pool_lazy(&state) {
+            gpu.dev().htod_sync_copy_into(&(0..max_batch as i32).collect::<Vec<_>>(), &mut bufs.slot_ids_dev)
+                .context("restore slot_ids_dev after lazy-pool boot capture")?;
+            gpu.dev().synchronize().context("sync slot_ids_dev after boot capture")?;
         }
         crate::memwatch::phase("sched:post-graphs");
 
@@ -260,94 +437,91 @@ impl BatchScheduler {
         // per slot) must be zeroed: alloc_zeros is cuMemAllocAsync which does NOT zero, and stale
         // GPU garbage in unwritten MTP KV positions would yield nondeterministic drafts. Zero on the
         // COMPUTE stream (ordered with all later kernels), then sync.
-        let defer_mtp_kv = mtp_has_head
-            && df2.is_some()
-            && is_df2_src(mtp.spec_source());
         let mtp_kv_allocated = mtp_has_head && !defer_mtp_kv;
-        let (mtp_kc, mtp_vc, mtp_h_prev, mtp_h_save, mtp_h_scratch, mtp_cur_hidden,
-             mtp_pen_slots, mtp_pen_extra, mtp_pen_rep, mtp_pen_presence, mtp_pen_freq,
-             mtp_draft_pen_tokens, mtp_draft_pen_counts, mtp_draft_pen_rep, mtp_draft_pen_presence,
-             mtp_draft_pen_freq) =
+        let (mtp_kc_slab, mtp_vc_slab, mtp_qsa_slab, mtp_kv_slot_elems, mtp_qsa_slot_elems,
+             mtp_h_prev, mtp_h_save, mtp_h_scratch, mtp_cur_hidden) =
             if mtp_has_head {
                 let cfg = gpu.cfg();
-                // PR #4 width contract: the hidden columns the scheduler moves for the MTP head
-                // (h_prev/save/scratch/cur) are the BACKBONE width — the hc-stream stack on
-                // qwen4_exp (4*hidden), the hidden size elsewhere (resid_width() == hidden_size
-                // whenever hc_count == 1, so this is a no-op for every existing model).
                 let h = gpu.mtp_hidden_width();
                 debug_assert_eq!(h, cfg.resid_width(),
                     "MTP hidden columns must be the hc-stream (resid) width");
-                // §4.1: with --tp-shard-mtp the MTP attention is head-sharded and the draft cache
-                // holds only this rank's kv heads (mtp_kv_heads == num_kv_heads when unsharded).
                 let nkv = gpu.mtp_kv_heads();
                 let hd = cfg.head_dim;
-                let kv_bytes = nkv * kv_stride * hd * 2; // bf16 — the DRAFT cache stays bf16 even
-                // under the 4-bit main KV cache (quantized draft KV costs real acceptance).
+                let slot_kv_elems = nkv * kv_stride * hd;
+                let slot_qsa_elems = gpu.mtp_kc_elems(kv_stride).saturating_sub(slot_kv_elems);
+                let kv_bytes = slot_kv_elems * 2;
                 let dev = gpu.dev().clone();
-                let mut kc: Vec<B> = Vec::with_capacity(max_batch);
-                let mut vc: Vec<B> = Vec::with_capacity(max_batch);
                 let mut hp: Vec<B> = Vec::with_capacity(max_batch);
-                if defer_mtp_kv {
+                for _ in 0..max_batch {
+                    hp.push(dev.alloc_zeros::<half::bf16>(h).context("alloc mtp_h_prev")?);
+                }
+                let (kc_slab, vc_slab, qsa_slab) = if defer_mtp_kv {
                     let saved_gb = (max_batch as f64) * ((gpu.mtp_kc_elems(kv_stride) * 2 + kv_bytes) as f64) / (1024.0 * 1024.0 * 1024.0);
                     crate::reprintln!(
                         "[mtp] Phase P3: deferring MTP KV allocation ({saved_gb:.2} GiB saved while DWarp-v2 is active; lazy-allocates on demand)"
                     );
-                    for _ in 0..max_batch {
-                        kc.push(dev.alloc_zeros::<half::bf16>(1).unwrap());
-                        vc.push(dev.alloc_zeros::<half::bf16>(1).unwrap());
-                        hp.push(dev.alloc_zeros::<half::bf16>(h).unwrap());
-                    }
+                    (None, None, None)
                 } else {
-                    for _ in 0..max_batch {
-                        // qwen4_exp QSA: the head's raw-key cache rides at the end of its K buffer
-                        // (mtp_kc_elems) so the (kc, vc, kv_stride) plumbing stays untouched.
-                        let k = dev.alloc_zeros::<half::bf16>(gpu.mtp_kc_elems(kv_stride)).unwrap();
-                        let v = dev.alloc_zeros::<half::bf16>(nkv * kv_stride * hd).unwrap();
-                        let p = dev.alloc_zeros::<half::bf16>(h).unwrap();
-                        gpu.memset_compute_stream(*k.device_ptr(), gpu.mtp_kc_elems(kv_stride) * 2);
-                        gpu.memset_compute_stream(*v.device_ptr(), kv_bytes);
-                        kc.push(k);
-                        vc.push(v);
-                        hp.push(p);
-                    }
-                    gpu.sync_stream(); // ensure MTP KV zeroing visible before any primed lane reads it
+                    let kc = dev.alloc_zeros::<half::bf16>(max_batch * slot_kv_elems)
+                        .with_context(|| format!("allocate MTP kc_slab ({} B)", max_batch * slot_kv_elems * 2))?;
+                    let vc = dev.alloc_zeros::<half::bf16>(max_batch * slot_kv_elems)
+                        .with_context(|| format!("allocate MTP vc_slab ({} B)", max_batch * slot_kv_elems * 2))?;
+                    let qs = if slot_qsa_elems > 0 {
+                        let q = dev.alloc_zeros::<half::bf16>(max_batch * slot_qsa_elems)
+                            .with_context(|| format!("allocate MTP qsa_slab ({} B)", max_batch * slot_qsa_elems * 2))?;
+                        gpu.memset_compute_stream(*q.device_ptr(), max_batch * slot_qsa_elems * 2);
+                        Some(q)
+                    } else {
+                        None
+                    };
+                    gpu.memset_compute_stream(*kc.device_ptr(), max_batch * kv_bytes);
+                    gpu.memset_compute_stream(*vc.device_ptr(), max_batch * kv_bytes);
+                    gpu.sync_stream();
+                    // Report eagerly allocated contiguous MTP KV + optional QSA slabs (bf16).
+                    crate::metrics::kv_pool_add_bytes(
+                        2,
+                        (max_batch * (2 * slot_kv_elems + slot_qsa_elems) * std::mem::size_of::<half::bf16>()) as u64,
+                    );
+                    (Some(kc), Some(vc), qs)
+                };
+                let save = dev.alloc_zeros::<half::bf16>(h).context("alloc mtp_h_save")?;
+                let scr = dev.alloc_zeros::<half::bf16>(h).context("alloc mtp_h_scratch")?;
+                let cur = dev.alloc_zeros::<half::bf16>(h).context("alloc mtp_cur_hidden")?;
+                (kc_slab, vc_slab, qsa_slab, slot_kv_elems, slot_qsa_elems,
+                 hp, Some(save), Some(scr), Some(cur))
+            } else {
+                let dev = gpu.dev().clone();
+                let mut dummy: Vec<B> = Vec::with_capacity(max_batch);
+                for _ in 0..max_batch {
+                    dummy.push(dev.alloc_zeros::<half::bf16>(1).context("alloc mtp_h_prev dummy")?);
                 }
-                let save = dev.alloc_zeros::<half::bf16>(h).unwrap();
-                let scr = dev.alloc_zeros::<half::bf16>(h).unwrap();
-                let cur = dev.alloc_zeros::<half::bf16>(h).unwrap();
-                // Penalty buffers for the verify path (depth positions). bf16 lanes already keep
-                // penalties via the normal path; MTP greedy lanes now keep theirs too.
+                (None, None, None, 0usize, 0usize, dummy, None, None, None)
+            };
+        // Verify penalty descriptor buffers are shared across ALL speculative verifiers
+        // (built-in MTP, DFlash2, DFlash v1, DSpark, copy-span). Allocate whenever any
+        // speculative verify path can run even when the trunk has no built-in MTP head.
+        let need_spec_pen = mtp_has_head || df2.is_some() || dspark.is_some() || dflash_v1 || copy_arm.is_some();
+        let (mtp_pen_slots, mtp_pen_extra, mtp_pen_rep, mtp_pen_presence, mtp_pen_freq,
+             mtp_draft_pen_tokens, mtp_draft_pen_counts, mtp_draft_pen_rep, mtp_draft_pen_presence,
+             mtp_draft_pen_freq) =
+            if need_spec_pen {
+                let dev = gpu.dev().clone();
                 let mp = crate::gpu::MAX_PEN_TOKENS;
-                // Sized to MAX_VERIFY (not just the chain depth): a FOREST verify has up to MAX_VERIFY
-                // columns spanning several lanes, each column carrying ITS lane's penalty (per-column).
                 let pcap = crate::gpu::MAX_VERIFY;
-                // LOOPFIX: whole-output verify penalty = per-column (lane slot, preceding drafts);
-                // the per-slot state itself lives in DecodeBuffers (pen_cnt_dev / pen_pbits_dev).
-                let pen_tokens = dev.htod_sync_copy(&vec![-1i32; pcap]).unwrap();
-                let pen_counts = dev.htod_sync_copy(&vec![-1i32; pcap * crate::gpu::PEN_EXTRA]).unwrap();
-                let pen_rep = dev.alloc_zeros::<f32>(pcap).unwrap();
-                let pen_presence = dev.alloc_zeros::<f32>(pcap).unwrap();
-                let pen_freq = dev.alloc_zeros::<f32>(pcap).unwrap();
-                let dp_tokens = dev.alloc_zeros::<i32>(mp).unwrap();
-                let dp_counts = dev.alloc_zeros::<i16>(mp).unwrap();
-                let dp_rep = dev.alloc_zeros::<f32>(1usize).unwrap();
-                let dp_presence = dev.alloc_zeros::<f32>(1usize).unwrap();
-                let dp_freq = dev.alloc_zeros::<f32>(1usize).unwrap();
-                (kc, vc, hp, Some(save), Some(scr), Some(cur),
-                 Some(pen_tokens), Some(pen_counts), Some(pen_rep), Some(pen_presence), Some(pen_freq),
+                let pen_tokens = dev.htod_sync_copy(&vec![-1i32; pcap]).context("alloc mtp_pen_slots")?;
+                let pen_counts = dev.htod_sync_copy(&vec![-1i32; pcap * crate::gpu::PEN_EXTRA]).context("alloc mtp_pen_extra")?;
+                let pen_rep = dev.alloc_zeros::<f32>(pcap).context("alloc mtp_pen_rep")?;
+                let pen_presence = dev.alloc_zeros::<f32>(pcap).context("alloc mtp_pen_presence")?;
+                let pen_freq = dev.alloc_zeros::<f32>(pcap).context("alloc mtp_pen_freq")?;
+                let dp_tokens = dev.alloc_zeros::<i32>(mp).context("alloc mtp_draft_pen_tokens")?;
+                let dp_counts = dev.alloc_zeros::<i16>(mp).context("alloc mtp_draft_pen_counts")?;
+                let dp_rep = dev.alloc_zeros::<f32>(1usize).context("alloc mtp_draft_pen_rep")?;
+                let dp_presence = dev.alloc_zeros::<f32>(1usize).context("alloc mtp_draft_pen_presence")?;
+                let dp_freq = dev.alloc_zeros::<f32>(1usize).context("alloc mtp_draft_pen_freq")?;
+                (Some(pen_tokens), Some(pen_counts), Some(pen_rep), Some(pen_presence), Some(pen_freq),
                  Some(dp_tokens), Some(dp_counts), Some(dp_rep), Some(dp_presence), Some(dp_freq))
             } else {
-                // MTP absent: allocate MINIMAL 1-element dummy per-lane buffers so the unconditional
-                // `mtp_kc[phys]`/`mtp_vc[phys]` indexing on the prefill/decode paths never panics. These
-                // pointers are never dereferenced — every real MTP use is gated by `will_use_mtp` /
-                // `self.mtp.active()`, both false without a head.
-                let dev = gpu.dev().clone();
-                let dummy = |n: usize| -> Vec<B> {
-                    (0..n).map(|_| dev.alloc_zeros::<half::bf16>(1).unwrap()).collect()
-                };
-                (dummy(max_batch), dummy(max_batch), dummy(max_batch),
-                 None, None, None, None, None, None, None, None,
-                 None, None, None, None, None)
+                (None, None, None, None, None, None, None, None, None, None)
             };
 
         // The graph replays with per-step (anchor, nprev) written to device ints; the R13
@@ -370,19 +544,53 @@ impl BatchScheduler {
             }
         }
         let cli_args: Vec<String> = std::env::args().collect();
-        let prefill_chunk = crate::arg_value(&cli_args, "--prefill-chunk")
-            .and_then(|s| s.parse::<usize>().ok())
-            .map(|v| v.clamp(512, PREFILL_CHUNK))
-            .unwrap_or(PREFILL_CHUNK);
+        let explicit_prefill_chunk = crate::tp::tp_config()
+            .and_then(|c| c.prefill_chunk)
+            .or_else(|| {
+                crate::arg_value(&cli_args, "--prefill-chunk")
+                    .and_then(|s| s.parse::<usize>().ok())
+            })
+            .map(|v| v.clamp(512, PREFILL_CHUNK));
+        let prefill_chunk = match explicit_prefill_chunk {
+            Some(v) => v,
+            None => {
+                let is_uma = crate::memwatch::is_integrated_uma();
+                let avail = crate::memwatch::device_available_bytes();
+                let local_chunk = Self::auto_prefill_chunk_for_avail_mode(
+                    is_uma,
+                    avail,
+                    gpu.has_fused_low_mem_prefill(),
+                );
+                let agreed = Self::tp_prefill_chunk_min_agree(&gpu, local_chunk)?;
+                if agreed < PREFILL_CHUNK {
+                    let avail_gb = avail.map(|b| b as f64 / (1u64 << 30) as f64).unwrap_or(0.0);
+                    crate::reprintln!(
+                        "[prefill] auto-sized --prefill-chunk to {agreed} (post-KV free VRAM {:.2} GiB, TP={}; pass --prefill-chunk N to override)",
+                        avail_gb, gpu.tp_world()
+                    );
+                }
+                agreed
+            }
+        };
         let pool_gb_req = crate::opts::ranged(crate::opt!("prefix-pool-gb"))
             .unwrap_or(32).max(0) as u64;
         let pool_floor_gb = crate::opts::ranged(crate::opt!("prefix-pool-floor-gb"))
             .unwrap_or(20).max(0) as u64;
-        // Phase P0 (B2): On TP=1 UMA, dynamically bound `PrefixPool` by actual post-load
-        // `MemAvailable - max(pool_floor_gb, 24 GiB)` so high-concurrency/270K boots never OOM.
+        let host_gb_opt = crate::opts::ranged(crate::opt!("prefix-pool-host-gb"))
+            .unwrap_or(-1);
+        let host_floor_gb = crate::opts::ranged(crate::opt!("prefix-pool-host-floor-gb"))
+            .unwrap_or(6).max(0) as u64;
+        let is_uma = crate::memwatch::is_integrated_uma();
+        // Phase P0 (B2): On TP=1, dynamically bound GPU `PrefixPool` by actual post-load available
+        // memory (`MemAvailable` on UMA, free VRAM on discrete GPUs) minus reserve so high-concurrency
+        // / 270K boots never OOM.
         let pool_gb = if gpu.tp_world() <= 1 && pool_gb_req > 0 {
-            if let Some(avail_bytes) = crate::memwatch::mem_available_bytes() {
-                let reserve = pool_floor_gb.max(24) << 30;
+            if let Some(avail_bytes) = crate::memwatch::device_available_bytes() {
+                let reserve = if is_uma {
+                    pool_floor_gb.max(24) << 30
+                } else {
+                    crate::memwatch::default_boot_headroom_bytes(true).max(pool_floor_gb << 30)
+                };
                 let safe_gb = avail_bytes.saturating_sub(reserve) >> 30;
                 pool_gb_req.min(safe_gb)
             } else {
@@ -391,18 +599,54 @@ impl BatchScheduler {
         } else {
             pool_gb_req
         };
-        let pool_cap = if prefix_cache && pool_gb > 0 { pool_gb << 30 } else { 0 };
+        // Host-RAM Tier-2 PrefixPool: auto-enabled on discrete GPUs whenever VRAM pool < requested
+        // (or explicitly requested via `--prefix-pool-host-gb N`), storing snapshots in flat pinned
+        // Host-RAM slabs (`0 B` GPU VRAM/entry) restored via double-buffered 32 MiB GPU Stage-Scatter.
+        let host_pool_cap_want = crate::host_kv_stage::resolve_host_prefix_pool_bytes(
+            prefix_cache,
+            is_uma,
+            gpu.tp_world() as usize,
+            pool_gb,
+            pool_gb_req,
+            host_gb_opt,
+            host_floor_gb,
+            crate::memwatch::mem_available_bytes(),
+        );
+        let (pool_cap, prefix_pool_host_tier) = if host_pool_cap_want > 0 {
+            match gpu.host_kv_stager() {
+                Ok(_) => (host_pool_cap_want, true),
+                Err(e) => {
+                    crate::reprintln!(
+                        "[cache] Host-RAM Tier-2 prefix pool stager alloc failed ({e:#}) — falling back to GPU prefix pool"
+                    );
+                    (if prefix_cache && pool_gb > 0 { pool_gb << 30 } else { 0 }, false)
+                }
+            }
+        } else {
+            (if prefix_cache && pool_gb > 0 { pool_gb << 30 } else { 0 }, false)
+        };
         let prefix_pool = crate::prefix_pool::Pool::<BatchPoolEntry>::new(pool_cap);
         crate::metrics::pfx_pool_state(pool_cap, 0, 0);
-        if pool_cap > 0 {
+        if pool_cap > 0 && prefix_pool_host_tier {
+            let host_gb = pool_cap >> 30;
+            crate::reprintln!(
+                "[cache] prefix pool Tier-2 Host-RAM ON — up to {host_gb} GiB flat pinned Host-RAM slabs + 32 MiB double-buffered GPU stage-scatter (0 B VRAM/entry, host floor {host_floor_gb} GiB on TP=1; DWarp ring carry included; --prefix-pool-host-gb 0 = off)"
+            );
+        } else if pool_cap > 0 {
             crate::reprintln!(
                 "[cache] prefix pool ON — up to {pool_gb} GiB/box across lanes (requested {pool_gb_req} GiB, floor {pool_floor_gb} GiB on TP=1; DWarp ring carry included; --prefix-pool-gb 0 = off)"
             );
         } else if prefix_cache && pool_gb_req > 0 {
             crate::reprintln!(
-                "[cache] prefix pool auto-capped to 0 GiB on TP=1 UMA (MemAvailable below reserve; live/ckpt/ring slot cache stays active)"
+                "[cache] prefix pool auto-capped to 0 GiB (available memory below reserve; live/ckpt/ring slot cache stays active)"
             );
         }
+        let turn = turn_compact::BatchTurnCompact::resolve(
+            max_batch,
+            prefix_cache,
+            gpu.tp_world().max(1) as usize,
+            gpu.tp_rank() == 0,
+        );
         let mut s = Self {
             dflash: None,
             gpu, pool, state, bufs, graphs, kv_stride, eos, max_batch, rx,
@@ -416,22 +660,32 @@ impl BatchScheduler {
             slot_ckpt_mtp_h: vec![None; max_batch],
             prompt_ckpt_slot,
             ring_ckpt_slot,
-            slot_ring_len: vec![vec![0usize; RING_CKPT_K]; max_batch],
+            ring_ckpt_k,
+            slot_ring_len: vec![vec![0usize; ring_ckpt_k]; max_batch],
             ring_cursor: vec![0usize; max_batch],
             slot_dspark_len: vec![0usize; max_batch],
             prefix_cache,
             prefix_pool,
             prefix_pool_floor_bytes: pool_floor_gb << 30,
+            prefix_pool_host_tier,
+            prefix_pool_host_floor_bytes: host_floor_gb << 30,
+            slot_segs: vec![Vec::new(); max_batch],
+            slot_gen: vec![0u64; max_batch],
+            next_row_gen: 1,
             ngram_draft,
             tree_draft,
             mtp_lanes,
+            max_verify_live,
             pf_inline: false,
             prefill_chunk,
             gpu_sample,
             sample_graphs,
             mtp,
-            mtp_kc,
-            mtp_vc,
+            mtp_kc_slab,
+            mtp_vc_slab,
+            mtp_qsa_slab,
+            mtp_kv_slot_elems,
+            mtp_qsa_slot_elems,
             mtp_kv_allocated,
             slot_mtp_primed_len: vec![0usize; max_batch],
             mtp_h_prev,
@@ -504,6 +758,8 @@ impl BatchScheduler {
             df2_stat_published: 0,
             dwarp_cal_p0: 64.0,
             dwarp_cal_a0: 64.0,
+            dwarp_cal_p: [32.0; 16],
+            dwarp_cal_a: [32.0; 16],
             dflash_stat_steps: 0,
             dflash_stat_drafts: 0,
             dflash_stat_accepted: 0,
@@ -525,6 +781,7 @@ impl BatchScheduler {
             resident_dirty: true,
             pf: None,
             copy_arm,
+            copy_rec,
             df2_ema_yield: 3.5,
             cadence_ema_yield: 2.0,
             cadence_cooldown: 0,
@@ -532,6 +789,12 @@ impl BatchScheduler {
             gaad_stat_forced: 0,
             tp_tokenizer_path: None,
             tp_schema_vocab: None,
+            think_markers: None,
+            loop_detect: None,
+            kv_pool_wait_key: None,
+            turn,
+            slot_turn_compacted: vec![false; max_batch],
+            slot_turn_base: vec![0usize; max_batch],
         };
         // COPY27B: the copy arm keeps the head's depth policy exploring (see MtpPolicy::explore_every).
         if s.copy_arm.is_some() { s.mtp.set_explore(COPY_MTP_EXPLORE_EVERY); s.mtp.open_deep(); }
@@ -548,7 +811,7 @@ impl BatchScheduler {
                 }
             }
         }
-        s
+        Ok(s)
     }
 
     /// PREHARD1 [ISSUES 104]: count over-cap arrivals since the last sample. The trunk scheduler
@@ -592,6 +855,24 @@ impl BatchScheduler {
         req
     }
 
+    /// Publish each lane's KV occupancy to `/metrics`, once per scheduler step.
+    ///
+    /// Trunk/Qwen4 decouples the active lane index from the physical KV slot (`Lane::phys`), so
+    /// publication is ordered by physical slot: active lane -> `Lane::pos`, in-flight prefill ->
+    /// `PfCursor::w0`, free slot -> `slot_cache[phys].len()`. Matches EXL3's `kv_lane_occupancy`.
+    pub(super) fn publish_kv(&self) {
+        let pf = self.pf.as_ref();
+        crate::metrics::kv_publish((0..self.max_batch).map(|phys| {
+            if let Some(l) = self.lanes.iter().flatten().find(|l| l.phys == phys) {
+                (l.pos, 0)
+            } else if let Some(p) = pf.filter(|p| p.phys == phys) {
+                (p.w0, 0)
+            } else {
+                (0, self.slot_cache.get(phys).map_or(0, |c| c.len()))
+            }
+        }));
+    }
+
     pub async fn run(mut self) {
         self.tp_drill_notice();   // S-B9-CF-AGREE16B (W3): a lockstep drill flag at TP=1 is INERT, said once
         let mut oc_last: usize = 0; // PREHARD1 [ISSUES 104]: over-cap arrival accounting state
@@ -607,6 +888,7 @@ impl BatchScheduler {
         let mut pending: Vec<BatchRequest> = Vec::new();
         let mut closed = false;
         loop {
+            self.publish_kv(); // this scheduler step's KV occupancy
             // F8 diagnosis (temporary, --loop-trace): split the wall around decode_step so the
             // serve-vs-bench per-step gap (261 vs 188 ms) can be attributed.
             let loop_trace = crate::opts::var(crate::opt!("loop-trace")).is_ok();
@@ -624,7 +906,51 @@ impl BatchScheduler {
                 if self.num_active() == 0 && pending.is_empty() && self.pf.is_none() && !closed {
                     decode_owed_ns = 0;
                     crate::metrics::sched_idle(); // v0.7.3 gauge: about to block for work
-                    match self.rx.recv().await {
+                    let first_req: Option<BatchRequest> = if self.turn_bg_active() {
+                        loop {
+                            if let Ok(req) = self.rx.try_recv() {
+                                break Some(req);
+                            }
+                            self.turn_drain_hints();
+                            if self.turn_step_idle_one_chunk() {
+                                // Check if a request arrived while that chunk was running.
+                                match self.rx.try_recv() {
+                                    Ok(req) => {
+                                        crate::turn_resume::wait_sample(
+                                            req.received_at.elapsed().as_micros() as u64,
+                                        );
+                                        break Some(req);
+                                    }
+                                    Err(mpsc::error::TryRecvError::Disconnected) => break None,
+                                    Err(mpsc::error::TryRecvError::Empty) => continue,
+                                }
+                            }
+                            if let Some(rem) = self.turn_next_delay() {
+                                if rem.is_zero() {
+                                    continue;
+                                }
+                                tokio::select! {
+                                    biased;
+                                    r = self.rx.recv() => break r,
+                                    _ = tokio::time::sleep(rem) => continue,
+                                }
+                            } else {
+                                let notified = crate::turn_resume::notify().notified();
+                                tokio::pin!(notified);
+                                if crate::turn_resume::pending() {
+                                    continue;
+                                }
+                                tokio::select! {
+                                    biased;
+                                    r = self.rx.recv() => break r,
+                                    _ = &mut notified => continue,
+                                }
+                            }
+                        }
+                    } else {
+                        self.rx.recv().await
+                    };
+                    match first_req {
                         Some(req) => {
                             pending.push(Self::intake(req));
                             // Tiny idle-wakeup burst coalesce (3 ms) when a short packable prompt
@@ -669,16 +995,35 @@ impl BatchScheduler {
             if closed && pending.is_empty() && self.num_active() == 0 && self.pf.is_none() {
                 break;
             }
+            // Drop already-disconnected pending requests so a dead client cannot hold the
+            // shared KV pool gate at the queue head.
+            pending.retain(|r| !r.tx.is_closed());
             // Admit either a packed multi-prompt short-prompt batch (`k >= 2`, one 40-layer sweep!)
-            // or a single request into the prefill cursor.
+            // or a single request into the prefill cursor, gated by the shared KV pool when active.
             if self.pf.is_none() && !pending.is_empty() {
                 let avail_slots = self.max_batch.saturating_sub(self.num_active());
-                let k_pack = self.count_packable_short_prefix(&pending, avail_slots);
+                let mut k_pack = self.count_packable_short_prefix(&pending, avail_slots);
+                if k_pack >= 2 && self.kv_pool_lazy() {
+                    while k_pack >= 2 && !self.kv_pool_can_admit_packed(&pending[..k_pack]) {
+                        k_pack -= 1;
+                    }
+                }
                 if k_pack >= 2 {
                     let batch: Vec<BatchRequest> = pending.drain(0..k_pack).collect();
                     self.admit_packed_short_batch(batch);
                 } else {
-                    self.admit(pending.remove(0));
+                    let pick = crate::kelly_sched::pick_admission_idx(
+                        pending.len(),
+                        crate::kelly_sched::sched_policy(),
+                        std::time::Instant::now(),
+                        |i| (pending[i].prompt.len(), pending[i].received_at),
+                    ).unwrap_or(0);
+                    if self.num_active() > 0 && !self.kv_pool_can_admit(&pending[pick]) {
+                        self.kv_pool_note_wait(&pending[pick]);
+                    } else {
+                        self.turn_flush_inline_for_prompt(&pending[pick].prompt);
+                        self.admit(pending.remove(pick));
+                    }
                 }
             }
             // PREHARD1 [ISSUES 104]: over-cap arrival accounting (waiting = pending + channel backlog).
@@ -750,6 +1095,193 @@ impl BatchScheduler {
         }
     }
 
+    /// Boot-time TP rendezvous for `--kv-pool full|lazy`: absorbs `cuMemCreate` latency skew
+    /// under the boot deadline (before `capture_decode_graph`'s first RDMA all-reduce) and fails
+    /// loud if any rank fell back to stock or reserved a different lazy-pool geometry.
+    fn tp_kv_pool_boot_agree(
+        gpu: &GpuModel, state: &BatchGpuState, max_batch: usize, kv_stride: usize,
+    ) -> anyhow::Result<()> {
+        if gpu.tp_world() <= 1
+            || (crate::kv_vmm::requested_mode().is_none() && state.kv_pool.is_none())
+        {
+            if gpu.tp_world() > 1 {
+                if let Err(e) = crate::net::boot_barrier(0x4B_5601) {
+                    crate::net::abort_link();
+                    return Err(e);
+                }
+            }
+            return Ok(());
+        }
+        let (engaged, pool_b, res_b, free_p) = gpu.kv_pool_boot_stats(state).unwrap_or((0, 0, 0, 0));
+        let mut h: u32 = 0x811c_9dc5;
+        let mut mix = |x: u32| { h ^= x; h = h.wrapping_mul(0x0100_0193); };
+        mix(0x4B56_5001); // "KVP\x01"
+        mix(engaged as u32);
+        // Under Mode::Full (engaged == 1), uneven KV shards (e.g. TP=3 [2,1,1]) are allowed so
+        // pool/reserved bytes differ per rank; only verify all ranks engaged identically. Under
+        // Mode::Lazy (engaged == 2), every rank's page table MUST be identical.
+        if engaged == 2 {
+            mix((pool_b >> 12) as u32);
+            mix((pool_b >> 44) as u32);
+            mix((res_b >> 12) as u32);
+            mix((res_b >> 44) as u32);
+            mix(free_p as u32);
+            mix(max_batch as u32);
+            mix(kv_stride as u32);
+        }
+        if gpu.tp_world() <= 2 {
+            let want = crate::net::agree_word(0, h);
+            match crate::net::agree_boot(0x4B_5600, h) {
+                Some((_, ph)) if ph == want => {}
+                Some((_, ph)) => {
+                    crate::net::abort_link();
+                    anyhow::bail!(
+                        "TP --kv-pool boot mismatch: local engaged={engaged} (pool={} MiB, \
+                         reserved={} MiB, free={free_p} pages, max_batch={max_batch}, \
+                         kv_stride={kv_stride}, hash={want:#010x}) != peer ({ph:#010x}) — one rank \
+                         fell back or built a different KV pool geometry; refusing to serve",
+                        pool_b >> 20, res_b >> 20
+                    );
+                }
+                None => {
+                    crate::net::abort_link();
+                    anyhow::bail!("TP --kv-pool boot barrier failed (link aborted or peer timeout)");
+                }
+            }
+        } else {
+            let all = crate::net::exchange_u32s_all(&[0x4B56_5001, h], 4).map_err(|e| {
+                crate::net::abort_link();
+                anyhow::anyhow!("TP --kv-pool boot barrier failed: {e:#}")
+            })?;
+            if !all.iter().all(|p| p.len() >= 2 && p[0] == 0x4B56_5001 && p[1] == h) {
+                crate::net::abort_link();
+                anyhow::bail!(
+                    "TP --kv-pool boot mismatch across world={}: local engaged={engaged} \
+                     (pool={} MiB, reserved={} MiB, free={free_p} pages, hash={h:#010x}), \
+                     peers={all:?} — refusing to serve divergent page tables",
+                    gpu.tp_world(), pool_b >> 20, res_b >> 20
+                );
+            }
+        }
+        crate::reprintln!(
+            "[kv-vmm] TP={} boot agreement OK (mode={}, pool={:.2} GiB, reserved={:.2} GiB, free={} pages)",
+            gpu.tp_world(),
+            match engaged { 2 => "lazy", 1 => "full", _ => "stock" },
+            pool_b as f64 / (1u64 << 30) as f64,
+            res_b as f64 / (1u64 << 30) as f64,
+            free_p
+        );
+        Ok(())
+    }
+
+    /// Phase 0 (discrete RTX): size default prefill chunk from post-KV free VRAM so tight
+    /// `16–24 GB` GPUs never hit `Pool` OOM panics on `64K–192K` prompts. GB10 UMA keeps `PREFILL_CHUNK` unchanged.
+    pub(crate) fn auto_prefill_chunk_for_avail(is_uma: bool, avail_bytes: Option<u64>) -> usize {
+        Self::auto_prefill_chunk_for_avail_mode(is_uma, avail_bytes, false)
+    }
+
+    pub(crate) fn auto_prefill_chunk_for_avail_mode(
+        is_uma: bool,
+        avail_bytes: Option<u64>,
+        fused_low_mem: bool,
+    ) -> usize {
+        if is_uma {
+            return PREFILL_CHUNK;
+        }
+        let Some(avail) = avail_bytes else {
+            return PREFILL_CHUNK;
+        };
+        const GIB: u64 = 1u64 << 30;
+        if fused_low_mem {
+            // Fused W4A4 (no `x_perm`/`h_p`/`dn_p`) and compact TFQ5 prefill use <=1.36 GiB at
+            // `chunk=4096`, allowing 32 GiB discrete GPUs (`~2.0-2.5 GiB` post-KV free VRAM) to
+            // keep full 4K chunks (unlocking fused `down_combine` / SMEM-cached `bf16_m_b`!).
+            if avail >= 6 * GIB {
+                PREFILL_CHUNK
+            } else if avail >= (9 * GIB) / 5 {
+                4096.min(PREFILL_CHUNK)
+            } else if avail >= (5 * GIB) / 4 {
+                2048.min(PREFILL_CHUNK)
+            } else {
+                1024.min(PREFILL_CHUNK)
+            }
+        } else if avail >= 8 * GIB {
+            PREFILL_CHUNK
+        } else if avail >= (9 * GIB) / 2 {
+            4096.min(PREFILL_CHUNK)
+        } else if avail >= (5 * GIB) / 2 {
+            2048.min(PREFILL_CHUNK)
+        } else {
+            1024.min(PREFILL_CHUNK)
+        }
+    }
+
+    /// SPMD min-reduction across all TP ranks for auto-sized `prefill_chunk` so every rank
+    /// executes identical chunk boundaries even when rank 0/1 have slightly different free VRAM.
+    fn tp_verify_live_min_agree(gpu: &GpuModel, local_mv: usize, min_mv: usize) -> anyhow::Result<usize> {
+        if gpu.tp_world() <= 1 {
+            return Ok(local_mv);
+        }
+        let lo = min_mv as u32;
+        let hi = crate::gpu::MAX_VERIFY as u32;
+        let local_u32 = (local_mv as u32).clamp(lo, hi);
+        if gpu.tp_world() <= 2 {
+            match crate::net::agree_boot(0x56_4600, local_u32) {
+                Some((_, peer_word)) => {
+                    let peer = (peer_word & 0x01FF_FFFF).clamp(lo, hi);
+                    Ok(local_u32.min(peer) as usize)
+                }
+                None => {
+                    crate::net::abort_link();
+                    anyhow::bail!("TP verify checkpoint band boot agreement failed (link aborted or peer timeout)");
+                }
+            }
+        } else {
+            let all = crate::net::exchange_u32s_all(&[0x5646_434B, local_u32], 4).map_err(|e| {
+                crate::net::abort_link();
+                anyhow::anyhow!("TP verify checkpoint band boot agreement failed: {e:#}")
+            })?;
+            let mut min_v = local_u32;
+            for p in &all {
+                if p.len() >= 2 && p[0] == 0x5646_434B {
+                    min_v = min_v.min(p[1].clamp(lo, hi));
+                }
+            }
+            Ok(min_v as usize)
+        }
+    }
+
+    fn tp_prefill_chunk_min_agree(gpu: &GpuModel, local_chunk: usize) -> anyhow::Result<usize> {
+        if gpu.tp_world() <= 1 {
+            return Ok(local_chunk);
+        }
+        let local_u32 = local_chunk.clamp(512, PREFILL_CHUNK) as u32;
+        if gpu.tp_world() <= 2 {
+            match crate::net::agree_boot(0x50_4600, local_u32) {
+                Some((_, peer_word)) => {
+                    let peer = (peer_word & 0x01FF_FFFF).clamp(512, PREFILL_CHUNK as u32);
+                    Ok((local_u32.min(peer)) as usize)
+                }
+                None => {
+                    crate::net::abort_link();
+                    anyhow::bail!("TP prefill_chunk boot agreement failed (link aborted or peer timeout)");
+                }
+            }
+        } else {
+            let all = crate::net::exchange_u32s_all(&[0x5046_4348, local_u32], 4).map_err(|e| {
+                crate::net::abort_link();
+                anyhow::anyhow!("TP prefill_chunk boot agreement failed: {e:#}")
+            })?;
+            let mut min_c = local_u32;
+            for p in &all {
+                if p.len() >= 2 && p[0] == 0x5046_4348 {
+                    min_c = min_c.min(p[1].clamp(512, PREFILL_CHUNK as u32));
+                }
+            }
+            Ok(min_c as usize)
+        }
+    }
+
     /// S-B9-CF-AGREE16B (W3): one boot line per lockstep drill flag this process carries: armed, or
     /// why it is inert here (`net::drill_plan`). Called where the rank is known (the TP serve loops).
     fn tp_drill_notice(&self) {
@@ -795,6 +1327,18 @@ impl BatchScheduler {
         // P11/FOREST: the pack flag changes the verify shape per step; fold it so a one-sided
         // mtp_lanes resolution (mixed builds on one link) fails LOUD at step 0, not as drift.
         mix(self.mtp_lanes as u32);
+        // Tier 2B (TP lazy KV pool): fold the exact VMM page-table + PrefixPool state so any
+        // cross-rank eviction, fork aliasing, COW privatization, or PrefixPool drift fails LOUD
+        // on the very step it happens rather than manifesting later as a CUDA page fault.
+        if self.kv_pool_lazy() {
+            mix(0x4B56_4650); // "KVFP"
+            mix(self.gpu.kv_pool_free_pages(&self.state).unwrap_or(0) as u32);
+            mix(self.gpu.kv_pool_shared_mappings(&self.state) as u32);
+            for s in 0..self.max_batch {
+                mix(self.gpu.kv_pool_high_water_rows(&self.state, s) as u32);
+            }
+            mix(self.prefix_pool.len() as u32);
+        }
         // B8/G1: k_verify (the verify WIDTH this step ran) joins the extended agree token — ranks
         // that disagree on the width execute different barrier sequences (I9 class). agree_ext
         // carries it in bits 27..31 of the token's low word; the depth IS the width for chain MTP.
@@ -881,7 +1425,12 @@ impl BatchScheduler {
             .clamp(0.0, 0.95);
         let mut decode_owed_ns: u128 = 0;
         let mut decode_burst_steps: usize = 0;
+        let loop_trace = crate::opts::var(crate::opt!("loop-trace")).is_ok();
+        let mut lt_prev_end = std::time::Instant::now();
         loop {
+            let t_top = std::time::Instant::now();
+            let gap_us = if loop_trace { t_top.duration_since(lt_prev_end).as_micros() as u64 } else { 0 };
+            self.publish_kv(); // head rank reports its own share
             let mut events: Vec<crate::tp_serve::TpEvent> = Vec::new();
             if !closed {
                 loop {
@@ -896,10 +1445,81 @@ impl BatchScheduler {
                     }
                 }
                 // Idle: block for the next request, exactly like run() — the mirror blocks on the
-                // session stream meanwhile, so both ranks sleep in step.
+                // session stream meanwhile, so both ranks sleep in step (or run lockstep idle
+                // `<think>`-strip compaction chunks when `--next-turn-prefill on` is active).
                 if self.num_active() == 0 && pending.is_empty() && self.pf.is_none() && !closed {
                     crate::metrics::sched_idle(); // H3: about to block for work (busy must not stick at 1)
-                    match self.rx.recv().await {
+                    let first_req: Option<BatchRequest> = if self.turn_bg_active() {
+                        loop {
+                            if let Ok(req) = self.rx.try_recv() {
+                                break Some(req);
+                            }
+                            self.turn_drain_hints();
+                            if let Some(ch) = self.turn_pop_next_chunk(false, None) {
+                                let ev = crate::tp_serve::TpEvent::IdleTurnChunk {
+                                    phys: ch.phys,
+                                    anchor: ch.anchor,
+                                    base: ch.base,
+                                    w0: ch.w0,
+                                    tokens: ch.tokens.clone(),
+                                    need_rewind: ch.need_rewind,
+                                    carry_df2: ch.carry_df2,
+                                };
+                                let msg = crate::tp_serve::ServingMsg::Step(
+                                    crate::tp_serve::StepEvents { step, events: vec![ev] },
+                                );
+                                for s in streams.iter_mut() {
+                                    crate::tp_serve::send_serving(s, &msg)?;
+                                }
+                                let ok = self.turn_apply_chunk(
+                                    ch.phys, ch.anchor, ch.base, ch.w0, &ch.tokens, ch.need_rewind, ch.carry_df2,
+                                );
+                                if !ok {
+                                    if let Some(t) = self.turn.as_mut() {
+                                        t.pending[ch.phys] = None;
+                                    }
+                                }
+                                if self.kv_pool_lazy() {
+                                    self.tp_agree_step(step)?;
+                                }
+                                step += 1;
+                                match self.rx.try_recv() {
+                                    Ok(req) => {
+                                        crate::turn_resume::wait_sample(
+                                            req.received_at.elapsed().as_micros() as u64,
+                                        );
+                                        break Some(req);
+                                    }
+                                    Err(mpsc::error::TryRecvError::Disconnected) => break None,
+                                    Err(mpsc::error::TryRecvError::Empty) => continue,
+                                }
+                            }
+                            if let Some(rem) = self.turn_next_delay() {
+                                if rem.is_zero() {
+                                    continue;
+                                }
+                                tokio::select! {
+                                    biased;
+                                    r = self.rx.recv() => break r,
+                                    _ = tokio::time::sleep(rem) => continue,
+                                }
+                            } else {
+                                let notified = crate::turn_resume::notify().notified();
+                                tokio::pin!(notified);
+                                if crate::turn_resume::pending() {
+                                    continue;
+                                }
+                                tokio::select! {
+                                    biased;
+                                    r = self.rx.recv() => break r,
+                                    _ = &mut notified => continue,
+                                }
+                            }
+                        }
+                    } else {
+                        self.rx.recv().await
+                    };
+                    match first_req {
                         Some(req) => {
                             pending.extend(Self::refuse_logprobs(Self::intake(req)));
                             // Tiny idle-wakeup burst coalesce (3 ms) so simultaneous `C=2..8` HTTP
@@ -941,20 +1561,13 @@ impl BatchScheduler {
                     }
                 }
             }
+            // Drop already-disconnected pending requests so a dead client cannot hold the
+            // shared KV pool gate at the queue head or ship a useless TpEvent::Admit.
+            pending.retain(|r| !r.tx.is_closed());
             // PREHARD1 [ISSUES 104]: over-cap arrival accounting (waiting = pending + channel
             // backlog — the TP head owns both halves of the trunk queue).
             Self::count_over_cap_arrivals(self.num_active() + usize::from(self.pf.is_some()),
                                           pending.len() + self.rx.len(), self.max_batch, &mut oc_last);
-            // Admit either a packed multi-prompt short-prompt batch (`k_pack >= 2`, shipped as
-            // `k_pack` `TpEvent::Admit` events in THIS step — zero wire-schema change!) or ONE
-            // single request into the prefill cursor.
-            let admit_now = self.pf.is_none() && !pending.is_empty();
-            let k_pack = if admit_now {
-                let avail_slots = self.max_batch.saturating_sub(self.num_active());
-                self.count_packable_short_prefix(&pending, avail_slots)
-            } else {
-                0
-            };
             // Shutdown only when NOTHING is left — including an in-flight prefill cursor: sending
             // Shutdown while a cursor is mid-prefill would exit the mirror with a half-prefilled
             // lane on the head (§3.4's one new teardown hazard).
@@ -964,6 +1577,8 @@ impl BatchScheduler {
                 }
                 return Ok(());
             }
+            // Cancel detection runs BEFORE the KV-pool admission gate so `active_fork_candidate`
+            // skips newly-cancelled lanes identically to the mirrors after `TpEvent::Cancel`.
             for i in 0..self.num_active() {
                 if self.lanes[i].as_ref()
                     .map_or(false, |l| !l.tp_cancelled
@@ -977,12 +1592,47 @@ impl BatchScheduler {
                     events.push(crate::tp_serve::TpEvent::Cancel { lane: i });
                 }
             }
+            // Admit either a packed multi-prompt short-prompt batch (`k_pack >= 2`, shipped as
+            // `k_pack` `TpEvent::Admit` events in THIS step — zero wire-schema change!) or ONE
+            // single request into the prefill cursor. The read-only KV-pool gate runs here BEFORE
+            // shipping `TpEvent::Admit` so mirrors never desync on head-only evictions.
+            let mut admit_now = self.pf.is_none() && !pending.is_empty();
+            let mut k_pack = if admit_now {
+                let avail_slots = self.max_batch.saturating_sub(self.num_active());
+                self.count_packable_short_prefix(&pending, avail_slots)
+            } else {
+                0
+            };
+            if k_pack >= 2 && self.kv_pool_lazy() {
+                while k_pack >= 2 && !self.kv_pool_can_admit_packed(&pending[..k_pack]) {
+                    k_pack -= 1;
+                }
+            }
+            let admit_pick = if admit_now && k_pack < 2 {
+                crate::kelly_sched::pick_admission_idx(
+                    pending.len(),
+                    crate::kelly_sched::sched_policy(),
+                    std::time::Instant::now(),
+                    |i| (pending[i].prompt.len(), pending[i].received_at),
+                ).unwrap_or(0)
+            } else {
+                0
+            };
+            if admit_now && k_pack < 2 && self.num_active() > 0
+                && !self.kv_pool_can_admit(&pending[admit_pick])
+            {
+                self.kv_pool_note_wait(&pending[admit_pick]);
+                admit_now = false;
+            }
+            let mut inline_turn_chunks: Vec<crate::tp_serve::TpEvent> = Vec::new();
             if k_pack >= 2 {
                 for req in pending.iter().take(k_pack) {
                     events.push(crate::tp_serve::TpEvent::Admit(req.into()));
                 }
             } else if admit_now {
-                events.push(crate::tp_serve::TpEvent::Admit((&pending[0]).into()));
+                inline_turn_chunks = self.turn_collect_inline_tp_events(&pending[admit_pick].prompt);
+                events.extend(inline_turn_chunks.iter().cloned());
+                events.push(crate::tp_serve::TpEvent::Admit((&pending[admit_pick]).into()));
             }
             let will_have_pf = self.pf.is_some() || (admit_now && k_pack < 2);
             let skip_prefill = decode_share > 0.0
@@ -995,20 +1645,30 @@ impl BatchScheduler {
             }
             // Fan the SAME per-step event list out to every node (world-1 mirrors). The head is the
             // hub; every mirror must replay an identical scheduler state at the same step index.
+            let t_send0 = if loop_trace { Some(std::time::Instant::now()) } else { None };
             let msg = crate::tp_serve::ServingMsg::Step(
                 crate::tp_serve::StepEvents { step, events });
             for s in streams.iter_mut() {
                 crate::tp_serve::send_serving(s, &msg)?;
             }
+            let send_us = t_send0.map_or(0, |t| t.elapsed().as_micros() as u64);
+            let did_turn = !inline_turn_chunks.is_empty();
+            for ev in inline_turn_chunks {
+                if let crate::tp_serve::TpEvent::IdleTurnChunk { phys, anchor, base, w0, tokens, need_rewind, carry_df2 } = ev {
+                    self.turn_apply_chunk(phys, anchor, base, w0, &tokens, need_rewind, carry_df2);
+                }
+            }
+            let did_admit = k_pack >= 2 || admit_now;
             if k_pack >= 2 {
                 let batch: Vec<BatchRequest> = pending.drain(0..k_pack).collect();
                 self.admit_packed_short_batch(batch);
             } else if admit_now {
-                self.admit(pending.remove(0));
+                self.admit(pending.remove(admit_pick));
             }
             // §3.5: the window advance sits at a FIXED POINT in the step — after the Step message
             // has been shipped and after admissions, before `decode_step`. When `skip_prefill` is
             // set on the wire, every rank skips `pf_advance()` together in SPMD lockstep.
+            let did_pf = !skip_prefill && self.pf.is_some();
             if !skip_prefill {
                 decode_burst_steps = 0;
                 let had_pf = self.pf.is_some();
@@ -1029,7 +1689,9 @@ impl BatchScheduler {
             }
             let b = self.num_active();
             if b > 0 {
+                let t_l2 = if loop_trace { Some(std::time::Instant::now()) } else { None };
                 crate::l2_pin::set_persisting_l2_phase(self.gpu.dev(), true);
+                let l2_us = t_l2.map_or(0, |t| t.elapsed().as_micros() as u64);
                 let td0 = std::time::Instant::now();
                 self.decode_step(b);
                 let dec_ns = td0.elapsed().as_nanos();
@@ -1037,10 +1699,21 @@ impl BatchScheduler {
                     decode_owed_ns = decode_owed_ns.saturating_sub(dec_ns);
                     if skip_prefill { decode_burst_steps += 1; }
                 }
+                let t_ag = if loop_trace { Some(std::time::Instant::now()) } else { None };
                 self.tp_agree_step(step)?;
+                let ag_us = t_ag.map_or(0, |t| t.elapsed().as_micros() as u64);
+                if loop_trace && step <= 40 {
+                    crate::reprintln!(
+                        "[tp-loop H] step={step} b={b} gap={gap_us}us send={send_us}us l2={l2_us}us dec={}us agree={ag_us}us",
+                        dec_ns / 1000
+                    );
+                }
             } else {
                 decode_owed_ns = 0;
                 decode_burst_steps = 0;
+                if self.kv_pool_lazy() && (did_admit || did_pf || did_turn) {
+                    self.tp_agree_step(step)?;
+                }
             }
             // A cursor can exist while b == 0 (the whole batch is prefilling): nothing to agree
             // about yet, but the step index advances on both ranks identically because the cursor
@@ -1055,6 +1728,7 @@ impl BatchScheduler {
                 self.gpu.tp_trace_dump(&format!("serve step {step}"));
             }
             // Yield to tokio so streaming handlers can flush SSE events between decode steps.
+            if loop_trace { lt_prev_end = std::time::Instant::now(); }
             tokio::task::yield_now().await;
         }
     }
@@ -1107,7 +1781,13 @@ impl BatchScheduler {
         self.tp_drill_notice();
         let mut keepalive: Vec<mpsc::UnboundedReceiver<TokEvent>> = Vec::new();
         let mut step: u64 = 0;
+        let loop_trace = crate::opts::var(crate::opt!("loop-trace")).is_ok();
+        let mut lt_prev_end = std::time::Instant::now();
         loop {
+            let t_top = std::time::Instant::now();
+            let gap_us = if loop_trace { t_top.duration_since(lt_prev_end).as_micros() as u64 } else { 0 };
+            self.publish_kv(); // mirror reports the step it last applied
+            let t_rx0 = if loop_trace { Some(std::time::Instant::now()) } else { None };
             let msg = match crate::tp_serve::recv_serving(&mut stream) {
                 Ok(m) => m,
                 Err(e) => {
@@ -1115,6 +1795,7 @@ impl BatchScheduler {
                     return Ok(());
                 }
             };
+            let rx_us = t_rx0.map_or(0, |t| t.elapsed().as_micros() as u64);
             match msg {
                 crate::tp_serve::ServingMsg::Shutdown => {
                     eprintln!("[tp-mirror] head shut down at step {step} — mirror exit");
@@ -1124,6 +1805,7 @@ impl BatchScheduler {
                     anyhow::ensure!(se.step == step,
                         "TP step desync: head sent step {}, mirror is at step {step}", se.step);
                     let mut skip_prefill = false;
+                    let mut did_turn = false;
                     let mut admits: Vec<BatchRequest> = Vec::new();
                     for ev in se.events {
                         match ev {
@@ -1138,6 +1820,10 @@ impl BatchScheduler {
                             }
                             crate::tp_serve::TpEvent::RecordClear => {} // COPYREC1: EXL3 only (never shipped here)
                             crate::tp_serve::TpEvent::SkipPrefill => { skip_prefill = true; }
+                            crate::tp_serve::TpEvent::IdleTurnChunk { phys, anchor, base, w0, tokens, need_rewind, carry_df2 } => {
+                                self.turn_apply_chunk(phys, anchor, base, w0, &tokens, need_rewind, carry_df2);
+                                did_turn = true;
+                            }
                             crate::tp_serve::TpEvent::Cancel { lane } => {
                                 match self.lanes.get_mut(lane).and_then(|l| l.as_mut()) {
                                     Some(l) => l.tp_cancelled = true,
@@ -1147,6 +1833,7 @@ impl BatchScheduler {
                             }
                         }
                     }
+                    let did_admit = !admits.is_empty();
                     if admits.len() >= 2 {
                         self.admit_packed_short_batch(admits);
                     } else if let Some(req) = admits.pop() {
@@ -1154,14 +1841,29 @@ impl BatchScheduler {
                     }
                     // Symmetric with the head: replay the admissions, advance the SAME one window
                     // of the SAME cursor (unless head shipped SkipPrefill), then decode.
+                    let did_pf = !skip_prefill && self.pf.is_some();
                     if !skip_prefill { self.pf_advance(); }
                     let b = self.num_active();
                     if b > 0 {
+                        let t_l2 = if loop_trace { Some(std::time::Instant::now()) } else { None };
                         crate::l2_pin::set_persisting_l2_phase(self.gpu.dev(), true);
+                        let l2_us = t_l2.map_or(0, |t| t.elapsed().as_micros() as u64);
+                        let td0 = if loop_trace { Some(std::time::Instant::now()) } else { None };
                         self.decode_step(b);
+                        let dec_us = td0.map_or(0, |t| t.elapsed().as_micros() as u64);
+                        let t_ag = if loop_trace { Some(std::time::Instant::now()) } else { None };
+                        self.tp_agree_step(step)?;
+                        let ag_us = t_ag.map_or(0, |t| t.elapsed().as_micros() as u64);
+                        if loop_trace && step <= 40 {
+                            crate::reprintln!(
+                                "[tp-loop N] step={step} b={b} gap={gap_us}us rx={rx_us}us l2={l2_us}us dec={dec_us}us agree={ag_us}us"
+                            );
+                        }
+                    } else if self.kv_pool_lazy() && (did_admit || did_pf || did_turn) {
                         self.tp_agree_step(step)?;
                     }
                     step += 1;
+                    if loop_trace { lt_prev_end = std::time::Instant::now(); }
                     tokio::task::yield_now().await;
                 }
                 other => anyhow::bail!("unexpected serving message on the step stream: {other:?}"),
@@ -1283,4 +1985,30 @@ impl BatchScheduler {
     /// PLAN/25 Phase 0: flip the coverage-trace op sequence on a rank whose `step_dump` is None
     /// (the TP node mirror — the flag arrives via TpConfig; on the head it is implied by the dump).
     pub fn set_cov_trace(&mut self, on: bool) { self.cov_trace = on; }
+}
+
+#[cfg(test)]
+mod prefill_chunk_auto_tests {
+    use super::*;
+
+    #[test]
+    fn auto_prefill_chunk_preserves_uma_and_scales_discrete_vram() {
+        const GIB: u64 = 1u64 << 30;
+        // GB10 UMA always preserves full PREFILL_CHUNK regardless of reading.
+        assert_eq!(BatchScheduler::auto_prefill_chunk_for_avail(true, Some(1 * GIB)), PREFILL_CHUNK);
+        assert_eq!(BatchScheduler::auto_prefill_chunk_for_avail(true, None), PREFILL_CHUNK);
+        // Discrete RTX: scales cleanly from post-KV free VRAM to prevent Pool OOM panics.
+        assert_eq!(BatchScheduler::auto_prefill_chunk_for_avail(false, None), PREFILL_CHUNK);
+        assert_eq!(BatchScheduler::auto_prefill_chunk_for_avail(false, Some(12 * GIB)), PREFILL_CHUNK);
+        assert_eq!(BatchScheduler::auto_prefill_chunk_for_avail(false, Some(8 * GIB)), PREFILL_CHUNK);
+        assert_eq!(BatchScheduler::auto_prefill_chunk_for_avail(false, Some(5 * GIB)), 4096);
+        assert_eq!(BatchScheduler::auto_prefill_chunk_for_avail(false, Some(3 * GIB)), 2048);
+        assert_eq!(BatchScheduler::auto_prefill_chunk_for_avail(false, Some(2 * GIB)), 1024);
+        assert_eq!(BatchScheduler::auto_prefill_chunk_for_avail(false, Some(512 << 20)), 1024);
+        // Fused low-memory prefill (Track A W4A4 / TFQ5) safely sustains 4K chunks at >= 1.8 GiB.
+        assert_eq!(BatchScheduler::auto_prefill_chunk_for_avail_mode(false, Some(6 * GIB), true), PREFILL_CHUNK);
+        assert_eq!(BatchScheduler::auto_prefill_chunk_for_avail_mode(false, Some(2 * GIB), true), 4096);
+        assert_eq!(BatchScheduler::auto_prefill_chunk_for_avail_mode(false, Some((3 * GIB) / 2), true), 2048);
+        assert_eq!(BatchScheduler::auto_prefill_chunk_for_avail_mode(false, Some(1 * GIB), true), 1024);
+    }
 }

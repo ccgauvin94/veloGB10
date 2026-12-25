@@ -228,6 +228,17 @@ fn trained_window_reads_model_max_length_and_setup_honors_1m() {
     let su_2m = super::setup(&args_2m, &dir_s).unwrap();
     assert_eq!(su_2m.settings.max_seq_len, 1_048_576);
     assert!(su_2m.notices.iter().any(|n| n.contains("1048576")), "{:?}", su_2m.notices);
+    // --max-batch 32 stays 32 (on both eager and TP=1 --kv-pool lazy), and 33 clamps to 32
+    assert_eq!(super::MAX_LANES, 32);
+    let args_32: Vec<String> = ["--max-batch", "32", "--kv-pool", "lazy", "--kv-pool-gb", "16"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let su_32 = super::setup(&args_32, &dir_s).unwrap();
+    assert_eq!(su_32.lanes, 32);
+    let args_33: Vec<String> = ["--max-batch", "33"].iter().map(|s| s.to_string()).collect();
+    let su_33 = super::setup(&args_33, &dir_s).unwrap();
+    assert_eq!(su_33.lanes, 32);
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

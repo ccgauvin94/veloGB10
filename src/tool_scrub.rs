@@ -91,7 +91,7 @@ impl Mode {
         Self::parse(&crate::opts::choice(crate::opt!("scrub-tool-secrets")))
     }
     pub fn parse(s: &str) -> Mode {
-        match s.trim() {
+        match s.trim().to_ascii_lowercase().as_str() {
             "provenance" => Mode::Provenance,
             "pattern" => Mode::Pattern,
             "all" => Mode::All,
@@ -548,7 +548,7 @@ pub fn extract_candidates(messages: &[ChatMessage]) -> Vec<String> {
     for m in messages {
         if m.role != "tool" && m.role != "function" { continue; }
         let Some(text) = &m.content else { continue };
-        if text.len() > budget { break; }
+        if text.len() > budget { continue; }
         budget -= text.len();
         let mut spans: Vec<(usize, usize)> = all_shape_runs(text).iter()
             .filter(|r| r.qualifies).map(|r| (r.start, r.end)).collect();
@@ -665,6 +665,13 @@ fn render(text: &str, spans: Vec<Span>, region_end: usize) -> String {
     out
 }
 
+#[derive(Clone, Copy)]
+enum ScrubField {
+    Reasoning,
+    Content,
+    ToolArgs,
+}
+
 /// Per-request scrubber. Build once per chat request (mode + the conversation's
 /// tool-result messages); feed every emitted text field through it. `off` does no
 /// work at all: pushes return the input borrowed, nothing is buffered.
@@ -673,6 +680,7 @@ pub struct Scrubber {
     ac: Option<Ac>,
     r_pending: String,
     c_pending: String,
+    t_pending: String,
 }
 
 impl Scrubber {
@@ -681,7 +689,13 @@ impl Scrubber {
             let needles = extract_candidates(messages);
             if needles.is_empty() { None } else { Some(build_ac(&needles)) }
         } else { None };
-        Scrubber { mode, ac, r_pending: String::new(), c_pending: String::new() }
+        Scrubber {
+            mode,
+            ac,
+            r_pending: String::new(),
+            c_pending: String::new(),
+            t_pending: String::new(),
+        }
     }
 
     /// One-shot scrub of a complete string (tool-call arguments JSON, non-streaming
@@ -697,23 +711,31 @@ impl Scrubber {
 
     /// Feed the next emitted slice of the reasoning field; returns the text safe to
     /// emit now (a bounded tail is held back so a match cannot straddle deltas).
-    pub fn push_reasoning<'a>(&mut self, s: &'a str) -> Cow<'a, str> { self.push_field(true, s) }
+    pub fn push_reasoning<'a>(&mut self, s: &'a str) -> Cow<'a, str> { self.push_field(ScrubField::Reasoning, s) }
     /// Feed the next emitted slice of the content field.
-    pub fn push_content<'a>(&mut self, s: &'a str) -> Cow<'a, str> { self.push_field(false, s) }
+    pub fn push_content<'a>(&mut self, s: &'a str) -> Cow<'a, str> { self.push_field(ScrubField::Content, s) }
+    /// Feed the next emitted slice of a streamed tool-call arguments field (split-safe across deltas).
+    pub fn push_tool_args<'a>(&mut self, s: &'a str) -> Cow<'a, str> { self.push_field(ScrubField::ToolArgs, s) }
     /// End of the reasoning field: flushes everything still held, plus `tail`.
-    pub fn finish_reasoning(&mut self, tail: &str) -> String { self.finish_field(true, tail) }
+    pub fn finish_reasoning(&mut self, tail: &str) -> String { self.finish_field(ScrubField::Reasoning, tail) }
     /// End of the content field: flushes everything still held, plus `tail`.
-    pub fn finish_content(&mut self, tail: &str) -> String { self.finish_field(false, tail) }
+    pub fn finish_content(&mut self, tail: &str) -> String { self.finish_field(ScrubField::Content, tail) }
+    /// End of a streamed tool-call arguments field: flushes everything still held, plus `tail`.
+    pub fn finish_tool_args(&mut self, tail: &str) -> String { self.finish_field(ScrubField::ToolArgs, tail) }
 
-    fn pend(&mut self, reasoning: bool) -> &mut String {
-        if reasoning { &mut self.r_pending } else { &mut self.c_pending }
+    fn pend(&mut self, field: ScrubField) -> &mut String {
+        match field {
+            ScrubField::Reasoning => &mut self.r_pending,
+            ScrubField::Content => &mut self.c_pending,
+            ScrubField::ToolArgs => &mut self.t_pending,
+        }
     }
 
-    fn push_field<'a>(&mut self, reasoning: bool, s: &'a str) -> Cow<'a, str> {
+    fn push_field<'a>(&mut self, field: ScrubField, s: &'a str) -> Cow<'a, str> {
         if self.mode == Mode::Off { return Cow::Borrowed(s); }
         let mode = self.mode;
         let has_ac = self.ac.is_some();
-        let mut buf = std::mem::take(self.pend(reasoning));
+        let mut buf = std::mem::take(self.pend(field));
         buf.push_str(s);
         let mut a = analyze(self.ac.as_ref(), mode.pattern(), &buf, false);
         let mut cut = buf.len();
@@ -740,13 +762,13 @@ impl Scrubber {
             true
         });
         let out = render(&buf, spans, cut);
-        *self.pend(reasoning) = buf[cut..].to_string();
+        *self.pend(field) = buf[cut..].to_string();
         Cow::Owned(out)
     }
 
-    fn finish_field(&mut self, reasoning: bool, tail: &str) -> String {
+    fn finish_field(&mut self, field: ScrubField, tail: &str) -> String {
         let mode = self.mode;
-        let mut buf = std::mem::take(self.pend(reasoning));
+        let mut buf = std::mem::take(self.pend(field));
         buf.push_str(tail);
         if mode == Mode::Off { return buf; }
         let a = analyze(self.ac.as_ref(), mode.pattern(), &buf, true);
@@ -1015,5 +1037,20 @@ mod tests {
         let ac = build_ac(&needles);
         let probe = "abcdefghijklmnopqrstuvwxyz";
         assert!(!ac.scan(probe.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn split_tool_args_streaming_never_leaks_secret() {
+        let msgs = vec![msg("tool", &format!("token={}", KEY))];
+        let mut s = Scrubber::new(Mode::All, &msgs);
+        let full = format!("{{\"auth\":\"{}\",\"n\":1}}", KEY);
+        let mut streamed = String::new();
+        for ch in full.as_bytes().chunks(3) {
+            let piece = std::str::from_utf8(ch).unwrap();
+            streamed.push_str(&s.push_tool_args(piece));
+        }
+        streamed.push_str(&s.finish_tool_args(""));
+        assert!(!streamed.contains(KEY), "tool_args leak: {streamed}");
+        assert!(streamed.contains(PROV_MARKER));
     }
 }

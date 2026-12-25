@@ -17,32 +17,10 @@ pub const IMAGE_PLACEHOLDER_ID: u32 = 129264;
 /// `generation_config.json` the same, and the `tokenizer_config.json` `eos_token` content resolved
 /// through the tokenizer's added tokens. Sorted, deduplicated.
 pub fn stop_token_ids(model_dir: &Path) -> Vec<u32> {
-    let mut ids: Vec<u32> = Vec::new();
+    let mut ids = crate::request_opts::load_eos_token_ids(model_dir, &[]);
     let read = |f: &str| -> Option<serde_json::Value> {
         serde_json::from_str(&std::fs::read_to_string(model_dir.join(f)).ok()?).ok()
     };
-    let mut push_val = |v: &serde_json::Value| match v {
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_u64() {
-                ids.push(i as u32)
-            }
-        }
-        serde_json::Value::Array(a) => {
-            for x in a {
-                if let Some(i) = x.as_u64() {
-                    ids.push(i as u32)
-                }
-            }
-        }
-        _ => {}
-    };
-    for f in ["config.json", "generation_config.json"] {
-        if let Some(c) = read(f) {
-            if let Some(e) = c.get("eos_token_id") {
-                push_val(e);
-            }
-        }
-    }
     let eos_text = read("tokenizer_config.json").and_then(|c| match c.get("eos_token")? {
         serde_json::Value::String(s) => Some(s.clone()),
         o => o.get("content")?.as_str().map(str::to_string),

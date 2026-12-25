@@ -6,7 +6,7 @@ use super::*;
 
 /// Generation room left in the KV cache after the prompt and the scheduler's decode reserve.
 /// None = the prompt (plus reserve) does not fit at all. (PR #4 — mirrors `batch::admit`.)
-pub(super) fn generation_room(max_seq_len: usize, prompt_len: usize, decode_headroom: usize) -> Option<usize> {
+pub fn generation_room(max_seq_len: usize, prompt_len: usize, decode_headroom: usize) -> Option<usize> {
     let used = prompt_len.checked_add(decode_headroom)?;
     max_seq_len.checked_sub(used).filter(|&room| room > 0)
 }
@@ -32,9 +32,14 @@ pub(super) fn log_request_human(
 ) {
     let opt_f32 = |v: &Option<f32>| v.map(|x| x.to_string()).unwrap_or_else(|| "default".into());
     eprintln!("[prompt] ══ chat completion request ({model_name}) ════════════════════════════");
+    let max_tok_str = match req.max_completion_tokens.or_else_choice(req.max_tokens) {
+        crate::request_opts::BudgetChoice::Cap(t) => t.to_string(),
+        crate::request_opts::BudgetChoice::Unlimited => "unlimited".into(),
+        crate::request_opts::BudgetChoice::Unset => "server-default".into(),
+    };
     eprintln!("  stream={}  max_tokens={}  seed={}",
         req.stream,
-        req.max_tokens.map(|t| t.to_string()).unwrap_or_else(|| "server-default".into()),
+        max_tok_str,
         req.seed.map(|s| s.to_string()).unwrap_or_else(|| "-".into()));
     eprintln!("  temperature={}  top_p={}  top_k={}", opt_f32(&req.temperature), opt_f32(&req.top_p),
         req.top_k.map(|k| k.to_string()).unwrap_or_else(|| "default".into()));
@@ -90,7 +95,7 @@ pub(super) fn log_request_human(
 /// in the stop string, which a client chooses (1.7 ms per call at 10 KB, 308 ms at 200 KB, per token and per
 /// stop string, on a tokio worker). The cost is now O(min(|s|, |marker| - 1)) with no cap and no behaviour
 /// change; `partial_overlap_steps` returns the step count the tests assert on.
-pub(super) fn partial_overlap(s: &str, marker: &str) -> usize { partial_overlap_steps(s, marker).0 }
+pub(crate) fn partial_overlap(s: &str, marker: &str) -> usize { partial_overlap_steps(s, marker).0 }
 
 pub(super) fn partial_overlap_steps(s: &str, marker: &str) -> (usize, u64) {
     let (sb, mb) = (s.as_bytes(), marker.as_bytes());
@@ -206,6 +211,67 @@ pub(super) async fn encode_off_thread(tok: &Arc<QwenTokenizer>, text: &str, add_
     let (tok, text) = (tok.clone(), text.to_owned());
     tokio::task::spawn_blocking(move || tok.encode(&text, add_special)).await
         .map_err(|e| anyhow::anyhow!("tokenizer task failed: {e}"))?
+}
+
+fn approx_json_bytes(v: &serde_json::Value) -> usize {
+    match v {
+        serde_json::Value::Null => 4,
+        serde_json::Value::Bool(_) => 5,
+        serde_json::Value::Number(_) => 8,
+        serde_json::Value::String(s) => s.len() + 2,
+        serde_json::Value::Array(a) => 2 + a.iter().map(|x| approx_json_bytes(x) + 1).sum::<usize>(),
+        serde_json::Value::Object(m) => {
+            2 + m.iter().map(|(k, x)| k.len() + 4 + approx_json_bytes(x)).sum::<usize>()
+        }
+    }
+}
+
+/// Render + tokenize a chat conversation off the async worker thread when the message payload is
+/// large (>= 64 KiB, including tool schemas and assistant tool_call arguments). On Qwen4 this
+/// executes exact `encoding_qwen4.py` segmented tokenization (`allow_special = false` on data).
+pub(super) async fn encode_chat_off_thread(
+    tok: &Arc<QwenTokenizer>,
+    messages: &[crate::tokenizer::ChatMessage],
+    tools: Option<&[serde_json::Value]>,
+    effort: Option<&str>,
+    tpl_kwargs: Option<&serde_json::Value>,
+    thinking: crate::tokenizer::ThinkingMode,
+    add_special: bool,
+) -> anyhow::Result<(String, Vec<u32>)> {
+    let msg_bytes: usize = messages
+        .iter()
+        .map(|m| {
+            m.content.as_ref().map_or(0, String::len)
+                + m.reasoning_content.as_ref().map_or(0, String::len)
+                + m.tool_calls.as_ref().map_or(0, |tcs| {
+                    tcs.iter()
+                        .map(|tc| tc.id.len() + tc.function.name.len() + tc.function.arguments.len() + 24)
+                        .sum()
+                })
+        })
+        .sum();
+    let tools_bytes: usize = tools.map_or(0, |ts| ts.iter().map(approx_json_bytes).sum());
+    let approx_bytes = msg_bytes + tools_bytes;
+    if approx_bytes < 64 * 1024 {
+        return tok.encode_chat_template(messages, tools, effort, tpl_kwargs, thinking, add_special);
+    }
+    let tok = tok.clone();
+    let messages = messages.to_vec();
+    let tools = tools.map(|t| t.to_vec());
+    let effort = effort.map(str::to_owned);
+    let tpl_kwargs = tpl_kwargs.cloned();
+    tokio::task::spawn_blocking(move || {
+        tok.encode_chat_template(
+            &messages,
+            tools.as_deref(),
+            effort.as_deref(),
+            tpl_kwargs.as_ref(),
+            thinking,
+            add_special,
+        )
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("tokenizer task failed: {e}"))?
 }
 
 /// Phase-2 A3 observability: ONE line per generation carrying exactly the fields the Phase-1

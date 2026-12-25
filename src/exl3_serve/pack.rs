@@ -273,6 +273,11 @@ velogb10_lane_pack_skip_total{{reason=\"{}\"}})", why.text(), self.pack_logs, wh
                 depth: kd,
                 in_prefill: self.in_prefill,
             };
+            if elig.len() >= 16 {
+                crate::lane_wide::count_skip(crate::lane_wide::Skip::Rows);
+                rest.push(s);
+                continue;
+            }
             match lane_skip(&facts) {
                 None => { elig.push(s); ctr += 1; }
                 Some(why) => { crate::lane_wide::count_skip(why); rest.push(s); }

@@ -18,9 +18,9 @@ impl Exl3Scheduler {
         }
     }
 
-    /// Would `bytes` more device memory keep this box at or above the pool's MemAvailable floor?
+    /// Would `bytes` more device memory keep this box at or above the pool's available-memory floor?
     fn pool_mem_ok(&self, bytes: u64) -> bool {
-        crate::memwatch::mem_available_bytes().map_or(true, |a| a >= bytes.saturating_add(self.pool_floor))
+        crate::memwatch::device_available_bytes().map_or(true, |a| a >= bytes.saturating_add(self.pool_floor))
     }
 
     /// PFXPOOL2: lane `slot`'s row lineage (empty until the lane has prefilled under the pool).
@@ -150,7 +150,7 @@ impl Exl3Scheduler {
             let keep: u64 = chain.iter().filter_map(|id| self.pool.index_of(*id)).map(|i| self.pool.get(i).unwrap().bytes).sum();
             let spare_b: u64 = self.pool_spare.iter().map(|b| b.len() as u64).sum();
             let reclaim = spare_b + self.pool.bytes().saturating_sub(keep);
-            let feasible = slab.is_some() || crate::memwatch::mem_available_bytes()
+            let feasible = slab.is_some() || crate::memwatch::device_available_bytes()
                 .map_or(true, |a| a.saturating_add(reclaim) >= bytes.saturating_add(self.pool_floor));
             if !self.pool_agree(feasible)? {
                 if let Some(b) = slab.take() { self.pool_spare.push(b); }

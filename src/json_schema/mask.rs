@@ -36,6 +36,13 @@ pub struct SchemaMask {
     /// think-close token): a request whose prompt opens a reasoning block reasons freely, and
     /// only the answer after the block is constrained. `None` = constrained from the first token.
     pub(super) defer_until: Option<u32>,
+    /// Optional think-open token (e.g. Tekken `[THINK]`) for chat templates that do NOT open a
+    /// reasoning block inside the prompt: token 0 must be either a valid JSON schema starter OR
+    /// `optional_open`; choosing `optional_open` defers until `defer_until`, while any JSON starter
+    /// arms the schema immediately so skipping reasoning cannot bypass the constraint.
+    pub(super) optional_open: Option<u32>,
+    /// Cached bitset union `allowed(start) ∪ {optional_open}` for the token-0 `pending_open` guard.
+    pub(super) defer_start_union: Mutex<Option<Arc<Vec<u32>>>>,
     /// Original OpenAI `response_format` JSON payload (enables TP ranks to rebuild the identical
     /// deterministic FSM locally with zero per-step network overhead).
     pub(super) source_rf: Option<Value>,
@@ -74,6 +81,12 @@ impl SchemaMask {
     /// The start state id.
     pub fn start_state(&self) -> u32 {
         self.start
+    }
+
+    /// O(1) check whether `state`'s allowed bitset is already cached (without triggering a trie walk).
+    #[inline]
+    pub fn is_state_cached(&self, state: u32) -> bool {
+        lock(&self.cache).contains_key(&state)
     }
 
     /// Allowed-token bitset for `state`: `vocab_words(vocab_size)` little-endian `u32` words,
@@ -288,11 +301,41 @@ impl SchemaMask {
         lock(&self.cache).clear();
         lock(&self.mask_cache).clear();
         lock(&self.forced_cache).clear();
+        *lock(&self.defer_start_union) = None;
     }
 
     /// Defer the constraint until the lane emits `tok` (see the `defer_until` field).
     pub fn set_defer_until(&mut self, tok: Option<u32>) {
         self.defer_until = tok;
+        *lock(&self.defer_start_union) = None;
+    }
+
+    /// Defer past optional `[THINK]...[/THINK]` only if the model emits `open_tok` at token 0;
+    /// otherwise constrain token 0 to `{start allowed} ∪ {open_tok}` and arm on any non-`open_tok` token.
+    pub fn set_defer_with_optional_open(&mut self, open_tok: Option<u32>, close_tok: Option<u32>) {
+        self.optional_open = open_tok;
+        self.defer_until = close_tok;
+        *lock(&self.defer_start_union) = None;
+    }
+
+    /// Cached union bitset `allowed(start) ∪ {optional_open}` used when `pending_open == true`.
+    pub(super) fn allowed_or_open_bitset(&self) -> Arc<Vec<u32>> {
+        if let Some(hit) = lock(&self.defer_start_union).as_ref().cloned() {
+            return hit;
+        }
+        let base = self.allowed(self.start);
+        let arc = if let Some(ot) = self.optional_open {
+            let mut v = (*base).clone();
+            let t = ot as usize;
+            if (t >> 5) < v.len() {
+                v[t >> 5] |= 1u32 << (t & 31);
+            }
+            Arc::new(v)
+        } else {
+            base
+        };
+        *lock(&self.defer_start_union) = Some(arc.clone());
+        arc
     }
 
     /// The token that arms the constraint, if the constraint is deferred.
@@ -366,30 +409,56 @@ pub enum SchemaStep {
     Invalid,
 }
 
-/// Per-request / per-lane JSON-schema constrained decoding state shared by all 6 model families.
+/// Per-request / per-lane JSON-schema constrained decoding state shared across all serving families.
 #[derive(Clone, Debug)]
 pub struct SchemaTracker {
     mask: Arc<SchemaMask>,
     state: u32,
     armed: bool,
+    pending_open: bool,
 }
 
 impl SchemaTracker {
-    /// Create a fresh tracker for `mask` (immediately armed unless `mask.defer_until()` is set).
+    /// Create a fresh tracker for `mask`:
+    /// - immediately armed when `defer_until()` is `None`
+    /// - `pending_open` (constraining token 0 to `{start allowed} ∪ {optional_open}`) when both
+    ///   `optional_open` and `defer_until` are `Some`
+    /// - deferred (`!armed`) until `defer_until` when `optional_open` is `None`.
     pub fn new(mask: Arc<SchemaMask>) -> Self {
         let state = mask.start_state();
-        let armed = mask.defer_until().is_none();
-        Self { mask, state, armed }
+        let pending_open = mask.optional_open.is_some() && mask.defer_until().is_some();
+        let armed = !pending_open && mask.defer_until().is_none();
+        Self { mask, state, armed, pending_open }
     }
 
-    /// True once the constraint is actively masking tokens (false while still inside a deferred
-    /// reasoning block).
+    /// True once the constraint has left any deferred reasoning block and is stepping JSON states.
     pub fn is_armed(&self) -> bool {
         self.armed
     }
 
-    /// Allowed-token bitset for the current state, or `None` while deferred.
+    /// True when either actively JSON-armed OR enforcing the token-0 `pending_open` guard
+    /// (allowing `{schema start} ∪ {optional_open}`).
+    pub fn is_masking(&self) -> bool {
+        self.armed || self.pending_open
+    }
+
+    /// Token ID that arms this tracker when deferred (e.g. `</think>`), or `None`.
+    pub fn defer_until(&self) -> Option<u32> {
+        self.mask.defer_until()
+    }
+
+    /// True if the current state's allowed bitset is already cached (O(1), no trie walk).
+    #[inline]
+    pub fn is_cached(&self) -> bool {
+        (!self.armed && !self.pending_open) || self.mask.is_state_cached(self.state)
+    }
+
+    /// Allowed-token bitset for the current state (`Some(union)` during `pending_open`,
+    /// `None` while inside an opened deferred reasoning block).
     pub fn allowed_bitset(&self) -> Option<Arc<Vec<u32>>> {
+        if self.pending_open {
+            return Some(self.mask.allowed_or_open_bitset());
+        }
         if !self.armed {
             return None;
         }
@@ -440,7 +509,15 @@ impl SchemaTracker {
 
     /// Advance the FSM by one emitted token.
     pub fn step(&mut self, tok: u32) -> SchemaStep {
-        if !self.armed {
+        if self.pending_open {
+            self.pending_open = false;
+            if self.mask.optional_open == Some(tok) {
+                self.armed = false;
+                return SchemaStep::Continue;
+            }
+            // Model skipped optional reasoning open and emitted JSON directly: arm immediately!
+            self.armed = true;
+        } else if !self.armed {
             if self.mask.defer_until() == Some(tok) {
                 self.armed = true;
             }
@@ -548,6 +625,10 @@ pub fn compile_request_schema_with(
                 }
             }
             m.set_vocab_table(&vocab_table_for(tok));
+            // Pre-warm the root state mask on the HTTP ingress thread (off the GPU launch core).
+            if m.defer_until().is_none() {
+                let _ = m.allowed(m.start_state());
+            }
             crate::metrics::schema_request(true);
             RequestSchema { mask: Some(Arc::new(m)), unenforced: None }
         }
@@ -586,6 +667,26 @@ pub fn compile_request_schema_for_vocab(
     )
 }
 
+/// Tokenizer-agnostic variant supporting optional-open `[THINK]` templates (such as Tekken v15):
+/// when `thinking_on` and `open_tok.is_some()`, token 0 is constrained to `{schema start} ∪ {open_tok}`,
+/// deferring until `defer_tok` only if the model actually opens reasoning, and arming immediately otherwise.
+pub fn compile_request_schema_for_vocab_with_optional_open(
+    rf: Option<&Value>,
+    vocab: &VocabTable,
+    thinking_on: bool,
+    open_tok: Option<u32>,
+    defer_tok: Option<u32>,
+) -> RequestSchema {
+    compile_request_schema_for_vocab_inner(
+        rf,
+        vocab,
+        thinking_on,
+        open_tok,
+        defer_tok,
+        crate::opts::on(crate::opt!("json-schema-enforce")),
+    )
+}
+
 /// Deterministic variant of [`compile_request_schema_for_vocab`] taking an explicit `enforce_enabled` flag.
 pub fn compile_request_schema_for_vocab_with(
     rf: Option<&Value>,
@@ -594,16 +695,41 @@ pub fn compile_request_schema_for_vocab_with(
     defer_tok: Option<u32>,
     enforce_enabled: bool,
 ) -> RequestSchema {
+    compile_request_schema_for_vocab_inner(rf, vocab, thinking_on, None, defer_tok, enforce_enabled)
+}
+
+fn compile_request_schema_for_vocab_inner(
+    rf: Option<&Value>,
+    vocab: &VocabTable,
+    thinking_on: bool,
+    open_tok: Option<u32>,
+    defer_tok: Option<u32>,
+    enforce_enabled: bool,
+) -> RequestSchema {
     let Some(rf) = rf else { return RequestSchema::default() };
     match compile_response_format(rf) {
         Ok(None) => RequestSchema::default(),
         Ok(Some(mut m)) if enforce_enabled => {
             if thinking_on {
-                if let Some(id) = defer_tok {
-                    m.set_defer_until(Some(id));
+                match defer_tok {
+                    Some(id) => m.set_defer_with_optional_open(open_tok, Some(id)),
+                    None => {
+                        crate::metrics::schema_request(false);
+                        return RequestSchema {
+                            mask: None,
+                            unenforced: Some(format!(
+                                "schema compiled ({}) but thinking is enabled with no defer token for this family",
+                                m.summary()
+                            )),
+                        };
+                    }
                 }
             }
             m.set_vocab_table(vocab);
+            // Pre-warm the root state mask on the HTTP ingress thread (off the GPU launch core).
+            if m.defer_until().is_none() || m.optional_open.is_some() {
+                let _ = m.allowed(m.start_state());
+            }
             crate::metrics::schema_request(true);
             RequestSchema { mask: Some(Arc::new(m)), unenforced: None }
         }
@@ -651,24 +777,175 @@ pub fn attach_schema_header(resp: &mut axum::response::Response, enforced: bool,
     }
 }
 
+/// Collect allowed-token bitsets for a batch of up to `MAX_LANES` (32) active lanes.
+///
+/// Fast path: when fewer than 2 armed lanes miss the per-state cache, runs sequentially with zero
+/// pool wakeup overhead. When 2+ armed lanes have uncached states (cold FSM transitions under
+/// `C = 2..32` concurrent JSON-schema decoding), computes all armed bitsets in parallel across the
+/// zero-idle-CPU big-core pool (`host_pool::parallel_for`). 0-ULP bit-identical to calling
+/// `SchemaTracker::allowed_bitset()` sequentially.
+pub fn collect_bitsets_parallel(
+    trackers: &[Option<&SchemaTracker>],
+) -> Vec<Option<Arc<Vec<u32>>>> {
+    let mut uncached = 0usize;
+    for tr in trackers.iter().flatten() {
+        if tr.is_armed() && !tr.is_cached() {
+            uncached += 1;
+            if uncached >= 2 {
+                break;
+            }
+        }
+    }
+    if uncached < 2 || crate::host_pool::concurrency() <= 1 {
+        return trackers
+            .iter()
+            .map(|opt| opt.and_then(|tr| tr.allowed_bitset()))
+            .collect();
+    }
+    let mut out: Vec<Option<Arc<Vec<u32>>>> = vec![None; trackers.len()];
+    let out_ptr = crate::host_pool::SendMutPtr(out.as_mut_ptr());
+    crate::host_pool::parallel_for(trackers.len(), 1, |s, e| {
+        for i in s..e {
+            if let Some(tr) = trackers[i] {
+                if let Some(bits) = tr.allowed_bitset() {
+                    unsafe { out_ptr.write_at(i, Some(bits)); }
+                }
+            }
+        }
+    });
+    out
+}
+
+/// Advance a batch of `(SchemaTracker, emitted_tok)` pairs for `C = 2..32` concurrent lanes.
+///
+/// Advances each lane's lightweight FSM state sequentially, then pre-warms all uncached non-complete
+/// next states in parallel across `host_pool::parallel_for` before checking empty continuations.
+/// 0-ULP identical to calling `SchemaTracker::step()` sequentially on each item.
+pub fn step_trackers_parallel(items: &mut [(&mut SchemaTracker, u32)]) -> Vec<SchemaStep> {
+    if items.len() < 2 || crate::host_pool::concurrency() <= 1 {
+        return items.iter_mut().map(|(tr, tok)| tr.step(*tok)).collect();
+    }
+    let mut results = vec![SchemaStep::Continue; items.len()];
+    let mut pending_check: Vec<usize> = Vec::new();
+    let mut uncached = 0usize;
+    for (idx, (tr, tok)) in items.iter_mut().enumerate() {
+        if tr.pending_open {
+            tr.pending_open = false;
+            if tr.mask.optional_open == Some(*tok) {
+                tr.armed = false;
+                results[idx] = SchemaStep::Continue;
+                continue;
+            }
+            tr.armed = true;
+        } else if !tr.armed {
+            if tr.mask.defer_until() == Some(*tok) {
+                tr.armed = true;
+            }
+            results[idx] = SchemaStep::Continue;
+            continue;
+        }
+        match tr.mask.step(tr.state, *tok) {
+            None => results[idx] = SchemaStep::Invalid,
+            Some(ns) => {
+                tr.state = ns;
+                if tr.mask.is_complete(ns) {
+                    results[idx] = SchemaStep::Complete;
+                } else {
+                    if !tr.mask.is_state_cached(ns) {
+                        uncached += 1;
+                    }
+                    pending_check.push(idx);
+                }
+            }
+        }
+    }
+    if uncached >= 2 {
+        let targets: Vec<(&SchemaMask, u32)> = pending_check
+            .iter()
+            .map(|&idx| (items[idx].0.mask.as_ref(), items[idx].0.state))
+            .collect();
+        crate::host_pool::parallel_for(targets.len(), 1, |s, e| {
+            for k in s..e {
+                let (mask, st) = targets[k];
+                let _ = mask.allowed(st);
+            }
+        });
+    }
+    for idx in pending_check {
+        let tr = &items[idx].0;
+        if tr.mask.allowed(tr.state).iter().all(|&w| w == 0) {
+            results[idx] = SchemaStep::Invalid;
+        } else {
+            results[idx] = SchemaStep::Continue;
+        }
+    }
+    results
+}
+
+/// Collect per-lane allowed bitsets in parallel and pack them for a batched GPU mask kernel.
+pub fn pack_tracker_bitsets(
+    trackers: &[Option<&SchemaTracker>],
+    vocab: usize,
+) -> Option<(Vec<u32>, Vec<i32>, usize)> {
+    if !trackers.iter().any(|opt| opt.is_some_and(|t| t.is_masking())) {
+        return None;
+    }
+    let bitsets = collect_bitsets_parallel(trackers);
+    pack_row_bitsets(&bitsets, vocab)
+}
+
 /// Pack per-row allowed-token bitsets for a batched GPU mask kernel (`[rows * nw]` words + `[rows]` flags).
 /// Returns `None` when every row is unmasked (zero GPU work, zero kernel launch).
+///
+/// For wide batches (`rows >= 4`, `active >= 2`, `nw >= 1024`, e.g. `C = 4..32` at 248K vocab =
+/// up to 1 MiB/step), packs rows in parallel across the zero-idle big-core pool.
 pub fn pack_row_bitsets(
     masks: &[Option<Arc<Vec<u32>>>],
     vocab: usize,
 ) -> Option<(Vec<u32>, Vec<i32>, usize)> {
-    if !masks.iter().any(|m| m.is_some()) {
+    let active = masks.iter().filter(|m| m.is_some()).count();
+    if active == 0 {
         return None;
     }
     let nw = vocab_words(vocab);
     let rows = masks.len();
-    let mut words = vec![0u32; rows * nw];
+    let total_words = rows * nw;
     let mut flags = vec![0i32; rows];
+    for (r, m) in masks.iter().enumerate() {
+        if m.is_some() {
+            flags[r] = 1;
+        }
+    }
+    if rows >= 4 && active >= 2 && nw >= 1024 && crate::host_pool::concurrency() > 1 {
+        let mut words: Vec<u32> = Vec::with_capacity(total_words);
+        // SAFETY: Every element in `0..total_words` is written unconditionally in the disjoint
+        // per-row parallel loop below before `words` is read or returned.
+        #[allow(clippy::uninit_vec)]
+        unsafe {
+            words.set_len(total_words);
+        }
+        let w_ptr = crate::host_pool::SendMutPtr(words.as_mut_ptr());
+        crate::host_pool::parallel_for(rows, 1, |s, e| {
+            for r in s..e {
+                let dst = unsafe { w_ptr.slice_mut(r * nw, nw) };
+                if let Some(bits) = &masks[r] {
+                    let take = bits.len().min(nw);
+                    dst[..take].copy_from_slice(&bits[..take]);
+                    if take < nw {
+                        dst[take..].fill(0);
+                    }
+                } else {
+                    dst.fill(0);
+                }
+            }
+        });
+        return Some((words, flags, nw));
+    }
+    let mut words = vec![0u32; total_words];
     for (r, m) in masks.iter().enumerate() {
         if let Some(bits) = m {
             let take = bits.len().min(nw);
             words[r * nw..r * nw + take].copy_from_slice(&bits[..take]);
-            flags[r] = 1;
         }
     }
     Some((words, flags, nw))
@@ -740,5 +1017,138 @@ mod tracker_tests {
             assert_eq!(tr.step(tok), SchemaStep::Continue, "tok {tok}");
         }
         assert_eq!(tr.step(1), SchemaStep::Complete);
+    }
+
+    #[test]
+    fn tracker_optional_open_blocks_prose_and_arms_on_direct_or_deferred_json() {
+        let mut pieces = tiny_vocab();
+        pieces.push((8, b"<think>".to_vec()));
+        let vt = VocabTable::build(pieces);
+        let rf = serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "tiny",
+                "schema": {
+                    "type": "object",
+                    "properties": { "a": { "type": "integer" } },
+                    "required": ["a"],
+                    "additionalProperties": false
+                }
+            }
+        });
+
+        // Case A: model skips <think> (8) and emits '{' (0) directly at token 0.
+        let mut m1 = compile_response_format(&rf).unwrap().unwrap();
+        m1.set_vocab_table(&vt);
+        m1.set_defer_with_optional_open(Some(8), Some(7));
+        let mut tr1 = SchemaTracker::new(Arc::new(m1));
+        assert!(tr1.is_masking());
+        assert!(!tr1.is_armed());
+        assert!(tr1.is_token_allowed(0), "'{{' allowed at token 0");
+        assert!(tr1.is_token_allowed(8), "'<think>' allowed at token 0");
+        assert!(!tr1.is_token_allowed(6), "'hello' prose MUST be blocked at token 0!");
+        assert_eq!(tr1.step(0), SchemaStep::Continue);
+        assert!(tr1.is_armed());
+        for &tok in &[2u32, 3, 2, 4, 5] {
+            assert_eq!(tr1.step(tok), SchemaStep::Continue);
+        }
+        assert_eq!(tr1.step(1), SchemaStep::Complete);
+
+        // Case B: model emits <think> (8), reasons freely ("hello"), emits </think> (7), then JSON.
+        let mut m2 = compile_response_format(&rf).unwrap().unwrap();
+        m2.set_vocab_table(&vt);
+        m2.set_defer_with_optional_open(Some(8), Some(7));
+        let mut tr2 = SchemaTracker::new(Arc::new(m2));
+        assert_eq!(tr2.step(8), SchemaStep::Continue);
+        assert!(!tr2.is_masking());
+        assert!(!tr2.is_armed());
+        assert!(tr2.is_token_allowed(6)); // free reasoning allowed inside <think>
+        assert_eq!(tr2.step(6), SchemaStep::Continue);
+        assert_eq!(tr2.step(7), SchemaStep::Continue); // </think> arms schema
+        assert!(tr2.is_armed());
+        assert!(!tr2.is_token_allowed(6), "'hello' prose blocked after </think>");
+        for &tok in &[0u32, 2, 3, 2, 4, 5] {
+            assert_eq!(tr2.step(tok), SchemaStep::Continue);
+        }
+        assert_eq!(tr2.step(1), SchemaStep::Complete);
+    }
+
+    #[test]
+    fn parallel_multilane_collect_step_and_pack_match_sequential_bit_for_bit() {
+        // Vocab >= 32768 (nw >= 1024) exercises parallel pack_row_bitsets alongside multi-lane
+        // collect_bitsets_parallel and step_trackers_parallel across 16 concurrent lanes.
+        let mut pieces: Vec<(u32, Vec<u8>)> = tiny_vocab();
+        for id in 8u32..33000u32 {
+            pieces.push((id, vec![b'x', b'0' + (id % 10) as u8]));
+        }
+        let vt = VocabTable::build(pieces);
+        let vocab_size = vt.len();
+        assert!(vocab_words(vocab_size) >= 1024);
+
+        let rf = serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "ml",
+                "schema": {
+                    "type": "object",
+                    "properties": { "a": { "type": "integer" } },
+                    "required": ["a"],
+                    "additionalProperties": false
+                }
+            }
+        });
+        let make_tr = || {
+            let mut m = compile_response_format(&rf).unwrap().unwrap();
+            m.set_vocab_table(&vt);
+            SchemaTracker::new(Arc::new(m))
+        };
+
+        let mut seq_trs: Vec<SchemaTracker> = (0..16).map(|_| make_tr()).collect();
+        let mut par_trs: Vec<SchemaTracker> = (0..16).map(|_| make_tr()).collect();
+        let seq_tokens: [u32; 5] = [0, 2, 3, 2, 4]; // { " a " :
+        for i in 0..16 {
+            for &tok in &seq_tokens[..(i % 5)] {
+                assert_eq!(seq_trs[i].step(tok), SchemaStep::Continue);
+                assert_eq!(par_trs[i].step(tok), SchemaStep::Continue);
+            }
+        }
+        // Clear par_trs' state caches by testing fresh clones? Even simpler: create fresh
+        // uncached trackers at the exact start state AND test stepped states via step_trackers_parallel.
+        let fresh_seq: Vec<SchemaTracker> = (0..16).map(|_| make_tr()).collect();
+        let fresh_par: Vec<SchemaTracker> = (0..16).map(|_| make_tr()).collect();
+        let seq_bits: Vec<Option<Arc<Vec<u32>>>> = (0..16)
+            .map(|i| if i % 4 == 3 { None } else { fresh_seq[i].allowed_bitset() })
+            .collect();
+        let par_refs: Vec<Option<&SchemaTracker>> = (0..16)
+            .map(|i| if i % 4 == 3 { None } else { Some(&fresh_par[i]) })
+            .collect();
+        let par_bits = collect_bitsets_parallel(&par_refs);
+        assert_eq!(seq_bits, par_bits);
+
+        let (pw, pf, pnw) = pack_row_bitsets(&par_bits, vocab_size).unwrap();
+        assert_eq!(pnw, vocab_words(vocab_size));
+        for r in 0..16 {
+            if let Some(b) = &seq_bits[r] {
+                assert_eq!(pf[r], 1);
+                assert_eq!(&pw[r * pnw..(r + 1) * pnw], b.as_slice());
+            } else {
+                assert_eq!(pf[r], 0);
+                assert!(pw[r * pnw..(r + 1) * pnw].iter().all(|&w| w == 0));
+            }
+        }
+
+        let next_toks: Vec<u32> = (0..16).map(|i| seq_tokens[i % 5]).collect();
+        let seq_steps: Vec<SchemaStep> = seq_trs
+            .iter_mut()
+            .zip(&next_toks)
+            .map(|(t, &tok)| t.step(tok))
+            .collect();
+        let mut par_items: Vec<(&mut SchemaTracker, u32)> =
+            par_trs.iter_mut().zip(next_toks.into_iter()).collect();
+        let par_steps = step_trackers_parallel(&mut par_items);
+        assert_eq!(seq_steps, par_steps);
+        for (s, p) in seq_trs.iter().zip(&par_trs) {
+            assert_eq!(s.allowed_bitset(), p.allowed_bitset());
+        }
     }
 }

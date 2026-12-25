@@ -116,6 +116,17 @@ pub fn fnv64(b: &[u8]) -> u64 {
 /// One scheduler-visible event within a step. Ordering inside a step: all Admits (in admit order),
 /// then all Cancels. Cancel lane indices refer to the POST-admission front-packed lane table
 /// (admissions only append past the active region, so they never renumber live lanes).
+/// Rewind anchor selected for an idle `<think>`-strip compaction job (`TpEvent::IdleTurnChunk`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnAnchor {
+    /// Rewind from `prompt_ckpt_slot + phys` (prompt-end exact prefix match).
+    Ckpt,
+    /// Rewind from `ring_ckpt_slot + phys * ring_ckpt_k + j` (512-grid ring checkpoint before `<think>\n`).
+    Ring(usize),
+    /// Short prompt (`< 512` tokens) diverging only on trailing `<think>\n`: rewind live slot to 0.
+    Reset,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub enum TpEvent {
     Admit(WireRequest),
@@ -126,6 +137,17 @@ pub enum TpEvent {
     /// Phase Q2 (`--decode-share`, TP=2..8): head's wall-clock prefill/decode interleaving budget
     /// owes active decode lanes a step — skip `pf_advance()` on this step across all ranks in SPMD lockstep.
     SkipPrefill,
+    /// Idle `<think>`-strip next-turn compaction chunk (`--next-turn-prefill on|inline`, TP=2..8 lockstep).
+    /// Replays an identical interruptible chunk on every rank while all lanes are idle (or inline before admit).
+    IdleTurnChunk {
+        phys: usize,
+        anchor: TurnAnchor,
+        base: usize,
+        w0: usize,
+        tokens: Vec<u32>,
+        need_rewind: bool,
+        carry_df2: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

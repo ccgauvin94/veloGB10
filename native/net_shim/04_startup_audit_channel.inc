@@ -165,6 +165,10 @@ int net_exchange(NetCtx* c, int nbytes) {
 uint64_t net_agree_dl(NetCtx* c, uint64_t val, uint64_t step_mask, uint64_t step_val,
                       uint64_t deadline_ns) {
     __atomic_store_n(flagp(c, TP_F_AGREE_OUT), val, __ATOMIC_RELEASE);
+#if defined(__aarch64__)
+    // Wake a world==2 proxy parked in WFE monitoring TP_F_GPU_READY (AGREE_OUT is on a separate cache line).
+    __asm__ __volatile__("dsb ishst\n\tsev" ::: "memory");
+#endif
     const uint64_t t0 = now_ns();
     for (;;) {
         uint64_t in = __atomic_load_n(flagp(c, TP_F_AGREE_IN), __ATOMIC_ACQUIRE);
@@ -182,6 +186,11 @@ uint64_t net_agree_dl(NetCtx* c, uint64_t val, uint64_t step_mask, uint64_t step
             tp_set_abort(c, 7);
             return 0;
         }
+#if defined(__aarch64__)
+        if (__atomic_load_n(&c->agree_last, __ATOMIC_RELAXED) != val) {
+            __asm__ __volatile__("sev" ::: "memory");
+        }
+#endif
         tp_host_wait_line(flagp(c, TP_F_AGREE_IN), in, dt);
     }
 }

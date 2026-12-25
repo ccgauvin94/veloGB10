@@ -8,7 +8,15 @@ static inline uint64_t now_ns(void) {
     clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
-static inline void cpu_relax(void) { __asm__ __volatile__("yield" ::: "memory"); }
+static inline void cpu_relax(void) {
+#if defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("pause" ::: "memory");
+#else
+    __asm__ __volatile__("" ::: "memory");
+#endif
+}
 
 // TP-E: the host-side wait policy of every CPU rendezvous wait (net_agree, net_exchange, the proxy's
 // len/tail placement waits). It used to be "spin 50 us, then nanosleep(1 ms) per retry" everywhere:
@@ -446,11 +454,12 @@ static inline volatile uint64_t* peer_committed_flagp(NetCtx* c, int peer_rank);
 static inline volatile uint64_t* tx_retired_flagp(NetCtx* c, int peer_rank);
 static inline volatile uint64_t* cpu_done_flagp(NetCtx* c, int peer_rank);
 static void wdog_dump(NetCtx* c, uint64_t posted, uint64_t matched) {
-    // Write a per-context file (`os<oneshot_uniform>_p<has_parent>`) so an idle primary ctx
-    // (`posted == 0`) can never overwrite the active single-stage ctx's 4096-epoch trace!
-    char path[160];
-    snprintf(path, sizeof(path), "/tmp/tp_wdog.rank%d.os%d_p%d.dump",
-             c->rank, c->oneshot_uniform ? 1 : 0, c->parent ? 1 : 0);
+    // Write a per-context file (`os<oneshot_uniform>_p<has_parent>_<hbuf>`) so neither an idle
+    // primary ctx nor a dual-rail twin (`os1_p1` rail 1 vs rail 2) can overwrite another's dump!
+    char path[192];
+    snprintf(path, sizeof(path), "/tmp/tp_wdog.rank%d.os%d_p%d_%llx.dump",
+             c->rank, c->oneshot_uniform ? 1 : 0, c->parent ? 1 : 0,
+             (unsigned long long)(uintptr_t)c->hbuf);
     FILE* f = fopen(path, "w");
     if (!f) return;
     fprintf(f, "# rank %d world %d rounds %d slot_stride %u recv_gpu %d os_uni %d has_parent %d hbuf %p dbuf %p xchg_gen %llu (slot %llu)\n",

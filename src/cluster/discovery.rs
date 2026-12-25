@@ -193,9 +193,16 @@ pub(super) fn build_topology(ranked_nodes: &[NodeInfo], ifaces: &[Roce], world: 
     let mut topo: Vec<String> = vec![String::new(); world as usize];
     // rank 0 = this process; use its own RoCE rail-1 IP (fall back to any resolved RoCE IP). This
     // entry is the address every node uses to dial the control QP, so it MUST be non-empty.
-    let head_ip = ifaces.iter().find(|f| f.rail == 1).map(|f| f.ip)
-        .or_else(|| ifaces.first().map(|f| f.ip))
-        .context("no RoCE interface resolved — cannot build the rank->IP topology")?;
+    let all_loopback = ranked_nodes.iter().all(|n| n.addr.ip().is_loopback());
+    let head_ip = if all_loopback || crate::tp::is_ipc_transport() {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        IpAddr::V4(
+            ifaces.iter().find(|f| f.rail == 1).map(|f| f.ip)
+                .or_else(|| ifaces.first().map(|f| f.ip))
+                .context("no RoCE interface resolved — cannot build the rank->IP topology (use --tp-transport ipc-shm for single-host loopback TP)")?
+        )
+    };
     topo[0] = head_ip.to_string();
     for (i, node) in ranked_nodes.iter().enumerate() {
         let rank = (i + 1) as usize;

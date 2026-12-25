@@ -38,6 +38,16 @@ __device__ __forceinline__ bool bf12_has_esc(uint32_t e) {
     const uint32_t x = e & (e >> 1);
     return ((x & (x >> 2)) & 0x11111111u) != 0u;
 }
+__device__ __forceinline__ uint32_t bf12_prmt(uint32_t a, uint32_t b, uint32_t sel) {
+    uint32_t d;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(sel));
+    return d;
+}
+__device__ __forceinline__ uint32_t bf12_lop3_sel80(uint32_t a, uint32_t b) {
+    uint32_t d;
+    asm("lop3.b32 %0, %1, %2, 0x80808080, 0xE4;" : "=r"(d) : "r"(a), "r"(b));
+    return d;
+}
 __device__ __forceinline__ uint32_t bf12_dec2(uint32_t sm2, uint32_t nib2, uint32_t eb) {
     const uint32_t c0 = nib2 & 0xFu, c1 = (nib2 >> 4) & 0xFu;
     const uint32_t e0 = c0 ? (eb + c0 - 1u) : 0u;
@@ -46,6 +56,38 @@ __device__ __forceinline__ uint32_t bf12_dec2(uint32_t sm2, uint32_t nib2, uint3
     const uint32_t b0 = ((s0 & 0x80u) << 8) | (e0 << 7) | (s0 & 0x7Fu);
     const uint32_t b1 = ((s1 & 0x80u) << 8) | (e1 << 7) | (s1 & 0x7Fu);
     return b0 | (b1 << 16);
+}
+// Branchless 4-lane SWAR + PRMT/LOP3(0xE4) exact 0-ULP BF12 unpacker (ST-PTX-023).
+// Invariant: eb in 1..=241 => eb_m1 in 0..=240 => eb_m1 + c <= 255 (zero byte carry).
+// Bit-for-bit identical to 4x bf12_dec2 for all 65,536 BF16 patterns incl. -0.0 and subnormals.
+__device__ __forceinline__ uint4 bf12_dec8_swar(uint2 sm, uint32_t e_nib, uint32_t eb) {
+    const uint32_t eb_m1   = eb - 1u;
+    const uint32_t lo_nibs = e_nib & 0x0F0F0F0Fu;
+    const uint32_t hi_nibs = (e_nib >> 4) & 0x0F0F0F0Fu;
+    const uint32_t nz_lo   = ((lo_nibs + 0x0F0F0F0Fu) >> 4) & 0x01010101u;
+    const uint32_t nz_hi   = ((hi_nibs + 0x0F0F0F0Fu) >> 4) & 0x01010101u;
+    const uint32_t exp_lo  = nz_lo * eb_m1 + lo_nibs;
+    const uint32_t exp_hi  = nz_hi * eb_m1 + hi_nibs;
+
+    const uint32_t sm_even = bf12_prmt(sm.x, sm.y, 0x6420u);
+    const uint32_t sm_odd  = bf12_prmt(sm.x, sm.y, 0x7531u);
+
+    const uint32_t ev_hi = bf12_lop3_sel80(sm_even, exp_lo >> 1);
+    const uint32_t ev_lo = bf12_lop3_sel80(exp_lo << 7, sm_even);
+    const uint32_t od_hi = bf12_lop3_sel80(sm_odd,  exp_hi >> 1);
+    const uint32_t od_lo = bf12_lop3_sel80(exp_hi << 7, sm_odd);
+
+    const uint32_t b_ev02 = bf12_prmt(ev_lo, ev_hi, 0x5140u);
+    const uint32_t b_ev46 = bf12_prmt(ev_lo, ev_hi, 0x7362u);
+    const uint32_t b_od13 = bf12_prmt(od_lo, od_hi, 0x5140u);
+    const uint32_t b_od57 = bf12_prmt(od_lo, od_hi, 0x7362u);
+
+    uint4 o;
+    o.x = bf12_prmt(b_ev02, b_od13, 0x5410u);
+    o.y = bf12_prmt(b_ev02, b_od13, 0x7632u);
+    o.z = bf12_prmt(b_ev46, b_od57, 0x5410u);
+    o.w = bf12_prmt(b_ev46, b_od57, 0x7632u);
+    return o;
 }
 __device__ __forceinline__ uint16_t bf12_esc_find_u32(
     const uint64_t* __restrict__ esc, int lo, int hi, uint32_t key
@@ -77,11 +119,7 @@ __device__ __forceinline__ uint4 bf12_dec8(
     uint2 sm, uint32_t e_nib, uint32_t eb,
     const uint64_t* __restrict__ esc, int e0, int e1, uint32_t key_base
 ) {
-    uint4 o;
-    o.x = bf12_dec2(sm.x,        e_nib,       eb);
-    o.y = bf12_dec2(sm.x >> 16,  e_nib >> 8,  eb);
-    o.z = bf12_dec2(sm.y,        e_nib >> 16, eb);
-    o.w = bf12_dec2(sm.y >> 16,  e_nib >> 24, eb);
+    uint4 o = bf12_dec8_swar(sm, e_nib, eb);
     if (__builtin_expect(bf12_has_esc(e_nib), 0)) {
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -252,7 +290,7 @@ __device__ __forceinline__ void gemm_bf12_body(
     }
 }
 
-extern "C" __global__ __launch_bounds__(256, 6) void gemm_bf12_b(
+extern "C" __global__ __launch_bounds__(256, 4) void gemm_bf12_b(
     __nv_bfloat16* __restrict__ C,
     const uint8_t* __restrict__ W12,
     const int* __restrict__ esc_off,
@@ -264,7 +302,7 @@ extern "C" __global__ __launch_bounds__(256, 6) void gemm_bf12_b(
     gemm_bf12_body<false>(C, W12, esc_off, esc_kv, eb, X, M, K, N, ntiles);
 }
 
-extern "C" __global__ __launch_bounds__(256, 6) void gemm_bf12_f32_b(
+extern "C" __global__ __launch_bounds__(256, 4) void gemm_bf12_f32_b(
     float* __restrict__ C,
     const uint8_t* __restrict__ W12,
     const int* __restrict__ esc_off,
@@ -274,6 +312,577 @@ extern "C" __global__ __launch_bounds__(256, 6) void gemm_bf12_f32_b(
     int M, int K, int N, int ntiles
 ) {
     gemm_bf12_body<true>(C, W12, esc_off, esc_kv, eb, X, M, K, N, ntiles);
+}
+
+// =============================================================================
+// 1b. Split-K `bf12` GEMM for narrow-M shapes (e.g. Qwen4 hc_down outn=256/inn=8192,
+//     outn=512..4096) where plain `gemm_bf12_b` launches only 8..128 blocks and leaves
+//     most SMs idle on both 48-SM GB10 and 84..188-SM discrete Blackwell GPUs.
+//     Pass 1 (`gemm_bf12_splitk_b`): Grid (ntiles, nsplit, 1), Block (128, 1, 1) -> 1 tile, KS=4.
+//     Pass 2 (`gemm_bf12_splitk_reduce[_f32]_b`): Grid (ntiles, 1, 1), Block (256, 1, 1),
+//     fixed-order sp=0..nsplit-1 FP32 sum (0.0000000 batch invariant across N=1..16, 0 spills).
+// =============================================================================
+extern "C" __global__ __launch_bounds__(128, 6) void gemm_bf12_splitk_b(
+    float* __restrict__ P,
+    const uint8_t* __restrict__ W12,
+    const int* __restrict__ esc_off,
+    const uint64_t* __restrict__ esc_kv,
+    uint32_t eb,
+    const __nv_bfloat16* __restrict__ X_bf,
+    int K, int N, int ntiles, int nsplit
+) {
+    constexpr int KS = 4;
+    __shared__ float red[KS][8][32];
+
+    const int tile = (int)blockIdx.x;
+    const int sp   = (int)blockIdx.y;
+    if (tile >= ntiles || sp >= nsplit || N <= 0) return;
+
+    const int ks   = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int gid  = lane >> 2;
+    const int tig  = lane & 3;
+
+    float acc[2][4];
+    #pragma unroll
+    for (int h = 0; h < 2; ++h)
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) acc[h][r] = 0.f;
+
+    const int G   = K >> 5;
+    const int gs0 = (sp * G) / nsplit;
+    const int gs1 = ((sp + 1) * G) / nsplit;
+    const int ng  = gs1 - gs0;
+    const int g0  = gs0 + (ks * ng) / KS;
+    const int g1  = gs0 + ((ks + 1) * ng) / KS;
+
+    const int ta = min(gid, N - 1);
+    const int tb = (N > 8) ? min(gid + 8, N - 1) : 0;
+    const uint16_t* X  = reinterpret_cast<const uint16_t*>(X_bf);
+    const uint16_t* xa = X + (size_t)ta * K + 8 * tig;
+    const uint16_t* xb = X + (size_t)tb * K + 8 * tig;
+    const int e0 = __ldg(esc_off + tile);
+    const int e1 = __ldg(esc_off + tile + 1);
+    const uint8_t* wt = W12 + (size_t)tile * G * 768;
+
+    int g = g0;
+    for (; g + 2 <= g1; g += 2) {
+        uint4 sm[2];
+        uint2 en[2];
+        #pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const uint8_t* bg = wt + (size_t)(g + u) * 768;
+            sm[u] = bf12_ldw4(bg + lane * 16);
+            en[u] = bf12_ldw2(bg + 512 + lane * 8);
+        }
+        #pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const uint4 a = bf12_lda4(xa + (g + u) * 32);
+            const uint4 b = (N > 8) ? bf12_lda4(xb + (g + u) * 32) : a;
+            const uint32_t kb = ((uint32_t)(g + u) << 9) | ((uint32_t)lane << 3);
+            const uint4 b0 = bf12_dec8(make_uint2(sm[u].x, sm[u].y), en[u].x, eb, esc_kv, e0, e1, kb);
+            const uint4 b1 = bf12_dec8(make_uint2(sm[u].z, sm[u].w), en[u].y, eb, esc_kv, e0, e1, kb | 256u);
+            bf12_mma_group(acc[0], a, b, b0);
+            bf12_mma_group(acc[1], a, b, b1);
+        }
+    }
+    for (; g < g1; ++g) {
+        const uint8_t* bg = wt + (size_t)g * 768;
+        const uint4 sm = bf12_ldw4(bg + lane * 16);
+        const uint2 en = bf12_ldw2(bg + 512 + lane * 8);
+        const uint4 a  = bf12_lda4(xa + g * 32);
+        const uint4 b  = (N > 8) ? bf12_lda4(xb + g * 32) : a;
+        const uint32_t kb = ((uint32_t)g << 9) | ((uint32_t)lane << 3);
+        const uint4 b0 = bf12_dec8(make_uint2(sm.x, sm.y), en.x, eb, esc_kv, e0, e1, kb);
+        const uint4 b1 = bf12_dec8(make_uint2(sm.z, sm.w), en.y, eb, esc_kv, e0, e1, kb | 256u);
+        bf12_mma_group(acc[0], a, b, b0);
+        bf12_mma_group(acc[1], a, b, b1);
+    }
+
+    #pragma unroll
+    for (int h = 0; h < 2; ++h)
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) red[ks][h * 4 + r][lane] = acc[h][r];
+    __syncthreads();
+
+    float* dst = P + ((size_t)tile * (size_t)nsplit + (size_t)sp) * 256ull;
+    #pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        const int out_idx = threadIdx.x + pass * 128;
+        const int l = out_idx & 31;
+        const int v = out_idx >> 5;
+        const float s = ((red[0][v][l] + red[1][v][l]) + red[2][v][l]) + red[3][v][l];
+        dst[out_idx] = s;
+    }
+}
+
+template <bool OUT_F32>
+__device__ __forceinline__ void gemm_bf12_splitk_reduce_body(
+    void* __restrict__ C_raw,
+    const float* __restrict__ P,
+    int M, int N, int nsplit
+) {
+    const int tile = (int)blockIdx.x;
+    const int tid  = (int)threadIdx.x;
+    const float* src = P + (size_t)tile * (size_t)nsplit * 256ull + tid;
+    float sum = 0.0f;
+    for (int sp = 0; sp < nsplit; ++sp) sum += src[(size_t)sp * 256ull];
+
+    const int l   = tid & 31;
+    const int v   = tid >> 5;
+    const int h   = v >> 2;
+    const int r   = v & 3;
+    const int gid = l >> 2;
+    const int tig = l & 3;
+    const int row = gid + ((r >= 2) ? 8 : 0);
+    const int col = tile * 16 + 8 * h + 2 * tig + (r & 1);
+    if (row < N && col < M) {
+        if (OUT_F32) {
+            reinterpret_cast<float*>(C_raw)[(size_t)row * M + col] = sum;
+        } else {
+            reinterpret_cast<__nv_bfloat16*>(C_raw)[(size_t)row * M + col] = f2b(sum);
+        }
+    }
+}
+
+extern "C" __global__ void gemm_bf12_splitk_reduce_b(
+    __nv_bfloat16* __restrict__ C,
+    const float* __restrict__ P,
+    int M, int N, int nsplit
+) {
+    gemm_bf12_splitk_reduce_body<false>(C, P, M, N, nsplit);
+}
+
+extern "C" __global__ void gemm_bf12_splitk_reduce_f32_b(
+    float* __restrict__ C,
+    const float* __restrict__ P,
+    int M, int N, int nsplit
+) {
+    gemm_bf12_splitk_reduce_body<true>(C, P, M, N, nsplit);
+}
+
+// Single-weight-read split-K `bf12` GEMM for concurrent batches `N = 17..=32` (3A):
+// Decodes `W12` + escape table ONCE across both 16-column halves (`cg = 0, 1`), eliminating 2x
+// redundant DRAM weight reads while keeping the exact same fixed-order K split & warp reduce.
+// Grid: (ntiles, nsplit, 1), Block: (128, 1, 1) -> 1 tile, KS=4.
+extern "C" __global__ __launch_bounds__(128, 4) void gemm_bf12_splitk_n32_b(
+    float* __restrict__ P,
+    const uint8_t* __restrict__ W12,
+    const int* __restrict__ esc_off,
+    const uint64_t* __restrict__ esc_kv,
+    uint32_t eb,
+    const __nv_bfloat16* __restrict__ X_bf,
+    int K, int N, int ntiles, int nsplit
+) {
+    constexpr int KS = 4;
+    __shared__ float red[KS][8][32];
+
+    const int tile = (int)blockIdx.x;
+    const int sp   = (int)blockIdx.y;
+    if (tile >= ntiles || sp >= nsplit || N <= 0) return;
+
+    const int ks   = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int gid  = lane >> 2;
+    const int tig  = lane & 3;
+
+    float acc[2][2][4];
+    #pragma unroll
+    for (int cg = 0; cg < 2; ++cg)
+        #pragma unroll
+        for (int h = 0; h < 2; ++h)
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) acc[cg][h][r] = 0.f;
+
+    const int G   = K >> 5;
+    const int gs0 = (sp * G) / nsplit;
+    const int gs1 = ((sp + 1) * G) / nsplit;
+    const int ng  = gs1 - gs0;
+    const int g0  = gs0 + (ks * ng) / KS;
+    const int g1  = gs0 + ((ks + 1) * ng) / KS;
+
+    const uint16_t* X = reinterpret_cast<const uint16_t*>(X_bf);
+    const int e0 = __ldg(esc_off + tile);
+    const int e1 = __ldg(esc_off + tile + 1);
+    const uint8_t* wt = W12 + (size_t)tile * G * 768;
+
+    const int b_rem0 = min(16, N);
+    const int b_rem1 = max(0, min(16, N - 16));
+    const int ta0 = min(gid, b_rem0 - 1);
+    const int tb0 = (b_rem0 > 8) ? min(gid + 8, b_rem0 - 1) : 0;
+    const int ta1 = 16 + min(gid, max(1, b_rem1) - 1);
+    const int tb1 = 16 + ((b_rem1 > 8) ? min(gid + 8, b_rem1 - 1) : 0);
+
+    for (int g = g0; g < g1; ++g) {
+        const uint8_t* bg = wt + (size_t)g * 768;
+        const uint4 sm = bf12_ldw4(bg + lane * 16);
+        const uint2 en = bf12_ldw2(bg + 512 + lane * 8);
+        const uint32_t kb = ((uint32_t)g << 9) | ((uint32_t)lane << 3);
+        const uint4 b0 = bf12_dec8(make_uint2(sm.x, sm.y), en.x, eb, esc_kv, e0, e1, kb);
+        const uint4 b1 = bf12_dec8(make_uint2(sm.z, sm.w), en.y, eb, esc_kv, e0, e1, kb | 256u);
+        const size_t k_off = (size_t)g * 32 + 8 * tig;
+        {
+            const uint4 a = bf12_lda4(X + (size_t)ta0 * K + k_off);
+            const uint4 b = (b_rem0 > 8) ? bf12_lda4(X + (size_t)tb0 * K + k_off) : a;
+            bf12_mma_group(acc[0][0], a, b, b0);
+            bf12_mma_group(acc[0][1], a, b, b1);
+        }
+        if (b_rem1 > 0) {
+            const uint4 a = bf12_lda4(X + (size_t)ta1 * K + k_off);
+            const uint4 b = (b_rem1 > 8) ? bf12_lda4(X + (size_t)tb1 * K + k_off) : a;
+            bf12_mma_group(acc[1][0], a, b, b0);
+            bf12_mma_group(acc[1][1], a, b, b1);
+        }
+    }
+
+    #pragma unroll
+    for (int cg = 0; cg < 2; ++cg) {
+        if (cg > 0) __syncthreads();
+        #pragma unroll
+        for (int h = 0; h < 2; ++h)
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) red[ks][h * 4 + r][lane] = acc[cg][h][r];
+        __syncthreads();
+        float* dst = P + (((size_t)tile * (size_t)nsplit + (size_t)sp) * 2ull + (size_t)cg) * 256ull;
+        #pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int out_idx = threadIdx.x + pass * 128;
+            const int l = out_idx & 31;
+            const int v = out_idx >> 5;
+            dst[out_idx] = ((red[0][v][l] + red[1][v][l]) + red[2][v][l]) + red[3][v][l];
+        }
+    }
+}
+
+template <bool OUT_F32>
+__device__ __forceinline__ void gemm_bf12_splitk_reduce_n32_body(
+    void* __restrict__ C_raw,
+    const float* __restrict__ P,
+    int M, int N, int nsplit
+) {
+    const int tile = (int)blockIdx.x;
+    const int cg   = (int)blockIdx.y;
+    const int tid  = (int)threadIdx.x;
+    const int b_base = cg * 16;
+    const int b_rem  = min(16, N - b_base);
+    if (b_rem <= 0) return;
+    const float* src = P + ((size_t)tile * (size_t)nsplit * 2ull + (size_t)cg) * 256ull + tid;
+    float sum = 0.0f;
+    for (int sp = 0; sp < nsplit; ++sp) sum += src[(size_t)sp * 512ull];
+
+    const int l   = tid & 31;
+    const int v   = tid >> 5;
+    const int h   = v >> 2;
+    const int r   = v & 3;
+    const int gid = l >> 2;
+    const int tig = l & 3;
+    const int row = gid + ((r >= 2) ? 8 : 0);
+    const int col = tile * 16 + 8 * h + 2 * tig + (r & 1);
+    if (row < b_rem && col < M) {
+        if (OUT_F32) {
+            reinterpret_cast<float*>(C_raw)[(size_t)(b_base + row) * M + col] = sum;
+        } else {
+            reinterpret_cast<__nv_bfloat16*>(C_raw)[(size_t)(b_base + row) * M + col] = f2b(sum);
+        }
+    }
+}
+
+extern "C" __global__ void gemm_bf12_splitk_reduce_n32_b(
+    __nv_bfloat16* __restrict__ C, const float* __restrict__ P, int M, int N, int nsplit
+) {
+    gemm_bf12_splitk_reduce_n32_body<false>(C, P, M, N, nsplit);
+}
+
+extern "C" __global__ void gemm_bf12_splitk_reduce_f32_n32_b(
+    float* __restrict__ C, const float* __restrict__ P, int M, int N, int nsplit
+) {
+    gemm_bf12_splitk_reduce_n32_body<true>(C, P, M, N, nsplit);
+}
+
+// =============================================================================
+// 1c. Fused `bf12` Hyper-Connection Down-Reduce + SiLU/hc + 4-Stream Parallel Up + Mix (2A)
+//     Replaces 4 sequential launches per HC site (`gemm_bf12_splitk_reduce_b(down)` + `silu_div_b`
+//     + `gemm_bf12_b(up)` + `hc_mix_b`, 320 -> 80 launches/tok) and eliminates all `dd`/`uu` DRAM
+//     traffic. Fixed K-split (2 warps/stream x 4 streams in parallel) + fixed stream-sum order
+//     -> 0.0000000 batch-invariant across N=1..=16, 0 .local spills.
+//     Grid: (h / 16, 1, 1), Block: (256, 1, 1), Dyn SMEM: N * lr * 2 bytes (<= 8 KiB for lr=256).
+//     Requires hc == 4, h % 16 == 0, lr % 32 == 0, 1 <= N <= 16.
+// =============================================================================
+extern "C" __global__ __launch_bounds__(256, 4) void hc_up_mix_bf12_b(
+    __nv_bfloat16* __restrict__ x_out,
+    const uint8_t* __restrict__ W12_up,
+    const int* __restrict__ esc_off_up,
+    const uint64_t* __restrict__ esc_kv_up,
+    uint32_t eb_up,
+    const __nv_bfloat16* __restrict__ hn,
+    const float* __restrict__ P_down,
+    int h, int lr, int N, int nsplit_down
+) {
+    extern __shared__ uint16_t dd_sh[];
+    __shared__ float red[4][2][8][32];
+
+    const int tid  = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int mt_h = (int)blockIdx.x;
+    const int h_tiles = h >> 4;
+    const int lr_tiles = lr >> 4;
+    const size_t rw = (size_t)h * 4ull;
+
+    // 1) Fixed-order split-K reduce of `P_down[lr_tiles, nsplit_down, 256]` + bf16 boundary + silu(v / 4) -> dd_sh[N, lr].
+    // All 256 threads cooperate across `N * lr` elements (16x less serial latency at N=1 than looping `lr_tiles` per thread).
+    for (int idx = tid; idx < N * lr; idx += 256) {
+        const int row_n = idx / lr;
+        const int col_k = idx % lr;
+        const int t = col_k >> 4;
+        const int col_in_tile = col_k & 15;
+        const int hs = col_in_tile >> 3;
+        const int tig = (col_in_tile >> 1) & 3;
+        const int r = ((row_n >> 3) << 1) | (col_in_tile & 1);
+        const int gid = row_n & 7;
+        const int tid_p = (((hs << 2) | r) << 5) | ((gid << 2) | tig);
+        const float* src = P_down + (size_t)t * (size_t)nsplit_down * 256ull + tid_p;
+        float sum = 0.0f;
+        for (int sp = 0; sp < nsplit_down; ++sp) sum += src[(size_t)sp * 256ull];
+        const float v_bf = b2f(f2b(sum));
+        const __nv_bfloat16 dv = f2b(silu_f(v_bf * 0.25f));
+        dd_sh[idx] = *reinterpret_cast<const uint16_t*>(&dv);
+    }
+    __syncthreads();
+
+    // 2) All 4 streams `s = 0..3` run in parallel across the 8 warps (2 warps/stream splitting G = lr/32).
+    const int s    = warp >> 1;
+    const int ks   = warp & 1;
+    const int gid  = lane >> 2;
+    const int tig  = lane & 3;
+    const int tile = s * h_tiles + mt_h;
+    const int G    = lr >> 5;
+    const int g0   = (ks * G) >> 1;
+    const int g1   = ((ks + 1) * G) >> 1;
+
+    float acc[2][4];
+    #pragma unroll
+    for (int hs = 0; hs < 2; ++hs)
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) acc[hs][r] = 0.f;
+
+    const int ta = min(gid, N - 1);
+    const int tb = (N > 8) ? min(gid + 8, N - 1) : 0;
+    const uint16_t* xa = dd_sh + ta * lr + 8 * tig;
+    const uint16_t* xb = dd_sh + tb * lr + 8 * tig;
+    const int e0 = __ldg(esc_off_up + tile);
+    const int e1 = __ldg(esc_off_up + tile + 1);
+    const uint8_t* wt = W12_up + (size_t)tile * (size_t)G * 768ull;
+
+    for (int g = g0; g < g1; ++g) {
+        const uint8_t* bg = wt + (size_t)g * 768ull;
+        const uint4 sm = bf12_ldw4(bg + lane * 16);
+        const uint2 en = bf12_ldw2(bg + 512 + lane * 8);
+        const uint4 a  = *reinterpret_cast<const uint4*>(xa + g * 32);
+        const uint4 b  = (N > 8) ? *reinterpret_cast<const uint4*>(xb + g * 32) : a;
+        const uint32_t kb = ((uint32_t)g << 9) | ((uint32_t)lane << 3);
+        const uint4 b0 = bf12_dec8(make_uint2(sm.x, sm.y), en.x, eb_up, esc_kv_up, e0, e1, kb);
+        const uint4 b1 = bf12_dec8(make_uint2(sm.z, sm.w), en.y, eb_up, esc_kv_up, e0, e1, kb | 256u);
+        bf12_mma_group(acc[0], a, b, b0);
+        bf12_mma_group(acc[1], a, b, b1);
+    }
+
+    #pragma unroll
+    for (int hs = 0; hs < 2; ++hs)
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) red[s][ks][hs * 4 + r][lane] = acc[hs][r];
+    __syncthreads();
+
+    // 3) All 256 threads compute one (row_n, col_i) of the 16x16 output tile: fixed s=0..3 sigmoid-mix.
+    const int l   = tid & 31;
+    const int v   = tid >> 5;
+    const int hs  = v >> 2;
+    const int r   = v & 3;
+    const int row_n = (l >> 2) + ((r >= 2) ? 8 : 0);
+    const int col_i = mt_h * 16 + 8 * hs + 2 * (l & 3) + (r & 1);
+    if (row_n < N && col_i < h) {
+        float mix_acc = 0.0f;
+        const __nv_bfloat16* hn_row = hn + (size_t)row_n * rw + col_i;
+        #pragma unroll
+        for (int ss = 0; ss < 4; ++ss) {
+            const float u_bf = b2f(f2b(red[ss][0][v][l] + red[ss][1][v][l]));
+            const float gate = 1.0f / (1.0f + __expf(-u_bf));
+            mix_acc += gate * b2f(hn_row[(size_t)ss * (size_t)h]);
+        }
+        x_out[(size_t)row_n * (size_t)h + col_i] = f2b(mix_acc * 0.25f);
+    }
+}
+
+// Single-weight-read wide-N `bf12` GEMM (`N = 17..=64` forest verify):
+// Decodes `W12` + escape table ONCE per 32-K group across `NB16` 16-column groups (`NB16=2` -> 32 cols,
+// `NB16=4` -> 64 cols), eliminating 2x-4x redundant DRAM weight reads on Gold BF12 lm_head/dense.
+// 0-ULP bit-identical to `gemm_bf12_b` at N=1.
+template <bool OUT_F32, int NB16>
+__device__ __forceinline__ void gemm_bf12_wide_body(
+    void* __restrict__ C_raw,
+    const uint8_t* __restrict__ W12,
+    const int* __restrict__ esc_off,
+    const uint64_t* __restrict__ esc_kv,
+    uint32_t eb,
+    const __nv_bfloat16* __restrict__ X_bf,
+    int M, int K, int N, int ntiles
+) {
+    constexpr int KS = 4;
+    constexpr int TPB = 2;
+    __shared__ float red[8][32][8];
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int gid  = lane >> 2;
+    const int tig  = lane & 3;
+    const int tl   = warp / KS;
+    const int ks   = warp % KS;
+    const int tile = blockIdx.x * TPB + tl;
+    const bool live = tile < ntiles;
+
+    float acc[NB16][2][4];
+    #pragma unroll
+    for (int cg = 0; cg < NB16; ++cg)
+        #pragma unroll
+        for (int h = 0; h < 2; ++h)
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) acc[cg][h][r] = 0.f;
+
+    if (live) {
+        const int G  = K >> 5;
+        const int g0 = (ks * G) / KS;
+        const int g1 = ((ks + 1) * G) / KS;
+        const uint16_t* X = reinterpret_cast<const uint16_t*>(X_bf);
+        const int e0 = __ldg(esc_off + tile);
+        const int e1 = __ldg(esc_off + tile + 1);
+        const uint8_t* wt = W12 + (size_t)tile * G * 768;
+
+        for (int g = g0; g < g1; ++g) {
+            const uint8_t* bg = wt + (size_t)g * 768;
+            const uint4 sm = bf12_ldw4(bg + lane * 16);
+            const uint2 en = bf12_ldw2(bg + 512 + lane * 8);
+            const uint32_t kb = ((uint32_t)g << 9) | ((uint32_t)lane << 3);
+            const uint4 b0 = bf12_dec8(make_uint2(sm.x, sm.y), en.x, eb, esc_kv, e0, e1, kb);
+            const uint4 b1 = bf12_dec8(make_uint2(sm.z, sm.w), en.y, eb, esc_kv, e0, e1, kb | 256u);
+            const size_t k_off = (size_t)g * 32 + 8 * tig;
+
+            #pragma unroll
+            for (int cg = 0; cg < NB16; ++cg) {
+                const int b_base = cg * 16;
+                const int b_rem  = N - b_base;
+                if (b_rem <= 0) continue;
+                const int ta = b_base + min(gid, min(16, b_rem) - 1);
+                const int tb = b_base + ((b_rem > 8) ? min(gid + 8, min(16, b_rem) - 1) : 0);
+                const uint4 a = bf12_lda4(X + (size_t)ta * K + k_off);
+                const uint4 b = (b_rem > 8) ? bf12_lda4(X + (size_t)tb * K + k_off) : a;
+                bf12_mma_group(acc[cg][0], a, b, b0);
+                bf12_mma_group(acc[cg][1], a, b, b1);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int cg = 0; cg < NB16; ++cg) {
+        if (cg > 0) __syncthreads();
+        #pragma unroll
+        for (int h = 0; h < 2; ++h)
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) red[warp][lane][h * 4 + r] = acc[cg][h][r];
+        __syncthreads();
+
+        const int b_base = cg * 16;
+        const int b_rem  = min(16, N - b_base);
+        if (ks == 0 && live && b_rem > 0) {
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int col0 = tile * 16 + 8 * h + 2 * tig;
+                float s0 = red[warp][lane][h * 4 + 0];
+                float s1 = red[warp][lane][h * 4 + 1];
+                float s2 = red[warp][lane][h * 4 + 2];
+                float s3 = red[warp][lane][h * 4 + 3];
+                #pragma unroll
+                for (int j = 1; j < KS; ++j) {
+                    s0 += red[warp + j][lane][h * 4 + 0];
+                    s1 += red[warp + j][lane][h * 4 + 1];
+                    s2 += red[warp + j][lane][h * 4 + 2];
+                    s3 += red[warp + j][lane][h * 4 + 3];
+                }
+                if (OUT_F32) {
+                    float* C = reinterpret_cast<float*>(C_raw);
+                    if (gid < b_rem) {
+                        const size_t base = (size_t)(b_base + gid) * M + col0;
+                        if (col0 < M)     C[base]     = s0;
+                        if (col0 + 1 < M) C[base + 1] = s1;
+                    }
+                    if (gid + 8 < b_rem) {
+                        const size_t base = (size_t)(b_base + gid + 8) * M + col0;
+                        if (col0 < M)     C[base]     = s2;
+                        if (col0 + 1 < M) C[base + 1] = s3;
+                    }
+                } else {
+                    __nv_bfloat16* C = reinterpret_cast<__nv_bfloat16*>(C_raw);
+                    if (gid < b_rem) {
+                        const size_t base = (size_t)(b_base + gid) * M + col0;
+                        if (col0 < M)     C[base]     = f2b(s0);
+                        if (col0 + 1 < M) C[base + 1] = f2b(s1);
+                    }
+                    if (gid + 8 < b_rem) {
+                        const size_t base = (size_t)(b_base + gid + 8) * M + col0;
+                        if (col0 < M)     C[base]     = f2b(s2);
+                        if (col0 + 1 < M) C[base + 1] = f2b(s3);
+                    }
+                }
+            }
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4) void gemm_bf12_n32_b(
+    __nv_bfloat16* __restrict__ C, const uint8_t* __restrict__ W12,
+    const int* __restrict__ esc_off, const uint64_t* __restrict__ esc_kv,
+    uint32_t eb, const __nv_bfloat16* __restrict__ X, int M, int K, int N, int ntiles
+) {
+    gemm_bf12_wide_body<false, 2>(C, W12, esc_off, esc_kv, eb, X, M, K, N, ntiles);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void gemm_bf12_n64_b(
+    __nv_bfloat16* __restrict__ C, const uint8_t* __restrict__ W12,
+    const int* __restrict__ esc_off, const uint64_t* __restrict__ esc_kv,
+    uint32_t eb, const __nv_bfloat16* __restrict__ X, int M, int K, int N, int ntiles
+) {
+    gemm_bf12_wide_body<false, 4>(C, W12, esc_off, esc_kv, eb, X, M, K, N, ntiles);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void gemm_bf12_n128_b(
+    __nv_bfloat16* __restrict__ C, const uint8_t* __restrict__ W12,
+    const int* __restrict__ esc_off, const uint64_t* __restrict__ esc_kv,
+    uint32_t eb, const __nv_bfloat16* __restrict__ X, int M, int K, int N, int ntiles
+) {
+    gemm_bf12_wide_body<false, 8>(C, W12, esc_off, esc_kv, eb, X, M, K, N, ntiles);
+}
+
+extern "C" __global__ __launch_bounds__(256, 4) void gemm_bf12_f32_n32_b(
+    float* __restrict__ C, const uint8_t* __restrict__ W12,
+    const int* __restrict__ esc_off, const uint64_t* __restrict__ esc_kv,
+    uint32_t eb, const __nv_bfloat16* __restrict__ X, int M, int K, int N, int ntiles
+) {
+    gemm_bf12_wide_body<true, 2>(C, W12, esc_off, esc_kv, eb, X, M, K, N, ntiles);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void gemm_bf12_f32_n64_b(
+    float* __restrict__ C, const uint8_t* __restrict__ W12,
+    const int* __restrict__ esc_off, const uint64_t* __restrict__ esc_kv,
+    uint32_t eb, const __nv_bfloat16* __restrict__ X, int M, int K, int N, int ntiles
+) {
+    gemm_bf12_wide_body<true, 4>(C, W12, esc_off, esc_kv, eb, X, M, K, N, ntiles);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void gemm_bf12_f32_n128_b(
+    float* __restrict__ C, const uint8_t* __restrict__ W12,
+    const int* __restrict__ esc_off, const uint64_t* __restrict__ esc_kv,
+    uint32_t eb, const __nv_bfloat16* __restrict__ X, int M, int K, int N, int ntiles
+) {
+    gemm_bf12_wide_body<true, 8>(C, W12, esc_off, esc_kv, eb, X, M, K, N, ntiles);
 }
 
 // =============================================================================
@@ -319,7 +928,7 @@ extern "C" __global__ __launch_bounds__(256, 6) void dequant_bf12_tiled_b(
 //    first I/16 tiles = gate, next I/16 tiles = up).
 //    Grid: (max_tiles, ceil((I / 16) / 2), 1), Block: (256, 1, 1) -> TPB=2, KS=4.
 // =============================================================================
-extern "C" __global__ __launch_bounds__(256, 6) void moe_bf12_gu_silu_b(
+extern "C" __global__ __launch_bounds__(256, 4) void moe_bf12_gu_silu_b(
     const uint8_t* __restrict__ W12,
     const int* __restrict__ esc_off,
     const uint64_t* __restrict__ esc_kv,
@@ -480,7 +1089,7 @@ extern "C" __global__ __launch_bounds__(256, 6) void moe_bf12_gu_silu_b(
 //    Writes FP32 directly to pair_out[pair_pos[off + n] * H + r] (zero atomics!).
 //    Grid: (max_tiles, ceil((H / 16) / 2), 1), Block: (256, 1, 1) -> TPB=2, KS=4.
 // =============================================================================
-extern "C" __global__ __launch_bounds__(256, 6) void moe_bf12_down_b(
+extern "C" __global__ __launch_bounds__(256, 4) void moe_bf12_down_b(
     const uint8_t* __restrict__ W12,
     const int* __restrict__ esc_off,
     const uint64_t* __restrict__ esc_kv,

@@ -13,7 +13,7 @@ pub(super) fn qsa_mr_ctas() -> u32 {
         use cudarc::driver::sys;
         let mut dev_h: sys::CUdevice = 0;
         let mut sms: std::ffi::c_int = 0;
-        let ok = unsafe { sys::cuDeviceGet(&mut dev_h, 0) } == sys::CUresult::CUDA_SUCCESS
+        let ok = unsafe { sys::cuDeviceGet(&mut dev_h, crate::tp::ipc_cuda_device()) } == sys::CUresult::CUDA_SUCCESS
             && unsafe { sys::cuDeviceGetAttribute(&mut sms,
                    sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev_h) }
                == sys::CUresult::CUDA_SUCCESS;

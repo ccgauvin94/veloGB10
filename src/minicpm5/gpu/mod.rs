@@ -72,19 +72,24 @@ pub const FNS: &[&str] = &[
     "mc5_nvfp4_b32_wide",
     // 30_attn_sealkv.cuh
     "mc5_qkv_split_rope_kv_bf16",
+    "mc5_qkv_split_rope_kv_nvfp4",
     "mc5_qkv_split_rope_kv_sealkv",
     "mc5_sealkv_seal_blocks_k4v2",
     "mc5_sealkv_seal_blocks_k2v2",
     "mc5_attn_combine_gated",
     "mc5_attn_gqa_tc_bf16",
     "mc5_attn_fa2_tc_bf16",
+    "mc5_attn_gqa_tc_nvfp4",
+    "mc5_attn_fa2_tc_nvfp4",
     "mc5_attn_gqa_tc_sealkv_k4v2",
     "mc5_attn_fa2_tc_sealkv_k4v2",
     "mc5_attn_gqa_tc_sealkv_k2v2",
     "mc5_attn_fa2_tc_sealkv_k2v2",
     "mc5_sealkv_dequant_rot_k4v2",
     "mc5_sealkv_dequant_rot_k2v2",
+    "mc5_nvfp4_dequant_to_bf16",
     "mc5_attn_prefill_gqa_tc_bf16",
+    "mc5_attn_prefill_gqa_tc_headmajor",
     "mc5_attn_prefill_gqa_tc_sealkv_rot",
     "mc5_attn_dec_bf16",
     "mc5_kv_relocate_slots",
@@ -107,6 +112,8 @@ pub const FNS: &[&str] = &[
     "mc5_tfq5_gu_epilogue_fp8",
     "mc5_tfq5_down_wide_fp8",
     "mc5_tfq5_down_wide_fp8_q1615",
+    "mc5_tfq5_tier_doorbell",
+    "mc5_tfq5_tier_prefetch",
     "mc5_bf16_moe_gu_swiglu",
     "mc5_bf16_moe_down",
     // 50_dwarp.cuh
@@ -125,6 +132,7 @@ pub const FNS: &[&str] = &[
     "mc5_vp_argmax_row",
     "mc5_vp_top_s_extract_batch",
     "mc5_dwarp_top_s_extract",
+    "minicpm5_apply_schema_mask",
 ];
 
 #[derive(Default)]
@@ -173,6 +181,8 @@ impl KArgs {
 }
 
 pub struct MiniCpm5Kernels {
+    /// Keeps the primary CUDA context alive for the lifetime of `static GLOBAL`.
+    _dev: Arc<CudaDevice>,
     ctx: sys::CUcontext,
     _module: sys::CUmodule,
     funcs: HashMap<&'static str, sys::CUfunction>,
@@ -231,7 +241,17 @@ impl MiniCpm5Kernels {
             ensure!(sys::cuEventCreate(&mut ev_side, sys::CUevent_flags::CU_EVENT_DISABLE_TIMING as u32) == sys::CUresult::CUDA_SUCCESS, "cuEventCreate side");
         }
 
-        let me = Self { ctx, _module: module, funcs, stream, side_stream, ev_tap, ev_side, pdl: true };
+        let me = Self {
+            _dev: dev.clone(),
+            ctx,
+            _module: module,
+            funcs,
+            stream,
+            side_stream,
+            ev_tap,
+            ev_side,
+            pdl: true,
+        };
 
         // Handshake KERNEL_BUILD_ID (guards against stale PTX!)
         let d_id: CudaSlice<u64> = dev.alloc_zeros(1)?;
@@ -302,11 +322,13 @@ impl MiniCpm5Kernels {
         self.launch_on(self.stream, name, grid, block, smem, args)
     }
 
+    #[track_caller]
     pub fn sync(&self) -> Result<()> {
         self.bind_ctx()?;
         crate::host_wait::stream_wait(self.stream).map_err(|e| anyhow!("mc5 stream_wait: {e}"))
     }
 
+    #[track_caller]
     pub fn sync_side(&self) -> Result<()> {
         self.bind_ctx()?;
         crate::host_wait::stream_wait(self.side_stream).map_err(|e| anyhow!("mc5 side stream_wait: {e}"))
@@ -343,16 +365,30 @@ impl MiniCpm5Kernels {
         Ok(())
     }
 
-    pub fn dtoh_sync<T: Default + Clone>(&self, src: u64, n: usize) -> Result<Vec<T>> {
-        self.sync()?;
+    /// Stream-ordered DtoH readback AFTER `self.sync()` has already drained `self.stream`
+    /// via `host_wait::stream_wait` (avoids legacy NULL-stream cross-stream barriers and
+    /// prevents consecutive readbacks from recording 0-us waits in `host_wait::SITES`).
+    pub fn dtoh_after_sync<T: Default + Clone>(&self, src: u64, n: usize) -> Result<Vec<T>> {
         let mut out = vec![T::default(); n];
         if n > 0 {
+            self.bind_ctx()?;
             let r = unsafe {
-                sys::cuMemcpyDtoH_v2(out.as_mut_ptr() as *mut c_void, src, n * std::mem::size_of::<T>())
+                sys::cuMemcpyDtoHAsync_v2(
+                    out.as_mut_ptr() as *mut c_void,
+                    src,
+                    n * std::mem::size_of::<T>(),
+                    self.stream,
+                )
             };
-            ensure!(r == sys::CUresult::CUDA_SUCCESS, "mc5 dtoh_sync: {r:?}");
+            ensure!(r == sys::CUresult::CUDA_SUCCESS, "mc5 dtoh_after_sync: {r:?}");
         }
         Ok(out)
+    }
+
+    #[track_caller]
+    pub fn dtoh_sync<T: Default + Clone>(&self, src: u64, n: usize) -> Result<Vec<T>> {
+        self.sync()?;
+        self.dtoh_after_sync(src, n)
     }
 
     pub fn memset_async(&self, dst: u64, bytes: usize) -> Result<()> {

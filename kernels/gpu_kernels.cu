@@ -1572,6 +1572,7 @@ extern "C" __global__ void __launch_bounds__(256) dwarp_conf_head_b(
     __shared__ float sh_d[256];
     __shared__ float sh_s[16];
     __shared__ float sh_out[64];
+    __shared__ __nv_bfloat16 sh_fp[2048];
 
     if (tid < R) {
         const float pv = __bfloat162float(pred_cb[(long long)prev_tok * R + tid]);
@@ -1584,23 +1585,93 @@ extern "C" __global__ void __launch_bounds__(256) dwarp_conf_head_b(
     if (tid < 16) {
         sh_s[tid] = __bfloat162float(s16[tid]);
     }
+    const __nv_bfloat16* fp = fin_pred + (long long)j * hidden;
+    const bool fp_cached = (hidden <= 2048 && (hidden & 7) == 0);
+    if (fp_cached) {
+        const int h_u4 = hidden >> 3;
+        const uint4* fp8 = reinterpret_cast<const uint4*>(fp);
+        uint4* sfp8 = reinterpret_cast<uint4*>(sh_fp);
+        for (int i = tid; i < h_u4; i += 256) {
+            sfp8[i] = fp8[i];
+        }
+    }
     __syncthreads();
 
     const int in_dim = hidden + R + DR + 16;
-    const __nv_bfloat16* fp = fin_pred + (long long)j * hidden;
+    const bool vec_aligned = fp_cached && ((in_dim & 7) == 0);
     for (int r = warp; r < 64; r += 8) {
         const __nv_bfloat16* wrow = fc1_w + (long long)r * in_dim;
         float acc = 0.0f;
-        for (int d = lane; d < hidden; d += 32) {
-            acc += __bfloat162float(wrow[d]) * __bfloat162float(fp[d]);
+        if (vec_aligned) {
+            const int h_u4 = hidden >> 3;
+            const uint4* w8 = reinterpret_cast<const uint4*>(wrow);
+            const uint4* f8 = reinterpret_cast<const uint4*>(sh_fp);
+            for (int d = lane; d < h_u4; d += 32) {
+                const uint4 wv = __ldg(w8 + d);
+                const uint4 fv = f8[d];
+                const __nv_bfloat162 w0 = *reinterpret_cast<const __nv_bfloat162*>(&wv.x);
+                const __nv_bfloat162 w1 = *reinterpret_cast<const __nv_bfloat162*>(&wv.y);
+                const __nv_bfloat162 w2 = *reinterpret_cast<const __nv_bfloat162*>(&wv.z);
+                const __nv_bfloat162 w3 = *reinterpret_cast<const __nv_bfloat162*>(&wv.w);
+                const __nv_bfloat162 f0 = *reinterpret_cast<const __nv_bfloat162*>(&fv.x);
+                const __nv_bfloat162 f1 = *reinterpret_cast<const __nv_bfloat162*>(&fv.y);
+                const __nv_bfloat162 f2 = *reinterpret_cast<const __nv_bfloat162*>(&fv.z);
+                const __nv_bfloat162 f3 = *reinterpret_cast<const __nv_bfloat162*>(&fv.w);
+                acc += __bfloat162float(w0.x) * __bfloat162float(f0.x)
+                     + __bfloat162float(w0.y) * __bfloat162float(f0.y)
+                     + __bfloat162float(w1.x) * __bfloat162float(f1.x)
+                     + __bfloat162float(w1.y) * __bfloat162float(f1.y)
+                     + __bfloat162float(w2.x) * __bfloat162float(f2.x)
+                     + __bfloat162float(w2.y) * __bfloat162float(f2.y)
+                     + __bfloat162float(w3.x) * __bfloat162float(f3.x)
+                     + __bfloat162float(w3.y) * __bfloat162float(f3.y);
+            }
+        } else {
+            for (int d = lane; d < hidden; d += 32) {
+                acc += __bfloat162float(wrow[d]) * __bfloat162float(fp[d]);
+            }
         }
         const __nv_bfloat16* wa = wrow + hidden;
-        for (int d = lane; d < R; d += 32) {
-            acc += __bfloat162float(wa[d]) * sh_a[d];
+        if (vec_aligned && (R & 7) == 0) {
+            const int r_u4 = R >> 3;
+            const uint4* wa8 = reinterpret_cast<const uint4*>(wa);
+            for (int d = lane; d < r_u4; d += 32) {
+                const uint4 wv = __ldg(wa8 + d);
+                const int b0 = d << 3;
+                const __nv_bfloat162 w0 = *reinterpret_cast<const __nv_bfloat162*>(&wv.x);
+                const __nv_bfloat162 w1 = *reinterpret_cast<const __nv_bfloat162*>(&wv.y);
+                const __nv_bfloat162 w2 = *reinterpret_cast<const __nv_bfloat162*>(&wv.z);
+                const __nv_bfloat162 w3 = *reinterpret_cast<const __nv_bfloat162*>(&wv.w);
+                acc += __bfloat162float(w0.x) * sh_a[b0 + 0] + __bfloat162float(w0.y) * sh_a[b0 + 1]
+                     + __bfloat162float(w1.x) * sh_a[b0 + 2] + __bfloat162float(w1.y) * sh_a[b0 + 3]
+                     + __bfloat162float(w2.x) * sh_a[b0 + 4] + __bfloat162float(w2.y) * sh_a[b0 + 5]
+                     + __bfloat162float(w3.x) * sh_a[b0 + 6] + __bfloat162float(w3.y) * sh_a[b0 + 7];
+            }
+        } else {
+            for (int d = lane; d < R; d += 32) {
+                acc += __bfloat162float(wa[d]) * sh_a[d];
+            }
         }
         const __nv_bfloat16* wd = wa + R;
-        for (int d = lane; d < DR; d += 32) {
-            acc += __bfloat162float(wd[d]) * sh_d[d];
+        if (vec_aligned && (DR & 7) == 0) {
+            const int dr_u4 = DR >> 3;
+            const uint4* wd8 = reinterpret_cast<const uint4*>(wd);
+            for (int d = lane; d < dr_u4; d += 32) {
+                const uint4 wv = __ldg(wd8 + d);
+                const int b0 = d << 3;
+                const __nv_bfloat162 w0 = *reinterpret_cast<const __nv_bfloat162*>(&wv.x);
+                const __nv_bfloat162 w1 = *reinterpret_cast<const __nv_bfloat162*>(&wv.y);
+                const __nv_bfloat162 w2 = *reinterpret_cast<const __nv_bfloat162*>(&wv.z);
+                const __nv_bfloat162 w3 = *reinterpret_cast<const __nv_bfloat162*>(&wv.w);
+                acc += __bfloat162float(w0.x) * sh_d[b0 + 0] + __bfloat162float(w0.y) * sh_d[b0 + 1]
+                     + __bfloat162float(w1.x) * sh_d[b0 + 2] + __bfloat162float(w1.y) * sh_d[b0 + 3]
+                     + __bfloat162float(w2.x) * sh_d[b0 + 4] + __bfloat162float(w2.y) * sh_d[b0 + 5]
+                     + __bfloat162float(w3.x) * sh_d[b0 + 6] + __bfloat162float(w3.y) * sh_d[b0 + 7];
+            }
+        } else {
+            for (int d = lane; d < DR; d += 32) {
+                acc += __bfloat162float(wd[d]) * sh_d[d];
+            }
         }
         if (lane < 16) {
             acc += __bfloat162float(wd[DR + lane]) * sh_s[lane];
@@ -1809,6 +1880,20 @@ extern "C" __global__ void __launch_bounds__(256) top64_pack_local_b(
     df2_radix_top64_sh(lg, v_local, v_off, cands, hist, sub_hist, sh_wcnt, sh_meta);
     const int tid = threadIdx.x;
     if (tid < TOP64_K) out_packed[(long long)row * TOP64_K + tid] = cands[tid];
+}
+
+// 2B: Pack local Screen2Bit top-K `(in_vals, in_ids)` with rank offset `v_off` into the
+// exact descending-u64 format consumed by `df2_merge_top64_b` / `df2_merge_top16_b`.
+extern "C" __global__ void __launch_bounds__(256) df2_pack_local_topk_b(
+    unsigned long long* __restrict__ out_packed,
+    const float* __restrict__ in_vals,
+    const unsigned* __restrict__ in_ids,
+    unsigned v_off, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const __nv_bfloat16 bf = __float2bfloat16_rn(in_vals[i]);
+    const unsigned ok = df2_okey16_canon(*reinterpret_cast<const unsigned short*>(&bf));
+    out_packed[i] = df2_pack_key(ok, v_off + in_ids[i]);
 }
 
 extern "C" __global__ void __launch_bounds__(256) df2_merge_top64_b(
@@ -2817,5 +2902,1513 @@ extern "C" __global__ void __launch_bounds__(256) df2_sel_walk64_packed_b(
         __syncthreads();
         prev = sh_prev;
         __syncthreads();
+    }
+}
+
+// =========================================================================
+// B-Tier #21: BudgetSpec (arXiv:2612.17739) Ragged Per-Lane L_r + Packed
+// Sparse Drafting Kernels (C=2..32, T=0 and T>0 Real-Q Leviathan lossless).
+//   - `col_lane_sub[b]` = (lane << 16) | sub  (sub == 0 anchor, 1..=L_r MASK)
+//   - `lane_m_pack[l]`  = (m_off << 16) | ell_l (ell_l == 0 skips LM-head/walk!)
+//   - `mask_lane_j[m]`  = (lane << 16) | j
+// Zero .local spills across all 7 ragged kernels; CUDA-graphed by (p, eff_b, total_m, any_carry).
+// =========================================================================
+
+extern "C" __global__ void __launch_bounds__(256) dwarp_block_in_ragged_b(
+    __nv_bfloat16* __restrict__ h,
+    const __nv_bfloat16* __restrict__ carry_emb,
+    const __nv_bfloat16* __restrict__ edit_proj_out,
+    const __nv_bfloat16* __restrict__ edit_gate_tanh,
+    const __nv_bfloat16* __restrict__ slot_pos_embed,
+    const __nv_bfloat16* __restrict__ samp_h_lanes,
+    const __nv_bfloat16* __restrict__ mask_ovr,
+    const int* __restrict__ is_carry,
+    const int* __restrict__ col_lane_sub,
+    int hidden, int eff_block) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= hidden * eff_block) return;
+    const int b = idx / hidden;
+    const int d = idx - b * hidden;
+    const unsigned packed = (unsigned)col_lane_sub[b];
+    const int lane = (int)(packed >> 16);
+    const int sub  = (int)(packed & 0xFFFFu);
+    __nv_bfloat16 hv = (sub >= 1 && mask_ovr) ? mask_ovr[d] : h[idx];
+    const int ic = is_carry ? is_carry[b] : 0;
+    if (ic == 1) {
+        const float hvf = __bfloat162float(hv);
+        const float cef = __bfloat162float(carry_emb[idx]);
+        const float gf  = __bfloat162float(edit_gate_tanh[d]);
+        const float epf = __bfloat162float(edit_proj_out[idx]);
+        const float diff = __bfloat162float(__float2bfloat16(cef - hvf));
+        const float term = __bfloat162float(__float2bfloat16(gf * diff));
+        const float b1   = __bfloat162float(__float2bfloat16(hvf + term));
+        hv = __float2bfloat16(b1 + epf);
+    }
+    hv = __float2bfloat16(__bfloat162float(hv) + __bfloat162float(slot_pos_embed[(long long)sub * hidden + d]));
+    hv = __float2bfloat16(__bfloat162float(hv) + __bfloat162float(samp_h_lanes[(long long)lane * hidden + d]));
+    h[idx] = hv;
+}
+
+extern "C" __global__ void __launch_bounds__(256) conv2_dynamic_ragged_b(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ dyn_all,
+    const __nv_bfloat16* __restrict__ base,
+    const int* __restrict__ col_lane_sub,
+    int hidden, int n, int groups, int gs,
+    int dyn_side, int dyn_stride) {
+    const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long total = (long long)n * hidden;
+    if (idx >= total) return;
+    const int r = (int)(idx / hidden);
+    const int c = (int)(idx % hidden);
+    const int g = c / gs;
+    const int sub = col_lane_sub[r] & 0xFFFF;
+    const float b0 = __bfloat162float(base[c]);
+    const float b1 = __bfloat162float(base[hidden + c]);
+    const float d0 = __bfloat162float(dyn_all[(long long)r * dyn_stride + dyn_side + g]);
+    const float d1 = __bfloat162float(dyn_all[(long long)r * dyn_stride + dyn_side + groups + g]);
+    float acc = (b0 + d0) * __bfloat162float(x[(long long)r * hidden + c]);
+    if (sub >= 1) acc += (b1 + d1) * __bfloat162float(x[(long long)(r - 1) * hidden + c]);
+    out[(long long)r * hidden + c] = __float2bfloat16(acc);
+}
+
+extern "C" __global__ void __launch_bounds__(128) gqa_attn_band_ring_ragged_b(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ q,
+    const unsigned long long* __restrict__ k_ptrs,
+    const unsigned long long* __restrict__ v_ptrs,
+    const int* __restrict__ pos,
+    const int* __restrict__ lane_nprev,
+    const int* __restrict__ col_lane_sub,
+    const int* __restrict__ lane_b_len,
+    unsigned long long ring_stride_pack,
+    int nh_packed, int window_B, float scale) {
+    const int nh  = nh_packed >> 20;
+    const int hd  = (nh_packed >> 10) & 0x3FF;
+    const int nkv = nh_packed & 0x3FF;
+    const int C_ring = (int)((ring_stride_pack >> 16) & 0xFFFF);
+    const int stride = (int)(ring_stride_pack & 0xFFFF);
+    const int causal = (window_B >> 30) & 1;
+    const int window = (window_B & DF2_WB_WMASK) >> DF2_WB_SHIFT;
+
+    extern __shared__ volatile float sm[];
+    const int b  = blockIdx.x / nh;
+    const int qh = blockIdx.x % nh;
+    const int kvh = qh / (nh / nkv);
+    const int d = threadIdx.x;
+    const unsigned packed = (unsigned)col_lane_sub[b];
+    const int lane  = (int)(packed >> 16);
+    const int sub   = (int)(packed & 0xFFFFu);
+    const int b_len = lane_b_len[lane];
+    const int C     = lane_nprev[lane];
+    const int ntot  = C + b_len;
+    const int qp    = pos[b];
+    int lo = qp - (window - 1);
+    if (lo < 0) lo = 0;
+    const int j_end = causal ? (C + sub + 1) : ntot;
+
+    volatile float* qs = sm;
+    const int scores_len = (window + b_len < ntot) ? (window + b_len) : ntot;
+    volatile float* scores = qs + hd;
+    volatile float* red = scores + scores_len;
+    qs[d] = __bfloat162float(q[(long long)b * (nh * hd) + (long long)qh * hd + d]);
+    __syncthreads();
+
+    const __nv_bfloat16* k_cache = reinterpret_cast<const __nv_bfloat16*>(k_ptrs[lane]);
+    const __nv_bfloat16* v_cache = reinterpret_cast<const __nv_bfloat16*>(v_ptrs[lane]);
+    const __nv_bfloat16* kbase = k_cache + (long long)kvh * (long long)stride * hd;
+    const __nv_bfloat16* vbase = v_cache + (long long)kvh * (long long)stride * hd;
+
+    float mx = -1e30f;
+    for (int j = lo + d; j < j_end; j += hd) {
+        const int rj = (j < C) ? (j % C_ring) : (C_ring + (j - C));
+        const __nv_bfloat16* kr = kbase + (long long)rj * hd;
+        float s = 0.f;
+        for (int dd = 0; dd < hd; ++dd) s = fmaf(qs[dd], __bfloat162float(kr[dd]), s);
+        s *= scale;
+        scores[j - lo] = s;
+        mx = fmaxf(mx, s);
+    }
+    for (int off = 16; off; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+    if ((d & 31) == 0) red[d >> 5] = mx;
+    __syncthreads();
+    if (d == 0) {
+        float v = red[0];
+        for (int w = 1; w < hd / 32; ++w) v = fmaxf(v, red[w]);
+        red[0] = v;
+    }
+    __syncthreads();
+    mx = red[0];
+
+    float l = 0.f;
+    for (int j = lo + d; j < j_end; j += hd) { const float e = expf(scores[j - lo] - mx); scores[j - lo] = e; l += e; }
+    for (int off = 16; off; off >>= 1) l += __shfl_xor_sync(0xffffffffu, l, off);
+    if ((d & 31) == 0) red[d >> 5] = l;
+    __syncthreads();
+    if (d == 0) {
+        float v = red[0];
+        for (int w = 1; w < hd / 32; ++w) v += red[w];
+        red[0] = v;
+    }
+    __syncthreads();
+    const float inv = 1.0f / red[0];
+
+    float acc = 0.f;
+    for (int j = lo; j < j_end; ++j) {
+        const int rj = (j < C) ? (j % C_ring) : (C_ring + (j - C));
+        acc = fmaf(scores[j - lo] * inv, __bfloat162float(vbase[(long long)rj * hd + d]), acc);
+    }
+    out[(long long)b * (nh * hd) + (long long)qh * hd + d] = __float2bfloat16(acc);
+}
+
+extern "C" __global__ void __launch_bounds__(256) dwarp_pack_mask_cols_ragged_b(
+    __nv_bfloat16* __restrict__ dst,
+    const __nv_bfloat16* __restrict__ src,
+    const int* __restrict__ mask_src_col,
+    int hidden, int total_m) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_m * hidden) return;
+    const int m = idx / hidden;
+    const int d = idx - m * hidden;
+    const int src_col = mask_src_col[m];
+    dst[idx] = src[(long long)src_col * hidden + d];
+}
+
+extern "C" __global__ void __launch_bounds__(32) dwarp_pair_gate_mod_ragged_b(
+    float* __restrict__ hp_f32,
+    const __nv_bfloat16* __restrict__ hp_bf16,
+    const __nv_bfloat16* __restrict__ pg_h,
+    const __nv_bfloat16* __restrict__ pg_w_d,
+    const __nv_bfloat16* __restrict__ pg_w_s,
+    const __nv_bfloat16* __restrict__ pg_bias,
+    const unsigned long long* __restrict__ d_ptrs,
+    const __nv_bfloat16* __restrict__ s16_lanes,
+    const int* __restrict__ lane_nprev,
+    const int* __restrict__ lane_m_pack,
+    int c_ring, int rank_dr) {
+    const int R  = rank_dr >> 16;
+    const int DR = rank_dr & 0xFFFF;
+    const int r  = blockIdx.x;
+    const int l_id = blockIdx.y;
+    if (r >= R) return;
+    const unsigned mp = (unsigned)lane_m_pack[l_id];
+    const int m_off = (int)(mp >> 16);
+    const int ell_l = (int)(mp & 0xFFFFu);
+    if (ell_l == 0) return;
+    const int lane = threadIdx.x;
+
+    int anchor_prev = lane_nprev[l_id] - 1;
+    if (anchor_prev < 0) anchor_prev = 0;
+    const int drow = anchor_prev % c_ring;
+    const __nv_bfloat16* dvec = reinterpret_cast<const __nv_bfloat16*>(d_ptrs[l_id]) + (long long)drow * DR;
+    const __nv_bfloat16* s16  = s16_lanes + (long long)l_id * 16;
+    const __nv_bfloat16* wd   = pg_w_d + (long long)r * DR;
+    const __nv_bfloat16* ws   = pg_w_s + (long long)r * 16;
+
+    float acc = 0.0f;
+    for (int j = lane; j < DR; j += 32) {
+        acc += __bfloat162float(wd[j]) * __bfloat162float(dvec[j]);
+    }
+    if (lane < 16) {
+        acc += __bfloat162float(ws[lane]) * __bfloat162float(s16[lane]);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    const float ds_bias = __shfl_sync(0xFFFFFFFFu, acc + __bfloat162float(pg_bias[r]), 0);
+
+    if (lane < ell_l) {
+        const long long off = (long long)(m_off + lane) * R + r;
+        const float pre  = __bfloat162float(__float2bfloat16(__bfloat162float(pg_h[off]) + ds_bias));
+        const float gate = __bfloat162float(__float2bfloat16(tanhf(pre)));
+        const float hpv  = __bfloat162float(hp_bf16[off]);
+        const float hpm  = __bfloat162float(__float2bfloat16(hpv * __bfloat162float(__float2bfloat16(1.0f + gate))));
+        hp_f32[off] = hpm;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) dwarp_conf_head_ragged_b(
+    float* __restrict__ conf_probs,
+    const __nv_bfloat16* __restrict__ fin_pred,
+    const float* __restrict__ hp_f32,
+    const __nv_bfloat16* __restrict__ pred_cb,
+    const unsigned long long* __restrict__ d_ptrs,
+    const __nv_bfloat16* __restrict__ s16_lanes,
+    const __nv_bfloat16* __restrict__ fc1_w,
+    const __nv_bfloat16* __restrict__ conf_meta,
+    const unsigned int* __restrict__ draft_toks,
+    const unsigned int* __restrict__ anchors,
+    const int* __restrict__ lane_nprev,
+    const int* __restrict__ mask_lane_j) {
+    const int m = blockIdx.x;
+    const unsigned lj = (unsigned)mask_lane_j[m];
+    const int l_id = (int)(lj >> 16);
+    const int j    = (int)(lj & 0xFFFFu);
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int* hdr = reinterpret_cast<const int*>(conf_meta + 130);
+    const int hidden = hdr[0];
+    const int R      = hdr[1];
+    const int DR     = hdr[2];
+    const int C_ring = hdr[3];
+
+    const unsigned int prev_tok = (j == 0) ? anchors[l_id] : draft_toks[m - 1];
+    int anchor_prev = lane_nprev[l_id] - 1;
+    if (anchor_prev < 0) anchor_prev = 0;
+    const int drow = anchor_prev % C_ring;
+    const __nv_bfloat16* delta_ring = reinterpret_cast<const __nv_bfloat16*>(d_ptrs[l_id]);
+    const __nv_bfloat16* s16 = s16_lanes + (long long)l_id * 16;
+
+    __shared__ float sh_a[256];
+    __shared__ float sh_d[256];
+    __shared__ float sh_s[16];
+    __shared__ float sh_out[64];
+
+    if (tid < R) {
+        const float pv = __bfloat162float(pred_cb[(long long)prev_tok * R + tid]);
+        const float hv = hp_f32[(long long)m * R + tid];
+        sh_a[tid] = __bfloat162float(__float2bfloat16(pv * hv));
+    }
+    if (tid < DR) {
+        sh_d[tid] = __bfloat162float(delta_ring[(long long)drow * DR + tid]);
+    }
+    if (tid < 16) {
+        sh_s[tid] = __bfloat162float(s16[tid]);
+    }
+    __syncthreads();
+
+    const int in_dim = hidden + R + DR + 16;
+    const __nv_bfloat16* fp = fin_pred + (long long)m * hidden;
+    for (int r = warp; r < 64; r += 8) {
+        const __nv_bfloat16* wrow = fc1_w + (long long)r * in_dim;
+        float acc = 0.0f;
+        for (int d = lane; d < hidden; d += 32) {
+            acc += __bfloat162float(wrow[d]) * __bfloat162float(fp[d]);
+        }
+        const __nv_bfloat16* wa = wrow + hidden;
+        for (int d = lane; d < R; d += 32) {
+            acc += __bfloat162float(wa[d]) * sh_a[d];
+        }
+        const __nv_bfloat16* wd = wa + R;
+        for (int d = lane; d < DR; d += 32) {
+            acc += __bfloat162float(wd[d]) * sh_d[d];
+        }
+        if (lane < 16) {
+            acc += __bfloat162float(wd[DR + lane]) * sh_s[lane];
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+        if (lane == 0) {
+            const float pre = __bfloat162float(__float2bfloat16(acc + __bfloat162float(conf_meta[r])));
+            const float act = __bfloat162float(__float2bfloat16(pre / (1.0f + expf(-pre))));
+            sh_out[r] = act * __bfloat162float(conf_meta[64 + r]);
+        }
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float v = sh_out[lane] + sh_out[lane + 32];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+        if (lane == 0) {
+            const float logit = v + __bfloat162float(conf_meta[128]);
+            conf_probs[m] = 1.0f / (1.0f + expf(-logit));
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) df2_sel_walk64_ragged_b(
+    unsigned* __restrict__ out_tok, float* __restrict__ out_q,
+    const float* __restrict__ hp, const unsigned* __restrict__ cand,
+    const float* __restrict__ unary,
+    const __nv_bfloat16* __restrict__ pred_codebook, const __nv_bfloat16* __restrict__ succ_codebook,
+    const unsigned* __restrict__ anchors,
+    const unsigned int* __restrict__ lane_seeds,
+    const int* __restrict__ lane_m_pack,
+    int rank_seed_stride, int total_m) {
+    const int R           = rank_seed_stride >> 16;
+    const int seed_stride = rank_seed_stride & 0xFFFF;
+    const int l_id        = blockIdx.x;
+    const unsigned mpack  = (unsigned)lane_m_pack[l_id];
+    const int m_base      = (int)(mpack >> 16);
+    const int ell_l       = (int)(mpack & 0xFFFFu);
+    if (ell_l == 0) return;
+    const unsigned int* seeds = lane_seeds + (long long)l_id * seed_stride;
+
+    __shared__ float sh_a[256];
+    __shared__ float sh_sc[TOP64_K];
+    __shared__ unsigned long long sh_ord[TOP64_K];
+    __shared__ float sh_probs[TOP64_K];
+    __shared__ unsigned sh_prev;
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    unsigned prev = anchors[l_id];
+
+    const int p_off      = seed_stride - 4;
+    const float temp_val = __uint_as_float(seeds[p_off + 0]);
+    const float inv_t    = (temp_val > 1e-6f) ? (1.0f / temp_val) : 1.0f;
+    int top_k_use        = (int)seeds[p_off + 1];
+    if (top_k_use <= 0 || top_k_use > TOP64_K) top_k_use = TOP64_K;
+    const float top_p    = __uint_as_float(seeds[p_off + 2]);
+    const float min_p    = __uint_as_float(seeds[p_off + 3]);
+
+    for (int p = 0; p < ell_l; ++p) {
+        const int mp = m_base + p;
+        const float af = __bfloat162float(pred_codebook[(long long)prev * R + tid]) * hp[mp * R + tid];
+        sh_a[tid] = __bfloat162float(__float2bfloat16(af));
+        __syncthreads();
+
+        for (int k = warp; k < TOP64_K; k += 8) {
+            const unsigned cid = cand[mp * TOP64_K + k];
+            const __nv_bfloat16* srow = succ_codebook + (long long)cid * R;
+            float acc = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int d = lane + i * 32;
+                acc += sh_a[d] * __bfloat162float(srow[d]);
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+            if (lane == 0) sh_sc[k] = unary[mp * TOP64_K + k] + acc;
+        }
+        __syncthreads();
+
+        if (tid < TOP64_K) {
+            sh_ord[tid] = ((unsigned long long)df2_f32_to_okey32(sh_sc[tid]) << 32)
+                        | (unsigned long long)(0xFFFFFFFFu - (unsigned)tid);
+        }
+        __syncthreads();
+        df2_bitonic_desc_u64<TOP64_K>(sh_ord);
+
+        if (tid == 0) {
+            const int k0 = (int)(0xFFFFFFFFu - (unsigned)(sh_ord[0] & 0xFFFFFFFFu));
+            if (temp_val < 1e-6f) {
+                const unsigned tok0 = cand[mp * TOP64_K + k0];
+                out_tok[mp] = tok0;
+                out_q[mp] = 1.0f;
+                for (int s = 0; s < TOP64_K; ++s) {
+                    const int ks = (int)(0xFFFFFFFFu - (unsigned)(sh_ord[s] & 0xFFFFFFFFu));
+                    out_tok[total_m + mp * TOP64_K + s] = cand[mp * TOP64_K + ks];
+                    out_q[total_m + mp * TOP64_K + s] = (s == 0) ? 1.0f : 0.0f;
+                }
+                sh_prev = tok0;
+            } else {
+                const float mx = sh_sc[k0] * inv_t;
+                for (int s = 0; s < top_k_use; ++s) {
+                    const int ks = (int)(0xFFFFFFFFu - (unsigned)(sh_ord[s] & 0xFFFFFFFFu));
+                    sh_probs[s] = __expf(sh_sc[ks] * inv_t - mx);
+                }
+                int eff_k = top_k_use;
+                if (min_p > 0.0f) {
+                    eff_k = 1;
+                    while (eff_k < top_k_use && sh_probs[eff_k] >= min_p) eff_k++;
+                }
+                float sum = 0.0f;
+                for (int s = 0; s < eff_k; ++s) sum += sh_probs[s];
+                float cum = 0.0f;
+                int nc = eff_k - 1;
+                if (top_p > 0.0f && top_p < 1.0f) {
+                    for (int s = 0; s < eff_k; ++s) {
+                        cum += sh_probs[s];
+                        if (cum >= top_p * sum) { nc = s; break; }
+                    }
+                } else {
+                    cum = sum;
+                }
+                const float inv_cum = 1.0f / (cum > 1e-30f ? cum : 1.0f);
+                for (int s = 0; s < TOP64_K; ++s) {
+                    const int ks = (int)(0xFFFFFFFFu - (unsigned)(sh_ord[s] & 0xFFFFFFFFu));
+                    out_tok[total_m + mp * TOP64_K + s] = cand[mp * TOP64_K + ks];
+                    const float qv = (s <= nc) ? (sh_probs[s] * inv_cum) : 0.0f;
+                    out_q[total_m + mp * TOP64_K + s] = qv;
+                    sh_probs[s] = qv;
+                }
+                unsigned int sr = seeds[p];
+                sr = sr * 1664525u + 1013904223u;
+                const float ru = (sr >> 8) * (1.0f / 16777216.0f);
+                float acc = 0.0f;
+                int chosen_s = nc;
+                for (int s = 0; s <= nc; ++s) {
+                    acc += sh_probs[s];
+                    if (ru < acc) { chosen_s = s; break; }
+                }
+                const unsigned tok = out_tok[total_m + mp * TOP64_K + chosen_s];
+                out_tok[mp] = tok;
+                out_q[mp] = sh_probs[chosen_s];
+                sh_prev = tok;
+            }
+        }
+        __syncthreads();
+        prev = sh_prev;
+        __syncthreads();
+    }
+}
+
+// ============================================================================
+// Shortlist-Restricted Gated Recurrent Selector Sidecar (r = 256, FP8 E4M3 tables)
+//   rec_ptrs[0] = gi_f32        ([M_cap, 512] f32: 0..255 = G_p, 256..511 = I_p)
+//   rec_ptrs[1] = tok_gi_fp8    ([V, 512] u8 E4M3FN: 0..255 = c*Wg^T, 256..511 = c*Wi^T)
+//   rec_ptrs[2] = tok_gi_scale  ([V, 2] f32 per-row scales for G and I halves)
+//   rec_ptrs[3] = tok_out_fp8   ([V, 256] u8 E4M3FN: E_out * U)
+//   rec_ptrs[4] = tok_out_scale ([V] f32 per-row scale)
+//   rec_ptrs[5] = s_root        ([256] f32 persistent root state s_0 for single-pass Branch-B)
+//   rec_ptrs[6] = pred_codebook ([V, 256] bf16, used when additive bit 18 is set)
+//   rec_ptrs[7] = succ_codebook ([V, 256] bf16, used when additive bit 18 is set)
+// ============================================================================
+
+__device__ __forceinline__ float df2_e4m3_to_f32(unsigned char b) {
+    const unsigned s = (unsigned)(b >> 7);
+    const unsigned e = (unsigned)((b >> 3) & 0xFu);
+    const unsigned m = (unsigned)(b & 0x7u);
+    if (e == 0u) {
+        const float v = (float)m * (1.0f / 512.0f);
+        return s ? -v : v;
+    }
+    const unsigned fbits = (s << 31) | ((e + 120u) << 23) | (m << 20);
+    return __uint_as_float(fbits);
+}
+
+// Project post-norm block hiddens h_in [hidden, cols] (col-major bf16) -> out_gi [cols, 512] (row-major f32).
+// Grid: (64, cols, 1), Block: (256, 1, 1) -> 8 warps/block, 1 warp per output row r in 0..511.
+extern "C" __global__ void __launch_bounds__(256) df2_rec_gi_proj_b(
+    float* __restrict__ out_gi,
+    const __nv_bfloat16* __restrict__ w_gi_u,
+    const float* __restrict__ b_gi,
+    const __nv_bfloat16* __restrict__ h_in,
+    int hidden, int cols) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 8 + warp;
+    const int m = blockIdx.y;
+    if (r >= 512 || m >= cols) return;
+    const __nv_bfloat16* wrow = w_gi_u + (long long)r * hidden;
+    const __nv_bfloat16* hcol = h_in + (long long)m * hidden;
+    float acc = 0.0f;
+    if ((hidden & 7) == 0) {
+        const int n8 = hidden >> 3;
+        const uint4* wv = reinterpret_cast<const uint4*>(wrow);
+        const uint4* hv = reinterpret_cast<const uint4*>(hcol);
+        for (int i = lane; i < n8; i += 32) {
+            const uint4 ww = wv[i];
+            const uint4 hh = hv[i];
+            const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&ww);
+            const __nv_bfloat162* h2 = reinterpret_cast<const __nv_bfloat162*>(&hh);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 wf = __bfloat1622float2(w2[j]);
+                const float2 hf = __bfloat1622float2(h2[j]);
+                acc += wf.x * hf.x + wf.y * hf.y;
+            }
+        }
+    } else {
+        for (int d = lane; d < hidden; d += 32) {
+            acc += __bfloat162float(wrow[d]) * __bfloat162float(hcol[d]);
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    if (lane == 0) out_gi[(long long)m * 512 + r] = acc + b_gi[r];
+}
+
+template <int SEL_K>
+__device__ __forceinline__ void df2_rec_step_score(
+    float& s_reg,
+    float* __restrict__ sh_s,
+    float* __restrict__ sh_a,
+    float* __restrict__ sh_sc,
+    const unsigned long long* __restrict__ rec_ptrs,
+    const float* __restrict__ hp,
+    const unsigned* __restrict__ cand,
+    const float* __restrict__ unary,
+    unsigned prev, int mp, int gi_row, bool additive, bool save_root) {
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const float* gi_f32            = reinterpret_cast<const float*>(rec_ptrs[0]);
+    const unsigned char* tok_gi    = reinterpret_cast<const unsigned char*>(rec_ptrs[1]);
+    const float* tok_gi_scale      = reinterpret_cast<const float*>(rec_ptrs[2]);
+    const unsigned char* tok_out   = reinterpret_cast<const unsigned char*>(rec_ptrs[3]);
+    const float* tok_out_scale     = reinterpret_cast<const float*>(rec_ptrs[4]);
+    float* s_root                  = reinterpret_cast<float*>(rec_ptrs[5]);
+    const __nv_bfloat16* pred_cb   = reinterpret_cast<const __nv_bfloat16*>(rec_ptrs[6]);
+    const __nv_bfloat16* succ_cb   = reinterpret_cast<const __nv_bfloat16*>(rec_ptrs[7]);
+
+    const float sg = tok_gi_scale[(long long)prev * 2 + 0];
+    const float si = tok_gi_scale[(long long)prev * 2 + 1];
+    const float g_val = gi_f32[(long long)gi_row * 512 + tid]
+        + df2_e4m3_to_f32(tok_gi[(long long)prev * 512 + tid]) * sg;
+    const float i_val = gi_f32[(long long)gi_row * 512 + 256 + tid]
+        + df2_e4m3_to_f32(tok_gi[(long long)prev * 512 + 256 + tid]) * si;
+    const float lam = 1.0f / (1.0f + __expf(-g_val));
+    s_reg = lam * s_reg + (1.0f - lam) * tanhf(i_val);
+    sh_s[tid] = s_reg;
+    if (save_root && s_root != nullptr) s_root[tid] = s_reg;
+
+    if (additive && pred_cb != nullptr && hp != nullptr) {
+        const float af = __bfloat162float(pred_cb[(long long)prev * 256 + tid]) * hp[(long long)mp * 256 + tid];
+        sh_a[tid] = __bfloat162float(__float2bfloat16(af));
+    }
+    __syncthreads();
+
+    for (int k = warp; k < SEL_K; k += 8) {
+        const unsigned cid = cand[(long long)mp * SEL_K + k];
+        const unsigned char* orow = tok_out + (long long)cid * 256;
+        const float osc = tok_out_scale[cid];
+        const uint2 o8 = *reinterpret_cast<const uint2*>(orow + lane * 8);
+        const unsigned w0 = o8.x, w1 = o8.y;
+        const int d0 = lane * 8;
+        float acc_r = 0.0f;
+        acc_r += sh_s[d0 + 0] * df2_e4m3_to_f32((unsigned char)(w0 & 0xFFu));
+        acc_r += sh_s[d0 + 1] * df2_e4m3_to_f32((unsigned char)((w0 >> 8) & 0xFFu));
+        acc_r += sh_s[d0 + 2] * df2_e4m3_to_f32((unsigned char)((w0 >> 16) & 0xFFu));
+        acc_r += sh_s[d0 + 3] * df2_e4m3_to_f32((unsigned char)((w0 >> 24) & 0xFFu));
+        acc_r += sh_s[d0 + 4] * df2_e4m3_to_f32((unsigned char)(w1 & 0xFFu));
+        acc_r += sh_s[d0 + 5] * df2_e4m3_to_f32((unsigned char)((w1 >> 8) & 0xFFu));
+        acc_r += sh_s[d0 + 6] * df2_e4m3_to_f32((unsigned char)((w1 >> 16) & 0xFFu));
+        acc_r += sh_s[d0 + 7] * df2_e4m3_to_f32((unsigned char)((w1 >> 24) & 0xFFu));
+
+        float acc_p = 0.0f;
+        if (additive && pred_cb != nullptr && succ_cb != nullptr && hp != nullptr) {
+            const __nv_bfloat16* srow = succ_cb + (long long)cid * 256;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int d = lane + i * 32;
+                acc_p += sh_a[d] * __bfloat162float(srow[d]);
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            acc_r += __shfl_down_sync(0xFFFFFFFFu, acc_r, off);
+            acc_p += __shfl_down_sync(0xFFFFFFFFu, acc_p, off);
+        }
+        if (lane == 0) sh_sc[k] = unary[(long long)mp * SEL_K + k] + acc_p + acc_r * osc;
+    }
+    __syncthreads();
+}
+
+template <int SEL_K>
+__device__ __forceinline__ void df2_sel_walk_rec_greedy_impl(
+    unsigned* __restrict__ tokens, float* __restrict__ scores_out,
+    const float* __restrict__ hp, const unsigned* __restrict__ cand,
+    const float* __restrict__ unary,
+    const unsigned long long* __restrict__ rec_ptrs,
+    unsigned anchor, const unsigned* anchor_dev, int rec_flags) {
+    const int nlevels      = rec_flags & 0xFF;
+    const int gi_row_off   = (rec_flags >> 8) & 0xFF;
+    const bool read_s_init = ((rec_flags >> 16) & 1) != 0;
+    const bool write_root  = ((rec_flags >> 17) & 1) != 0;
+    const bool additive    = ((rec_flags >> 18) & 1) != 0;
+
+    __shared__ float sh_s[256];
+    __shared__ float sh_a[256];
+    __shared__ float sh_sc[SEL_K];
+    __shared__ unsigned sh_prev;
+
+    const int tid = threadIdx.x;
+    unsigned prev = anchor_dev ? *anchor_dev : anchor;
+    const float* s_root_in = reinterpret_cast<const float*>(rec_ptrs[5]);
+    float s_reg = (read_s_init && s_root_in != nullptr) ? s_root_in[tid] : 0.0f;
+
+    for (int p = 0; p < nlevels; ++p) {
+        df2_rec_step_score<SEL_K>(
+            s_reg, sh_s, sh_a, sh_sc, rec_ptrs, hp, cand, unary,
+            prev, p, gi_row_off + p, additive, write_root && (p == 0));
+
+        if (tid == 0) {
+            float best = sh_sc[0];
+            int bi = 0;
+            for (int k = 1; k < SEL_K; ++k) {
+                if (sh_sc[k] > best) { best = sh_sc[k]; bi = k; }
+            }
+            const unsigned tok = cand[p * SEL_K + bi];
+            tokens[p] = tok;
+            sh_prev = tok;
+        }
+        if (tid < SEL_K) {
+            scores_out[p * SEL_K + tid] = sh_sc[tid];
+        }
+        __syncthreads();
+        prev = sh_prev;
+        __syncthreads();
+    }
+}
+
+template <int SEL_K>
+__device__ __forceinline__ void df2_sel_walk_rec_sample_impl(
+    unsigned* __restrict__ out_tok, float* __restrict__ out_q,
+    const float* __restrict__ hp, const unsigned* __restrict__ cand,
+    const float* __restrict__ unary,
+    const unsigned long long* __restrict__ rec_ptrs,
+    unsigned anchor, const unsigned* anchor_dev,
+    const unsigned int* __restrict__ seeds, float temperature, int rec_flags) {
+    const int nlevels      = rec_flags & 0xFF;
+    const int gi_row_off   = (rec_flags >> 8) & 0xFF;
+    const bool read_s_init = ((rec_flags >> 16) & 1) != 0;
+    const bool write_root  = ((rec_flags >> 17) & 1) != 0;
+    const bool additive    = ((rec_flags >> 18) & 1) != 0;
+
+    __shared__ float sh_s[256];
+    __shared__ float sh_a[256];
+    __shared__ float sh_sc[SEL_K];
+    __shared__ unsigned long long sh_ord[SEL_K];
+    __shared__ float sh_probs[SEL_K];
+    __shared__ unsigned sh_prev;
+
+    const int tid = threadIdx.x;
+    unsigned prev = anchor_dev ? *anchor_dev : anchor;
+    const float* s_root_in = reinterpret_cast<const float*>(rec_ptrs[5]);
+    float s_reg = (read_s_init && s_root_in != nullptr) ? s_root_in[tid] : 0.0f;
+
+    const float temp_val = (temperature < 0.0f) ? __uint_as_float(seeds[nlevels]) : temperature;
+    const float inv_t    = (temp_val > 1e-6f) ? (1.0f / temp_val) : 1.0f;
+    int top_k_use        = (int)seeds[nlevels + 1];
+    if (top_k_use <= 0 || top_k_use > SEL_K) top_k_use = SEL_K;
+    const float top_p    = __uint_as_float(seeds[nlevels + 2]);
+    const float min_p    = __uint_as_float(seeds[nlevels + 3]);
+
+    for (int p = 0; p < nlevels; ++p) {
+        df2_rec_step_score<SEL_K>(
+            s_reg, sh_s, sh_a, sh_sc, rec_ptrs, hp, cand, unary,
+            prev, p, gi_row_off + p, additive, write_root && (p == 0));
+
+        if (tid < SEL_K) {
+            sh_ord[tid] = ((unsigned long long)df2_f32_to_okey32(sh_sc[tid]) << 32)
+                        | (unsigned long long)(0xFFFFFFFFu - (unsigned)tid);
+        }
+        __syncthreads();
+        df2_bitonic_desc_u64<SEL_K>(sh_ord);
+
+        if (tid == 0) {
+            const int k0 = (int)(0xFFFFFFFFu - (unsigned)(sh_ord[0] & 0xFFFFFFFFu));
+            if (temp_val < 1e-6f) {
+                const unsigned tok0 = cand[p * SEL_K + k0];
+                out_tok[p] = tok0;
+                out_q[p] = 1.0f;
+                for (int s = 0; s < SEL_K; ++s) {
+                    const int ks = (int)(0xFFFFFFFFu - (unsigned)(sh_ord[s] & 0xFFFFFFFFu));
+                    out_tok[nlevels + p * SEL_K + s] = cand[p * SEL_K + ks];
+                    out_q[nlevels + p * SEL_K + s] = (s == 0) ? 1.0f : 0.0f;
+                }
+                sh_prev = tok0;
+            } else {
+                const float mx = sh_sc[k0] * inv_t;
+                for (int s = 0; s < top_k_use; ++s) {
+                    const int ks = (int)(0xFFFFFFFFu - (unsigned)(sh_ord[s] & 0xFFFFFFFFu));
+                    sh_probs[s] = __expf(sh_sc[ks] * inv_t - mx);
+                }
+                int eff_k = top_k_use;
+                if (min_p > 0.0f) {
+                    eff_k = 1;
+                    while (eff_k < top_k_use && sh_probs[eff_k] >= min_p) eff_k++;
+                }
+                float sum = 0.0f;
+                for (int s = 0; s < eff_k; ++s) sum += sh_probs[s];
+                float cum = 0.0f;
+                int nc = eff_k - 1;
+                if (top_p > 0.0f && top_p < 1.0f) {
+                    for (int s = 0; s < eff_k; ++s) {
+                        cum += sh_probs[s];
+                        if (cum >= top_p * sum) { nc = s; break; }
+                    }
+                } else {
+                    cum = sum;
+                }
+                const float inv_cum = 1.0f / (cum > 1e-30f ? cum : 1.0f);
+                for (int s = 0; s < SEL_K; ++s) {
+                    const int ks = (int)(0xFFFFFFFFu - (unsigned)(sh_ord[s] & 0xFFFFFFFFu));
+                    out_tok[nlevels + p * SEL_K + s] = cand[p * SEL_K + ks];
+                    const float qv = (s <= nc) ? (sh_probs[s] * inv_cum) : 0.0f;
+                    out_q[nlevels + p * SEL_K + s] = qv;
+                    sh_probs[s] = qv;
+                }
+                unsigned int sr = seeds[p];
+                sr = sr * 1664525u + 1013904223u;
+                const float ru = (sr >> 8) * (1.0f / 16777216.0f);
+                float acc = 0.0f;
+                int chosen_s = nc;
+                for (int s = 0; s <= nc; ++s) {
+                    acc += sh_probs[s];
+                    if (ru < acc) { chosen_s = s; break; }
+                }
+                const unsigned tok = out_tok[nlevels + p * SEL_K + chosen_s];
+                out_tok[p] = tok;
+                out_q[p] = sh_probs[chosen_s];
+                sh_prev = tok;
+            }
+        }
+        __syncthreads();
+        prev = sh_prev;
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 1) df2_sel_walk64_rec_b(
+    unsigned* __restrict__ tokens, float* __restrict__ scores_out,
+    const float* __restrict__ hp, const unsigned* __restrict__ cand,
+    const float* __restrict__ unary,
+    const unsigned long long* __restrict__ rec_ptrs,
+    unsigned anchor, const unsigned* anchor_dev, int rec_flags) {
+    df2_sel_walk_rec_greedy_impl<TOP64_K>(
+        tokens, scores_out, hp, cand, unary, rec_ptrs, anchor, anchor_dev, rec_flags);
+}
+
+extern "C" __global__ void __launch_bounds__(256) df2_sel_walk16_rec_b(
+    unsigned* __restrict__ tokens, float* __restrict__ scores_out,
+    const float* __restrict__ hp, const unsigned* __restrict__ cand,
+    const float* __restrict__ unary,
+    const unsigned long long* __restrict__ rec_ptrs,
+    unsigned anchor, const unsigned* anchor_dev, int rec_flags) {
+    df2_sel_walk_rec_greedy_impl<16>(
+        tokens, scores_out, hp, cand, unary, rec_ptrs, anchor, anchor_dev, rec_flags);
+}
+
+extern "C" __global__ void __launch_bounds__(256) df2_sel_walk64_rec_sample_b(
+    unsigned* __restrict__ out_tok, float* __restrict__ out_q,
+    const float* __restrict__ hp, const unsigned* __restrict__ cand,
+    const float* __restrict__ unary,
+    const unsigned long long* __restrict__ rec_ptrs,
+    unsigned anchor, const unsigned* anchor_dev,
+    const unsigned int* __restrict__ seeds, float temperature, int rec_flags) {
+    df2_sel_walk_rec_sample_impl<TOP64_K>(
+        out_tok, out_q, hp, cand, unary, rec_ptrs, anchor, anchor_dev, seeds, temperature, rec_flags);
+}
+
+extern "C" __global__ void __launch_bounds__(256) df2_sel_walk16_rec_sample_b(
+    unsigned* __restrict__ out_tok, float* __restrict__ out_q,
+    const float* __restrict__ hp, const unsigned* __restrict__ cand,
+    const float* __restrict__ unary,
+    const unsigned long long* __restrict__ rec_ptrs,
+    unsigned anchor, const unsigned* anchor_dev,
+    const unsigned int* __restrict__ seeds, float temperature, int rec_flags) {
+    df2_sel_walk_rec_sample_impl<16>(
+        out_tok, out_q, hp, cand, unary, rec_ptrs, anchor, anchor_dev, seeds, temperature, rec_flags);
+}
+
+extern "C" __global__ void __launch_bounds__(256) df2_sel_walk64_rec_packed_b(
+    unsigned* __restrict__ out_tok, float* __restrict__ out_q,
+    const float* __restrict__ hp, const unsigned* __restrict__ cand,
+    const float* __restrict__ unary,
+    const unsigned long long* __restrict__ rec_ptrs,
+    const unsigned* __restrict__ anchors,
+    const unsigned int* __restrict__ lane_seeds,
+    int ell_stride_flags, int total_m) {
+    const int ell         = ell_stride_flags & 0xFF;
+    const int seed_stride = (ell_stride_flags >> 8) & 0xFF;
+    const bool additive   = ((ell_stride_flags >> 16) & 1) != 0;
+    const int l_id        = blockIdx.x;
+    const int m_base      = l_id * ell;
+    const unsigned int* seeds = lane_seeds + (long long)l_id * seed_stride;
+
+    __shared__ float sh_s[256];
+    __shared__ float sh_a[256];
+    __shared__ float sh_sc[TOP64_K];
+    __shared__ unsigned long long sh_ord[TOP64_K];
+    __shared__ float sh_probs[TOP64_K];
+    __shared__ unsigned sh_prev;
+
+    const int tid = threadIdx.x;
+    unsigned prev = anchors[l_id];
+    float s_reg = 0.0f;
+
+    const float temp_val = __uint_as_float(seeds[ell]);
+    const float inv_t    = (temp_val > 1e-6f) ? (1.0f / temp_val) : 1.0f;
+    int top_k_use        = (int)seeds[ell + 1];
+    if (top_k_use <= 0 || top_k_use > TOP64_K) top_k_use = TOP64_K;
+    const float top_p    = __uint_as_float(seeds[ell + 2]);
+    const float min_p    = __uint_as_float(seeds[ell + 3]);
+
+    for (int p = 0; p < ell; ++p) {
+        const int mp = m_base + p;
+        df2_rec_step_score<TOP64_K>(
+            s_reg, sh_s, sh_a, sh_sc, rec_ptrs, hp, cand, unary,
+            prev, mp, mp, additive, false);
+
+        if (tid < TOP64_K) {
+            sh_ord[tid] = ((unsigned long long)df2_f32_to_okey32(sh_sc[tid]) << 32)
+                        | (unsigned long long)(0xFFFFFFFFu - (unsigned)tid);
+        }
+        __syncthreads();
+        df2_bitonic_desc_u64<TOP64_K>(sh_ord);
+
+        if (tid == 0) {
+            const int k0 = (int)(0xFFFFFFFFu - (unsigned)(sh_ord[0] & 0xFFFFFFFFu));
+            if (temp_val < 1e-6f) {
+                const unsigned tok0 = cand[mp * TOP64_K + k0];
+                out_tok[mp] = tok0;
+                out_q[mp] = 1.0f;
+                for (int s = 0; s < TOP64_K; ++s) {
+                    const int ks = (int)(0xFFFFFFFFu - (unsigned)(sh_ord[s] & 0xFFFFFFFFu));
+                    out_tok[total_m + mp * TOP64_K + s] = cand[mp * TOP64_K + ks];
+                    out_q[total_m + mp * TOP64_K + s] = (s == 0) ? 1.0f : 0.0f;
+                }
+                sh_prev = tok0;
+            } else {
+                const float mx = sh_sc[k0] * inv_t;
+                for (int s = 0; s < top_k_use; ++s) {
+                    const int ks = (int)(0xFFFFFFFFu - (unsigned)(sh_ord[s] & 0xFFFFFFFFu));
+                    sh_probs[s] = __expf(sh_sc[ks] * inv_t - mx);
+                }
+                int eff_k = top_k_use;
+                if (min_p > 0.0f) {
+                    eff_k = 1;
+                    while (eff_k < top_k_use && sh_probs[eff_k] >= min_p) eff_k++;
+                }
+                float sum = 0.0f;
+                for (int s = 0; s < eff_k; ++s) sum += sh_probs[s];
+                float cum = 0.0f;
+                int nc = eff_k - 1;
+                if (top_p > 0.0f && top_p < 1.0f) {
+                    for (int s = 0; s < eff_k; ++s) {
+                        cum += sh_probs[s];
+                        if (cum >= top_p * sum) { nc = s; break; }
+                    }
+                } else {
+                    cum = sum;
+                }
+                const float inv_cum = 1.0f / (cum > 1e-30f ? cum : 1.0f);
+                for (int s = 0; s < TOP64_K; ++s) {
+                    const int ks = (int)(0xFFFFFFFFu - (unsigned)(sh_ord[s] & 0xFFFFFFFFu));
+                    out_tok[total_m + mp * TOP64_K + s] = cand[mp * TOP64_K + ks];
+                    const float qv = (s <= nc) ? (sh_probs[s] * inv_cum) : 0.0f;
+                    out_q[total_m + mp * TOP64_K + s] = qv;
+                    sh_probs[s] = qv;
+                }
+                unsigned int sr = seeds[p];
+                sr = sr * 1664525u + 1013904223u;
+                const float ru = (sr >> 8) * (1.0f / 16777216.0f);
+                float acc = 0.0f;
+                int chosen_s = nc;
+                for (int s = 0; s <= nc; ++s) {
+                    acc += sh_probs[s];
+                    if (ru < acc) { chosen_s = s; break; }
+                }
+                const unsigned tok = out_tok[total_m + mp * TOP64_K + chosen_s];
+                out_tok[mp] = tok;
+                out_q[mp] = sh_probs[chosen_s];
+                sh_prev = tok;
+            }
+        }
+        __syncthreads();
+        prev = sh_prev;
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) df2_sel_walk64_rec_ragged_b(
+    unsigned* __restrict__ out_tok, float* __restrict__ out_q,
+    const float* __restrict__ hp, const unsigned* __restrict__ cand,
+    const float* __restrict__ unary,
+    const unsigned long long* __restrict__ rec_ptrs,
+    const unsigned* __restrict__ anchors,
+    const unsigned int* __restrict__ lane_seeds,
+    const int* __restrict__ lane_m_pack,
+    int seed_stride_flags, int total_m) {
+    const int seed_stride = seed_stride_flags & 0xFFFF;
+    const bool additive   = ((seed_stride_flags >> 16) & 1) != 0;
+    const int l_id        = blockIdx.x;
+    const unsigned mpack  = (unsigned)lane_m_pack[l_id];
+    const int m_base      = (int)(mpack >> 16);
+    const int ell_l       = (int)(mpack & 0xFFFFu);
+    if (ell_l == 0) return;
+    const unsigned int* seeds = lane_seeds + (long long)l_id * seed_stride;
+
+    __shared__ float sh_s[256];
+    __shared__ float sh_a[256];
+    __shared__ float sh_sc[TOP64_K];
+    __shared__ unsigned long long sh_ord[TOP64_K];
+    __shared__ float sh_probs[TOP64_K];
+    __shared__ unsigned sh_prev;
+
+    const int tid = threadIdx.x;
+    unsigned prev = anchors[l_id];
+    float s_reg = 0.0f;
+
+    const int p_off      = seed_stride - 4;
+    const float temp_val = __uint_as_float(seeds[p_off + 0]);
+    const float inv_t    = (temp_val > 1e-6f) ? (1.0f / temp_val) : 1.0f;
+    int top_k_use        = (int)seeds[p_off + 1];
+    if (top_k_use <= 0 || top_k_use > TOP64_K) top_k_use = TOP64_K;
+    const float top_p    = __uint_as_float(seeds[p_off + 2]);
+    const float min_p    = __uint_as_float(seeds[p_off + 3]);
+
+    for (int p = 0; p < ell_l; ++p) {
+        const int mp = m_base + p;
+        df2_rec_step_score<TOP64_K>(
+            s_reg, sh_s, sh_a, sh_sc, rec_ptrs, hp, cand, unary,
+            prev, mp, mp, additive, false);
+
+        if (tid < TOP64_K) {
+            sh_ord[tid] = ((unsigned long long)df2_f32_to_okey32(sh_sc[tid]) << 32)
+                        | (unsigned long long)(0xFFFFFFFFu - (unsigned)tid);
+        }
+        __syncthreads();
+        df2_bitonic_desc_u64<TOP64_K>(sh_ord);
+
+        if (tid == 0) {
+            const int k0 = (int)(0xFFFFFFFFu - (unsigned)(sh_ord[0] & 0xFFFFFFFFu));
+            if (temp_val < 1e-6f) {
+                const unsigned tok0 = cand[mp * TOP64_K + k0];
+                out_tok[mp] = tok0;
+                out_q[mp] = 1.0f;
+                for (int s = 0; s < TOP64_K; ++s) {
+                    const int ks = (int)(0xFFFFFFFFu - (unsigned)(sh_ord[s] & 0xFFFFFFFFu));
+                    out_tok[total_m + mp * TOP64_K + s] = cand[mp * TOP64_K + ks];
+                    out_q[total_m + mp * TOP64_K + s] = (s == 0) ? 1.0f : 0.0f;
+                }
+                sh_prev = tok0;
+            } else {
+                const float mx = sh_sc[k0] * inv_t;
+                for (int s = 0; s < top_k_use; ++s) {
+                    const int ks = (int)(0xFFFFFFFFu - (unsigned)(sh_ord[s] & 0xFFFFFFFFu));
+                    sh_probs[s] = __expf(sh_sc[ks] * inv_t - mx);
+                }
+                int eff_k = top_k_use;
+                if (min_p > 0.0f) {
+                    eff_k = 1;
+                    while (eff_k < top_k_use && sh_probs[eff_k] >= min_p) eff_k++;
+                }
+                float sum = 0.0f;
+                for (int s = 0; s < eff_k; ++s) sum += sh_probs[s];
+                float cum = 0.0f;
+                int nc = eff_k - 1;
+                if (top_p > 0.0f && top_p < 1.0f) {
+                    for (int s = 0; s < eff_k; ++s) {
+                        cum += sh_probs[s];
+                        if (cum >= top_p * sum) { nc = s; break; }
+                    }
+                } else {
+                    cum = sum;
+                }
+                const float inv_cum = 1.0f / (cum > 1e-30f ? cum : 1.0f);
+                for (int s = 0; s < TOP64_K; ++s) {
+                    const int ks = (int)(0xFFFFFFFFu - (unsigned)(sh_ord[s] & 0xFFFFFFFFu));
+                    out_tok[total_m + mp * TOP64_K + s] = cand[mp * TOP64_K + ks];
+                    const float qv = (s <= nc) ? (sh_probs[s] * inv_cum) : 0.0f;
+                    out_q[total_m + mp * TOP64_K + s] = qv;
+                    sh_probs[s] = qv;
+                }
+                unsigned int sr = seeds[p];
+                sr = sr * 1664525u + 1013904223u;
+                const float ru = (sr >> 8) * (1.0f / 16777216.0f);
+                float acc = 0.0f;
+                int chosen_s = nc;
+                for (int s = 0; s <= nc; ++s) {
+                    acc += sh_probs[s];
+                    if (ru < acc) { chosen_s = s; break; }
+                }
+                const unsigned tok = out_tok[total_m + mp * TOP64_K + chosen_s];
+                out_tok[mp] = tok;
+                out_q[mp] = sh_probs[chosen_s];
+                sh_prev = tok;
+            }
+        }
+        __syncthreads();
+        prev = sh_prev;
+        __syncthreads();
+    }
+}
+
+// ---- Phase B: Single-Pass Conditional Beam-Search Tree Builder (`df2_ctree_build_b`) ----
+// Builds an arbitrary connected conditional tree (N_tot <= 32, root at idx 0, 0 <= par[r] < r)
+// in ONE pass over the existing Df2Round shortlist (`cand_tok`, `unary_val`, `hp_f32`),
+// supporting BOTH standard DWarp-v2/DFlash2 bilinear scoring AND optional `--df2-rec-head`
+// full-prefix gated recurrence (`rec_ptrs != nullptr`), for BOTH:
+//   - Greedy (`temp < 1e-6`): deterministic beam search (`B <= 8`) + Lemma-2 global Top-(N_tot-1)
+//     selection (guaranteed connected rooted tree, canonical BFS topological ordering).
+//   - Sampled (`temp >= 1e-6`): exact lossless depth-by-depth without-replacement Plackett-Luce
+//     (Gumbel-Top-k) tree expansion where every node's branching factor `k_alloc[e]` is fixed
+//     strictly BEFORE drawing random keys at depth `d`, plus per-node normalized nucleus `out_q_prob`
+//     for exact k-stage without-replacement Leviathan (`SpecTree`) verification.
+// Zero second 5-layer backbone pass; 8-warp parallel candidate scoring; 0 B stack / 0 B spills.
+__device__ __forceinline__ float df2_ctree_u01(unsigned int x) {
+    x ^= x >> 16;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16;
+    // Map to open interval (1e-7, 1 - 1e-7) so -log(-log(u)) is strictly finite.
+    const float u = ((float)(x >> 8) + 0.5f) * (1.0f / 16777216.0f);
+    return fminf(fmaxf(u, 1e-7f), 1.0f - 1e-7f);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 1) df2_ctree_build_b(
+    int* __restrict__ out_tok,                  // [N_tot] i32: tree tokens (out_tok[0] = anchor)
+    int* __restrict__ out_par,                  // [N_tot] i32: parent idx (out_par[0] = -1, par[r] < r)
+    float* __restrict__ out_q_prob,             // [N_tot * K] f32: normalized q_u[0..K-1] per node (T>0)
+    int* __restrict__ out_meta,                 // [4] i32: [n_actual, max_depth, f32_bits(exp_tau), B]
+    const int* __restrict__ cand_tok,           // [L * K] i32
+    const float* __restrict__ unary_val,        // [L * K] f32
+    const float* __restrict__ hp_f32,           // [L * 256] f32
+    const __nv_bfloat16* __restrict__ pred_cb,  // [V * 256] bf16
+    const __nv_bfloat16* __restrict__ succ_cb,  // [V * 256] bf16
+    const unsigned long long* __restrict__ rec_ptrs, // optional 8-entry RecShortlistDev table (or 0)
+    const unsigned int* __restrict__ ctrl,      // [8]: [anchor, temp_bits, top_k, top_p_bits, min_p_bits, seed0, adev_lo, adev_hi]
+    unsigned long long dims_packed              // [0..7]=K, [8..15]=L, [16..23]=B, [24..31]=N_tot, [32]=rec_add, [33]=has_rec
+) {
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int K       = (int)(dims_packed & 0xFFull);
+    const int L       = (int)((dims_packed >> 8) & 0xFFull);
+    const int B_in    = (int)((dims_packed >> 16) & 0xFFull);
+    const int N_in    = (int)((dims_packed >> 24) & 0xFFull);
+    const int rec_add = (int)((dims_packed >> 32) & 1ull);
+    const int has_rec = ((dims_packed >> 33) & 1ull) && (rec_ptrs != nullptr);
+
+    const int B     = (B_in < 1) ? 1 : ((B_in > 8) ? 8 : B_in);
+    const int N_tot = (N_in < 2) ? 2 : ((N_in > 32) ? 32 : N_in);
+    if ((K != 16 && K != 64) || L < 1 || L > 15) return;
+
+    const unsigned long long adev_u64 = ((unsigned long long)ctrl[7] << 32) | (unsigned long long)ctrl[6];
+    const int anchor = (adev_u64 != 0ull) ? *(reinterpret_cast<const int*>(adev_u64)) : (int)ctrl[0];
+    const float temp  = __uint_as_float(ctrl[1]);
+    const int topk_in = (int)ctrl[2];
+    const float top_p = __uint_as_float(ctrl[3]);
+    const float min_p = __uint_as_float(ctrl[4]);
+    const unsigned int seed0 = ctrl[5];
+
+    const bool is_sample = (temp >= 1e-6f);
+
+    // Static SMEM (~22 KB total, fits 1 CTA with 0 stack / 0 spills)
+    __shared__ float a_vec[256];
+    __shared__ float cur_s[256];
+    __shared__ float beam_s[8][256];
+    __shared__ float next_s[8][256];
+    __shared__ float sc_buf[64];
+    __shared__ float q_buf[8][64];
+
+    // Greedy pool (max 256 candidates) & beam / frontier arrays
+    __shared__ int   pool_tok[256];
+    __shared__ short pool_par[256];
+    __shared__ unsigned char pool_dep[256];
+    __shared__ float pool_cum[256];
+
+    __shared__ int   step_tok[64];
+    __shared__ short step_par[64];
+    __shared__ float step_cum[64];
+    __shared__ unsigned char step_src[64];
+
+    __shared__ int   beam_tok[8];
+    __shared__ short beam_id[8];     // pool_idx (greedy) or tree node_id (sampled)
+    __shared__ float beam_val[8];    // cum_logp (greedy) or reach prob (sampled)
+    __shared__ unsigned char beam_src_copy[8];
+
+    // Sampled frontier metadata
+    __shared__ float f_qtop4[8][4];
+    __shared__ int   f_npos[8];
+    __shared__ int   f_kalloc[8];
+    __shared__ int   sh_ord[64];
+    __shared__ float sh_pr[64];
+    __shared__ int   sh_sel[32];
+    __shared__ short sh_map[256];
+    __shared__ int   sh_ctrl[4];     // [0]=b_cur, [1]=pool_n/n_nodes, [2]=max_dep, [3]=n_step
+
+    const float* rec_gi_base = has_rec ? reinterpret_cast<const float*>(rec_ptrs[0]) : nullptr;
+    const unsigned char* rec_tgi_fp8 = has_rec ? reinterpret_cast<const unsigned char*>(rec_ptrs[1]) : nullptr;
+    const float* rec_tgi_sc  = has_rec ? reinterpret_cast<const float*>(rec_ptrs[2]) : nullptr;
+    const unsigned char* rec_tout_fp8 = has_rec ? reinterpret_cast<const unsigned char*>(rec_ptrs[3]) : nullptr;
+    const float* rec_tout_sc = has_rec ? reinterpret_cast<const float*>(rec_ptrs[4]) : nullptr;
+
+    // Helper lambda: score depth `d` conditioned on `prev_tok` and `prev_beam` (writes `sc_buf[0..K-1]` and `cur_s[0..255]`)
+    auto score_depth_parent = [&](int d, int prev_tok, int prev_beam) {
+        if (!has_rec || rec_add) {
+            const float av = __bfloat162float(pred_cb[(long long)prev_tok * 256LL + tid]) * hp_f32[d * 256 + tid];
+            a_vec[tid] = __bfloat162float(__float2bfloat16(av));
+        }
+        if (has_rec) {
+            const float* gi_u = rec_gi_base + (long long)d * 512LL;
+            const float s_prev = (d == 0) ? 0.0f : beam_s[prev_beam][tid];
+            const float sg = rec_tgi_sc[(long long)prev_tok * 2LL + 0];
+            const float si = rec_tgi_sc[(long long)prev_tok * 2LL + 1];
+            const float tg = df2_e4m3_to_f32(rec_tgi_fp8[(long long)prev_tok * 512LL + tid]) * sg;
+            const float ti = df2_e4m3_to_f32(rec_tgi_fp8[(long long)prev_tok * 512LL + 256 + tid]) * si;
+            const float lam = 1.0f / (1.0f + __expf(-(gi_u[tid] + tg)));
+            cur_s[tid] = lam * s_prev + (1.0f - lam) * tanhf(gi_u[256 + tid] + ti);
+            next_s[prev_beam][tid] = cur_s[tid];
+        }
+        __syncthreads();
+
+        for (int k = warp; k < K; k += 8) {
+            const int tok = cand_tok[d * K + k];
+            float acc = 0.0f;
+            if (!has_rec || rec_add) {
+                const __nv_bfloat16* srow = succ_cb + (long long)tok * 256LL;
+                #pragma unroll
+                for (int it = 0; it < 8; ++it) {
+                    const int r = lane + it * 32;
+                    acc = fmaf(a_vec[r], __bfloat162float(srow[r]), acc);
+                }
+            }
+            if (has_rec) {
+                const unsigned char* orow = rec_tout_fp8 + (long long)tok * 256LL;
+                const float os = rec_tout_sc[tok];
+                float racc = 0.0f;
+                #pragma unroll
+                for (int it = 0; it < 8; ++it) {
+                    const int r = lane + it * 32;
+                    racc = fmaf(cur_s[r], df2_e4m3_to_f32(orow[r]), racc);
+                }
+                acc = fmaf(racc, os, acc);
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+            }
+            if (lane == 0) {
+                sc_buf[k] = unary_val[d * K + k] + acc;
+            }
+        }
+        __syncthreads();
+    };
+
+    if (tid == 0) {
+        out_tok[0] = anchor;
+        out_par[0] = -1;
+        beam_tok[0] = anchor;
+        beam_id[0] = is_sample ? (short)0 : (short)-1;
+        beam_val[0] = is_sample ? 1.0f : 0.0f;
+        sh_ctrl[0] = 1;                  // b_cur / f_cnt
+        sh_ctrl[1] = is_sample ? 1 : 0;  // n_nodes (sampled) or pool_n (greedy)
+        sh_ctrl[2] = 0;                  // max_dep
+        sh_ctrl[3] = 0;
+    }
+    if (has_rec) {
+        for (int b = 0; b < 8; ++b) beam_s[b][tid] = 0.0f;
+    }
+    __syncthreads();
+
+    if (!is_sample) {
+        // =========================================================================
+        // GREEDY MODE (T = 0): Deterministic Beam Search + Lemma-2 Global Top-N
+        // =========================================================================
+        const int E_per_beam = (B < K) ? B : K;
+        for (int d = 0; d < L; ++d) {
+            const int b_cur = sh_ctrl[0];
+            if (b_cur <= 0) break;
+            if (tid == 0) sh_ctrl[3] = 0;
+            __syncthreads();
+
+            for (int e = 0; e < b_cur; ++e) {
+                score_depth_parent(d, beam_tok[e], e);
+                if (tid == 0) {
+                    float mx = sc_buf[0];
+                    for (int k = 1; k < K; ++k) if (sc_buf[k] > mx) mx = sc_buf[k];
+                    float sum = 0.0f;
+                    for (int k = 0; k < K; ++k) sum += __expf(sc_buf[k] - mx);
+                    const float lse = mx + __logf(fmaxf(sum, 1e-30f));
+
+                    // Partial top-E selection on sc_buf[0..K-1]
+                    for (int k = 0; k < K; ++k) sh_ord[k] = k;
+                    const float base_cum = beam_val[e];
+                    const short par_p = beam_id[e];
+                    int ns = sh_ctrl[3];
+                    for (int c = 0; c < E_per_beam; ++c) {
+                        int best_i = c;
+                        float best_v = sc_buf[sh_ord[c]];
+                        for (int j = c + 1; j < K; ++j) {
+                            const float vj = sc_buf[sh_ord[j]];
+                            if (vj > best_v) { best_v = vj; best_i = j; }
+                        }
+                        const int idx = sh_ord[best_i];
+                        sh_ord[best_i] = sh_ord[c];
+                        sh_ord[c] = idx;
+                        if (ns < 64) {
+                            const float lq = fminf(best_v - lse, 0.0f);
+                            step_tok[ns] = cand_tok[d * K + idx];
+                            step_par[ns] = par_p;
+                            step_cum[ns] = base_cum + lq;
+                            step_src[ns] = (unsigned char)e;
+                            ns++;
+                        }
+                    }
+                    sh_ctrl[3] = ns;
+                }
+                __syncthreads();
+            }
+
+            // Thread 0: sort depth-d candidates DESC, commit top-16 to pool & top-B to next beam
+            if (tid == 0) {
+                const int ns = sh_ctrl[3];
+                for (int i = 0; i < ns; ++i) sh_ord[i] = i;
+                const int keep_pool = (ns < 16) ? ns : 16;
+                for (int i = 0; i < keep_pool; ++i) {
+                    int bi = i;
+                    float bv = step_cum[sh_ord[i]];
+                    for (int j = i + 1; j < ns; ++j) {
+                        const float vj = step_cum[sh_ord[j]];
+                        if (vj > bv) { bv = vj; bi = j; }
+                    }
+                    const int tmp = sh_ord[bi];
+                    sh_ord[bi] = sh_ord[i];
+                    sh_ord[i] = tmp;
+                }
+                int pn = sh_ctrl[1];
+                const int b_next = (keep_pool < B) ? keep_pool : B;
+                for (int i = 0; i < keep_pool && pn < 256; ++i) {
+                    const int si = sh_ord[i];
+                    pool_tok[pn] = step_tok[si];
+                    pool_par[pn] = step_par[si];
+                    pool_dep[pn] = (unsigned char)(d + 1);
+                    pool_cum[pn] = step_cum[si];
+                    if (i < b_next) {
+                        beam_tok[i] = step_tok[si];
+                        beam_id[i]  = (short)pn;
+                        beam_val[i] = step_cum[si];
+                        beam_src_copy[i] = step_src[si];
+                    }
+                    pn++;
+                }
+                sh_ctrl[0] = b_next;
+                sh_ctrl[1] = pn;
+            }
+            __syncthreads();
+            if (has_rec) {
+                const int b_next = sh_ctrl[0];
+                for (int i = 0; i < b_next; ++i) {
+                    beam_s[i][tid] = next_s[beam_src_copy[i]][tid];
+                }
+                __syncthreads();
+            }
+        }
+
+        // Lemma-2 Top-(N_tot-1) extraction + canonical BFS topological remap
+        if (tid == 0) {
+            const int pn = sh_ctrl[1];
+            const int n_draft = ((N_tot - 1) < pn) ? (N_tot - 1) : pn;
+            for (int i = 0; i < pn; ++i) sh_map[i] = -1;
+            // Select top n_draft by (pool_cum DESC, pool_dep ASC, idx ASC)
+            for (int c = 0; c < n_draft; ++c) {
+                int best = -1;
+                float best_v = -1e30f;
+                int best_d = 999;
+                for (int i = 0; i < pn; ++i) {
+                    if (sh_map[i] != -1) continue;
+                    const float v = pool_cum[i];
+                    const int dep = (int)pool_dep[i];
+                    if (best < 0 || v > best_v + 1e-7f || (fabsf(v - best_v) <= 1e-7f && dep < best_d)) {
+                        best = i; best_v = v; best_d = dep;
+                    }
+                }
+                if (best < 0) break;
+                sh_map[best] = 1;
+                sh_sel[c] = best;
+            }
+            // Sort selected indices into BFS topological order: (dep ASC, par ASC, cum DESC)
+            for (int i = 0; i < n_draft; ++i) {
+                for (int j = i + 1; j < n_draft; ++j) {
+                    const int a = sh_sel[i], b = sh_sel[j];
+                    const bool swap_ab =
+                        (pool_dep[b] < pool_dep[a]) ||
+                        (pool_dep[b] == pool_dep[a] && pool_par[b] < pool_par[a]) ||
+                        (pool_dep[b] == pool_dep[a] && pool_par[b] == pool_par[a] && pool_cum[b] > pool_cum[a]);
+                    if (swap_ab) { sh_sel[i] = b; sh_sel[j] = a; }
+                }
+            }
+            for (int i = 0; i < pn; ++i) sh_map[i] = -1;
+            int max_dep = 0;
+            float exp_tau = 1.0f;
+            for (int c = 0; c < n_draft; ++c) {
+                const int pi = sh_sel[c];
+                const int nid = c + 1;
+                sh_map[pi] = (short)nid;
+                const short pp = pool_par[pi];
+                const int new_par = (pp < 0) ? 0 : (int)sh_map[pp];
+                out_tok[nid] = pool_tok[pi];
+                out_par[nid] = (new_par >= 0 && new_par < nid) ? new_par : 0;
+                const int dep = (int)pool_dep[pi];
+                if (dep > max_dep) max_dep = dep;
+                exp_tau += __expf(pool_cum[pi]);
+            }
+            out_meta[0] = 1 + n_draft;
+            out_meta[1] = max_dep;
+            out_meta[2] = (int)__float_as_uint(exp_tau);
+            out_meta[3] = B;
+        }
+        return;
+    }
+
+    // =========================================================================
+    // SAMPLED MODE (T > 0): Exact Lossless Depth-by-Depth Without-Replacement
+    // Plackett-Luce (Gumbel-Top-k) Tree Construction (`k_alloc` strictly prior
+    // to any depth-d random draws -> exact k-stage Leviathan SpecTree!)
+    // =========================================================================
+    const float inv_t = 1.0f / temp;
+    const int eff_tk  = (topk_in > 0 && topk_in < K) ? topk_in : K;
+    const float eff_tp = (top_p > 0.0f && top_p < 1.0f) ? top_p : 1.0f;
+
+    for (int d = 0; d < L; ++d) {
+        const int f_cnt   = sh_ctrl[0];
+        const int n_nodes = sh_ctrl[1];
+        if (f_cnt <= 0 || n_nodes >= N_tot) break;
+
+        // 1. Score every frontier node e and compute exact normalized nucleus q_buf[e][0..K-1]
+        for (int e = 0; e < f_cnt; ++e) {
+            score_depth_parent(d, beam_tok[e], e);
+            if (tid == 0) {
+                for (int k = 0; k < K; ++k) sh_ord[k] = k;
+                // Insertion/selection sort descending over K <= 64
+                for (int i = 0; i < eff_tk; ++i) {
+                    int bi = i;
+                    float bv = sc_buf[sh_ord[i]];
+                    for (int j = i + 1; j < K; ++j) {
+                        const float vj = sc_buf[sh_ord[j]];
+                        if (vj > bv) { bv = vj; bi = j; }
+                    }
+                    const int tmp = sh_ord[bi];
+                    sh_ord[bi] = sh_ord[i];
+                    sh_ord[i] = tmp;
+                }
+                const float mx = sc_buf[sh_ord[0]] * inv_t;
+                float sum = 0.0f;
+                int n_min = 0;
+                for (int i = 0; i < eff_tk; ++i) {
+                    const float p = __expf(sc_buf[sh_ord[i]] * inv_t - mx);
+                    if (i > 0 && min_p > 0.0f && p < min_p) break;
+                    sh_pr[i] = p;
+                    sum += p;
+                    n_min = i + 1;
+                }
+                if (n_min < 1) { sh_pr[0] = 1.0f; sum = 1.0f; n_min = 1; }
+                float cum = 0.0f;
+                int nc = n_min - 1;
+                for (int i = 0; i < n_min; ++i) {
+                    cum += sh_pr[i];
+                    if (eff_tp < 1.0f && cum >= eff_tp * sum) { nc = i; break; }
+                }
+                const float inv_c = 1.0f / fmaxf(cum, 1e-30f);
+                for (int k = 0; k < K; ++k) q_buf[e][k] = 0.0f;
+                for (int i = 0; i <= nc; ++i) {
+                    const float pn = sh_pr[i] * inv_c;
+                    q_buf[e][sh_ord[i]] = pn;
+                    if (i < 4) f_qtop4[e][i] = pn;
+                }
+                for (int i = nc + 1; i < 4; ++i) f_qtop4[e][i] = 0.0f;
+                f_npos[e] = nc + 1;
+            }
+            __syncthreads();
+            // Coalesced write of normalized q_u[0..K-1] to global `out_q_prob[u * K + k]`
+            if (tid < K) {
+                const int u = (int)beam_id[e];
+                out_q_prob[(long long)u * K + tid] = q_buf[e][tid];
+            }
+            __syncthreads();
+        }
+
+        // 2. Deterministic child budget allocation k_alloc[0..f_cnt-1] (STRICTLY PRIOR to depth-d RNG!)
+        //    + Exact Plackett-Luce Gumbel-Top-k_alloc without-replacement sampling
+        if (tid == 0) {
+            const int rem_total  = N_tot - n_nodes;
+            const int rem_depths = L - d;
+            for (int e = 0; e < f_cnt; ++e) f_kalloc[e] = 0;
+            int used = 0;
+            if (rem_total > 0 && f_npos[0] > 0) {
+                f_kalloc[0] = 1;
+                used = 1;
+            }
+            const int max_step = (rem_depths == 1)
+                ? rem_total
+                : ((B < rem_total) ? B : rem_total);
+            // Primary step decay for marginal tail-node reach estimation (strictly pre-RNG!).
+            const float p_step = fminf(fmaxf(f_qtop4[0][0], 0.30f), 0.92f);
+
+            while (used < max_step) {
+                int best_e = -1;
+                float best_g = -1.0f;
+                for (int e = 0; e < f_cnt; ++e) {
+                    const int c = f_kalloc[e];
+                    const int cap_e = (f_npos[e] < 4) ? f_npos[e] : 4;
+                    if (c >= cap_e) continue;
+                    const float g = beam_val[e] * f_qtop4[e][c];
+                    if (g > best_g) { best_g = g; best_e = e; }
+                }
+                if (best_e < 0) break;
+                const int rem_after = rem_total - (used + 1);
+                const bool must_fill = rem_after >= (rem_depths - 1) * B;
+                float tail_val = 0.0f;
+                if (rem_depths > 1 && rem_after < (rem_depths - 1)) {
+                    tail_val = beam_val[0] * __powf(p_step, (float)(rem_after + 1));
+                }
+                if (!must_fill && best_g < fmaxf(tail_val, 0.04f)) break;
+                f_kalloc[best_e]++;
+                used++;
+            }
+
+            // Now draw k_alloc[e] children WITHOUT REPLACEMENT via Gumbel-Top-k from q_buf[e]
+            int cur_n = n_nodes;
+            int n_em = 0;
+            for (int e = 0; e < f_cnt; ++e) {
+                const int ka = f_kalloc[e];
+                if (ka <= 0) continue;
+                const int u = (int)beam_id[e];
+                const unsigned int base_rng = seed0 ^ ((unsigned int)d * 0x9E3779B9u) ^ ((unsigned int)u * 0x85EBCA6Bu);
+                int n_cand = 0;
+                for (int k = 0; k < K; ++k) {
+                    const float qk = q_buf[e][k];
+                    if (qk <= 0.0f) continue;
+                    const float u01 = df2_ctree_u01(base_rng ^ ((unsigned int)k * 0xC2B2AE35u));
+                    sh_ord[n_cand] = k;
+                    sh_pr[n_cand]  = __logf(qk) - __logf(-__logf(u01));
+                    n_cand++;
+                }
+                const int take = (ka < n_cand) ? ka : n_cand;
+                for (int c = 0; c < take && cur_n < N_tot; ++c) {
+                    int bi = c;
+                    float bv = sh_pr[c];
+                    for (int j = c + 1; j < n_cand; ++j) {
+                        if (sh_pr[j] > bv) { bv = sh_pr[j]; bi = j; }
+                    }
+                    const int k_win = sh_ord[bi];
+                    sh_ord[bi] = sh_ord[c]; sh_ord[c] = k_win;
+                    const float g_tmp = sh_pr[bi]; sh_pr[bi] = sh_pr[c]; sh_pr[c] = g_tmp;
+
+                    const int nid = cur_n++;
+                    const int wtok = cand_tok[d * K + k_win];
+                    out_tok[nid] = wtok;
+                    out_par[nid] = u;
+                    step_tok[n_em] = wtok;
+                    step_par[n_em] = (short)nid;
+                    step_cum[n_em] = beam_val[e] * q_buf[e][k_win];
+                    step_src[n_em] = (unsigned char)e;
+                    n_em++;
+                }
+            }
+            if (n_em > 0) sh_ctrl[2] = d + 1;
+            // Sort newly emitted depth-(d+1) nodes by reach DESC, keep top-B for next frontier
+            for (int i = 0; i < n_em; ++i) sh_ord[i] = i;
+            const int f_next = (n_em < B) ? n_em : B;
+            for (int i = 0; i < f_next; ++i) {
+                int bi = i;
+                float bv = step_cum[sh_ord[i]];
+                for (int j = i + 1; j < n_em; ++j) {
+                    if (step_cum[sh_ord[j]] > bv) { bv = step_cum[sh_ord[j]]; bi = j; }
+                }
+                const int tmp = sh_ord[bi]; sh_ord[bi] = sh_ord[i]; sh_ord[i] = tmp;
+                beam_tok[i]      = step_tok[tmp];
+                beam_id[i]       = step_par[tmp];
+                beam_val[i]      = step_cum[tmp];
+                beam_src_copy[i] = step_src[tmp];
+            }
+            sh_ctrl[0] = f_next;
+            sh_ctrl[1] = cur_n;
+        }
+        __syncthreads();
+        if (has_rec) {
+            const int f_next = sh_ctrl[0];
+            for (int i = 0; i < f_next; ++i) {
+                beam_s[i][tid] = next_s[beam_src_copy[i]][tid];
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0) {
+        out_meta[0] = sh_ctrl[1];
+        out_meta[1] = sh_ctrl[2];
+        out_meta[2] = (int)__float_as_uint((float)sh_ctrl[1]);
+        out_meta[3] = B;
     }
 }

@@ -110,6 +110,8 @@ pub enum ErgoKvDtype {
     Bf16,
     /// Per-head FP8 E4M3 KV (`-50%` footprint for 256K–1M contexts).
     Fp8,
+    /// Inline NVFP4 E2M1 + UE4M3 (block size 16, `72 B/head`, `3.56x` vs BF16).
+    Nvfp4,
     /// SealKV `K4V2` (`3.69 bpw` eff. on 16 global layers + L2-pinned `BF12` on 48 SWA-512 layers):
     /// `[BF16 Sink-128 | Sealed B=16 RHT-128 + BMS + L=10 Trellis | BF16 Tail-Ring-4096]`.
     SealKvK4V2,
@@ -123,10 +125,11 @@ impl ErgoKvDtype {
             "bf12" | "auto" => Ok(Self::Bf12),
             "bf16" => Ok(Self::Bf16),
             "fp8" => Ok(Self::Fp8),
+            "nvfp4" | "fp4" => Ok(Self::Nvfp4),
             "sealkv" | "sealkv-k4v2" | "k4v2" => Ok(Self::SealKvK4V2),
             "sealkv-k2v2" | "k2v2" => Ok(Self::SealKvK2V2),
             other => bail!(
-                "--ergo-kv-dtype {other}: expected bf12 (default), bf16, fp8, sealkv (sealkv-k4v2), or sealkv-k2v2"
+                "--ergo-kv-dtype {other}: expected bf12 (default), bf16, fp8, nvfp4, sealkv (sealkv-k4v2), or sealkv-k2v2"
             ),
         }
     }
@@ -135,6 +138,7 @@ impl ErgoKvDtype {
             Self::Bf12 => "bf12",
             Self::Bf16 => "bf16",
             Self::Fp8 => "fp8",
+            Self::Nvfp4 => "nvfp4",
             Self::SealKvK4V2 => "sealkv-k4v2",
             Self::SealKvK2V2 => "sealkv-k2v2",
         }
@@ -233,6 +237,9 @@ impl ErgoDraftHeadDtype {
         }
     }
 }
+
+/// Maximum concurrent lanes supported by `ergo`.
+pub const MAX_LANES: usize = 32;
 
 /// Parsed runtime options for Ergo (populated exclusively from registered CLI options / argv).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -352,7 +359,7 @@ impl ErgoOptions {
                 o.head_dtype = Some(ErgoDenseDtype::parse(&trimmed)?);
             }
         }
-        if let Some(v) = get("--ergo-kv-dtype") {
+        if let Some(v) = get("--ergo-kv-dtype").or_else(|| get("--kv-cache")) {
             o.kv_dtype = ErgoKvDtype::parse(&v)?;
         }
         if let Some(v) = get("--ergo-moe-layout") {
@@ -417,12 +424,17 @@ impl ErgoOptions {
                 }
             }
         }
-        if let Some(v) = get("--max-lanes") {
+        if let Some(v) = get("--max-lanes").or_else(|| get("--max-batch")) {
             if let Ok(n) = v.trim().parse::<usize>() {
                 if n >= 1 {
-                    o.max_lanes = n;
+                    o.max_lanes = n.clamp(1, MAX_LANES);
                 }
             }
+        }
+        if args.iter().any(|a| a == "--no-decode-graphs" || a == "--no-cuda-graph")
+            || crate::opts::on(crate::opt!("no-decode-graphs"))
+        {
+            o.cuda_graphs = false;
         }
         Ok(o)
     }
@@ -668,28 +680,21 @@ impl ErgoConfig {
             eos_token_ids: self.eos_token_id.as_vec(),
             ..Default::default()
         };
+        let (temp, top_p, _top_k) =
+            crate::request_opts::load_gen_sampling_defaults(dir, d.temperature, d.top_p, 0);
+        d.temperature = temp;
+        d.top_p = top_p;
         let gp = dir.join("generation_config.json");
         if let Ok(raw) = std::fs::read_to_string(&gp) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                if let Some(t) = v.get("temperature").and_then(|x| x.as_f64()) {
-                    d.temperature = t as f32;
-                }
-                if let Some(p) = v.get("top_p").and_then(|x| x.as_f64()) {
-                    d.top_p = p as f32;
-                }
                 if let Some(m) = v.get("max_new_tokens").and_then(|x| x.as_u64()) {
                     d.max_new_tokens = m as usize;
                 }
-                if let Some(eos) = v.get("eos_token_id") {
-                    if let Some(arr) = eos.as_array() {
-                        let ids: Vec<u32> = arr.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect();
-                        if !ids.is_empty() {
-                            d.eos_token_ids = ids;
-                        }
-                    } else if let Some(id) = eos.as_u64() {
-                        d.eos_token_ids = vec![id as u32];
-                    }
-                }
+            }
+        }
+        for id in crate::request_opts::load_eos_token_ids(dir, &[]) {
+            if !d.eos_token_ids.contains(&id) {
+                d.eos_token_ids.push(id);
             }
         }
         // Defensive guard AFTER parsing `generation_config.json`: ensure `<ctrl100>` (`248`) is ALWAYS
@@ -1407,4 +1412,21 @@ pub fn f32_to_bf16_rne(x: f32) -> u16 {
 #[inline]
 pub fn bf16_to_f32(u: u16) -> f32 {
     f32::from_bits((u as u32) << 16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ergo_max_lanes_32_clamped_and_default_4() {
+        assert_eq!(MAX_LANES, 32);
+        assert_eq!(ErgoOptions::default().max_lanes, 4);
+        let a = ErgoOptions::from_args(&["--max-batch".into(), "32".into()]).unwrap();
+        assert_eq!(a.max_lanes, 32);
+        let b = ErgoOptions::from_args(&["--max-batch".into(), "64".into()]).unwrap();
+        assert_eq!(b.max_lanes, 32);
+        let c = ErgoOptions::from_args(&["--max-lanes".into(), "16".into()]).unwrap();
+        assert_eq!(c.max_lanes, 16);
+    }
 }

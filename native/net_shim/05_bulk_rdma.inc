@@ -107,6 +107,7 @@ BulkCtx* bulk_open(const char* dev_name, int gid_idx, uint32_t chunk_bytes, uint
     if (slots == 0 || slots > BULK_MAX_SLOTS) return NULL;
     if (chunk_bytes == 0 || chunk_bytes > BULK_IMM_LEN_MASK) return NULL;
 
+    ensure_ibv_fork_init();
     int ndev = 0;
     struct ibv_device** devs = ibv_get_device_list(&ndev);
     if (!devs || ndev <= 0) return NULL;

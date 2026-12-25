@@ -24,6 +24,7 @@ use std::sync::mpsc;
 static SEED_SEQ: AtomicU64 = AtomicU64::new(1);
 
 enum WorkerMsg {
+    Logprob(crate::request_opts::TokenLogprob),
     Token(u32),
     Done(SpecStats),
     Err(anyhow::Error),
@@ -35,6 +36,8 @@ struct WorkItem {
     mrope_delta: i32,
     vis_splices: Vec<(usize, Vec<u16>)>,
     max_new: usize,
+    min_tokens: usize,
+    ignore_eos: bool,
     temperature: f32,
     top_p: f32,
     min_p: f32,
@@ -45,6 +48,7 @@ struct WorkItem {
     seed: u64,
     think_budget: Option<crate::think_budget::ThinkBudget>,
     schema: Option<std::sync::Arc<crate::json_schema::SchemaMask>>,
+    logprobs: Option<u8>,
     arrived: std::time::Instant,
     tx: mpsc::Sender<WorkerMsg>,
 }
@@ -60,6 +64,7 @@ struct ActiveSlot {
     gen: usize,
     stats: SpecStats,
     copy_span: Option<CopySpan>,
+    pending_copy: Option<crate::host_pool::BgTask<CopySpan>>,
     gen_toks: Vec<u32>,
     think_budget: Option<crate::think_budget::ThinkBudget>,
     schema: Option<crate::json_schema::SchemaTracker>,
@@ -122,7 +127,7 @@ impl GpuForward {
         copy_span_on: bool,
         kv_mode: super::KvMode,
     ) -> Result<Self> {
-        let dev = cudarc::driver::CudaDevice::new(0).context("CUDA device 0")?;
+        let dev = cudarc::driver::CudaDevice::new(crate::tp::cuda_device_ordinal()).context("CUDA device 0")?;
         let mut model = GpuModel::load_rank(model_dir, &dev, None)?;
         model.kv_mode = kv_mode;
         Self::start_model(model, model_dir, lanes, max_seq_len, prefix_on, mtp_depth, copy_span_on)
@@ -181,54 +186,64 @@ impl GpuForward {
         let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let alive_t = alive.clone();
         let (tx, rx) = mpsc::channel::<WorkItem>();
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
         std::thread::Builder::new()
             .name("ling32-gpu-worker".into())
             .spawn(move || {
                 let _alive_guard = AliveGuard(alive_t);
                 if let Err(e) = worker_loop(
                     &mut model, n_lanes, max_seq_len, prefix_on, mtp_depth,
-                    copy_span_on, suffix_drafter_on, copy_rec, rx,
+                    copy_span_on, suffix_drafter_on, copy_rec, rx, ready_tx,
                 ) {
                     crate::boot_report::error(&format!("ling32 worker died: {e:#}"));
                 }
             })?;
+        ready_rx.recv().context("ling32 worker exited before boot ready")??;
         Ok(Self { tx, vision, has_mtp, alive })
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn admit_to_lane(
     g: &mut GpuModel,
     lane_idx: usize,
     lane: &mut Lane,
     prefix_cache: &mut Option<PrefixCache>,
+    forked_reuse: Option<usize>,
     copy_span_on: bool,
     copy_rec: Option<&mut crate::copy_record::CopyRecord>,
     item: WorkItem,
 ) -> Result<ActiveSlot> {
     let cs_max_w = MAX_VERIFY - 1;
-    let copy_span = if copy_span_on {
-        Some(CopySpan::new(
+    let (copy_span, pending_copy) = if copy_span_on {
+        CopySpan::start_admit(
             &item.prompt,
             CopySpanCfg::new(crate::copy_span::DEFAULT_MIN_N)
                 .with_start_w(8)
                 .with_yield_gate(cs_max_w),
-        ))
+        )
     } else {
-        None
+        (None, None)
     };
     if let Some(rec) = copy_rec {
         rec.add_prompt(&item.prompt);
     }
 
     let img_digest = super::prefix::hash_vis_splices(&item.vis_splices);
-    let mut start_pos = 0usize;
-    if let Some(pc) = prefix_cache.as_mut() {
+    let mut start_pos = forked_reuse.unwrap_or(0);
+    if forked_reuse.is_some() {
+        m::add(&m::PREFIX_HITS, 1);
+    } else if let Some(pc) = prefix_cache.as_mut() {
         if let Some((slot, pos)) = pc.lookup(&item.prompt, img_digest) {
-            if let Some(sn) = pc.get(slot) {
+            if let (Some(leaf), Some(parts)) = (pc.get(slot), pc.row_parts(slot, pos)) {
                 if let Some(tp) = g.tp.as_mut() {
-                    tp.broadcast(&Op::SnapRestore { lane: lane_idx, slot, pos })?;
+                    tp.broadcast(&Op::SnapRestore { lane: lane_idx, slot, pos, parts: parts.clone() })?;
                 }
-                g.snap_restore(lane, sn, pos)?;
+                let chain: Vec<(&super::prefix::Snap, usize, usize)> = parts
+                    .iter()
+                    .map(|&(pslot, lo, hi)| (pc.get(pslot).unwrap(), lo, hi))
+                    .collect();
+                g.snap_restore_chain(lane, &chain, leaf, pos)?;
                 start_pos = pos;
                 m::add(&m::PREFIX_HITS, 1);
             }
@@ -242,12 +257,14 @@ fn admit_to_lane(
 
     let think_budget = item.think_budget.clone();
     let schema = item.schema.clone().map(crate::json_schema::SchemaTracker::new);
+    crate::metrics::record_prompt_tokens_cached(start_pos as u64);
     Ok(ActiveSlot {
         item,
         phase: SlotPhase::Prefill { at: start_pos },
         gen: 0,
-        stats: SpecStats::default(),
+        stats: SpecStats { cached_tokens: start_pos, ..Default::default() },
         copy_span,
+        pending_copy,
         gen_toks: Vec::new(),
         think_budget,
         schema,
@@ -293,7 +310,7 @@ fn step_prefill(
                 chunk_img.push((ov_a - at, emb[lo..hi].to_vec()));
             }
         }
-        let lazy_greedy = is_last && slot.item.temperature <= 1e-5 && slot.schema.is_none();
+        let lazy_greedy = is_last && slot.item.temperature <= 1e-5 && slot.schema.is_none() && slot.item.logprobs.is_none();
         // Pace multi-chunk prefill via half-chunk event + hybrid sleep-then-poll BEFORE broadcasting the next
         // chunk so `ling32-gpu-work` sleeps at ~1% CPU instead of overflowing the CUDA stream into driver spin,
         // while keeping the GPU 100% saturated back-to-back with zero inter-chunk bubble.
@@ -344,33 +361,83 @@ fn step_prefill(
     // in the next step's `Op::Decode` / `Op::VerifyAndCommit`.
     *prev_tokens = vec![tok_raw];
     let tok = crate::think_budget::filter_tok(&mut slot.think_budget, tok_raw);
+    let lp_opt = if let Some(top_n) = slot.item.logprobs {
+        let probes = vec![tok as i32];
+        if let Some(tp) = g.tp.as_mut() {
+            tp.broadcast(&Op::LogSoftmaxTop64 { rows: 1, probe_ids: probes.clone() })?;
+        }
+        let rows = g.gather_log_softmax_and_top64(ws, 1, &probes)?;
+        let (lse, plogit, cands) = &rows[0];
+        Some(crate::request_opts::build_token_logprob_from_lse(
+            tok,
+            plogit.unwrap_or(f32::NEG_INFINITY),
+            cands,
+            *lse,
+            top_n as usize,
+        ))
+    } else {
+        None
+    };
     let schema_done = slot.schema.as_mut().map_or(false, |st| {
         !matches!(st.step(tok), crate::json_schema::SchemaStep::Continue)
     });
     slot.gen_toks.push(tok);
+    if let Some(bg) = slot.pending_copy.take() {
+        slot.copy_span = Some(bg.join());
+    }
     if let Some(cs) = slot.copy_span.as_mut() {
         cs.commit(None, 0, &[tok]);
     }
-    let client_gone = slot.item.tx.send(WorkerMsg::Token(tok)).is_err();
+    let client_gone = if let Some(lp) = lp_opt {
+        slot.item.tx.send(WorkerMsg::Logprob(lp)).is_err() || slot.item.tx.send(WorkerMsg::Token(tok)).is_err()
+    } else {
+        slot.item.tx.send(WorkerMsg::Token(tok)).is_err()
+    };
 
-    // Save prompt prefix snapshot into cost-weighted VL-safe pool AFTER emitting first token (skip if exact hit)!
+    // Save prompt prefix snapshot into cost-weighted VL-safe PFXPOOL2 pool AFTER emitting first token (skip if exact hit)!
     if !exact_hit && plen < max_seq_len {
         let img_digest = super::prefix::hash_vis_splices(&slot.item.vis_splices);
         if let Some(pc) = prefix_cache.as_mut() {
-            if let Some(cache_slot) = pc.pick_slot(&slot.item.prompt, img_digest) {
-                let sn = pc.ensure_slot(cache_slot, &g.dev, lane)?;
-                if let Some(tp) = g.tp.as_mut() {
-                    tp.broadcast(&Op::SnapSave { lane: lane_idx, slot: cache_slot, pos: plen })?;
+            let align = super::prefix::helix_row_align(lane.helix_world);
+            let parent_cand = pc.best_parent(&slot.item.prompt, img_digest, align);
+            let keep_parent = parent_cand.map(|(ps, _, _)| ps);
+            let (row_start, depth) = parent_cand.map_or((0usize, 0usize), |(_, r, d)| (r, d));
+            if let Some((cache_slot, cascaded)) = pc.pick_slot_keeping(&slot.item.prompt, img_digest, keep_parent) {
+                if !cascaded.is_empty() {
+                    if let Some(tp) = g.tp.as_mut() {
+                        tp.broadcast(&Op::SnapEvict { slots: cascaded })?;
+                    }
                 }
-                g.snap_save(lane, sn)?;
-                sn.tokens = slot.item.prompt.clone();
-                sn.img_digest = img_digest;
+                match pc.alloc_slot_delta(cache_slot, &g.dev, lane, row_start) {
+                    Ok(sn) => {
+                        if let Some(tp) = g.tp.as_mut() {
+                            tp.broadcast(&Op::SnapSave {
+                                lane: lane_idx,
+                                slot: cache_slot,
+                                pos: plen,
+                                row_start,
+                                parent_slot: keep_parent,
+                            })?;
+                        }
+                        g.snap_save_from(lane, sn, row_start, keep_parent, depth)?;
+                        sn.tokens = slot.item.prompt.clone();
+                        sn.img_digest = img_digest;
+                    }
+                    Err(e) => {
+                        crate::boot_report::warn(&format!("ling32 prefix snapshot alloc skipped (OOM): {e:#}"));
+                    }
+                }
             }
         }
     }
 
     slot.gen += 1;
-    if client_gone || schema_done || eos.contains(&tok) || slot.gen >= slot.item.max_new || lane.pos + 1 >= max_seq_len {
+    if client_gone
+        || schema_done
+        || (eos.contains(&tok) && crate::request_opts::eos_stop_allowed(slot.gen - 1, slot.item.min_tokens, slot.item.ignore_eos))
+        || slot.gen >= slot.item.max_new
+        || lane.pos + 1 >= max_seq_len
+    {
         let _ = slot.item.tx.send(WorkerMsg::Done(slot.stats));
         return Ok(true);
     }
@@ -407,7 +474,7 @@ fn step_single_decode(
     let pos_3d = [rope_p, rope_p, rope_p];
     let rem_new = slot.item.max_new - slot.gen;
     let rem_ctx = max_seq_len.saturating_sub(p0 + 2);
-    let spec_cap = if slot.schema.is_some() {
+    let spec_cap = if slot.schema.is_some() || slot.item.logprobs.is_some() {
         0
     } else {
         crate::think_budget::clamp_drafts(rem_new.saturating_sub(1).min(rem_ctx), slot.think_budget.as_ref())
@@ -470,13 +537,13 @@ fn step_single_decode(
                     emitted.push(t_out);
                     if slot.item.tx.send(WorkerMsg::Token(t_out)).is_err() { stop = true; break; }
                     slot.gen += 1;
-                    if eos.contains(&t_out) || slot.gen >= slot.item.max_new { stop = true; break; }
+                    if (eos.contains(&t_out) && crate::request_opts::eos_stop_allowed(slot.gen - 1, slot.item.min_tokens, slot.item.ignore_eos)) || slot.gen >= slot.item.max_new { stop = true; break; }
                 } else {
                     bonus = t_out;
                     emitted.push(t_out);
                     if slot.item.tx.send(WorkerMsg::Token(t_out)).is_err() { stop = true; break; }
                     slot.gen += 1;
-                    if eos.contains(&t_out) || slot.gen >= slot.item.max_new { stop = true; break; }
+                    if (eos.contains(&t_out) && crate::request_opts::eos_stop_allowed(slot.gen - 1, slot.item.min_tokens, slot.item.ignore_eos)) || slot.gen >= slot.item.max_new { stop = true; break; }
                     break;
                 }
             }
@@ -535,7 +602,7 @@ fn step_single_decode(
         && use_mtp
         && mtp_depth > 0
         && spec_cap >= 1
-        && !(suffix_drafter_on && slot.item.temperature <= 1e-5)
+        && !suffix_drafter_on
     {
         *copypf_armed = false;
         let max_steps = mtp_depth.min(spec_cap).min(super::MAX_MTP_STEPS);
@@ -738,7 +805,7 @@ fn step_single_decode(
         } else {
             None
         };
-        let lazy_greedy = slot.item.temperature <= 1e-5 && pen.is_none() && slot.schema.is_none();
+        let lazy_greedy = slot.item.temperature <= 1e-5 && pen.is_none() && slot.schema.is_none() && slot.item.logprobs.is_none();
         if let Some(tp) = g.tp.as_mut() {
             tp.broadcast(&Op::Forward {
                 lane: lane_idx,
@@ -779,6 +846,23 @@ fn step_single_decode(
         let next_raw = g.sample_last_row(ws, slot.item.temperature, slot.item.top_p, slot.item.min_p, slot.item.top_k, slot.item.seed, p0 + 1)?;
         *prev_tokens = vec![next_raw];
         let next_tok = crate::think_budget::filter_tok(&mut slot.think_budget, next_raw);
+        let lp_opt = if let Some(top_n) = slot.item.logprobs {
+            let probes = vec![next_tok as i32];
+            if let Some(tp) = g.tp.as_mut() {
+                tp.broadcast(&Op::LogSoftmaxTop64 { rows: 1, probe_ids: probes.clone() })?;
+            }
+            let rows = g.gather_log_softmax_and_top64(ws, 1, &probes)?;
+            let (lse, plogit, cands) = &rows[0];
+            Some(crate::request_opts::build_token_logprob_from_lse(
+                next_tok,
+                plogit.unwrap_or(f32::NEG_INFINITY),
+                cands,
+                *lse,
+                top_n as usize,
+            ))
+        } else {
+            None
+        };
         let schema_done = slot.schema.as_mut().map_or(false, |st| {
             !matches!(st.step(next_tok), crate::json_schema::SchemaStep::Continue)
         });
@@ -786,15 +870,57 @@ fn step_single_decode(
         if let Some(cs) = slot.copy_span.as_mut() {
             cs.commit(None, 0, &[next_tok]);
         }
-        let client_gone = slot.item.tx.send(WorkerMsg::Token(next_tok)).is_err();
+        let client_gone = if let Some(lp) = lp_opt {
+            slot.item.tx.send(WorkerMsg::Logprob(lp)).is_err() || slot.item.tx.send(WorkerMsg::Token(next_tok)).is_err()
+        } else {
+            slot.item.tx.send(WorkerMsg::Token(next_tok)).is_err()
+        };
         slot.gen += 1;
         *tok = next_tok;
-        if client_gone || schema_done || eos.contains(&next_tok) || slot.gen >= slot.item.max_new || lane.pos + 1 >= max_seq_len {
+        if client_gone
+            || schema_done
+            || (eos.contains(&next_tok) && crate::request_opts::eos_stop_allowed(slot.gen - 1, slot.item.min_tokens, slot.item.ignore_eos))
+            || slot.gen >= slot.item.max_new
+            || lane.pos + 1 >= max_seq_len
+        {
             let _ = slot.item.tx.send(WorkerMsg::Done(slot.stats));
             return Ok(true);
         }
         Ok(false)
     }
+}
+
+fn ling32_pick_vmm_victims(
+    pool: &crate::kv_vmm::planes::PlanePool,
+    slots: &[Option<ActiveSlot>],
+    lane_last_used: &[u64],
+    exclude_a: usize,
+    exclude_b: Option<usize>,
+    need_pages: usize,
+) -> Result<Option<Vec<usize>>> {
+    let free_now = pool.free_pages();
+    if free_now >= need_pages {
+        return Ok(Some(Vec::new()));
+    }
+    let floor = pool.floor_extent();
+    let mut cands: Vec<(u64, usize)> = (0..slots.len())
+        .filter(|&l| {
+            slots[l].is_none()
+                && l != exclude_a
+                && exclude_b != Some(l)
+                && (pool.high_water_rows(l) > floor || pool.mapped_rows(l) > floor)
+        })
+        .map(|l| (lane_last_used.get(l).copied().unwrap_or(0), l))
+        .collect();
+    cands.sort_unstable();
+    let mut victims = Vec::new();
+    for (_, l) in cands {
+        victims.push(l);
+        if free_now + pool.victims_pages_freed(&victims)? >= need_pages {
+            return Ok(Some(victims));
+        }
+    }
+    Ok(None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -808,27 +934,81 @@ fn worker_loop(
     suffix_drafter_on: bool,
     mut copy_rec: Option<crate::copy_record::CopyRecord>,
     rx: mpsc::Receiver<WorkItem>,
+    ready_tx: mpsc::SyncSender<Result<()>>,
 ) -> Result<()> {
     // Pin GPU worker to Cluster 0 Cortex-X925 (core 5): fast launch latency, completely off hot Cluster 1
     // X925 (cores 15..19, zone0 thermal sensor) and off A725 RDMA proxies (cores 3, 4, 13, 14).
     let _ = crate::net::pin_thread(5);
     if g.tp.is_some() {
         crate::kv_vmm::note_tp_role();
+        crate::kv_vmm::note_tp_shards(true);
     }
-    let mut ws = g.new_work(max_seq_len)?;
-    let mut lanes: Vec<Lane> = Vec::with_capacity(n_lanes);
-    for _ in 0..n_lanes {
-        lanes.push(g.new_lane(max_seq_len)?);
+    let boot = (|| -> Result<(Work, Vec<Lane>, Option<crate::kv_vmm::planes::PlanePool>)> {
+        let ws = g.new_work(max_seq_len)?;
+        let (lanes, vmm_pool) = g.new_serve_lanes(n_lanes, max_seq_len, true)?;
+        if let Some(tp) = g.tp.as_mut() {
+            let digest = vmm_pool.as_ref().map_or(0, |p| p.boot_digest());
+            tp.broadcast(&Op::VmmBootAgree { digest })?;
+        }
+        Ok((ws, lanes, vmm_pool))
+    })();
+    let (mut ws, mut lanes, vmm_pool) = match boot {
+        Ok(v) => {
+            crate::kv_vmm::bind_notice();
+            v
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            let _ = ready_tx.send(Err(anyhow::anyhow!(msg)));
+            return Err(e);
+        }
+    };
+    crate::metrics::kv_pool_init(n_lanes, max_seq_len);
+    {
+        if let Some(pool) = vmm_pool.as_ref() {
+            crate::metrics::kv_pool_add_bytes(0, pool.pool_bytes() as u64);
+            crate::metrics::kv_pool_add_bytes(1, 0);
+            crate::metrics::kv_pool_add_bytes(2, 0);
+        } else {
+            use cudarc::driver::DeviceSlice;
+            let mut trunk_b = 0u64;
+            let mut draft_b = 0u64;
+            for l in &lanes {
+                trunk_b = trunk_b
+                    .saturating_add(l.mla_kv.as_ref().map_or(0, |s| (s.len() * 2) as u64))
+                    .saturating_add(l.mla_kv_u8.as_ref().map_or(0, |s| s.len() as u64))
+                    .saturating_add(l.mla_kv_scale.as_ref().map_or(0, |s| (s.len() * 4) as u64))
+                    .saturating_add(l.mla_kv_base.as_ref().map_or(0, |s| (s.len() * 2) as u64))
+                    .saturating_add(l.mla_kv_nv4_meta.as_ref().map_or(0, |s| (s.len() * 8) as u64));
+                draft_b = draft_b
+                    .saturating_add(l.mtp_kv.as_ref().map_or(0, |s| (s.len() * 2) as u64))
+                    .saturating_add(l.mtp_kv_u8.as_ref().map_or(0, |s| s.len() as u64))
+                    .saturating_add(l.mtp_kv_scale.as_ref().map_or(0, |s| (s.len() * 4) as u64))
+                    .saturating_add(l.mtp_kv_base.as_ref().map_or(0, |s| (s.len() * 2) as u64))
+                    .saturating_add(l.mtp_kv_nv4_meta.as_ref().map_or(0, |s| (s.len() * 8) as u64));
+            }
+            crate::metrics::kv_pool_add_bytes(0, trunk_b);
+            crate::metrics::kv_pool_add_bytes(1, 0);
+            crate::metrics::kv_pool_add_bytes(2, draft_b);
+        }
     }
+    let _ = ready_tx.send(Ok(()));
     let mut slots: Vec<Option<ActiveSlot>> = (0..n_lanes).map(|_| None).collect();
+    let mut lane_toks: Vec<(Vec<u32>, u64)> = (0..n_lanes).map(|_| (Vec::new(), 0u64)).collect();
+    let mut lane_last_used: Vec<u64> = vec![0u64; n_lanes];
+    let mut vmm_clock: u64 = 0;
     let mut pending: VecDeque<WorkItem> = VecDeque::new();
-    let mut prefix_cache = if prefix_on { Some(PrefixCache::new(n_lanes.max(4))) } else { None };
+    let mut prefix_cache = if prefix_on { Some(PrefixCache::new(n_lanes.max(16))) } else { None };
     let eos = g.cfg.eos_token_ids.clone();
     let mut prev_tokens: Vec<u32> = Vec::new();
     let use_mtp = g.w.mtp.is_some() && mtp_depth > 0;
     let mut closed = false;
 
     loop {
+        crate::metrics::kv_publish((0..n_lanes).map(|i| {
+            let u = if slots[i].is_some() { lanes[i].pos } else { 0 };
+            (u, 0)
+        }));
         // 1. Drain any newly arrived requests (non-blocking if any lane is active, blocking if completely idle)
         let any_active = slots.iter().any(Option::is_some) || !pending.is_empty();
         if !any_active {
@@ -865,21 +1045,138 @@ fn worker_loop(
         let sched_pol = crate::kelly_sched::sched_policy();
         let chunk_mode = crate::kelly_sched::chunked_prefill_mode();
         let now = std::time::Instant::now();
-        for lid in 0..n_lanes {
-            if slots[lid].is_none() {
-                if let Some(pick) = crate::kelly_sched::pick_admission_idx(
-                    pending.len(),
-                    sched_pol,
-                    now,
-                    |i| (pending[i].prompt.len(), pending[i].arrived),
-                ) {
-                    if let Some(item) = pending.remove(pick) {
-                        match admit_to_lane(g, lid, &mut lanes[lid], &mut prefix_cache, copy_span_on, copy_rec.as_mut(), item) {
-                            Ok(act) => slots[lid] = Some(act),
-                            Err(e) => {
-                                crate::boot_report::warn(&format!("ling32 lane {lid} admit failed: {e:#}"));
-                            }
+        while !pending.is_empty() && slots.iter().any(Option::is_none) {
+            let Some(pick) = crate::kelly_sched::pick_admission_idx(
+                pending.len(),
+                sched_pol,
+                now,
+                |i| (pending[i].prompt.len(), pending[i].arrived),
+            ) else {
+                break;
+            };
+            let lid = (0..n_lanes)
+                .filter(|&i| slots[i].is_none())
+                .min_by_key(|&i| lane_last_used[i])
+                .unwrap();
+
+            let mut forked_reuse: Option<usize> = None;
+            if let Some(pool) = vmm_pool.as_ref().filter(|p| p.is_lazy()) {
+                let plen = pending[pick].prompt.len().max(1);
+                let want = (plen + 32).min(max_seq_len);
+                let img_digest = super::prefix::hash_vis_splices(&pending[pick].vis_splices);
+                let st = g.k.stream.get();
+
+                // Active-lane / warm-idle zero-copy `/btw` fork when a KDA snapshot matches AND
+                // a resident lane `src != lid` holds live immutable MLA KV for `0..pos`!
+                let fork_cand = prefix_cache
+                    .as_mut()
+                    .and_then(|pc| pc.lookup(&pending[pick].prompt, img_digest))
+                    .and_then(|(snap_slot, pos)| {
+                        let src = (0..n_lanes).find(|&s| {
+                            s != lid
+                                && lane_toks[s].1 == img_digest
+                                && lane_toks[s].0.len() >= pos
+                                && lane_toks[s].0[..pos] == pending[pick].prompt[..pos]
+                        })?;
+                        Some((src, snap_slot, pos))
+                    });
+
+                let mut prepared = false;
+                if let Some((src, snap_slot, reuse)) = fork_cand {
+                    let need = pool.fork_pages_needed(src, lid, reuse, want)?;
+                    if let Some(victims) =
+                        ling32_pick_vmm_victims(pool, &slots, &lane_last_used, lid, Some(src), need)?
+                    {
+                        for &v in &victims {
+                            lane_toks[v].0.clear();
                         }
+                        if let Some(tp) = g.tp.as_mut() {
+                            tp.broadcast(&Op::VmmFork {
+                                src,
+                                dst: lid,
+                                snap_slot,
+                                reuse,
+                                want,
+                                victims: victims.clone(),
+                            })?;
+                        }
+                        for &v in &victims {
+                            pool.truncate(v, 0, st)?;
+                            crate::kv_vmm::EVICTIONS.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let plan = pool.alias_fork(src, lid, reuse, st)?;
+                        if let Err(e) = pool.ensure(lid, want) {
+                            pool.alias_rollback(lid, &plan, st);
+                            return Err(e);
+                        }
+                        pool.copy_fork_tail(&plan, st)?;
+                        pool.note_fork();
+                        if let Some(sn) = prefix_cache.as_ref().and_then(|pc| pc.get(snap_slot)) {
+                            g.snap_restore_kda_only(&mut lanes[lid], sn, reuse)?;
+                        }
+                        crate::drprintln!(
+                            "[kv-vmm] active-lane fork (ling32): slot {src} -> {lid}, reuse {reuse} of {plen} tokens, \
+                             {} pages aliased, {:.1} MiB tail copied",
+                            plan.shared_pages(),
+                            plan.copy_bytes() as f64 / (1024.0 * 1024.0)
+                        );
+                        forked_reuse = Some(reuse);
+                        prepared = true;
+                    }
+                }
+
+                if !prepared {
+                    let need = pool.net_pages_needed(lid, want, 0)?;
+                    match ling32_pick_vmm_victims(pool, &slots, &lane_last_used, lid, None, need)? {
+                        Some(victims) => {
+                            for &v in &victims {
+                                lane_toks[v].0.clear();
+                            }
+                            if let Some(tp) = g.tp.as_mut() {
+                                tp.broadcast(&Op::VmmPrepare {
+                                    lane: lid,
+                                    keep: 0,
+                                    want,
+                                    victims: victims.clone(),
+                                })?;
+                            }
+                            for &v in &victims {
+                                pool.truncate(v, 0, st)?;
+                                crate::kv_vmm::EVICTIONS.fetch_add(1, Ordering::Relaxed);
+                            }
+                            pool.privatize_past(lid, 0, st)?;
+                            pool.ensure(lid, want)?;
+                        }
+                        None => {
+                            if slots.iter().any(Option::is_some) {
+                                break;
+                            }
+                            let item = pending.remove(pick).unwrap();
+                            let _ = item.tx.send(WorkerMsg::Err(anyhow::anyhow!(
+                                "kv-vmm: pool too small for ling32 prompt of {plen} tokens (need {need} pages, {} free) — raise --kv-pool-gb",
+                                pool.free_pages()
+                            )));
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            if let Some(item) = pending.remove(pick) {
+                vmm_clock += 1;
+                lane_last_used[lid] = vmm_clock;
+                lane_toks[lid].0.clear();
+                match admit_to_lane(g, lid, &mut lanes[lid], &mut prefix_cache, forked_reuse, copy_span_on, copy_rec.as_mut(), item) {
+                    Ok(act) => {
+                        if let Some(reuse) = forked_reuse {
+                            let dig = super::prefix::hash_vis_splices(&act.item.vis_splices);
+                            let kept = reuse.min(act.item.prompt.len());
+                            lane_toks[lid] = (act.item.prompt[..kept].to_vec(), dig);
+                        }
+                        slots[lid] = Some(act);
+                    }
+                    Err(e) => {
+                        crate::boot_report::warn(&format!("ling32 lane {lid} admit failed: {e:#}"));
                     }
                 }
             }
@@ -910,9 +1207,24 @@ fn worker_loop(
             let mut slot = slots[lid].take().unwrap();
             let t_pf = std::time::Instant::now();
             match step_prefill(g, &mut ws, lid, &mut lanes[lid], &mut slot, &mut prefix_cache, max_seq_len, chunk_sz, mtp_depth, &eos, &mut prev_tokens) {
-                Ok(true) => flush_slot_copy_rec(&mut slot, copy_rec.as_mut()),
-                Ok(false) => slots[lid] = Some(slot),
-                Err(e) => { let _ = slot.item.tx.send(WorkerMsg::Err(e)); }
+                Ok(true) => {
+                    vmm_clock += 1;
+                    lane_last_used[lid] = vmm_clock;
+                    let dig = super::prefix::hash_vis_splices(&slot.item.vis_splices);
+                    let kept = lanes[lid].pos.min(slot.item.prompt.len());
+                    lane_toks[lid] = (slot.item.prompt[..kept].to_vec(), dig);
+                    flush_slot_copy_rec(&mut slot, copy_rec.as_mut());
+                }
+                Ok(false) => {
+                    let dig = super::prefix::hash_vis_splices(&slot.item.vis_splices);
+                    let kept = lanes[lid].pos.min(slot.item.prompt.len());
+                    lane_toks[lid] = (slot.item.prompt[..kept].to_vec(), dig);
+                    slots[lid] = Some(slot);
+                }
+                Err(e) => {
+                    lane_toks[lid].0.clear();
+                    let _ = slot.item.tx.send(WorkerMsg::Err(e));
+                }
             }
             pf_elapsed_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
         }
@@ -926,6 +1238,7 @@ fn worker_loop(
         } else {
             1usize
         };
+        let dec_headroom = if copy_span_on { MAX_COPYPF.max(32) } else { 32 };
         let t_dec_burst = std::time::Instant::now();
         for dec_iter in 0..max_dec_rounds {
             if dec_iter > 0 {
@@ -940,9 +1253,63 @@ fn worker_loop(
                     }
                 }
             }
+            // Under `--kv-pool lazy`, ensure every active decoding lane has mapped private headroom
+            // (including Copy-Span Tier 2 `MAX_COPYPF` verify bursts)!
+            if let Some(pool) = vmm_pool.as_ref().filter(|p| p.is_lazy()) {
+                let st = g.k.stream.get();
+                for lid in 0..n_lanes {
+                    if !matches!(&slots[lid], Some(s) if matches!(s.phase, SlotPhase::Decode { .. })) {
+                        continue;
+                    }
+                    let cur_pos = lanes[lid].pos;
+                    let want = (cur_pos + dec_headroom).min(max_seq_len);
+                    let need_grow = pool.mapped_rows(lid) < pool.extent_rows(want);
+                    let need_cow = pool.needs_privatize(lid, cur_pos).unwrap_or(false);
+                    if need_grow || need_cow {
+                        let need_pages = pool
+                            .net_pages_needed(lid, want, cur_pos)
+                            .unwrap_or(0)
+                            .max(pool.cow_pages_needed(lid, cur_pos).unwrap_or(0));
+                        match ling32_pick_vmm_victims(pool, &slots, &lane_last_used, lid, None, need_pages)? {
+                            Some(victims) => {
+                                for &v in &victims {
+                                    lane_toks[v].0.clear();
+                                }
+                                if let Some(tp) = g.tp.as_mut() {
+                                    tp.broadcast(&Op::VmmPrepare {
+                                        lane: lid,
+                                        keep: cur_pos,
+                                        want,
+                                        victims: victims.clone(),
+                                    })?;
+                                }
+                                for &v in &victims {
+                                    pool.truncate(v, 0, st)?;
+                                    crate::kv_vmm::EVICTIONS.fetch_add(1, Ordering::Relaxed);
+                                }
+                                pool.privatize_past(lid, cur_pos, st)?;
+                                pool.ensure(lid, want)?;
+                            }
+                            None => {
+                                if let Some(mut slot) = slots[lid].take() {
+                                    crate::kv_vmm::LENGTH_ENDS.fetch_add(1, Ordering::Relaxed);
+                                    vmm_clock += 1;
+                                    lane_last_used[lid] = vmm_clock;
+                                    flush_slot_copy_rec(&mut slot, copy_rec.as_mut());
+                                    let _ = slot.item.tx.send(WorkerMsg::Done(slot.stats));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let dec_lids: Vec<usize> = (0..n_lanes)
                 .filter(|&i| matches!(&slots[i], Some(s) if matches!(s.phase, SlotPhase::Decode { .. })))
                 .collect();
+            crate::metrics::kv_publish((0..n_lanes).map(|i| {
+                let u = if slots[i].is_some() { lanes[i].pos } else { 0 };
+                (u, 0)
+            }));
             if dec_lids.is_empty() {
                 break;
             }
@@ -956,9 +1323,16 @@ fn worker_loop(
                         g, &mut ws, lid, &mut lanes[lid], &mut slot, max_seq_len,
                         use_mtp, mtp_depth, suffix_drafter_on, copy_rec.as_mut(), &eos, &mut prev_tokens,
                     ) {
-                        Ok(true) => flush_slot_copy_rec(&mut slot, copy_rec.as_mut()),
+                        Ok(true) => {
+                            vmm_clock += 1;
+                            lane_last_used[lid] = vmm_clock;
+                            flush_slot_copy_rec(&mut slot, copy_rec.as_mut());
+                        }
                         Ok(false) => slots[lid] = Some(slot),
-                        Err(e) => { let _ = slot.item.tx.send(WorkerMsg::Err(e)); }
+                        Err(e) => {
+                            lane_toks[lid].0.clear();
+                            let _ = slot.item.tx.send(WorkerMsg::Err(e));
+                        }
                     }
                 }
             } else {
@@ -1033,6 +1407,7 @@ fn worker_loop(
                 } else {
                     0
                 };
+                let any_lp = dec_lids.iter().any(|&lid| slots[lid].as_ref().is_some_and(|s| s.item.logprobs.is_some()));
                 let batch_res = (|| -> Result<Vec<u32>> {
                     if let Some(tp) = g.tp.as_mut() {
                         tp.broadcast(&Op::ForwardBatched {
@@ -1047,24 +1422,76 @@ fn worker_loop(
                             seeds: seeds.clone(),
                             shared_prefix,
                             pen: batch_pen.clone(),
+                            no_lazy: any_lp,
                         })?;
                     }
                     g.forward_lanes_batched_hydragen(
-                        &mut ws, &mut lanes, &dec_lids, &ids, &pos_3d, &temps, &top_ps, &min_ps, &top_ks, &seeds, shared_prefix, batch_pen.as_ref(),
+                        &mut ws, &mut lanes, &dec_lids, &ids, &pos_3d, &temps, &top_ps, &min_ps, &top_ks, &seeds, shared_prefix, batch_pen.as_ref(), any_lp,
                     )
                 })();
                 match batch_res {
                     Ok(next_toks) => {
-                        for (&lid, next_tok) in dec_lids.iter().zip(next_toks) {
-                            let mut slot = slots[lid].take().unwrap();
-                            let next_tok = crate::think_budget::filter_tok(&mut slot.think_budget, next_tok);
+                        let mut active_slots: Vec<ActiveSlot> = dec_lids.iter().map(|&lid| slots[lid].take().unwrap()).collect();
+                        let filtered_toks: Vec<u32> = active_slots
+                            .iter_mut()
+                            .zip(next_toks)
+                            .map(|(slot, t)| crate::think_budget::filter_tok(&mut slot.think_budget, t))
+                            .collect();
+                        let lp_rows = if any_lp {
+                            let probes: Vec<i32> = active_slots
+                                .iter()
+                                .zip(&filtered_toks)
+                                .map(|(s, &t)| if s.item.logprobs.is_some() { t as i32 } else { -1 })
+                                .collect();
+                            let res = (|| -> Result<Vec<(f64, Option<f32>, Vec<(f32, u32)>)>> {
+                                if let Some(tp) = g.tp.as_mut() {
+                                    tp.broadcast(&Op::LogSoftmaxTop64 { rows: b, probe_ids: probes.clone() })?;
+                                }
+                                g.gather_log_softmax_and_top64(&ws, b, &probes)
+                            })();
+                            match res {
+                                Ok(v) => Some(v),
+                                Err(e) => {
+                                    let msg = format!("{e:#}");
+                                    for slot in active_slots {
+                                        let _ = slot.item.tx.send(WorkerMsg::Err(anyhow::anyhow!("{msg}")));
+                                    }
+                                    continue;
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        for (row_i, ((&lid, mut slot), next_tok)) in dec_lids.iter().zip(active_slots).zip(filtered_toks).enumerate() {
+                            let lp_opt = slot.item.logprobs.and_then(|top_n| {
+                                lp_rows.as_ref().map(|rows| {
+                                    let (lse, plogit, cands) = &rows[row_i];
+                                    crate::request_opts::build_token_logprob_from_lse(
+                                        next_tok,
+                                        plogit.unwrap_or(f32::NEG_INFINITY),
+                                        cands,
+                                        *lse,
+                                        top_n as usize,
+                                    )
+                                })
+                            });
                             slot.gen_toks.push(next_tok);
                             if let Some(cs) = slot.copy_span.as_mut() {
                                 cs.commit(None, 0, &[next_tok]);
                             }
-                            let client_gone = slot.item.tx.send(WorkerMsg::Token(next_tok)).is_err();
+                            let client_gone = if let Some(lp) = lp_opt {
+                                slot.item.tx.send(WorkerMsg::Logprob(lp)).is_err() || slot.item.tx.send(WorkerMsg::Token(next_tok)).is_err()
+                            } else {
+                                slot.item.tx.send(WorkerMsg::Token(next_tok)).is_err()
+                            };
                             slot.gen += 1;
-                            if client_gone || eos.contains(&next_tok) || slot.gen >= slot.item.max_new || lanes[lid].pos + 1 >= max_seq_len {
+                            if client_gone
+                                || (eos.contains(&next_tok) && crate::request_opts::eos_stop_allowed(slot.gen - 1, slot.item.min_tokens, slot.item.ignore_eos))
+                                || slot.gen >= slot.item.max_new
+                                || lanes[lid].pos + 1 >= max_seq_len
+                            {
+                                vmm_clock += 1;
+                                lane_last_used[lid] = vmm_clock;
                                 flush_slot_copy_rec(&mut slot, copy_rec.as_mut());
                                 let _ = slot.item.tx.send(WorkerMsg::Done(slot.stats));
                             } else {
@@ -1079,6 +1506,7 @@ fn worker_loop(
                     Err(e) => {
                         let msg = format!("{e:#}");
                         for &lid in &dec_lids {
+                            lane_toks[lid].0.clear();
                             if let Some(slot) = slots[lid].take() {
                                 let _ = slot.item.tx.send(WorkerMsg::Err(anyhow::anyhow!("{msg}")));
                             }
@@ -1092,6 +1520,8 @@ fn worker_loop(
     if let Some(tp) = g.tp.as_mut() {
         let _ = tp.broadcast(&Op::Shutdown);
     }
+    drop(lanes);
+    drop(vmm_pool);
     Ok(())
 }
 
@@ -1131,6 +1561,8 @@ impl Forward for GpuForward {
                 mrope_delta,
                 vis_splices,
                 max_new: job.max_new,
+                min_tokens: job.min_tokens,
+                ignore_eos: job.ignore_eos,
                 temperature: job.temperature,
                 top_p: job.top_p,
                 min_p: job.min_p,
@@ -1146,15 +1578,24 @@ impl Forward for GpuForward {
                 }),
                 think_budget: job.think_budget.clone(),
                 schema: job.schema.clone(),
+                logprobs: job.logprobs,
                 arrived: std::time::Instant::now(),
                 tx,
             })
             .map_err(|_| anyhow::anyhow!("ling32 GPU worker channel closed"))?;
 
+        let lp_sink = job.logprobs_sink.as_ref();
         let mut emitted = 0usize;
         let mut stats = SpecStats::default();
         while let Ok(msg) = rx.recv() {
             match msg {
+                WorkerMsg::Logprob(lp) => {
+                    if let Some(sink) = lp_sink {
+                        if let Ok(mut q) = sink.lock() {
+                            q.push_back(lp);
+                        }
+                    }
+                }
                 WorkerMsg::Token(id) => {
                     emitted += 1;
                     if !emit(id) {

@@ -175,7 +175,7 @@ __device__ __forceinline__ void xtp_k1_last(tp_dev_ctx* c, unsigned* arrive, con
     if (threadIdx.x == 0) {
         __threadfence_system();                         // the slot stores, system scope, before the tail
         *arrive = 0u;
-        c->epoch = e;
+        tp_ctx_set_epoch(c, e);
         if (c->world > 2 && c->qp_mask)
             c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = c->oneshot
                 ? (((1u << c->world) - 1u) & ~(1u << c->rank))
@@ -210,7 +210,7 @@ __device__ __forceinline__ void xtp_k1_pub_one(tp_dev_ctx* c, const unsigned cha
     __syncthreads();
     if (threadIdx.x == 0) {
         __threadfence_system();
-        c->epoch = e;
+        tp_ctx_set_epoch(c, e);
         if (c->world > 2 && c->qp_mask)
             c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = c->oneshot
                 ? (((1u << c->world) - 1u) & ~(1u << c->rank))
@@ -864,7 +864,7 @@ extern "C" __global__ void __launch_bounds__(256) xq_vp_gather_k1(
         if (prev == gridDim.x - 1) {
             __threadfence_system();                     // acquire side of the last-block pattern
             *arrive = 0u;                               // re-armed for the next launch / replay
-            c->epoch = e;                               // advances even on abort (I9 no-op), like K1m
+            tp_ctx_set_epoch(c, e);                     // advances even on abort (I9 no-op), like K1m
             if (!ab && !xtp_ld(xtp_flag(c, TP_F_ABORT))) {
                 const unsigned wire = (nbytes + 7u) & ~7u;
                 *(unsigned long long*)(slot + wire) = e; // tail epoch, written LAST
@@ -1021,7 +1021,7 @@ extern "C" __global__ void __launch_bounds__(256) xq_vp_gather4_k1(
         if (prev == gridDim.x - 1) {
             __threadfence_system();                     // acquire side of the last-block pattern
             *arrive = 0u;                               // re-armed for the next launch / replay
-            c->epoch = e;                               // advances even on abort (I9 no-op), like K1m
+            tp_ctx_set_epoch(c, e);                     // advances even on abort (I9 no-op), like K1m
             if (c->qp_mask) c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = 1u << xtp_partner(c, e);
             if (!ab && !xtp_ld(xtp_flag(c, TP_F_ABORT))) {
                 const unsigned wire = (nbytes + 7u) & ~7u;

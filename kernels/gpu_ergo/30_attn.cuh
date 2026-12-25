@@ -29,6 +29,36 @@ __device__ __forceinline__ void ergo_kv_bf12_dec4(
     v[3] = ergo_kv_bf12_dec1((sm4 >> 24) & 0xFFu, (en2 >> 12) & 0xFu, eb);
 }
 
+// ---- NVFP4 inline KV helpers (72 B/head @ HD=128: [64B E2M1 nibbles][8B E4M3 scales])
+// Encode two f32 -> packed E2M1x2 byte via sm_121a cvt.rn.satfinite.e2m1x2.f32, canonicalizing -0.0 -> +0.0.
+__device__ __forceinline__ uint8_t ergo_kv_cvt_e2m1x2_canon(float lo, float hi) {
+    uint32_t b;
+    asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; cvt.u32.u8 %0, q; }"
+        : "=r"(b) : "f"(lo), "f"(hi));
+    b &= 0x77u | (((b & 0x77u) + 0x77u) & 0x88u);
+    return (uint8_t)b;
+}
+
+__device__ __forceinline__ void ergo_kv_nvfp4_dec4(
+    const uint8_t* __restrict__ row72, int lane, float (&v)[4]
+) {
+    const uint16_t nb2 = *reinterpret_cast<const uint16_t*>(row72 + lane * 2);
+    const uint32_t sc_b = (uint32_t)__ldg(row72 + 64 + (lane >> 2));
+    uint32_t sc_r, r0, r1;
+    const uint16_t sc_pk = (uint16_t)(sc_b | (sc_b << 8));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(sc_r) : "h"(sc_pk));
+    const __half2 sc_h2 = *reinterpret_cast<const __half2*>(&sc_r);
+    asm("{ .reg .b8 b0, b1; mov.b16 {b0, b1}, %2; "
+        "cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1; }"
+        : "=r"(r0), "=r"(r1) : "h"(nb2));
+    const float2 f01 = __half22float2(__hmul2(*reinterpret_cast<const __half2*>(&r0), sc_h2));
+    const float2 f23 = __half22float2(__hmul2(*reinterpret_cast<const __half2*>(&r1), sc_h2));
+    v[0] = f01.x;
+    v[1] = f01.y;
+    v[2] = f23.x;
+    v[3] = f23.y;
+}
+
 // 64-thread (2-warp) sum & max reductions for HD=128 pair kernels.
 __device__ __forceinline__ float ergo_sum64(float v) {
     __shared__ float s2[2];
@@ -263,6 +293,79 @@ extern "C" __global__ void __launch_bounds__(64) ergo_qk_norm_rope_kv_fp8(
         dst_q[2 * tid]     = ergo_cvt_e4m3(v0, sc);
         dst_q[2 * tid + 1] = ergo_cvt_e4m3(v1, sc);
         if (tid == 0) *dst_s = sc;
+    }
+}
+
+// Inline NVFP4 KV write: 72 B/head ([64B E2M1 nibbles][8B E4M3 block-16 scales]).
+// Thread `tid` in 0..63 owns contiguous pair (2*tid, 2*tid+1); 8 threads per 16-elem block share one warp.
+extern "C" __global__ void __launch_bounds__(64) ergo_qk_norm_rope_kv_nvfp4(
+    const float* __restrict__ qkv_f32,
+    const float* __restrict__ q_norm_w,
+    const float* __restrict__ k_norm_w,
+    const float* __restrict__ inv_freq,
+    const int* __restrict__ row_pos,
+    const int* __restrict__ row_lane,
+    float* __restrict__ q_out,
+    uint8_t* __restrict__ kv_k,
+    uint8_t* __restrict__ kv_v,
+    int rows, int nq, int nkv, int kv_cap, int sliding_window, int apply_rope, float eps,
+    unsigned long long lane_byte_stride,
+    const int* __restrict__ row_kv_pos
+) {
+    ERGO_PDL_ENTRY();
+    const int head = blockIdx.x;
+    const int row  = blockIdx.y;
+    const int tid  = threadIdx.x;
+    const int total_h = nq + 2 * nkv;
+    if (head >= total_h || row >= rows) return;
+
+    const float* src = qkv_f32 + ((size_t)row * total_h + head) * 128;
+    float v0 = src[2 * tid];
+    float v1 = src[2 * tid + 1];
+
+    if (head < nq + nkv) {
+        const float* nw = (head < nq) ? q_norm_w : k_norm_w;
+        const float ss = ergo_sum64(__fmaf_rn(v0, v0, __fmul_rn(v1, v1)));
+        const float inv = rsqrtf(__fmaf_rn(ss, 1.0f / 128.0f, eps));
+        v0 = __fmul_rn(__fmul_rn(v0, inv), nw[2 * tid]);
+        v1 = __fmul_rn(__fmul_rn(v1, inv), nw[2 * tid + 1]);
+        if (apply_rope) {
+            const float theta = __fmul_rn((float)row_pos[row], inv_freq[tid]);
+            float s, c;
+            ergo_sincos(theta, s, c);
+            ergo_rope_fwd(v0, v1, c, s);
+        }
+    }
+
+    if (head < nq) {
+        float* dst = q_out + ((size_t)row * nq + head) * 128;
+        dst[2 * tid]     = ergo_bf16_round(v0);
+        dst[2 * tid + 1] = ergo_bf16_round(v1);
+    } else {
+        float amax = fmaxf(fabsf(v0), fabsf(v1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+        const float raw_sc = fminf(fmaxf(__fmul_rn(amax, 1.0f / 6.0f), 0.0f), 448.0f);
+        const uint8_t sc_b = (uint8_t)__nv_cvt_float_to_fp8(raw_sc, __NV_SATFINITE, __NV_E4M3);
+        const float sc_q = ergo_e4m3(sc_b);
+        const float inv_sc = (sc_q > 0.0f) ? (1.0f / sc_q) : 0.0f;
+        const uint8_t qbyte = ergo_kv_cvt_e2m1x2_canon(__fmul_rn(v0, inv_sc), __fmul_rn(v1, inv_sc));
+
+        const int pos = (row_kv_pos != nullptr) ? row_kv_pos[row] : row_pos[row];
+        const int lid = row_lane[row];
+        const int slot = (sliding_window > 0) ? (pos % kv_cap) : pos;
+        const bool is_k = (head < nq + nkv);
+        const int kvh = is_k ? (head - nq) : (head - nq - nkv);
+        const size_t loff = (size_t)lid * lane_byte_stride;
+        const size_t h_idx = (lane_byte_stride > 0)
+            ? ((size_t)slot * nkv + kvh)
+            : (((size_t)lid * kv_cap + slot) * nkv + kvh);
+        uint8_t* dst = (is_k ? kv_k : kv_v) + loff + h_idx * 72;
+        dst[tid] = qbyte;
+        if ((tid & 7) == 0) {
+            dst[64 + (tid >> 3)] = sc_b;
+        }
     }
 }
 
@@ -509,6 +612,78 @@ extern "C" __global__ void __launch_bounds__(32) ergo_attn_dec_fp8(
     }
 }
 
+extern "C" __global__ void __launch_bounds__(32) ergo_attn_dec_nvfp4(
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ kv_k,
+    const uint8_t* __restrict__ kv_v,
+    const int* __restrict__ row_pos, const int* __restrict__ row_lane, const int* __restrict__ q_to_kvh,
+    float* __restrict__ part_o, float* __restrict__ part_lse,
+    int rows, int nq, int nkv, int kv_cap, int sliding_window, int n_splits, float scale,
+    unsigned long long lane_byte_stride
+) {
+    ERGO_PDL_ENTRY();
+    const int h = blockIdx.x, row = blockIdx.y, sp = blockIdx.z, lane = threadIdx.x;
+    if (h >= nq || row >= rows || sp >= n_splits) return;
+
+    const int q_pos = row_pos[row];
+    const int l_id  = row_lane[row];
+    const int kvh   = q_to_kvh[h];
+    const int min_pos = (sliding_window > 0 && q_pos + 1 > sliding_window) ? (q_pos + 1 - sliding_window) : 0;
+    const int total = q_pos - min_pos + 1;
+    const int chunk = (total + n_splits - 1) / n_splits;
+    const int p_lo = min_pos + sp * chunk;
+    const int p_hi = min(q_pos + 1, p_lo + chunk);
+
+    const size_t lse_idx = (((size_t)sp * rows + row) * nq + h) * 2;
+    const size_t o_base  = (((size_t)sp * rows + row) * nq + h) * 128;
+
+    if (p_lo >= p_hi) {
+        if (lane == 0) {
+            part_lse[lse_idx + 0] = -3.402823466e+38f;
+            part_lse[lse_idx + 1] = 0.0f;
+        }
+        *reinterpret_cast<float4*>(part_o + o_base + lane * 4) = make_float4(0.f, 0.f, 0.f, 0.f);
+        return;
+    }
+
+    const float4 q4 = *reinterpret_cast<const float4*>(q + ((size_t)row * nq + h) * 128 + lane * 4);
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+    float m_max = -3.402823466e+38f;
+    float l_sum = 0.f;
+
+    const size_t loff = (size_t)l_id * lane_byte_stride;
+    for (int p = p_lo; p < p_hi; ++p) {
+        const int slot = (sliding_window > 0) ? (p % kv_cap) : p;
+        const size_t h_idx = (lane_byte_stride > 0)
+            ? ((size_t)slot * nkv + kvh)
+            : (((size_t)l_id * kv_cap + slot) * nkv + kvh);
+        float kv[4], vv[4];
+        ergo_kv_nvfp4_dec4(kv_k + loff + h_idx * 72, lane, kv);
+        ergo_kv_nvfp4_dec4(kv_v + loff + h_idx * 72, lane, vv);
+
+        float dot = __fmaf_rn(q4.x, kv[0], __fmul_rn(q4.y, kv[1]));
+        dot = __fmaf_rn(q4.z, kv[2], __fmaf_rn(q4.w, kv[3], dot));
+        const float score = __fmul_rn(ergo_warp_sum(dot), scale);
+
+        const float m_new = fmaxf(m_max, score);
+        const float alpha = (m_max > -1e37f) ? expf(__fsub_rn(m_max, m_new)) : 0.f;
+        const float beta  = expf(__fsub_rn(score, m_new));
+        l_sum = __fmaf_rn(l_sum, alpha, beta);
+        m_max = m_new;
+
+        a0 = __fmaf_rn(a0, alpha, __fmul_rn(beta, vv[0]));
+        a1 = __fmaf_rn(a1, alpha, __fmul_rn(beta, vv[1]));
+        a2 = __fmaf_rn(a2, alpha, __fmul_rn(beta, vv[2]));
+        a3 = __fmaf_rn(a3, alpha, __fmul_rn(beta, vv[3]));
+    }
+
+    *reinterpret_cast<float4*>(part_o + o_base + lane * 4) = make_float4(a0, a1, a2, a3);
+    if (lane == 0) {
+        part_lse[lse_idx + 0] = m_max;
+        part_lse[lse_idx + 1] = l_sum;
+    }
+}
+
 // ---- 3. Canonical Split-KV Merge (fixed ascending split order -> BF16 out) --
 // Grid: (nq, rows, 1), Block: 32.
 extern "C" __global__ void __launch_bounds__(32) ergo_attn_combine(
@@ -746,6 +921,63 @@ extern "C" __global__ void __launch_bounds__(32) ergo_attn_prefill_fp8(
     dst[3] = __float2bfloat16_rn(__fmul_rn(a3, inv_l));
 }
 
+extern "C" __global__ void __launch_bounds__(32) ergo_attn_prefill_nvfp4(
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ kv_k,
+    const uint8_t* __restrict__ kv_v,
+    const int* __restrict__ row_pos, const int* __restrict__ row_lane, const int* __restrict__ q_to_kvh,
+    __nv_bfloat16* __restrict__ out_bf16,
+    int rows, int nq, int nkv, int kv_cap, int sliding_window, float scale,
+    unsigned long long lane_byte_stride
+) {
+    ERGO_PDL_ENTRY();
+    const int h = blockIdx.x, row = blockIdx.y, lane = threadIdx.x;
+    if (h >= nq || row >= rows) return;
+
+    const int q_pos = row_pos[row];
+    const int l_id  = row_lane[row];
+    const int kvh   = q_to_kvh[h];
+    const int min_pos = (sliding_window > 0 && q_pos + 1 > sliding_window) ? (q_pos + 1 - sliding_window) : 0;
+
+    const float4 q4 = *reinterpret_cast<const float4*>(q + ((size_t)row * nq + h) * 128 + lane * 4);
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+    float m_max = -3.402823466e+38f;
+    float l_sum = 0.f;
+
+    const size_t loff = (size_t)l_id * lane_byte_stride;
+    for (int p = min_pos; p <= q_pos; ++p) {
+        const int slot = (sliding_window > 0) ? (p % kv_cap) : p;
+        const size_t h_idx = (lane_byte_stride > 0)
+            ? ((size_t)slot * nkv + kvh)
+            : (((size_t)l_id * kv_cap + slot) * nkv + kvh);
+        float kv[4], vv[4];
+        ergo_kv_nvfp4_dec4(kv_k + loff + h_idx * 72, lane, kv);
+        ergo_kv_nvfp4_dec4(kv_v + loff + h_idx * 72, lane, vv);
+
+        float dot = __fmaf_rn(q4.x, kv[0], __fmul_rn(q4.y, kv[1]));
+        dot = __fmaf_rn(q4.z, kv[2], __fmaf_rn(q4.w, kv[3], dot));
+        const float score = __fmul_rn(ergo_warp_sum(dot), scale);
+
+        const float m_new = fmaxf(m_max, score);
+        const float alpha = (m_max > -1e37f) ? expf(__fsub_rn(m_max, m_new)) : 0.f;
+        const float beta  = expf(__fsub_rn(score, m_new));
+        l_sum = __fmaf_rn(l_sum, alpha, beta);
+        m_max = m_new;
+
+        a0 = __fmaf_rn(a0, alpha, __fmul_rn(beta, vv[0]));
+        a1 = __fmaf_rn(a1, alpha, __fmul_rn(beta, vv[1]));
+        a2 = __fmaf_rn(a2, alpha, __fmul_rn(beta, vv[2]));
+        a3 = __fmaf_rn(a3, alpha, __fmul_rn(beta, vv[3]));
+    }
+
+    const float inv_l = (l_sum > 0.f) ? (1.0f / l_sum) : 0.f;
+    __nv_bfloat16* dst = out_bf16 + ((size_t)row * nq + h) * 128 + lane * 4;
+    dst[0] = __float2bfloat16_rn(__fmul_rn(a0, inv_l));
+    dst[1] = __float2bfloat16_rn(__fmul_rn(a1, inv_l));
+    dst[2] = __float2bfloat16_rn(__fmul_rn(a2, inv_l));
+    dst[3] = __float2bfloat16_rn(__fmul_rn(a3, inv_l));
+}
+
 // ---- 4B. Lever 6: 8:1 Flash-GQA & FA2 Tensor Core Attention (HD=128, Bc=32) -
 // Uses `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` to load KV ONCE
 // into SMEM per 16 Q rows (eliminating 16-72x redundant KV reads!), with:
@@ -763,6 +995,18 @@ __device__ __forceinline__ float ergo_warp_max(float v) {
         v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
     }
     return v;
+}
+
+// Certunda (2612.12468): exact integer power-of-2 rescaling + fast base-2 exp for online softmax.
+__device__ __forceinline__ float ergo_pow2_nonpos(float d) {
+    if (d <= -126.0f) return 0.0f;
+    const int k = __float2int_rn(d);
+    return __uint_as_float((unsigned)(127 + k) << 23);
+}
+__device__ __forceinline__ float ergo_exp2_fast(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
 }
 
 template <int KV_FMT, bool IS_PREFILL>
@@ -917,7 +1161,7 @@ __device__ __forceinline__ void ergo_attn_tc16_body(
                     sV[tk][d4 + 1] = ergo_kv_bf12_dec1_u16((vs >>  8) & 0xFFu, (vn >>  4) & 0xFu, ve);
                     sV[tk][d4 + 2] = ergo_kv_bf12_dec1_u16((vs >> 16) & 0xFFu, (vn >>  8) & 0xFu, ve);
                     sV[tk][d4 + 3] = ergo_kv_bf12_dec1_u16((vs >> 24) & 0xFFu, (vn >> 12) & 0xFu, ve);
-                } else {
+                } else if constexpr (KV_FMT == 2) {
                     // FP8
                     const uint8_t* kq = reinterpret_cast<const uint8_t*>(kv_k0) + loff;
                     const float*   ks = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(kv_k1) + loff);
@@ -931,6 +1175,20 @@ __device__ __forceinline__ void ergo_attn_tc16_body(
                     const __nv_bfloat162 kb1 = __floats2bfloat162_rn(__fmul_rn(ergo_e4m3((k4 >> 16) & 0xFFu), ksc), __fmul_rn(ergo_e4m3((k4 >> 24) & 0xFFu), ksc));
                     const __nv_bfloat162 vb0 = __floats2bfloat162_rn(__fmul_rn(ergo_e4m3((v4 >> 0) & 0xFFu), vsc), __fmul_rn(ergo_e4m3((v4 >> 8) & 0xFFu), vsc));
                     const __nv_bfloat162 vb1 = __floats2bfloat162_rn(__fmul_rn(ergo_e4m3((v4 >> 16) & 0xFFu), vsc), __fmul_rn(ergo_e4m3((v4 >> 24) & 0xFFu), vsc));
+                    *reinterpret_cast<uint2*>(&sK[tk][d4]) = make_uint2(*reinterpret_cast<const uint32_t*>(&kb0), *reinterpret_cast<const uint32_t*>(&kb1));
+                    *reinterpret_cast<uint2*>(&sV[tk][d4]) = make_uint2(*reinterpret_cast<const uint32_t*>(&vb0), *reinterpret_cast<const uint32_t*>(&vb1));
+                } else {
+                    // NVFP4 inline 72 B/head ([64B E2M1 nibbles][8B E4M3 block-16 scales])
+                    const uint8_t* krow = reinterpret_cast<const uint8_t*>(kv_k0) + loff + h_idx * 72;
+                    const uint8_t* vrow = reinterpret_cast<const uint8_t*>(kv_v0) + loff + h_idx * 72;
+                    const int lane4 = qidx & 31;
+                    float kv[4], vv[4];
+                    ergo_kv_nvfp4_dec4(krow, lane4, kv);
+                    ergo_kv_nvfp4_dec4(vrow, lane4, vv);
+                    const __nv_bfloat162 kb0 = __floats2bfloat162_rn(kv[0], kv[1]);
+                    const __nv_bfloat162 kb1 = __floats2bfloat162_rn(kv[2], kv[3]);
+                    const __nv_bfloat162 vb0 = __floats2bfloat162_rn(vv[0], vv[1]);
+                    const __nv_bfloat162 vb1 = __floats2bfloat162_rn(vv[2], vv[3]);
                     *reinterpret_cast<uint2*>(&sK[tk][d4]) = make_uint2(*reinterpret_cast<const uint32_t*>(&kb0), *reinterpret_cast<const uint32_t*>(&kb1));
                     *reinterpret_cast<uint2*>(&sV[tk][d4]) = make_uint2(*reinterpret_cast<const uint32_t*>(&vb0), *reinterpret_cast<const uint32_t*>(&vb1));
                 }
@@ -951,13 +1209,14 @@ __device__ __forceinline__ void ergo_attn_tc16_body(
             const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sK[kb_row][k + 8 + 2 * tig]);
             ergo_mma_bf16(sc, a0, a1, a2, a3, b0, b1);
         }
-        sS[gid][warp * 8 + 2 * tig]         = __fmul_rn(sc[0], scale);
-        sS[gid][warp * 8 + 2 * tig + 1]     = __fmul_rn(sc[1], scale);
-        sS[gid + 8][warp * 8 + 2 * tig]     = __fmul_rn(sc[2], scale);
-        sS[gid + 8][warp * 8 + 2 * tig + 1] = __fmul_rn(sc[3], scale);
+        const float scale_log2 = __fmul_rn(scale, 1.4426950408889634074f);
+        sS[gid][warp * 8 + 2 * tig]         = __fmul_rn(sc[0], scale_log2);
+        sS[gid][warp * 8 + 2 * tig + 1]     = __fmul_rn(sc[1], scale_log2);
+        sS[gid + 8][warp * 8 + 2 * tig]     = __fmul_rn(sc[2], scale_log2);
+        sS[gid + 8][warp * 8 + 2 * tig + 1] = __fmul_rn(sc[3], scale_log2);
         __syncthreads();
 
-        // Online softmax across 16 Q rows (each warp handles 4 rows, 32 lanes = 32 keys!)
+        // Online softmax across 16 Q rows (Certunda integer ceiling base-2 running max!)
         const int key_pos = p0 + lane;
         #pragma unroll
         for (int rr = 0; rr < 4; ++rr) {
@@ -970,11 +1229,13 @@ __device__ __forceinline__ void ergo_attn_tc16_body(
             const float sv = valid ? sS[r][lane] : -3.402823466e+38f;
             const float tile_m = ergo_warp_max(sv);
             const float m_old = sM[r];
-            const float m_new = fmaxf(m_old, tile_m);
-            const float alpha = (m_old > -1e37f && m_new > -1e37f) ? expf(__fsub_rn(m_old, m_new)) : 0.f;
-            const float pv = (valid && m_new > -1e37f) ? expf(__fsub_rn(sv, m_new)) : 0.f;
+            const bool any = tile_m > -1e37f;
+            const float m_new = any ? fmaxf(m_old, ceilf(tile_m)) : m_old;
+            const float alpha = (any && m_old > -1e37f) ? ergo_pow2_nonpos(__fsub_rn(m_old, m_new)) : (any ? 0.f : 1.f);
+            const float pv_raw = (valid && m_new > -1e37f) ? ergo_exp2_fast(__fsub_rn(sv, m_new)) : 0.f;
+            const __nv_bfloat16 pb = __float2bfloat16_rn(pv_raw);
+            const float pv = __bfloat162float(pb);
             const float tile_l = ergo_warp_sum(pv);
-            const __nv_bfloat16 pb = __float2bfloat16_rn(pv);
             sP[r][lane] = *reinterpret_cast<const uint16_t*>(&pb);
             if (lane == 0) {
                 sM[r] = m_new;
@@ -1036,7 +1297,8 @@ __device__ __forceinline__ void ergo_attn_tc16_body(
             }
             if (warp == 0 && tig == 0) {
                 const size_t lse_idx = (((size_t)sp * rows + r_idx) * nq + h_idx) * 2;
-                part_lse[lse_idx + 0] = sM[qr];
+                // Convert base-2 integer ceiling max back to natural-log for shared split-K combine.
+                part_lse[lse_idx + 0] = (sM[qr] > -1e37f) ? __fmul_rn(sM[qr], 0.6931471805599453f) : -3.402823466e+38f;
                 part_lse[lse_idx + 1] = sL[qr];
             }
         }
@@ -1079,6 +1341,7 @@ extern "C" __global__ void __launch_bounds__(128) ergo_attn_fa2_tc_##NAME( \
 ERGO_ATTN_TC_KERNELS(bf16, 0)
 ERGO_ATTN_TC_KERNELS(bf12, 1)
 ERGO_ATTN_TC_KERNELS(fp8,  2)
+ERGO_ATTN_TC_KERNELS(nvfp4, 3)
 #undef ERGO_ATTN_TC_KERNELS
 
 // =============================================================================
@@ -1821,10 +2084,11 @@ __device__ __forceinline__ void ergo_attn_tc16_sealkv_body(
             const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sK[kb_row][k + 8 + 2 * tig]);
             ergo_mma_bf16(sc, a0, a1, a2, a3, b0, b1);
         }
-        sS[gid][warp * 8 + 2 * tig]         = __fmul_rn(sc[0], scale);
-        sS[gid][warp * 8 + 2 * tig + 1]     = __fmul_rn(sc[1], scale);
-        sS[gid + 8][warp * 8 + 2 * tig]     = __fmul_rn(sc[2], scale);
-        sS[gid + 8][warp * 8 + 2 * tig + 1] = __fmul_rn(sc[3], scale);
+        const float scale_log2 = __fmul_rn(scale, 1.4426950408889634074f);
+        sS[gid][warp * 8 + 2 * tig]         = __fmul_rn(sc[0], scale_log2);
+        sS[gid][warp * 8 + 2 * tig + 1]     = __fmul_rn(sc[1], scale_log2);
+        sS[gid + 8][warp * 8 + 2 * tig]     = __fmul_rn(sc[2], scale_log2);
+        sS[gid + 8][warp * 8 + 2 * tig + 1] = __fmul_rn(sc[3], scale_log2);
         __syncthreads();
 
         const int key_pos = p0 + lane;
@@ -1839,11 +2103,13 @@ __device__ __forceinline__ void ergo_attn_tc16_sealkv_body(
             const float sv = valid ? sS[r][lane] : -3.402823466e+38f;
             const float tile_m = ergo_warp_max(sv);
             const float m_old = sM[r];
-            const float m_new = fmaxf(m_old, tile_m);
-            const float alpha = (m_old > -1e37f && m_new > -1e37f) ? expf(__fsub_rn(m_old, m_new)) : 0.f;
-            const float pv = (valid && m_new > -1e37f) ? expf(__fsub_rn(sv, m_new)) : 0.f;
+            const bool any = tile_m > -1e37f;
+            const float m_new = any ? fmaxf(m_old, ceilf(tile_m)) : m_old;
+            const float alpha = (any && m_old > -1e37f) ? ergo_pow2_nonpos(__fsub_rn(m_old, m_new)) : (any ? 0.f : 1.f);
+            const float pv_raw = (valid && m_new > -1e37f) ? ergo_exp2_fast(__fsub_rn(sv, m_new)) : 0.f;
+            const __nv_bfloat16 pb = __float2bfloat16_rn(pv_raw);
+            const float pv = __bfloat162float(pb);
             const float tile_l = ergo_warp_sum(pv);
-            const __nv_bfloat16 pb = __float2bfloat16_rn(pv);
             sP[r][lane] = *reinterpret_cast<const uint16_t*>(&pb);
             if (lane == 0) {
                 sM[r] = m_new;
@@ -1930,7 +2196,7 @@ __device__ __forceinline__ void ergo_attn_tc16_sealkv_body(
             }
             if (warp == 0 && tig == 0) {
                 const size_t lse_idx = (((size_t)sp * rows + r_idx) * nq + h_idx) * 2;
-                part_lse[lse_idx + 0] = sM[gid];
+                part_lse[lse_idx + 0] = (sM[gid] > -1e37f) ? __fmul_rn(sM[gid], 0.6931471805599453f) : -3.402823466e+38f;
                 part_lse[lse_idx + 1] = sL[gid];
             }
         }
@@ -1947,7 +2213,7 @@ __device__ __forceinline__ void ergo_attn_tc16_sealkv_body(
             }
             if (warp == 0 && tig == 0) {
                 const size_t lse_idx = (((size_t)sp * rows + r_idx) * nq + h_idx) * 2;
-                part_lse[lse_idx + 0] = sM[qr];
+                part_lse[lse_idx + 0] = (sM[qr] > -1e37f) ? __fmul_rn(sM[qr], 0.6931471805599453f) : -3.402823466e+38f;
                 part_lse[lse_idx + 1] = sL[qr];
             }
         }
@@ -2060,7 +2326,7 @@ extern "C" __global__ void __launch_bounds__(128) ergo_kv_copy_slots(
                 keb[dh] = keb[sh];
                 veb[dh] = veb[sh];
             }
-        } else {
+        } else if (kv_fmt == 2) {
             uint8_t* kq = reinterpret_cast<uint8_t*>(kv_k0) + loff;
             float*   ks = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(kv_k1) + loff);
             uint8_t* vq = reinterpret_cast<uint8_t*>(kv_v0) + loff;
@@ -2070,6 +2336,20 @@ extern "C" __global__ void __launch_bounds__(128) ergo_kv_copy_slots(
             if (tid == 0) {
                 ks[dh] = ks[sh];
                 vs[dh] = vs[sh];
+            }
+        } else {
+            // kv_fmt == 4: NVFP4 inline 72 B/head
+            uint8_t* k = reinterpret_cast<uint8_t*>(kv_k0) + loff;
+            uint8_t* v = reinterpret_cast<uint8_t*>(kv_v0) + loff;
+            uint8_t kb = 0u, vb = 0u;
+            if (tid < 72) {
+                kb = k[sh * 72 + tid];
+                vb = v[sh * 72 + tid];
+            }
+            __syncthreads();
+            if (tid < 72) {
+                k[dh * 72 + tid] = kb;
+                v[dh * 72 + tid] = vb;
             }
         }
         __syncthreads();

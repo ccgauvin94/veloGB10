@@ -127,14 +127,34 @@ pub enum Op {
         pos0: usize,
         prev_check: Vec<u32>,
     },
-    /// Save prefix-cache snapshot into cost-weighted `slot` for `lane`.
-    SnapSave { lane: usize, slot: usize, pos: usize },
-    /// Restore prefix-cache snapshot from `slot` into `lane` at `pos`.
-    SnapRestore { lane: usize, slot: usize, pos: usize },
+    /// Save prefix-cache snapshot into cost-weighted `slot` for `lane` (`PFXPOOL2` delta `[row_start..pos)`).
+    SnapSave {
+        lane: usize,
+        slot: usize,
+        pos: usize,
+        #[serde(default)]
+        row_start: usize,
+        #[serde(default)]
+        parent_slot: Option<usize>,
+    },
+    /// Restore prefix-cache snapshot from `slot` (and `PFXPOOL2` ancestor `parts`) into `lane` at `pos`.
+    SnapRestore {
+        lane: usize,
+        slot: usize,
+        pos: usize,
+        #[serde(default)]
+        parts: Vec<(usize, usize, usize)>,
+    },
     /// Evict prefix-cache `slots` under UMA memory pressure and trim allocator.
     SnapEvict { slots: Vec<usize> },
     /// Compute final RMSNorm + vocab-parallel LM head from `lane.last_hidden` (exact-prompt prefix hit, 0 layers!).
     LogitsFromLastHidden { lane: usize },
+    /// Gather full-vocab FP32 logits for `m` rows across TP ranks (used ONLY when `logprobs` is requested).
+    GatherFullLogits { m: usize },
+    /// Shared CUDA VMM KV pool lockstep ops (`--kv-pool lazy|full`).
+    VmmBootAgree { digest: u64 },
+    VmmPrepare { lane: usize, keep_rows: usize, want_rows: usize, evict: Vec<usize> },
+    VmmFork { src: usize, dst: usize, reuse: usize, want_rows: usize, evict: Vec<usize>, copy_df2: bool },
     Shutdown,
 }
 

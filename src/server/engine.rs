@@ -39,12 +39,12 @@ pub(super) fn over_wait_limit(inflight: u64, cap: u64, max_waiting: usize) -> bo
     max_waiting > 0 && inflight >= cap + max_waiting as u64
 }
 
-pub(super) fn admit_gate_busy() -> bool {
+pub fn admit_gate_busy() -> bool {
     over_wait_limit(crate::metrics::inflight(), crate::metrics::max_batch(), max_waiting())
 }
 
 /// The LR-4 refusal: 503 in the engine's existing error shape plus `Retry-After: 5`.
-pub(super) fn server_busy() -> Response {
+pub fn server_busy() -> Response {
     crate::metrics::reject_request();
     // MAXBATCH1: the refused arm of the over-cap arrival class (every lane busy AND the waiting
     // queue at --max-waiting) — paired with `velogb10_over_cap_arrivals_total{disposition="queued"}`.
@@ -143,8 +143,17 @@ pub fn stream_backlog_exceeded(len: usize) -> bool {
     over_backlog(len, stream_backlog_events())
 }
 
+/// CUDA errors that permanently poison the device context — every later call on the
+/// context fails too, so the worker/engine must mark itself dead rather than keep spinning.
+pub fn sticky_cuda_error(e: &anyhow::Error) -> bool {
+    let s = format!("{e:?}");
+    ["ILLEGAL_ADDRESS", "LAUNCH_FAILED", "MISALIGNED_ADDRESS", "ILLEGAL_INSTRUCTION", "ECC_UNCORRECTABLE",
+     "HARDWARE_STACK_ERROR", "INVALID_PC", "INVALID_ADDRESS_SPACE", "CUDA_ERROR_ASSERT", "LAUNCH_TIMEOUT",
+     "CONTEXT_IS_DESTROYED"].iter().any(|t| s.contains(t))
+}
+
 /// WP02: 503 for a request the engine cannot take (DEAD, or its scheduler channel is gone).
-pub(super) fn engine_unavailable() -> Response {
+pub fn engine_unavailable() -> Response {
     (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error": {
         "message": "engine stopped: the inference engine hit a fatal error and cannot serve; restart the server",
         "type": "server_error", "code": "engine_unavailable",
@@ -162,7 +171,7 @@ pub(super) fn engine_error_status(reason: &str) -> StatusCode {
 
 /// WP02: the SSE error event for a generation that ended in an engine error (OpenAI SDKs raise
 /// on a chunk carrying `error`); the final chunk after it carries a spec finish_reason.
-pub(super) fn sse_error_event(reason: &str) -> String {
+pub fn sse_error_event(reason: &str) -> String {
     serde_json::json!({"error": {"message": reason, "type": "server_error",
                                  "code": engine_error_status(reason).as_u16()}}).to_string()
 }

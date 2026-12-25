@@ -203,12 +203,86 @@ impl GpuModel {
                     .expect("w4a4_moe_tilemap_b launch");
             }
             w4.gemm_moe.clone().launch_on_stream(&self.stream,
-                LaunchConfig { grid_dim: (w4.tiles_max as u32, m.div_ceil(128) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: crate::w4a4::W4_SMEM },
+                LaunchConfig { grid_dim: (m.div_ceil(128) as u32, w4.tiles_max as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: crate::w4a4::W4_SMEM },
                 (*out.device_ptr() as u64, wq, ws, gs, bq, sb, *w4.tmap.device_ptr() as u64,
                  *g.poff.device_ptr() as u64, m as i32, k as i32, e_base, 1.0f32 / x_gs))
                 .expect("w4a4_gemm_moe_b launch");
         }
         if w4.trace { eprintln!("[w4a4] moe m={m} k={k} rows={rows} x_gs={x_gs}"); }
+    }
+
+    /// Fused MoE Gate+Up W4A4 prefill: `w4a4_moe_gather_quant_pack_b` reads token-major `x_s`
+    /// directly via `g.perm_tok` (eliminating `x_perm` and `moe_gather_x_b`, 0-ULP identical) +
+    /// `w4a4_moe_tilemap_b` + L2-friendly `(m/128, tiles_max)` `w4a4_gemm_moe_b`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn w4a4_moe_gather_gu(&self, w4: &crate::w4a4::W4a4State, x_s: u64, rows: usize, k: usize,
+                wq: u64, ws: u64, gs: u64, m: usize, out: &B, g: &MoeGroupedScratch, ne: usize, e_base: i32, x_gs: f32) {
+        use cudarc::driver::{LaunchAsync, LaunchConfig};
+        let pad8 = rows.div_ceil(8) * 8;
+        assert!(k <= w4.k_max && pad8 <= w4.rows_max, "W4A4 MoE: rows {rows} x K {k} exceed the scratch ({} x {})", w4.rows_max, w4.k_max);
+        assert!(k % 64 == 0);
+        let (bq, sb) = (*w4.bq.device_ptr() as u64, *w4.sb.device_ptr() as u64);
+        unsafe {
+            w4.moe_gather_quant.clone().launch_on_stream(&self.stream,
+                LaunchConfig { grid_dim: ((k / 64) as u32, (pad8 / 8) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                (x_s, *g.perm_tok.device_ptr() as u64, *g.poff.device_ptr() as u64, ne as i32, k as i32, rows as i32, bq, sb, x_gs))
+                .expect("w4a4_moe_gather_quant_pack_b launch");
+            w4.tilemap.clone().launch_on_stream(&self.stream,
+                LaunchConfig { grid_dim: (1, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 },
+                (*w4.tmap.device_ptr() as u64, *g.poff.device_ptr() as u64, ne as i32, w4.tiles_max as i32))
+                .expect("w4a4_moe_tilemap_b launch");
+            w4.gemm_moe.clone().launch_on_stream(&self.stream,
+                LaunchConfig { grid_dim: (m.div_ceil(128) as u32, w4.tiles_max as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: crate::w4a4::W4_SMEM },
+                (*out.device_ptr() as u64, wq, ws, gs, bq, sb, *w4.tmap.device_ptr() as u64,
+                 *g.poff.device_ptr() as u64, m as i32, k as i32, e_base, 1.0f32 / x_gs))
+                .expect("w4a4_gemm_moe_b (gu) launch");
+        }
+        if w4.trace { eprintln!("[w4a4] moe_gather_gu m={m} k={k} rows={rows} x_gs={x_gs}"); }
+    }
+
+    /// Fused MoE Down W4A4 prefill:
+    /// - When `h_p` is `None`: runs `w4a4_moe_silu_quant_pack_b` directly on `gu_p` (0-ULP identical, no `h_p`).
+    /// - When `dn_p` is `None`: runs `w4a4_gemm_moe_down_combine_b` directly into zeroed `out_s` via
+    ///   `red.relaxed.gpu.global.add.noftz.bf16x2` (no `dn_p`, no `moe_combine_grouped_b`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn w4a4_moe_down(&self, w4: &crate::w4a4::W4a4State, h_p: Option<&B>, gu_p: &B,
+                rows: usize, k: usize, wq: u64, ws: u64, gs: u64, m: usize, dn_p: Option<&B>, out_s: u64,
+                g: &MoeGroupedScratch, ne: usize, e_base: i32, x_gs: f32) {
+        use cudarc::driver::{LaunchAsync, LaunchConfig};
+        let pad8 = rows.div_ceil(8) * 8;
+        assert!(k <= w4.k_max && pad8 <= w4.rows_max, "W4A4 MoE: rows {rows} x K {k} exceed the scratch ({} x {})", w4.rows_max, w4.k_max);
+        assert!(k % 64 == 0);
+        let (bq, sb) = (*w4.bq.device_ptr() as u64, *w4.sb.device_ptr() as u64);
+        unsafe {
+            if let Some(hp) = h_p {
+                w4.quant.clone().launch_on_stream(&self.stream,
+                    LaunchConfig { grid_dim: ((k / 64) as u32, (pad8 / 8) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                    (*hp.device_ptr() as u64, k as i32, rows as i32, pad8 as i32, bq, sb, x_gs))
+                    .expect("w4a4_quant_pack_b (moe down) launch");
+            } else {
+                w4.moe_silu_quant.clone().launch_on_stream(&self.stream,
+                    LaunchConfig { grid_dim: ((k / 64) as u32, (pad8 / 8) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                    (*gu_p.device_ptr() as u64, *g.poff.device_ptr() as u64, ne as i32, k as i32, rows as i32, bq, sb, x_gs))
+                    .expect("w4a4_moe_silu_quant_pack_b launch");
+            }
+            if let Some(dp) = dn_p {
+                w4.gemm_moe.clone().launch_on_stream(&self.stream,
+                    LaunchConfig { grid_dim: (m.div_ceil(128) as u32, w4.tiles_max as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: crate::w4a4::W4_SMEM },
+                    (*dp.device_ptr() as u64, wq, ws, gs, bq, sb, *w4.tmap.device_ptr() as u64,
+                     *g.poff.device_ptr() as u64, m as i32, k as i32, e_base, 1.0f32 / x_gs))
+                    .expect("w4a4_gemm_moe_b (dn) launch");
+            } else {
+                let mk: u64 = ((m as u64) << 32) | (k as u32 as u64);
+                let eb_os: u64 = (((e_base as u32) as u64) << 32) | ((1.0f32 / x_gs).to_bits() as u64);
+                w4.gemm_moe_down_comb.clone().launch_on_stream(&self.stream,
+                    LaunchConfig { grid_dim: (m.div_ceil(128) as u32, w4.tiles_max as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: crate::w4a4::W4_SMEM },
+                    (out_s, wq, ws, gs, bq, sb, *w4.tmap.device_ptr() as u64,
+                     *g.poff.device_ptr() as u64, *g.perm_tok.device_ptr() as u64,
+                     *g.perm_wt.device_ptr() as u64, mk, eb_os))
+                    .expect("w4a4_gemm_moe_down_combine_b launch");
+            }
+        }
+        if w4.trace { eprintln!("[w4a4] moe_down m={m} k={k} rows={rows} fused_silu={} fused_comb={} x_gs={x_gs}", h_p.is_none(), dn_p.is_none()); }
     }
 }
 

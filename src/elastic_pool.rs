@@ -27,12 +27,13 @@ use axum::routing::{any, get};
 use axum::Router;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::io::Read;
 use std::net::{SocketAddr, TcpStream as StdTcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -64,6 +65,8 @@ pub fn strip_pool_flags(args: &[String]) -> Vec<String> {
         "--host",
         "--model-dir",
         "--draft-dir",
+        "--ergo-draft",
+        "--minicpm5-draft",
     ];
     let mut out = Vec::with_capacity(args.len());
     let mut i = 1; // skip argv[0]
@@ -180,48 +183,105 @@ fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
     h
 }
 
-/// Extract a deterministic 64-bit prefix hash from an OpenAI `/v1/chat/completions` or `/v1/completions` JSON body.
-/// - For multi-message chats (`messages.len() >= 2`): hashes `messages[0..n-1]` (system prompt + shared prior turns,
-///   capped at 4 KiB total) so multi-turn conversations & shared-system-prompt agents stick to their KV-warm replica!
-/// - For single-message chats: hashes the first 1024 bytes of `messages[0]` so identical long prefixes share a replica.
-/// - For legacy `/v1/completions`: hashes the first 2048 bytes of `prompt`.
-pub fn extract_prefix_hash(body: &[u8]) -> Option<u64> {
+/// Prefix routing hints extracted from an OpenAI JSON request body for Premix cache-aware DP routing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefixRouteInfo {
+    /// Stable anchor hash (`tools` + leading `system`/`developer` messages, else `messages[0]`).
+    pub anchor_hash: u64,
+    /// Deeper conversation-level hash (`anchor` + first user turn when `messages` has both system & user),
+    /// allowing concurrent users sharing one system prompt to keep distinct multi-turn KV locality.
+    pub conv_hash: Option<u64>,
+    /// Conservative estimated prompt token count (`chars / 4`, clamped `>= 1`) for `saved_prefill_ms`.
+    pub est_prompt_tokens: usize,
+}
+
+/// Extract deterministic prefix hashes + estimated prompt length from an OpenAI JSON body.
+pub fn extract_prefix_info(body: &[u8]) -> Option<PrefixRouteInfo> {
     let v: Value = serde_json::from_slice(body).ok()?;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut fed = 0usize;
+    let mut total_chars = 0usize;
     if let Some(msgs) = v.get("messages").and_then(Value::as_array) {
         if msgs.is_empty() {
             return None;
         }
-        let prefix_n = if msgs.len() >= 2 { msgs.len() - 1 } else { 1 };
-        let cap = if msgs.len() >= 2 { 4096usize } else { 1024usize };
-        for m in &msgs[..prefix_n] {
+        // 1. Canonicalized `tools` catalog (if present and non-empty).
+        if let Some(tools) = v.get("tools").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+            let canon = crate::prefix_audit::canonicalize_tools(tools);
+            if let Ok(ser) = serde_json::to_string(&canon) {
+                total_chars = total_chars.saturating_add(ser.len());
+                let take = ser.len().min(8192);
+                h = fnv1a_update(h, b"tools:");
+                h = fnv1a_update(h, &ser.as_bytes()[..take]);
+                h = fnv1a_update(h, b"\n");
+                fed += take;
+            }
+        }
+        for m in msgs {
+            if let Some(c) = m.get("content") {
+                total_chars = total_chars.saturating_add(crate::prefix_audit::normalize_content_for_hash(c).len());
+            }
+        }
+        // 2. Stable anchor messages: all leading system/developer messages, else messages[0].
+        let sys_n = msgs
+            .iter()
+            .take_while(|m| {
+                m.get("role")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| r.eq_ignore_ascii_case("system") || r.eq_ignore_ascii_case("developer"))
+            })
+            .count();
+        let (anchor, msg_cap) = if sys_n > 0 {
+            (&msgs[..sys_n], 4096usize)
+        } else {
+            (&msgs[..1], 2048usize)
+        };
+        let mut msg_fed = 0usize;
+        for m in anchor {
             if let Some(role) = m.get("role").and_then(Value::as_str) {
-                h = fnv1a_update(h, role.as_bytes());
+                h = fnv1a_update(h, role.to_ascii_lowercase().as_bytes());
                 h = fnv1a_update(h, b":");
             }
             if let Some(c) = m.get("content") {
-                let s = match c {
-                    Value::String(s) => s.as_str(),
-                    _ => "",
-                };
-                if !s.is_empty() {
-                    let take = s.len().min(cap.saturating_sub(fed));
-                    h = fnv1a_update(h, &s.as_bytes()[..take]);
-                    fed += take;
-                } else {
-                    let ser = c.to_string();
-                    let take = ser.len().min(cap.saturating_sub(fed));
-                    h = fnv1a_update(h, &ser.as_bytes()[..take]);
+                let norm = crate::prefix_audit::normalize_content_for_hash(c);
+                if !norm.is_empty() {
+                    let take = norm.len().min(msg_cap.saturating_sub(msg_fed));
+                    h = fnv1a_update(h, &norm.as_bytes()[..take]);
+                    msg_fed += take;
                     fed += take;
                 }
             }
             h = fnv1a_update(h, b"\n");
-            if fed >= cap {
+            if msg_fed >= msg_cap {
                 break;
             }
         }
-        return if fed > 0 { Some(h) } else { None };
+        if fed == 0 {
+            return None;
+        }
+        // 3. Deeper conversation hash when leading system messages are followed by a first user turn.
+        let conv_hash = if sys_n > 0 && sys_n < msgs.len() {
+            let mut ch = h;
+            let mut cfed = 0usize;
+            if let Some(c) = msgs[sys_n].get("content") {
+                let norm = crate::prefix_audit::normalize_content_for_hash(c);
+                if !norm.is_empty() {
+                    let take = norm.len().min(2048);
+                    ch = fnv1a_update(ch, b"u0:");
+                    ch = fnv1a_update(ch, &norm.as_bytes()[..take]);
+                    cfed = take;
+                }
+            }
+            (cfed > 0).then_some(ch)
+        } else {
+            None
+        };
+        let est_prompt_tokens = (total_chars / 4).max(1);
+        return Some(PrefixRouteInfo {
+            anchor_hash: h,
+            conv_hash,
+            est_prompt_tokens,
+        });
     }
     if let Some(p) = v.get("prompt").and_then(Value::as_str) {
         if p.is_empty() {
@@ -229,9 +289,56 @@ pub fn extract_prefix_hash(body: &[u8]) -> Option<u64> {
         }
         let take = p.len().min(2048);
         h = fnv1a_update(h, &p.as_bytes()[..take]);
-        return Some(h);
+        return Some(PrefixRouteInfo {
+            anchor_hash: h,
+            conv_hash: None,
+            est_prompt_tokens: (p.len() / 4).max(1),
+        });
     }
     None
+}
+
+/// Extract a deterministic 64-bit prefix hash from an OpenAI `/v1/chat/completions` or `/v1/completions` JSON body.
+pub fn extract_prefix_hash(body: &[u8]) -> Option<u64> {
+    extract_prefix_info(body).map(|info| info.anchor_hash)
+}
+
+/// Bounded per-replica warm-prefix shadow directory for Premix cache-aware DP routing
+/// (`saved_prefill_ms - backlog_ms`). Zero extra RPCs; updated atomically on route & completion.
+const REPLICA_CACHE_DIR_CAP: usize = 2048;
+/// Default conservative GB10 prefill speed estimate (`2.0 tok/ms` = `2,000 tok/s`) used to convert
+/// saved prefix tokens into estimated TTFT milliseconds saved.
+const DEFAULT_PREFILL_TOK_PER_MS: f64 = 2.0;
+/// Default marginal queuing penalty (`150 ms`) per excess in-flight request beyond `affinity_slack`.
+const DEFAULT_BACKLOG_MS_PER_INFLIGHT: f64 = 150.0;
+
+#[derive(Default)]
+struct ReplicaPrefixDir {
+    tick: u64,
+    /// `prefix_hash -> (last_tick, max_cached_est_tokens)`
+    entries: HashMap<u64, (u64, usize)>,
+}
+
+impl ReplicaPrefixDir {
+    fn lookup(&self, hash: u64) -> usize {
+        self.entries.get(&hash).map_or(0, |&(_, toks)| toks)
+    }
+
+    fn record(&mut self, hash: u64, est_tokens: usize) {
+        self.tick = self.tick.wrapping_add(1);
+        let t = self.tick;
+        if let Some(v) = self.entries.get_mut(&hash) {
+            v.0 = t;
+            v.1 = v.1.max(est_tokens);
+            return;
+        }
+        if self.entries.len() >= REPLICA_CACHE_DIR_CAP {
+            if let Some((&old_k, _)) = self.entries.iter().min_by_key(|(_, &(ts, _))| ts) {
+                self.entries.remove(&old_k);
+            }
+        }
+        self.entries.insert(hash, (t, est_tokens));
+    }
 }
 
 /// One replica backend in the elastic pool.
@@ -243,6 +350,7 @@ pub struct Replica {
     pub requests: AtomicU64,
     pub errors: AtomicU64,
     pub healthy: AtomicBool,
+    prefix_dir: Mutex<ReplicaPrefixDir>,
 }
 
 pub struct PoolState {
@@ -252,6 +360,8 @@ pub struct PoolState {
     pub req_total: AtomicU64,
     pub affinity_hits: AtomicU64,
     pub affinity_spills: AtomicU64,
+    pub cache_aware_hits: AtomicU64,
+    pub cache_saved_tokens_est: AtomicU64,
     pub mode_desc: String,
 }
 
@@ -269,6 +379,7 @@ impl PoolState {
                 requests: AtomicU64::new(0),
                 errors: AtomicU64::new(0),
                 healthy: AtomicBool::new(true),
+                prefix_dir: Mutex::new(ReplicaPrefixDir::default()),
             });
         }
         Ok(Self {
@@ -278,8 +389,141 @@ impl PoolState {
             req_total: AtomicU64::new(0),
             affinity_hits: AtomicU64::new(0),
             affinity_spills: AtomicU64::new(0),
+            cache_aware_hits: AtomicU64::new(0),
+            cache_saved_tokens_est: AtomicU64::new(0),
             mode_desc,
         })
+    }
+
+    /// Record that `replica_idx` now holds warm KV for `info` (called on dispatch, including spills!).
+    fn record_replica_warm(&self, replica_idx: usize, info: PrefixRouteInfo) {
+        if let Ok(mut dir) = self.replicas[replica_idx].prefix_dir.lock() {
+            dir.record(info.anchor_hash, info.est_prompt_tokens);
+            if let Some(ch) = info.conv_hash {
+                dir.record(ch, info.est_prompt_tokens);
+            }
+        }
+    }
+
+    /// Premix cache-aware DP router: chooses the healthy replica maximizing
+    /// `saved_prefill_ms(r) - backlog_ms(r)` across all warm replicas (including prior spills),
+    /// while bounding max imbalance so a single hot prefix cannot starve a replica.
+    pub fn acquire_cache_aware(&self, info: Option<PrefixRouteInfo>) -> Option<(usize, bool)> {
+        let Some(info) = info else {
+            return self.acquire(None);
+        };
+        let n = self.replicas.len();
+        let mut min_load = usize::MAX;
+        for r in &self.replicas {
+            if r.healthy.load(Ordering::Relaxed) {
+                min_load = min_load.min(r.inflight.load(Ordering::Relaxed));
+            }
+        }
+        let use_all = min_load == usize::MAX;
+        if use_all {
+            for r in &self.replicas {
+                min_load = min_load.min(r.inflight.load(Ordering::Relaxed));
+            }
+        }
+
+        let home = (info.anchor_hash as usize) % n;
+        let max_excess = self.affinity_slack.saturating_add(4).max(8);
+        let rr_start = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % n;
+
+        // First scan warm-cache hits across all healthy replicas.
+        let mut any_warm = false;
+        let mut warm_toks = vec![0usize; n];
+        for (idx, r) in self.replicas.iter().enumerate() {
+            if !use_all && !r.healthy.load(Ordering::Relaxed) {
+                continue;
+            }
+            if let Ok(dir) = r.prefix_dir.lock() {
+                let c_hit = info.conv_hash.map_or(0, |ch| dir.lookup(ch));
+                let a_hit = dir.lookup(info.anchor_hash);
+                let hit = c_hit.max(a_hit).min(info.est_prompt_tokens);
+                if hit > 0 {
+                    warm_toks[idx] = hit;
+                    any_warm = true;
+                }
+            }
+        }
+
+        let chosen = if !any_warm {
+            // Cold prefix: preserve stateless home-replica affinity when within `affinity_slack`,
+            // else spill to least-loaded healthy replica.
+            let home_ok = use_all || self.replicas[home].healthy.load(Ordering::Relaxed);
+            let home_load = self.replicas[home].inflight.load(Ordering::Relaxed);
+            if home_ok && home_load <= min_load.saturating_add(self.affinity_slack) {
+                self.affinity_hits.fetch_add(1, Ordering::Relaxed);
+                (home, true)
+            } else {
+                self.affinity_spills.fetch_add(1, Ordering::Relaxed);
+                let mut best = home;
+                let mut best_load = usize::MAX;
+                for k in 0..n {
+                    let idx = (rr_start + k) % n;
+                    if !use_all && !self.replicas[idx].healthy.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let ld = self.replicas[idx].inflight.load(Ordering::Relaxed);
+                    if ld < best_load {
+                        best_load = ld;
+                        best = idx;
+                    }
+                }
+                (best, false)
+            }
+        } else {
+            // Warm prefix exists on >= 1 replica: score `saved_prefill_ms - backlog_ms`.
+            let mut best_idx = home;
+            let mut best_score = f64::NEG_INFINITY;
+            let mut best_load = usize::MAX;
+            let mut best_saved = 0usize;
+            for k in 0..n {
+                let idx = (rr_start + k) % n;
+                if !use_all && !self.replicas[idx].healthy.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let ld = self.replicas[idx].inflight.load(Ordering::Relaxed);
+                let excess = ld.saturating_sub(min_load);
+                if excess > max_excess {
+                    continue;
+                }
+                let saved = warm_toks[idx];
+                let saved_ms = (saved as f64) / DEFAULT_PREFILL_TOK_PER_MS;
+                let backlog_ms = if excess <= self.affinity_slack {
+                    (excess as f64) * 25.0
+                } else {
+                    (self.affinity_slack as f64) * 25.0
+                        + ((excess - self.affinity_slack) as f64) * DEFAULT_BACKLOG_MS_PER_INFLIGHT
+                };
+                let score = saved_ms - backlog_ms;
+                let better = score > best_score + 1e-6
+                    || ((score - best_score).abs() <= 1e-6
+                        && (ld < best_load || (ld == best_load && idx == home)));
+                if better {
+                    best_score = score;
+                    best_idx = idx;
+                    best_load = ld;
+                    best_saved = saved;
+                }
+            }
+            if best_saved > 0 {
+                self.affinity_hits.fetch_add(1, Ordering::Relaxed);
+                self.cache_aware_hits.fetch_add(1, Ordering::Relaxed);
+                self.cache_saved_tokens_est.fetch_add(best_saved as u64, Ordering::Relaxed);
+                (best_idx, true)
+            } else {
+                self.affinity_spills.fetch_add(1, Ordering::Relaxed);
+                (best_idx, false)
+            }
+        };
+
+        self.replicas[chosen.0].inflight.fetch_add(1, Ordering::Relaxed);
+        self.replicas[chosen.0].requests.fetch_add(1, Ordering::Relaxed);
+        self.req_total.fetch_add(1, Ordering::Relaxed);
+        self.record_replica_warm(chosen.0, info);
+        Some(chosen)
     }
 
     /// Select replica index `(idx, was_affinity_hit)` and atomically increment its `inflight` counter.
@@ -577,6 +821,8 @@ async fn pool_metrics(State(pool): State<Arc<PoolState>>) -> Response {
     s.push_str(&format!("velogb10_pool_requests_total {}\n", pool.req_total.load(Ordering::Relaxed)));
     s.push_str(&format!("velogb10_pool_affinity_hits_total {}\n", pool.affinity_hits.load(Ordering::Relaxed)));
     s.push_str(&format!("velogb10_pool_affinity_spills_total {}\n", pool.affinity_spills.load(Ordering::Relaxed)));
+    s.push_str(&format!("velogb10_pool_cache_aware_hits_total {}\n", pool.cache_aware_hits.load(Ordering::Relaxed)));
+    s.push_str(&format!("velogb10_pool_cache_saved_tokens_est_total {}\n", pool.cache_saved_tokens_est.load(Ordering::Relaxed)));
     for r in &pool.replicas {
         s.push_str(&format!(
             "velogb10_pool_replica_inflight{{replica=\"{}\",addr=\"{}\"}} {}\n",
@@ -612,17 +858,17 @@ async fn proxy_handler(State(pool): State<Arc<PoolState>>, req: Request<Body>) -
         Ok(b) => b,
         Err(e) => return error_json(StatusCode::BAD_REQUEST, &format!("body read error: {e}")),
     };
-    let pfx_hash = if method == Method::POST
+    let pfx_info = if method == Method::POST
         && (path_q.starts_with("/v1/chat/completions") || path_q.starts_with("/v1/completions"))
     {
-        extract_prefix_hash(&body)
+        extract_prefix_info(&body)
     } else {
         None
     };
     let idx = if path_q.starts_with("/v1/models") {
         0
     } else {
-        match pool.acquire(pfx_hash) {
+        match pool.acquire_cache_aware(pfx_info) {
             Some((i, _)) => i,
             None => return error_json(StatusCode::SERVICE_UNAVAILABLE, "no replicas available"),
         }
@@ -729,7 +975,10 @@ pub fn run_head_pool(args: &[String]) -> Result<()> {
         let dp = total_boxes / pool_tp;
         let rep_port = port.checked_add(1).context("--port overflow")?;
         let forwarded = strip_pool_flags(args);
-        let draft_dir = crate::opt_or_arg(args, "--draft-dir").filter(|s| !s.is_empty() && s != "unset");
+        let draft_dir = crate::opt_or_arg(args, "--draft-dir")
+            .or_else(|| crate::opt_or_arg(args, "--ergo-draft"))
+            .or_else(|| crate::opt_or_arg(args, "--minicpm5-draft"))
+            .filter(|s| !s.is_empty() && s != "unset" && s != "off" && s != "none");
 
         crate::boot_report::notice(&format!(
             "elastic-pool: launching DP{dp} x TP{pool_tp} across {total_boxes} boxes (internal replica port {rep_port}, router port {port})"
@@ -903,6 +1152,7 @@ pub fn run_head_pool(args: &[String]) -> Result<()> {
             ),
         );
         axum::serve(listener, app)
+            .tcp_nodelay(true)
             .with_graceful_shutdown(async {
                 let _ = tokio::signal::ctrl_c().await;
             })
@@ -917,7 +1167,7 @@ pub fn run_head_pool(args: &[String]) -> Result<()> {
 /// Every serving family that exposes `--server --host <ip> --port <p>` and `/health` (200/503) is
 /// compatible with `--exec-mode elastic-pool` (DPxTP sub-cluster replicas).
 pub fn supports_family(family: &str) -> bool {
-    matches!(family, "exl3/fp4l" | "naive" | "dsv41" | "gemma4" | "ling32" | "inkling2" | "ergo" | "minicpm5" | "flint" | "kimi31")
+    matches!(family, "exl3/fp4l" | "naive" | "dsv41" | "gemma4" | "ling32" | "inkling2" | "ergo" | "minicpm5" | "flint" | "kimi31" | "glm53" | "nemochonk" | "hy4" | "muse_glimmer")
 }
 
 #[cfg(test)]
@@ -936,7 +1186,7 @@ mod tests {
         .collect();
         let kept = strip_pool_flags(&args);
         assert_eq!(kept, vec!["--max-batch", "8", "--max-seq-len=65536", "--kv-cache", "bf12"]);
-        for fam in ["exl3/fp4l", "naive", "dsv41", "gemma4", "ling32", "inkling2", "ergo", "minicpm5", "flint", "kimi31"] {
+        for fam in ["exl3/fp4l", "naive", "dsv41", "gemma4", "ling32", "inkling2", "ergo", "minicpm5", "flint", "kimi31", "glm53", "nemochonk", "hy4", "muse_glimmer"] {
             assert!(supports_family(fam), "{fam} must be supported by elastic-pool");
         }
     }
@@ -968,5 +1218,108 @@ mod tests {
         assert!(!hit4);
         assert_eq!(pool.affinity_hits.load(Ordering::Relaxed), 3);
         assert_eq!(pool.affinity_spills.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn prefix_hash_sticks_multi_turn_short_system_tools_and_content_blocks() {
+        // Multi-turn with short (< 4 KiB) system prompt: Turn 1, Turn 2, Turn 3 MUST hash identically!
+        let t1 = br#"{"model":"m","messages":[{"role":"system","content":"Short sys."},{"role":"user","content":"Turn 1"}]}"#;
+        let t2 = br#"{"model":"m","messages":[{"role":"system","content":"Short sys."},{"role":"user","content":"Turn 1"},{"role":"assistant","content":"Reply 1"},{"role":"user","content":"Turn 2"}]}"#;
+        let t3 = br#"{"model":"m","messages":[{"role":"system","content":"Short sys."},{"role":"user","content":"Turn 1"},{"role":"assistant","content":"Reply 1"},{"role":"user","content":"Turn 2"},{"role":"assistant","content":"Reply 2"},{"role":"user","content":"Turn 3"}]}"#;
+        let h1 = extract_prefix_hash(t1).unwrap();
+        let h2 = extract_prefix_hash(t2).unwrap();
+        let h3 = extract_prefix_hash(t3).unwrap();
+        assert_eq!(h1, h2, "Turn 1 and Turn 2 with short system prompt must stick to the same replica");
+        assert_eq!(h2, h3, "Turn 2 and Turn 3 with short system prompt must stick to the same replica");
+
+        // Multi-turn without a system prompt: Turn 1, Turn 2, Turn 3 anchor on messages[0] and stick!
+        let ns1 = br#"{"model":"m","messages":[{"role":"user","content":"Investigate deadlock in worker.rs"}]}"#;
+        let ns2 = br#"{"model":"m","messages":[{"role":"user","content":"Investigate deadlock in worker.rs"},{"role":"assistant","content":"Checking lock order..."},{"role":"user","content":"Now patch it"}]}"#;
+        assert_eq!(extract_prefix_hash(ns1), extract_prefix_hash(ns2));
+
+        // Tools matter, AND tool-order / JSON-key-order permutations + content-block arrays hash identically!
+        let tools_a = br#"{"model":"m","tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"},"n":{"type":"integer"}}}}},{"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}],"messages":[{"role":"system","content":"Agent"},{"role":"user","content":"Go"}]}"#;
+        let tools_b = br#"{"model":"m","tools":[{"function":{"parameters":{"properties":{"path":{"type":"string"}},"type":"object"},"name":"write"},"type":"function"},{"function":{"name":"read","parameters":{"properties":{"n":{"type":"integer"},"path":{"type":"string"}},"type":"object"}},"type":"function"}],"messages":[{"role":"system","content":[{"type":"text","text":"Agent","cache_control":{"type":"ephemeral"}}]},{"role":"user","content":"Go"},{"role":"assistant","content":"ok"},{"role":"user","content":"Next"}]}"#;
+        let tools_c = br#"{"model":"m","tools":[{"type":"function","function":{"name":"bash","parameters":{"type":"object"}}}],"messages":[{"role":"system","content":"Agent"},{"role":"user","content":"Go"}]}"#;
+        assert_eq!(
+            extract_prefix_hash(tools_a),
+            extract_prefix_hash(tools_b),
+            "reordered tools, flipped JSON keys, and content-block arrays must hash identically across turns"
+        );
+        assert_ne!(
+            extract_prefix_hash(tools_a),
+            extract_prefix_hash(tools_c),
+            "distinct tool catalogs must not collide onto the same hash"
+        );
+    }
+
+    #[test]
+    fn premix_cache_aware_routing_weighs_saved_prefill_against_backlog_and_tracks_spills() {
+        let pool = PoolState::new(
+            vec!["http://127.0.0.1:8001".into(), "http://192.0.2.15:8001".into()],
+            0, // zero static slack: stateless routing would ALWAYS spill when home has inflight=1!
+            "DP2xTP4".into(),
+        )
+        .unwrap();
+
+        // 1. Long 20K-token prompt (80,000 chars): Turn 1 warms home replica.
+        let big_sys = "A".repeat(80_000);
+        let big_body = serde_json::json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": big_sys},
+                {"role": "user", "content": "Analyze this codebase."}
+            ]
+        })
+        .to_string();
+        let info_big = extract_prefix_info(big_body.as_bytes()).unwrap();
+        assert!(info_big.est_prompt_tokens >= 20_000);
+        let (home, hit1) = pool.acquire_cache_aware(Some(info_big)).unwrap();
+        assert!(hit1);
+
+        // Turn 2 arrives while `home` still has inflight=1 (backlog=150ms), other replica has inflight=0.
+        // Saved prefill = 20,000 / 2.0 = 10,000 ms >> 150 ms -> MUST stay on warm `home`!
+        let (r2, hit2) = pool.acquire_cache_aware(Some(info_big)).unwrap();
+        assert_eq!(r2, home, "long 20K warm prompt must stick to warm replica despite inflight=1");
+        assert!(hit2);
+        assert_eq!(pool.cache_aware_hits.load(Ordering::Relaxed), 1);
+
+        // 2. Tiny 20-token prompt (saved_prefill=10ms << backlog=150ms) warms a replica, then spills when busy!
+        let tiny_body = br#"{"model":"m","messages":[{"role":"user","content":"Hi there!"}]}"#;
+        let info_tiny = extract_prefix_info(tiny_body).unwrap();
+        assert!(info_tiny.est_prompt_tokens < 50);
+        // Reset inflight on both replicas, then occupy tiny's home with 1 request.
+        pool.replicas[0].inflight.store(0, Ordering::Relaxed);
+        pool.replicas[1].inflight.store(0, Ordering::Relaxed);
+        let (t_home, _) = pool.acquire_cache_aware(Some(info_tiny)).unwrap();
+        // Now t_home has inflight=1 (150 ms backlog) vs other replica inflight=0; saved=1.5ms < 150ms -> spills!
+        let (t_spill, hit_spill) = pool.acquire_cache_aware(Some(info_tiny)).unwrap();
+        assert_ne!(t_spill, t_home, "tiny prompt must spill to idle replica when warm replica is busy");
+        assert!(!hit_spill);
+
+        // 3. Follow-up of a SPILLED long prompt tracks the spilled replica as warm!
+        pool.replicas[0].inflight.store(0, Ordering::Relaxed);
+        pool.replicas[1].inflight.store(0, Ordering::Relaxed);
+        let big2 = serde_json::json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "B".repeat(60_000)},
+                {"role": "user", "content": "Turn 1 on B"}
+            ]
+        })
+        .to_string();
+        let info_b = extract_prefix_info(big2.as_bytes()).unwrap();
+        let b_home = (info_b.anchor_hash as usize) % 2;
+        let b_other = 1 - b_home;
+        // Make b_home busy on cold Turn 1 so Turn 1 spills to b_other and warms b_other!
+        pool.replicas[b_home].inflight.store(3, Ordering::Relaxed);
+        let (r_b1, _) = pool.acquire_cache_aware(Some(info_b)).unwrap();
+        assert_eq!(r_b1, b_other);
+        // Now clear load on b_home (inflight=0) while b_other has inflight=1:
+        // Turn 2 of B knows b_other is warm (7,500ms saved vs 150ms backlog) and routes to b_other!
+        pool.replicas[b_home].inflight.store(0, Ordering::Relaxed);
+        let (r_b2, hit_b2) = pool.acquire_cache_aware(Some(info_b)).unwrap();
+        assert_eq!(r_b2, b_other, "warm spilled replica must attract Turn 2 even after original home becomes idle");
+        assert!(hit_b2);
     }
 }

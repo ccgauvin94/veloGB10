@@ -229,6 +229,25 @@ fn extract_image(b: &Json) -> Result<Json, ChatError> {
     Ok(obj(rec))
 }
 
+pub const IMAGE_PH_SENTINEL: &str = "__d41_image_ph";
+
+fn strip_image_ph_sentinel(v: &mut Json) {
+    match v {
+        Json::Object(pairs) => {
+            pairs.retain(|(k, _)| k != IMAGE_PH_SENTINEL);
+            for (_, val) in pairs {
+                strip_image_ph_sentinel(val);
+            }
+        }
+        Json::Array(items) => {
+            for item in items {
+                strip_image_ph_sentinel(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn process_image_blocks(blocks: &[Json]) -> Result<(Vec<Json>, Vec<Json>), ChatError> {
     let mut new_blocks = Vec::with_capacity(blocks.len());
     let mut images = Vec::new();
@@ -237,21 +256,29 @@ fn process_image_blocks(blocks: &[Json]) -> Result<(Vec<Json>, Vec<Json>), ChatE
             new_blocks.push(block.clone());
             continue;
         }
-        if is_image_block(block) {
-            new_blocks.push(obj(vec![("type", s("text")), ("text", s(IMAGE_PLACEHOLDER))]));
-            images.push(extract_image(block)?);
-        } else if jx::get_str(block, "type") == Some("tool_result") && matches!(get(block, "content"), Some(Json::Array(_))) {
-            let inner = match get(block, "content") {
+        let mut clean_block = block.clone();
+        strip_image_ph_sentinel(&mut clean_block);
+        if is_image_block(&clean_block) {
+            new_blocks.push(obj(vec![
+                ("type", s("text")),
+                ("text", s(IMAGE_PLACEHOLDER)),
+                (IMAGE_PH_SENTINEL, Json::Bool(true)),
+            ]));
+            images.push(extract_image(&clean_block)?);
+        } else if jx::get_str(&clean_block, "type") == Some("tool_result")
+            && matches!(get(&clean_block, "content"), Some(Json::Array(_)))
+        {
+            let inner = match get(&clean_block, "content") {
                 Some(Json::Array(a)) => a.clone(),
                 _ => unreachable!(),
             };
             let (nb, nested) = process_image_blocks(&inner)?;
-            let mut b2 = block.clone();
+            let mut b2 = clean_block;
             set(&mut b2, "content", Json::Array(nb));
             new_blocks.push(b2);
             images.extend(nested);
-        } else if jx::get_str(block, "type") == Some("text") {
-            if let Some(Json::Str(t)) = get(block, "text") {
+        } else if jx::get_str(&clean_block, "type") == Some("text") {
+            if let Some(Json::Str(t)) = get(&clean_block, "text") {
                 if t.contains(IMAGE_PLACEHOLDER) {
                     return Err(ChatError::value(format!(
                         "Text block contains image placeholder '{IMAGE_PLACEHOLDER}': '{}'. Images should be separate content blocks.",
@@ -259,9 +286,9 @@ fn process_image_blocks(blocks: &[Json]) -> Result<(Vec<Json>, Vec<Json>), ChatE
                     )));
                 }
             }
-            new_blocks.push(block.clone());
+            new_blocks.push(clean_block);
         } else {
-            new_blocks.push(block.clone());
+            new_blocks.push(clean_block);
         }
     }
     Ok((new_blocks, images))

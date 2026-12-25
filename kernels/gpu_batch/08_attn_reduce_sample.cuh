@@ -161,13 +161,39 @@ __device__ __forceinline__ void radix_topk_bf16_sh(
         __syncthreads();
         return;
     }
-    // Fast 1-pass argmax when K == 1 (greedy arm or top_k == 1).
+    // Fast 1-pass vectorized argmax when K == 1 (greedy arm or top_k == 1).
     if (eff_k == 1) {
         unsigned long long best = 0ULL;
-        for (int i = tid; i < len; i += 256) {
-            const unsigned ok = bf16_to_okey(*reinterpret_cast<const unsigned short*>(row + i));
-            const unsigned long long pk = pack_okey_id(ok, (unsigned)(id_base + i));
-            if (pk > best) best = pk;
+        if ((((uintptr_t)row) & 15u) == 0u) {
+            const int n_vec = len >> 3;
+            const uint4* r4 = reinterpret_cast<const uint4*>(row);
+            for (int vi = tid; vi < n_vec; vi += 256) {
+                const uint4 q = __ldg(r4 + vi);
+                const unsigned base = (unsigned)(id_base + (vi << 3));
+                const unsigned long long p0 = pack_okey_id(bf16_to_okey((unsigned short)(q.x & 0xFFFFu)), base + 0u);
+                const unsigned long long p1 = pack_okey_id(bf16_to_okey((unsigned short)(q.x >> 16)),      base + 1u);
+                const unsigned long long p2 = pack_okey_id(bf16_to_okey((unsigned short)(q.y & 0xFFFFu)), base + 2u);
+                const unsigned long long p3 = pack_okey_id(bf16_to_okey((unsigned short)(q.y >> 16)),      base + 3u);
+                const unsigned long long p4 = pack_okey_id(bf16_to_okey((unsigned short)(q.z & 0xFFFFu)), base + 4u);
+                const unsigned long long p5 = pack_okey_id(bf16_to_okey((unsigned short)(q.z >> 16)),      base + 5u);
+                const unsigned long long p6 = pack_okey_id(bf16_to_okey((unsigned short)(q.w & 0xFFFFu)), base + 6u);
+                const unsigned long long p7 = pack_okey_id(bf16_to_okey((unsigned short)(q.w >> 16)),      base + 7u);
+                if (p0 > best) best = p0; if (p1 > best) best = p1;
+                if (p2 > best) best = p2; if (p3 > best) best = p3;
+                if (p4 > best) best = p4; if (p5 > best) best = p5;
+                if (p6 > best) best = p6; if (p7 > best) best = p7;
+            }
+            for (int i = (n_vec << 3) + tid; i < len; i += 256) {
+                const unsigned ok = bf16_to_okey(*reinterpret_cast<const unsigned short*>(row + i));
+                const unsigned long long pk = pack_okey_id(ok, (unsigned)(id_base + i));
+                if (pk > best) best = pk;
+            }
+        } else {
+            for (int i = tid; i < len; i += 256) {
+                const unsigned ok = bf16_to_okey(*reinterpret_cast<const unsigned short*>(row + i));
+                const unsigned long long pk = pack_okey_id(ok, (unsigned)(id_base + i));
+                if (pk > best) best = pk;
+            }
         }
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
@@ -185,6 +211,97 @@ __device__ __forceinline__ void radix_topk_bf16_sh(
         if (tid >= 1 && tid < SAMPLE_K_MAX) cands[tid] = 0ULL;
         __syncthreads();
         return;
+    }
+
+    // Fast 1-pass vectorized exact Top-K (`2 <= eff_k <= 64`, 0 SMEM atomic contention!):
+    // Each of 256 threads keeps its exact top-4 `(b0 > b1 > b2 > b3)` in registers in 1 uint4 pass.
+    // Proof of 100% bit-exactness: `thr_lo` = eff_k-th largest of `{b0_t}` <= true global eff_k-th.
+    // Collect all kept keys >= thr_lo into `sh_top[256]`; if `cnt <= 256` and `max_t b3_t < T_K`
+    // (where `T_K` is the eff_k-th largest collected key), then NO dropped element in ANY thread
+    // can be >= T_K (since every dropped element in thread t is strictly < b3_t <= max_t b3_t < T_K).
+    // On pathological ties / >4 top-K hits in one thread (<0.07%), falls through to exact radix!
+    {
+        __shared__ unsigned long long sh_top[256];
+        __shared__ unsigned long long sh_b3w[8];
+        unsigned long long b0 = 0ULL, b1 = 0ULL, b2 = 0ULL, b3 = 0ULL;
+        auto ins4 = [&](unsigned long long pk) {
+            if (pk > b3) {
+                if (pk > b1) {
+                    if (pk > b0) { b3 = b2; b2 = b1; b1 = b0; b0 = pk; }
+                    else         { b3 = b2; b2 = b1; b1 = pk; }
+                } else {
+                    if (pk > b2) { b3 = b2; b2 = pk; }
+                    else         { b3 = pk; }
+                }
+            }
+        };
+        if ((((uintptr_t)row) & 15u) == 0u) {
+            const int n_vec = len >> 3;
+            const uint4* r4 = reinterpret_cast<const uint4*>(row);
+            for (int vi = tid; vi < n_vec; vi += 256) {
+                const uint4 q = __ldg(r4 + vi);
+                const unsigned base = (unsigned)(id_base + (vi << 3));
+                ins4(pack_okey_id(bf16_to_okey((unsigned short)(q.x & 0xFFFFu)), base + 0u));
+                ins4(pack_okey_id(bf16_to_okey((unsigned short)(q.x >> 16)),      base + 1u));
+                ins4(pack_okey_id(bf16_to_okey((unsigned short)(q.y & 0xFFFFu)), base + 2u));
+                ins4(pack_okey_id(bf16_to_okey((unsigned short)(q.y >> 16)),      base + 3u));
+                ins4(pack_okey_id(bf16_to_okey((unsigned short)(q.z & 0xFFFFu)), base + 4u));
+                ins4(pack_okey_id(bf16_to_okey((unsigned short)(q.z >> 16)),      base + 5u));
+                ins4(pack_okey_id(bf16_to_okey((unsigned short)(q.w & 0xFFFFu)), base + 6u));
+                ins4(pack_okey_id(bf16_to_okey((unsigned short)(q.w >> 16)),      base + 7u));
+            }
+            for (int i = (n_vec << 3) + tid; i < len; i += 256) {
+                const unsigned ok = bf16_to_okey(*reinterpret_cast<const unsigned short*>(row + i));
+                ins4(pack_okey_id(ok, (unsigned)(id_base + i)));
+            }
+        } else {
+            for (int i = tid; i < len; i += 256) {
+                const unsigned ok = bf16_to_okey(*reinterpret_cast<const unsigned short*>(row + i));
+                ins4(pack_okey_id(ok, (unsigned)(id_base + i)));
+            }
+        }
+
+        // Global max of b3 across all 256 threads
+        unsigned long long b3m = b3;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const unsigned long long o = __shfl_down_sync(0xFFFFFFFFu, b3m, off);
+            if (o > b3m) b3m = o;
+        }
+        if (lane == 0) sh_b3w[warp] = b3m;
+        sh_top[tid] = b0;
+        __syncthreads();
+        if (tid == 0) {
+            unsigned long long gm = sh_b3w[0];
+            #pragma unroll
+            for (int w = 1; w < 8; ++w) if (sh_b3w[w] > gm) gm = sh_b3w[w];
+            sh_b3w[0] = gm;
+            sh_meta[2] = 0;
+        }
+        bitonic_sort_desc_u64<256>(sh_top);
+        const unsigned long long thr_lo = sh_top[eff_k - 1];
+        __syncthreads();
+
+        if (thr_lo != 0ULL) {
+            if (b0 >= thr_lo) { int p = atomicAdd(&sh_meta[2], 1); if (p < 256) sh_top[p] = b0; }
+            if (b1 >= thr_lo) { int p = atomicAdd(&sh_meta[2], 1); if (p < 256) sh_top[p] = b1; }
+            if (b2 >= thr_lo) { int p = atomicAdd(&sh_meta[2], 1); if (p < 256) sh_top[p] = b2; }
+            if (b3 >= thr_lo) { int p = atomicAdd(&sh_meta[2], 1); if (p < 256) sh_top[p] = b3; }
+            __syncthreads();
+            const int cnt = sh_meta[2];
+            if (cnt >= eff_k && cnt <= 256) {
+                if (tid >= cnt) sh_top[tid] = 0ULL;
+                __syncthreads();
+                bitonic_sort_desc_u64<256>(sh_top);
+                const unsigned long long t_k = sh_top[eff_k - 1];
+                if (sh_b3w[0] < t_k) {
+                    if (tid < SAMPLE_K_MAX) cands[tid] = (tid < eff_k) ? sh_top[tid] : 0ULL;
+                    __syncthreads();
+                    return;
+                }
+            }
+        }
+        __syncthreads();
     }
 
     hist[tid] = 0u;
@@ -1402,6 +1519,42 @@ extern "C" __global__ void __launch_bounds__(256) topk64_local_pack_b(
     }
 }
 
+// Single-GPU vocab-chunked top-K pack feeding `spec_verify_dist_merge_b` (`n_chunks <= 8`,
+// grid `(batch, n_chunks, 1)`): parallelizes full-vocab 248K top-k across 8x more SMs while
+// producing 100% 0-ULP bit-identical output to `spec_verify_dist_b` after merge.
+extern "C" __global__ void __launch_bounds__(256) topk64_chunk_pack_b(
+    unsigned long long* __restrict__ out_packed,
+    const __nv_bfloat16* __restrict__ logits,
+    const float* __restrict__ temps, const int* __restrict__ top_ks,
+    int vocab, int n_chunks, int batch_gk) {
+    const int batch = batch_gk & 0xFFFF;
+    const int gk_opt = (batch_gk >> 16) & 0xFF;
+    const int lane = blockIdx.x;
+    const int ch = blockIdx.y;
+    if (lane >= batch || ch >= n_chunks) return;
+    const int v0 = (int)(((long long)ch * vocab) / n_chunks);
+    const int v1 = (int)(((long long)(ch + 1) * vocab) / n_chunks);
+    const int v_len = v1 - v0;
+    const __nv_bfloat16* row = logits + (long long)lane * vocab + v0;
+    const float temp = temps[lane];
+    int topk = top_ks[lane];
+    if (topk < 1) topk = 1;
+    if (topk > SAMPLE_K_MAX) topk = SAMPLE_K_MAX;
+    const int gk = (gk_opt > 1 && gk_opt <= SAMPLE_K_MAX) ? gk_opt : 1;
+    const int k_req = (temp < 1e-6f) ? gk : topk;
+
+    __shared__ unsigned hist[256];
+    __shared__ unsigned sub_hist[256];
+    __shared__ unsigned long long cands[SAMPLE_K_MAX];
+    __shared__ unsigned sh_wcnt[8];
+    __shared__ int sh_meta[5];
+
+    radix_topk_bf16_sh(row, v_len, v0, k_req, cands, hist, sub_hist, sh_wcnt, sh_meta);
+    if (threadIdx.x < SAMPLE_K_MAX) {
+        out_packed[((long long)ch * batch + lane) * SAMPLE_K_MAX + threadIdx.x] = cands[threadIdx.x];
+    }
+}
+
 // Merge `world <= 8` ranks' `[batch][64]` packed candidates -> bit-exact `sample_b`.
 // Grid: (batch, 1, 1), Block: (256, 1, 1).
 extern "C" __global__ void __launch_bounds__(256) sample_merge_b(
@@ -1822,38 +1975,74 @@ extern "C" __global__ void nll_b(float* out, const __nv_bfloat16* logits, const 
 // A per-thread `const float lut[8]` indexed dynamically is worse still: it cannot be
 // register-allocated and lands in LOCAL memory (see AGENTS.md §4.1).
 //
-// So: build the value from the bits. E2M1 is s|ee|m with magnitudes {0,.5,1,1.5,2,3,4,6}:
-//   e == 0 -> 0.5*m                       (0, 0.5)
-//   e >  0 -> (1 + 0.5*m) * 2^(e-1)       (1,1.5 | 2,3 | 4,6)
+// E2M1 nibble -> f32 via Blackwell sm_121a hardware cvt.rn.f16x2.e2m1x2 (0-ULP exact).
 __device__ __forceinline__ float e2m1_f(uint8_t c) {
-    unsigned e    = (c >> 1) & 0x3u;
-    unsigned m    = c & 0x1u;
-    unsigned sign = (unsigned)(c & 0x8) << 28;
-    // e>0: f32 exponent = e + 126 (E2M1 bias 1 -> f32 bias 127), mantissa bit -> bit 22.
-    //   e=1: 1.0/1.5   e=2: 2.0/3.0   e=3: 4.0/6.0
-    // e=0: 0 or 0.5 (0x3F000000).
-    unsigned bits = e ? (sign | ((e + 126u) << 23) | (m << 22))
-                      : (sign | (m ? 0x3F000000u : 0u));
-    return __uint_as_float(bits);
+    uint32_t h2;
+    const uint16_t packed = (uint16_t)(c & 0xFu);
+    asm("{ .reg .b8 b0, b1; mov.b16 {b0, b1}, %1; cvt.rn.f16x2.e2m1x2 %0, b0; }"
+        : "=r"(h2) : "h"(packed));
+    return __half2float(*reinterpret_cast<const __half*>(&h2));
 }
 
-// E4M3 -> f32 by BIT SURGERY, not arithmetic.
-//
-// E4M3 is a float (never integer-cast it — that was the old prototype's core bug), but the naive
-// decode reaches for exp2f/powf, and a transcendental on the hot path is brutal: it is what made the
-// byte-granular mapping (which decodes the scale 8x more often) *slower* than a worse-utilised one.
-// Both formats are IEEE-shaped, so the conversion is just a re-lay of the exponent and mantissa
-// fields: E4M3 has bias 7 and 3 mantissa bits, f32 has bias 127 and 23.
+// E4M3 -> f32 via Blackwell sm_121a hardware cvt.rn.f16x2.e4m3x2 (ST-PTX-005).
+// Exact 0-ULP: every E4M3 value (including subnormals m * 2^-9) is a normal FP16 (min 2^-14).
 __device__ __forceinline__ float e4m3_f(uint8_t b) {
-    unsigned sign = (unsigned)(b & 0x80) << 24;
-    int      e    = (b >> 3) & 0x0F;
-    unsigned m    = (unsigned)(b & 0x07);
-    if (e == 0) {                                   // subnormal: m * 2^-9
-        float v = (float)m * 0.001953125f;          // 2^-9
-        return (b & 0x80) ? -v : v;
-    }
-    unsigned bits = sign | ((unsigned)(e - 7 + 127) << 23) | (m << 20);
-    return __uint_as_float(bits);
+    uint32_t h2;
+    const uint16_t packed = (uint16_t)b;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(packed));
+    return __half2float(*reinterpret_cast<const __half*>(&h2));
+}
+
+// Broadcast one E4M3 scale byte into a half2 (exact in FP16; e2m1 * e4m3 is also exact in FP16).
+__device__ __forceinline__ __half2 e4m3_bcast_h2(uint8_t b) {
+    uint32_t h2;
+    const uint16_t packed = (uint16_t)((uint32_t)b | ((uint32_t)b << 8));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(packed));
+    return *reinterpret_cast<const __half2*>(&h2);
+}
+
+// Unpack 2 E2M1 nibbles (1 byte) * half2(E4M3 scale) -> float2 (0-ULP exact: e2m1*e4m3 fits in FP16).
+__device__ __forceinline__ float2 e2m1x2_scaled_f2(uint8_t byte, __half2 sc_h2) {
+    uint32_t r0;
+    const uint16_t packed = (uint16_t)byte;
+    asm("{ .reg .b8 b0, b1; mov.b16 {b0, b1}, %1; cvt.rn.f16x2.e2m1x2 %0, b0; }"
+        : "=r"(r0) : "h"(packed));
+    return __half22float2(__hmul2(*reinterpret_cast<const __half2*>(&r0), sc_h2));
+}
+
+// Unpack 4 E2M1 nibbles (uint16_t) * half2(E4M3 scale) -> 4 floats (0-ULP exact).
+__device__ __forceinline__ void e2m1x4_scaled_f32(uint16_t nib4, __half2 sc_h2, float* dst) {
+    uint32_t r0, r1;
+    asm("{ .reg .b8 b0, b1; mov.b16 {b0, b1}, %2; "
+        "cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1; }"
+        : "=r"(r0), "=r"(r1) : "h"(nib4));
+    const float2 f01 = __half22float2(__hmul2(*reinterpret_cast<const __half2*>(&r0), sc_h2));
+    const float2 f23 = __half22float2(__hmul2(*reinterpret_cast<const __half2*>(&r1), sc_h2));
+    dst[0] = f01.x; dst[1] = f01.y; dst[2] = f23.x; dst[3] = f23.y;
+}
+
+// Unpack 8 E2M1 nibbles (uint32_t) * half2(E4M3 scale) -> 4 packed bf16x2 (uint4, 0-ULP exact).
+__device__ __forceinline__ uint4 e2m1x8_scaled_bf16x4(uint32_t w, __half2 sc_h2) {
+    uint32_t r0, r1, r2, r3;
+    asm("{ .reg .b8 b0, b1, b2, b3; mov.b32 {b0, b1, b2, b3}, %4; "
+        "cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1; "
+        "cvt.rn.f16x2.e2m1x2 %2, b2; cvt.rn.f16x2.e2m1x2 %3, b3; }"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(w));
+    const float2 f0 = __half22float2(__hmul2(*reinterpret_cast<const __half2*>(&r0), sc_h2));
+    const float2 f1 = __half22float2(__hmul2(*reinterpret_cast<const __half2*>(&r1), sc_h2));
+    const float2 f2 = __half22float2(__hmul2(*reinterpret_cast<const __half2*>(&r2), sc_h2));
+    const float2 f3 = __half22float2(__hmul2(*reinterpret_cast<const __half2*>(&r3), sc_h2));
+    return make_uint4(fa_cvt2(f0.x, f0.y), fa_cvt2(f1.x, f1.y), fa_cvt2(f2.x, f2.y), fa_cvt2(f3.x, f3.y));
+}
+
+// Encode two floats -> packed E2M1x2 byte via sm_121a cvt.rn.satfinite.e2m1x2.f32, canonicalizing
+// -0.0 (0x8) to +0.0 (0x0) so bit-exact tie tests match host/CPU quantizers 100%.
+__device__ __forceinline__ unsigned char cvt_e2m1x2_canon(float lo, float hi) {
+    uint32_t b;
+    asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; cvt.u32.u8 %0, q; }"
+        : "=r"(b) : "f"(lo), "f"(hi));
+    b &= 0x77u | (((b & 0x77u) + 0x77u) & 0x88u);
+    return (unsigned char)b;
 }
 
 // UE8M0 -> f32: 2^(b-127), an exact power of two (dsv4_load::e8m0_to_f32's device twin).
@@ -2048,6 +2237,201 @@ extern "C" __global__ void prompt_lse_local_fp64_b(
         dst[3] = __longlong_as_double((long long)s_best[0]);
     }
 }
+
+// =============================================================================
+// Zero-Copy Pinned DEVICEMAP Step-Input/Output (DMA-Bypass) & Stage-Scatter
+// =============================================================================
+// 16-byte descriptor shared by `dma_bypass_scatter_b` (host->device) and
+// `dma_bypass_gather_b` (device->host). Lives at the head of each pinned
+// `CU_MEMHOSTALLOC_DEVICEMAP` frame so a single 1-CTA kernel launch replaces
+// 6..36 pageable `cuMemcpyHtoDAsync` / `cuMemcpyDtoHAsync` calls per decode
+// step without touching the PCIe DMA copy engine (zero DMA head-of-line stall
+// during concurrent background weight/KV transfers).
+struct DmaBypassSeg {
+    unsigned long long dev_ptr;
+    unsigned int host_off;
+    unsigned int n_bytes;
+};
+
+extern "C" __global__ void __launch_bounds__(256) dma_bypass_scatter_b(
+    const unsigned char* __restrict__ frame_base,
+    int n_segs
+) {
+    const DmaBypassSeg* segs = reinterpret_cast<const DmaBypassSeg*>(frame_base);
+    const unsigned int tid = threadIdx.x;
+    for (int s = 0; s < n_segs; ++s) {
+        const unsigned long long dst_u = segs[s].dev_ptr;
+        const unsigned int src_off = segs[s].host_off;
+        const unsigned int nb = segs[s].n_bytes;
+        const unsigned char* src = frame_base + src_off;
+        unsigned char* dst = reinterpret_cast<unsigned char*>(dst_u);
+        const unsigned long long src_u = reinterpret_cast<unsigned long long>(src);
+        if (((dst_u | src_u) & 15ULL) == 0ULL) {
+            const unsigned int n16 = nb >> 4;
+            const uint4* s16 = reinterpret_cast<const uint4*>(src);
+            uint4* d16 = reinterpret_cast<uint4*>(dst);
+            for (unsigned int i = tid; i < n16; i += 256u) {
+                d16[i] = s16[i];
+            }
+            const unsigned int rem = n16 << 4;
+            for (unsigned int i = rem + tid; i < nb; i += 256u) {
+                dst[i] = src[i];
+            }
+        } else if (((dst_u | src_u) & 3ULL) == 0ULL) {
+            const unsigned int n4 = nb >> 2;
+            const unsigned int* s4 = reinterpret_cast<const unsigned int*>(src);
+            unsigned int* d4 = reinterpret_cast<unsigned int*>(dst);
+            for (unsigned int i = tid; i < n4; i += 256u) {
+                d4[i] = s4[i];
+            }
+            const unsigned int rem = n4 << 2;
+            for (unsigned int i = rem + tid; i < nb; i += 256u) {
+                dst[i] = src[i];
+            }
+        } else {
+            for (unsigned int i = tid; i < nb; i += 256u) {
+                dst[i] = src[i];
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) dma_bypass_gather_b(
+    unsigned char* __restrict__ frame_base,
+    int n_segs
+) {
+    const DmaBypassSeg* segs = reinterpret_cast<const DmaBypassSeg*>(frame_base);
+    const unsigned int tid = threadIdx.x;
+    for (int s = 0; s < n_segs; ++s) {
+        const unsigned long long src_u = segs[s].dev_ptr;
+        const unsigned int dst_off = segs[s].host_off;
+        const unsigned int nb = segs[s].n_bytes;
+        const unsigned char* src = reinterpret_cast<const unsigned char*>(src_u);
+        unsigned char* dst = frame_base + dst_off;
+        const unsigned long long dst_u = reinterpret_cast<unsigned long long>(dst);
+        if (((dst_u | src_u) & 15ULL) == 0ULL) {
+            const unsigned int n16 = nb >> 4;
+            const uint4* s16 = reinterpret_cast<const uint4*>(src);
+            uint4* d16 = reinterpret_cast<uint4*>(dst);
+            for (unsigned int i = tid; i < n16; i += 256u) {
+                d16[i] = s16[i];
+            }
+            const unsigned int rem = n16 << 4;
+            for (unsigned int i = rem + tid; i < nb; i += 256u) {
+                dst[i] = src[i];
+            }
+        } else if (((dst_u | src_u) & 3ULL) == 0ULL) {
+            const unsigned int n4 = nb >> 2;
+            const unsigned int* s4 = reinterpret_cast<const unsigned int*>(src);
+            unsigned int* d4 = reinterpret_cast<unsigned int*>(dst);
+            for (unsigned int i = tid; i < n4; i += 256u) {
+                d4[i] = s4[i];
+            }
+            const unsigned int rem = n4 << 2;
+            for (unsigned int i = rem + tid; i < nb; i += 256u) {
+                dst[i] = src[i];
+            }
+        } else {
+            for (unsigned int i = tid; i < nb; i += 256u) {
+                dst[i] = src[i];
+            }
+        }
+    }
+}
+
+// 16-byte tile descriptor for all-SM double-buffered GPU stage-then-scatter /
+// gather-then-stage (`HostKvStager`). Each CTA handles one <= 64 KiB contiguous
+// sub-span at full GDDR7/HBM bandwidth (~1.8 TB/s on RTX 5090).
+struct StageTile {
+    unsigned long long gpu_ptr;
+    unsigned int stage_off;
+    unsigned int n_bytes;
+};
+
+extern "C" __global__ void __launch_bounds__(256) stage_gather_tiles_b(
+    unsigned char* __restrict__ stage_base,
+    const StageTile* __restrict__ tiles,
+    int n_tiles
+) {
+    const int b = (int)blockIdx.x;
+    if (b >= n_tiles) return;
+    const StageTile t = tiles[b];
+    const unsigned char* src = reinterpret_cast<const unsigned char*>(t.gpu_ptr);
+    unsigned char* dst = stage_base + t.stage_off;
+    const unsigned long long dst_u = reinterpret_cast<unsigned long long>(dst);
+    const unsigned int nb = t.n_bytes;
+    const unsigned int tid = threadIdx.x;
+    if (((t.gpu_ptr | dst_u) & 15ULL) == 0ULL) {
+        const unsigned int n16 = nb >> 4;
+        const uint4* s16 = reinterpret_cast<const uint4*>(src);
+        uint4* d16 = reinterpret_cast<uint4*>(dst);
+        for (unsigned int i = tid; i < n16; i += 256u) {
+            d16[i] = s16[i];
+        }
+        const unsigned int rem = n16 << 4;
+        for (unsigned int i = rem + tid; i < nb; i += 256u) {
+            dst[i] = src[i];
+        }
+    } else if (((t.gpu_ptr | dst_u) & 3ULL) == 0ULL) {
+        const unsigned int n4 = nb >> 2;
+        const unsigned int* s4 = reinterpret_cast<const unsigned int*>(src);
+        unsigned int* d4 = reinterpret_cast<unsigned int*>(dst);
+        for (unsigned int i = tid; i < n4; i += 256u) {
+            d4[i] = s4[i];
+        }
+        const unsigned int rem = n4 << 2;
+        for (unsigned int i = rem + tid; i < nb; i += 256u) {
+            dst[i] = src[i];
+        }
+    } else {
+        for (unsigned int i = tid; i < nb; i += 256u) {
+            dst[i] = src[i];
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) stage_scatter_tiles_b(
+    const unsigned char* __restrict__ stage_base,
+    const StageTile* __restrict__ tiles,
+    int n_tiles
+) {
+    const int b = (int)blockIdx.x;
+    if (b >= n_tiles) return;
+    const StageTile t = tiles[b];
+    const unsigned char* src = stage_base + t.stage_off;
+    unsigned char* dst = reinterpret_cast<unsigned char*>(t.gpu_ptr);
+    const unsigned long long src_u = reinterpret_cast<unsigned long long>(src);
+    const unsigned int nb = t.n_bytes;
+    const unsigned int tid = threadIdx.x;
+    if (((t.gpu_ptr | src_u) & 15ULL) == 0ULL) {
+        const unsigned int n16 = nb >> 4;
+        const uint4* s16 = reinterpret_cast<const uint4*>(src);
+        uint4* d16 = reinterpret_cast<uint4*>(dst);
+        for (unsigned int i = tid; i < n16; i += 256u) {
+            d16[i] = s16[i];
+        }
+        const unsigned int rem = n16 << 4;
+        for (unsigned int i = rem + tid; i < nb; i += 256u) {
+            dst[i] = src[i];
+        }
+    } else if (((t.gpu_ptr | src_u) & 3ULL) == 0ULL) {
+        const unsigned int n4 = nb >> 2;
+        const unsigned int* s4 = reinterpret_cast<const unsigned int*>(src);
+        unsigned int* d4 = reinterpret_cast<unsigned int*>(dst);
+        for (unsigned int i = tid; i < n4; i += 256u) {
+            d4[i] = s4[i];
+        }
+        const unsigned int rem = n4 << 2;
+        for (unsigned int i = rem + tid; i < nb; i += 256u) {
+            dst[i] = src[i];
+        }
+    } else {
+        for (unsigned int i = tid; i < nb; i += 256u) {
+            dst[i] = src[i];
+        }
+    }
+}
+
 
 
 

@@ -245,6 +245,13 @@ impl Exl3Scheduler {
                 }
             }
         };
+        // Overlap CopySpan prompt n-gram indexing behind GPU prefill for long prompts (>= 8K tok).
+        let copy_bg = match (self.copy_arm, self.model.mtp.is_some() && !crate::exl3_forward::mtp_disabled_by_opt(), req.schema.is_none()) {
+            (Some(arm), true, true) if req.prompt.len() >= 8192 && crate::host_pool::concurrency() > 1 => {
+                Some(crate::copy_span::CopySpan::spawn_new(req.prompt.clone(), arm.cfg))
+            }
+            _ => None,
+        };
         let pre = self.prefill_cached(free, &req.prompt, &key, req.ckpt_at, &req.tx);
         if let Some(p) = self.psc.as_mut() { p.vis_img = None; p.vis_src.clear(); } // VIS-2: splice data is per prefill
         match pre {
@@ -319,13 +326,20 @@ impl Exl3Scheduler {
         // A model without single-token <think> / </think> markers cannot apply it: served without it,
         // said once, counted.
         let mut think = req.thinking_budget.and_then(|b| {
-            match crate::think_budget::Markers::from_encoder(|txt| self.tok.encode(txt, false).ok(), crate::think_budget::reasoning_cfg()) {
+            match crate::think_budget::Markers::from_encoder(|txt| self.tok.encode(txt, false).ok(), crate::think_budget::reasoning_cfg())
+                .map(|m| m.with_vocab_pieces(|| self.tok.vocab_pieces()))
+            {
                 Some(m) => {
                     crate::metrics::think_budget_applied();
                     let tb = crate::think_budget::ThinkBudget::new(b, m, &req.prompt);
-                    crate::dreprintln!("[exl3-serve] thinking budget slot={free}: {b} tokens (the prompt {} a reasoning block{})",
-                        if tb.in_think() { "opens" } else { "does not open" },
-                        if tb.in_think() { format!("; {} of the budget used by the prompt", b.saturating_sub(tb.room().unwrap_or(0))) } else { String::new() });
+                    if tb.is_unlimited_anti_spin() {
+                        crate::dreprintln!("[exl3-serve] anti-spin monitor slot={free} (the prompt {} a reasoning block)",
+                            if tb.in_think() { "opens" } else { "does not open" });
+                    } else {
+                        crate::dreprintln!("[exl3-serve] thinking budget slot={free}: {b} tokens (the prompt {} a reasoning block{})",
+                            if tb.in_think() { "opens" } else { "does not open" },
+                            if tb.in_think() { format!("; {} of the budget used by the prompt", b.saturating_sub(tb.room().unwrap_or(0))) } else { String::new() });
+                    }
                     Some(tb)
                 }
                 None => {
@@ -421,7 +435,7 @@ this line prints once per boot)"));
             let _ = req.tx.send(TokEvent::Finish { reason: "length".into() });
             return;
         }
-        if self.eos.contains(&last) && !req.ignore_eos && 1 >= req.min_new {
+        if self.eos.contains(&last) && crate::request_opts::eos_stop_allowed(0, req.min_new, req.ignore_eos) {
             let _ = req.tx.send(TokEvent::Finish { reason: "stop".into() });
             return;
         }
@@ -500,10 +514,16 @@ this line prints once per boot)"));
         let copy = match (self.copy_arm, mtp.is_some(), req.schema.is_none()) {
             (Some(arm), true, true) => {
                 let th = std::time::Instant::now();
-                let mut ctx = Vec::with_capacity(req.prompt.len() + 1);
-                ctx.extend_from_slice(&req.prompt);
-                ctx.push(last);
-                let cs = Box::new(crate::copy_span::CopySpan::new(&ctx, arm.cfg));
+                let cs = if let Some(bg) = copy_bg {
+                    let mut c = bg.join();
+                    c.push_prompt_tail(&[last]);
+                    Box::new(c)
+                } else {
+                    let mut ctx = Vec::with_capacity(req.prompt.len() + 1);
+                    ctx.extend_from_slice(&req.prompt);
+                    ctx.push(last);
+                    Box::new(crate::copy_span::CopySpan::new(&ctx, arm.cfg))
+                };
                 CS_HOST_US.fetch_add(th.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
                 Some(cs)
             }

@@ -176,7 +176,7 @@
     fn kv_cache_refusals() {
         let base = ["--perplexity", "--model-dir", "/m", "--text", "t"];
         let with = |kv: &str| { let mut v: Vec<&str> = base.to_vec(); v.extend_from_slice(&["--kv-cache", kv]); PplArgs::from_args(&argv(&v)) };
-        for ok in ["f32", "f16", "fp8", "q8"] { assert!(with(ok).is_ok(), "{ok}"); }
+        for ok in ["f32", "f16", "fp8", "q8", "q4k", "nvfp4"] { assert!(with(ok).is_ok(), "{ok}"); }
         let e = format!("{:#}", with("q4x").unwrap_err());
         assert!(e.contains("q4x") && e.contains("deliberately broken"), "{e}");
         for nv in ["bf16", "q4", "tq", "tq3", "k8v4", "k8v8"] {

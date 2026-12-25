@@ -38,6 +38,8 @@ pub enum LinearFormat {
     Fp4 { block: u32, scale: String, scale2: bool },
     /// EXL3 trellis codes, K bits per weight (from the trellis' last dim / 16)
     Exl3 { k: u8, mul1: bool, suh: bool, svh: bool },
+    /// Variable-rate Asymmetric TFQ5 (`PWV5-2048` + `TFP5` v5, `rate_x2 in 3..=8`) routed experts
+    Tfq5 { min_rate: u8, max_rate: u8 },
     /// not a linear: a norm weight, a bias, an hc parameter, a sink (the dtype)
     Param(String),
     /// the module's tensors do not form any known format (a census problem)
@@ -54,6 +56,13 @@ impl LinearFormat {
                 format!("{kind} E2M1 /{block} ({}{})", scale_name(scale), if *scale2 { " + f32 tensor scale" } else { "" })
             }
             LinearFormat::Exl3 { k, .. } => format!("EXL3 K{k}"),
+            LinearFormat::Tfq5 { min_rate, max_rate } => {
+                if min_rate == max_rate {
+                    format!("Asym-TFQ5 {:.1}bpw", *min_rate as f32 * 0.5)
+                } else {
+                    format!("Asym-TFQ5 {:.1}-{:.1}bpw", *min_rate as f32 * 0.5, *max_rate as f32 * 0.5)
+                }
+            }
             LinearFormat::Param(d) => format!("param {d}"),
             LinearFormat::Unknown(why) => format!("UNKNOWN ({why})"),
         }
@@ -65,6 +74,7 @@ impl LinearFormat {
             LinearFormat::Plain(_) => Some(B::Plain),
             LinearFormat::Fp8Block { .. } | LinearFormat::Fp4 { .. } => Some(B::Native),
             LinearFormat::Exl3 { .. } => Some(B::Exl3),
+            LinearFormat::Tfq5 { .. } => Some(B::Tfq5),
             _ => None,
         }
     }
@@ -143,6 +153,8 @@ pub struct Census {
     pub index_total: Option<u64>,
     /// the tensors that carry a `tensor_storage` entry in quantization_config.json
     pub storage_covered: usize,
+    /// `Asym-TFQ5` (`moe_L{l:02}.tffp5` / `moe_mtp_*.tffp5`) routed-expert layers detected in `dir`
+    pub tfq5_layers: BTreeMap<u16, crate::dsv41::weights::tfq5::Tfq5LayerCensus>,
     pub problems: Vec<String>,
     pub notes: Vec<String>,
 }
@@ -252,8 +264,60 @@ impl Census {
             let bytes = idx.iter().map(|&i| entries[i as usize].bytes).sum();
             modules.push(Module { key, class, layer, sub, format, logical: lg, tensors: idx, bytes });
         }
+        // ---- Asym-TFQ5 (.tffp5) routed-expert layers ----
+        let mut tfq5_layers: BTreeMap<u16, crate::dsv41::weights::tfq5::Tfq5LayerCensus> = BTreeMap::new();
+        let kept_list: Vec<usize> = match &cfg.slice_layers {
+            Some(v) => v.clone(),
+            None => (0..cfg.total_layers()).collect(),
+        };
+        for &l in &kept_list {
+            let (ne, _) = cfg.moe_of(l);
+            match crate::dsv41::weights::tfq5::census_tfq5_layer(dir, l, cfg.layers, ne, cfg.hidden, cfg.moe_inter) {
+                Ok(Some(info)) => {
+                    let has_st_experts = modules.iter().any(|m| m.layer == Some(l as u16) && m.class.is_routed_expert());
+                    if has_st_experts {
+                        problems.push(format!("layer {l}: both safetensors routed experts and {} exist", info.path.display()));
+                    } else {
+                        let fmt = info.format();
+                        for e in 0..info.n_experts {
+                            for (proj, (class, sfx)) in [
+                                (TensorClass::ExpertW1, "w1"),
+                                (TensorClass::ExpertW2, "w2"),
+                                (TensorClass::ExpertW3, "w3"),
+                            ].into_iter().enumerate() {
+                                let lg = logical(class, &cfg, Some(l as u16), false);
+                                modules.push(Module {
+                                    key: format!("layers.{l}.ffn.experts.{e}.{sfx}"),
+                                    class,
+                                    layer: Some(l as u16),
+                                    sub: Some(e as u16),
+                                    format: fmt.clone(),
+                                    logical: lg,
+                                    tensors: Vec::new(),
+                                    bytes: info.expert_proj_bytes(e, proj),
+                                });
+                            }
+                        }
+                    }
+                    tfq5_layers.insert(l as u16, info);
+                }
+                Ok(None) => {}
+                Err(e) => problems.push(format!("tfq5 layer {l}: {e:#}")),
+            }
+        }
+        if !tfq5_layers.is_empty() {
+            if !dir.join("pw_v5_tables.bin").is_file() {
+                problems.push(format!("{}: pw_v5_tables.bin missing alongside {} .tffp5 layer(s)", dir.display(), tfq5_layers.len()));
+            }
+            notes.push(format!(
+                "Asym-TFQ5 routed experts: {} layer(s) ({:.2} GB on disk) + pw_v5_tables.bin",
+                tfq5_layers.len(),
+                tfq5_layers.values().map(|t| t.file_bytes).sum::<u64>() as f64 / 1e9
+            ));
+        }
+
         let mut c = Census { dir: dir.to_path_buf(), cfg, files, entries, modules, index_keys: weight_map.len(), index_total,
-                             storage_covered: 0, problems, notes };
+                             storage_covered: 0, tfq5_layers, problems, notes };
         c.check_tensor_storage()?;
         c.check_completeness();
         if let Err(e) = c.cfg.validate() { c.problems.push(format!("{e:#}")); }
@@ -266,7 +330,15 @@ impl Census {
         if self.problems.is_empty() { Ok(()) } else { bail!("{}: {} census problem(s):\n  {}", self.dir.display(), self.problems.len(), self.problems.join("\n  ")) }
     }
 
-    pub fn total_bytes(&self) -> u64 { self.entries.iter().map(|e| e.bytes).sum() }
+    pub fn safetensors_bytes(&self) -> u64 { self.entries.iter().map(|e| e.bytes).sum() }
+
+    pub fn tfq5_bytes(&self) -> u64 { self.tfq5_layers.values().map(|t| t.file_bytes).sum() }
+
+    pub fn tfq5_rank_bytes(&self, world: usize, rank: usize) -> u64 {
+        self.tfq5_layers.values().map(|t| t.rank_device_bytes(world, rank)).sum()
+    }
+
+    pub fn total_bytes(&self) -> u64 { self.safetensors_bytes() + self.tfq5_bytes() }
 
     pub fn module_of(&self, e: &Entry) -> &Module { &self.modules[e.module as usize] }
 
@@ -413,7 +485,11 @@ impl Census {
         let mut lin_bits = 0f64;
         for m in &self.modules {
             if !m.class.is_linear() { continue; }
-            let label = match &m.format { LinearFormat::Exl3 { .. } => "EXL3".to_string(), f => f.label() };
+            let label = match &m.format {
+                LinearFormat::Exl3 { .. } => "EXL3".to_string(),
+                LinearFormat::Tfq5 { .. } => "Asym-TFQ5".to_string(),
+                f => f.label(),
+            };
             *per.entry(label).or_default() += m.bytes;
             if let Some(Logical::Linear { out, inn }) = m.logical {
                 let n = (out * inn) as f64;

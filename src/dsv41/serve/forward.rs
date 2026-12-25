@@ -61,6 +61,10 @@ pub trait Forward {
     fn prefill(&mut self, lane: usize, from: usize, tokens: &[u32]) -> Result<RowOut>;
     fn step(&mut self, rows: &[StepRow]) -> Result<Vec<RowOut>>;
     fn snapshot(&mut self, lane: usize, pos: usize) -> Result<Snapshot>;
+    /// `PFXPOOL2`: capture a snapshot sharing leading compressed KV groups from `parent` when supported.
+    fn snapshot_with_parent(&mut self, lane: usize, pos: usize, _parent: Option<&Snapshot>) -> Result<Snapshot> {
+        self.snapshot(lane, pos)
+    }
     /// Make `lane` hold exactly the state `snap` captured (positions `0..snap.pos`).
     fn restore(&mut self, lane: usize, snap: &Snapshot) -> Result<()>;
     fn truncate(&mut self, lane: usize, to: usize) -> Result<()>;
@@ -119,6 +123,10 @@ pub trait Forward {
     fn release(&mut self, lane: usize);
     /// JSON-schema constrained decoding bitset for `lane` (`bits = None` while deferred/unmasked; `nospec` disables speculation).
     fn set_schema_mask(&mut self, _lane: usize, _bits: Option<&[u32]>, _nospec: bool) -> Result<()> { Ok(()) }
+    /// Exact full-vocab `T = 1.0` logprobs for `lane` (`None` = zero overhead; `Some(top_n)` enables & disables speculation).
+    fn set_logprobs(&mut self, _lane: usize, _top_n: Option<u8>) -> Result<()> { Ok(()) }
+    /// Take the `TokenLogprob` captured during the most recent `start_ex` / `start_lanes` / `round_ex` on `lane`.
+    fn take_last_logprob(&mut self, _lane: usize) -> Option<crate::request_opts::TokenLogprob> { None }
     // ---- the round-based forward (leg SE): speculation draws its own tokens ----
     /// True when the forward samples inside its own rounds (DSpark under TP): the lane loop then calls `start` once
     /// per request and `round` per iteration instead of `step` + the host sampler.
@@ -158,8 +166,34 @@ pub trait Forward {
     fn has_tail_snaps(&self) -> bool { false }
     /// Leg PFX2: device bytes of a prefix state at `pos` (`is_tail`: includes any prompt-end tail buffer).
     fn state_bytes_for(&self, pos: usize, _is_tail: bool) -> Option<u64> { self.state_bytes(pos) }
+    /// `PFXPOOL2`: estimated device bytes for a delta snapshot at `pos` sharing `0..parent_pos` KV groups.
+    fn state_bytes_delta(&self, pos: usize, _parent_pos: usize, is_tail: bool) -> Option<u64> {
+        self.state_bytes_for(pos, is_tail)
+    }
     /// Leg PFX2: flush any queued device snapshot frees (and trim the device pool when budget is tight) before allocating.
     fn flush_frees(&mut self) -> Result<()> { Ok(()) }
+    /// True when this forward's positional KV caches are backed by the `--kv-pool lazy` VMM page pool.
+    fn vmm_is_lazy(&self) -> bool { false }
+    /// Ensure `lane` has mapped private VMM pages through `want` (preserving `0..keep`), evicting idle victims
+    /// not in `active_mask` (ordered by `last_used`). Returns `Ok(Some(evicted_mask))` on success, `Ok(None)` if
+    /// the pool cannot accommodate `want` even after evicting all idle lanes.
+    fn vmm_prepare(&mut self, _lane: usize, _keep: usize, _want: usize, _active_mask: u32, _last_used: &[u64]) -> Result<Option<u32>> { Ok(Some(0)) }
+    /// Attempt a zero-copy active-lane / warm-idle VMM fork from `src` into `dst` at `reuse` tokens (preserving
+    /// SWA/frontier/tail state from `snap`, and ensuring mapped pages through `want`). Returns `Ok(Some(evicted_mask))`
+    /// if forked, or `Ok(None)` if the pool cannot fit the fork (caller falls back to standard restore / defer).
+    #[allow(clippy::too_many_arguments)]
+    fn vmm_try_fork(
+        &mut self,
+        _dst: usize,
+        _src: usize,
+        _snap: &Snapshot,
+        _reuse: usize,
+        _want: usize,
+        _active_mask: u32,
+        _last_used: &[u64],
+    ) -> Result<Option<u32>> {
+        Ok(None)
+    }
     /// A forward that failed in a way that leaves it unusable says so: the lane loop stops.
     fn fatal(&self) -> bool { false }
     /// The lane loop is ending.

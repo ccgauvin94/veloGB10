@@ -65,8 +65,10 @@
         }
         // the gate's line, head armed with 16: "this rank (accept 0, width 15, ..) vs peer (accept 0, width 16, ..)"
         let (head, node) = fails([15, 16], 0x99915f3e);
-        assert!(head.contains("this rank (accept 0, width 15, word 79915f2d) vs peer (accept 0, width 16, word 81915f2d)"), "{head}");
-        assert!(node.contains("this rank (accept 0, width 16, word 81915f2d) vs peer (accept 0, width 15, word 79915f2d)"), "{node}");
+        let w15 = crate::net::agree_word(15, 0x99915f3e);
+        let w16 = crate::net::agree_word(16, 0x99915f3e);
+        assert!(head.contains(&format!("this rank (accept 0, width 15, word {w15:08x}) vs peer (accept 0, width 16, word {w16:08x})")), "{head}");
+        assert!(node.contains(&format!("this rank (accept 0, width 16, word {w16:08x}) vs peer (accept 0, width 15, word {w15:08x})")), "{node}");
     }
 
     /// W3, world 4 (the hub frames): the drill armed on EVERY rank still fails the 16-row round on every
@@ -98,16 +100,17 @@
         let argv = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
         assert_eq!(max_batch_arg(&argv(&["--server", "--tp", "2"])), 8, "the serve's default");
         assert_eq!(max_batch_arg(&argv(&["--max-batch", "16"])), 16);
-        for ok in [&["--max-batch", "1"][..], &["--max-batch", "16"], &["--max-batch", "31"], &["--server"]] {
+        for ok in [&["--max-batch", "1"][..], &["--max-batch", "16"], &["--max-batch", "31"], &["--max-batch", "32"], &["--server"]] {
             assert!(tp_lane_width_refusal(&argv(ok), 2).is_ok(), "{ok:?} boots at TP=2");
         }
-        for bad in ["32", "33", "64", "256", "287"] {
+        assert_eq!(resolved_max_batch(&argv(&["--max-batch", "32"])), (32, 32));
+        for bad in ["33", "64", "256", "287"] {
             let raw: usize = bad.parse().unwrap();
             for world in [1u32, 2, 4] {
                 assert!(tp_lane_width_refusal(&argv(&["--server", "--max-batch", bad, "--tp", "2"]), world).is_ok(),
-                        "--max-batch {bad} at world {world}: the 16-lane cap resolves it, it does not refuse");
+                        "--max-batch {bad} at world {world}: the 32-lane cap resolves it, it does not refuse");
             }
-            assert_eq!(resolved_max_batch(&argv(&["--max-batch", bad])), (16, raw), "the one resolver caps at 16");
+            assert_eq!(resolved_max_batch(&argv(&["--max-batch", bad])), (32, raw), "the one resolver caps at 32");
         }
         assert_eq!(resolved_max_batch(&argv(&["--server"])), (8, 8), "the default sits under the cap, uncapped");
     }

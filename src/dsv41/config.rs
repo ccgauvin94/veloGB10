@@ -178,7 +178,11 @@ impl Dsv41Config {
         let mut top = Rd::new(v, "config");
         let model_type = top.s("model_type")?;
         let bos = top.u("bos_token_id")? as u32;
-        let eos = top.u("eos_token_id")? as u32;
+        let eos = {
+            let mut ids = Vec::new();
+            crate::request_opts::parse_eos_value(Some(top.req("eos_token_id")?), &mut ids);
+            ids.first().copied().with_context(|| "config.eos_token_id is not an unsigned integer or list of integers")?
+        };
         let pad = top.u("pad_token_id")? as u32;
         let image_token_id = top.u("image_token_id")? as u32;
         for k in ["architectures", "dtype", "transformers_version"] { top.raw(k); }

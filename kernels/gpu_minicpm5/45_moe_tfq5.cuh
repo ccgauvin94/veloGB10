@@ -295,7 +295,89 @@ __device__ __forceinline__ void mc5_tfq5_mma_block_fp16_cs(
         } \
     } while (0)
 
-// ST-PTX-020: 2-stage double-buffered SMEM (`a[2][16*136]`) -> cuts barriers 2-3x! (12.6 KiB -> 6 CTAs/SM!)
+// ST-MOE-056: 128-bit LDG.E.CS.128 coalesced half-block register staging + direct SMEM unpack.
+__device__ __forceinline__ uint4 mc5_tfq5_ld_cs_u4(const uint4* p) {
+    uint4 v;
+    asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+__device__ __forceinline__ uint32_t mc5_tfq5_pack_u16(uint32_t lo, uint32_t hi) {
+    uint32_t r; asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(r) : "r"(lo), "r"(hi)); return r;
+}
+template <int RATE_X2> struct Mc5Tfq5HalfReg { uint4 r0; };
+template <> struct Mc5Tfq5HalfReg<9>  { uint4 r0, r1; };
+template <> struct Mc5Tfq5HalfReg<10> { uint4 r0, r1; };
+
+template <int RATE_X2>
+__device__ __forceinline__ void mc5_tfq5_load_half_reg(
+        const uint32_t* __restrict__ g_src, uint32_t tid, Mc5Tfq5HalfReg<RATE_X2>& reg) {
+    constexpr uint32_t HALF_U4 = 32u * static_cast<uint32_t>(RATE_X2);
+    if ((reinterpret_cast<uintptr_t>(g_src) & 15u) == 0u) {
+        const uint4* s4 = reinterpret_cast<const uint4*>(g_src);
+        if constexpr (HALF_U4 <= 256u) {
+            if (tid < HALF_U4) reg.r0 = mc5_tfq5_ld_cs_u4(&s4[tid]);
+        } else {
+            reg.r0 = mc5_tfq5_ld_cs_u4(&s4[tid]);
+            if (tid + 256u < HALF_U4) reg.r1 = mc5_tfq5_ld_cs_u4(&s4[tid + 256u]);
+        }
+    } else {
+        auto ld4 = [&](uint32_t idx) -> uint4 {
+            const uint32_t* p = g_src + (idx << 2);
+            return make_uint4(mc5_tfq5_ld_cs_u32(p + 0u), mc5_tfq5_ld_cs_u32(p + 1u),
+                              mc5_tfq5_ld_cs_u32(p + 2u), mc5_tfq5_ld_cs_u32(p + 3u));
+        };
+        if constexpr (HALF_U4 <= 256u) {
+            if (tid < HALF_U4) reg.r0 = ld4(tid);
+        } else {
+            reg.r0 = ld4(tid);
+            if (tid + 256u < HALF_U4) reg.r1 = ld4(tid + 256u);
+        }
+    }
+}
+template <int RATE_X2>
+__device__ __forceinline__ void mc5_tfq5_store_half_smem(
+        uint32_t* __restrict__ sm_dst, uint32_t tid, const Mc5Tfq5HalfReg<RATE_X2>& reg) {
+    constexpr uint32_t HALF_U4 = 32u * static_cast<uint32_t>(RATE_X2);
+    uint4* d4 = reinterpret_cast<uint4*>(sm_dst);
+    if constexpr (HALF_U4 <= 256u) {
+        if (tid < HALF_U4) d4[tid] = reg.r0;
+    } else {
+        d4[tid] = reg.r0;
+        if (tid + 256u < HALF_U4) d4[tid + 256u] = reg.r1;
+    }
+}
+template <int RATE_X2>
+__device__ __forceinline__ void mc5_tfq5_mma_half_fp16_smem(
+        float (&blk_acc)[8], const uint32_t* __restrict__ W_sm,
+        const uint16_t* __restrict__ sm_lut, const __half* __restrict__ sm_a,
+        uint32_t kc_base, uint32_t warp, uint32_t lane, const Mc5Tfq5LaneMeta<RATE_X2>& lm) {
+    constexpr uint32_t TW = 4u * static_cast<uint32_t>(RATE_X2);
+    constexpr uint32_t R  = static_cast<uint32_t>(RATE_X2);
+    constexpr uint32_t KO = Mc5Tfq5LaneMeta<RATE_X2>::KO;
+    #pragma unroll
+    for (uint32_t t = 0u; t < 4u; ++t) {
+        const uint32_t* wp = W_sm + (8u * t + warp) * TW;
+        const uint32_t t0 = lm.widx_eq0 ? 0x00005A5Au : (lm.widx_le_nw ? wp[lm.src0] : 0u);
+        const uint32_t t1 = lm.widx1_le_nw ? wp[lm.src1] : 0u;
+        const uint32_t hi32 = __funnelshift_l(t1, t0, lm.off);
+        uint32_t lo32 = 0u;
+        if constexpr (Mc5Tfq5LaneMeta<RATE_X2>::NEEDS_LO) {
+            lo32 = __funnelshift_l(lm.widx2_le_nw ? wp[lm.src2] : 0u, t1, lm.off);
+        }
+        const uint32_t b0_lo = mc5_tfq5_pack_u16(sm_lut[(mc5_tfq5_ext16_c<48u - 0u * R>(hi32, lo32) * 0x61C88647u) >> 21],
+                                                 sm_lut[(mc5_tfq5_ext16_c<48u - 0u * R - KO>(hi32, lo32) * 0x61C88647u) >> 21]);
+        const uint32_t b1_lo = mc5_tfq5_pack_u16(sm_lut[(mc5_tfq5_ext16_c<48u - 1u * R>(hi32, lo32) * 0x61C88647u) >> 21],
+                                                 sm_lut[(mc5_tfq5_ext16_c<48u - 1u * R - KO>(hi32, lo32) * 0x61C88647u) >> 21]);
+        const uint32_t b0_hi = mc5_tfq5_pack_u16(sm_lut[(mc5_tfq5_ext16_c<48u - 2u * R>(hi32, lo32) * 0x61C88647u) >> 21],
+                                                 sm_lut[(mc5_tfq5_ext16_c<48u - 2u * R - KO>(hi32, lo32) * 0x61C88647u) >> 21]);
+        const uint32_t b1_hi = mc5_tfq5_pack_u16(sm_lut[(mc5_tfq5_ext16_c<48u - 3u * R>(hi32, lo32) * 0x61C88647u) >> 21],
+                                                 sm_lut[(mc5_tfq5_ext16_c<48u - 3u * R - KO>(hi32, lo32) * 0x61C88647u) >> 21]);
+        mc5_tfq5_mma_f16_16x16x16(blk_acc, sm_a, kc_base + t * 16u, b0_lo, b1_lo, b0_hi, b1_hi, lane);
+    }
+}
+
+// ST-PTX-020 + ST-MOE-056: 2-stage double-buffered `a[2]` + `w[2][32*40]` (`23,168 B` -> 3 CTAs/SM!)
 union Mc5Tfq5SmBuf {
     __half a[2][16 * 136];
     float  out[16 * 128];
@@ -305,6 +387,7 @@ struct alignas(16) Mc5Tfq5Sm {
     uint16_t      lut[2048];
     float         sc[2][16];
     Mc5Tfq5SmBuf  buf;
+    alignas(16) uint32_t w[2][32 * 40];
 };
 
 // 1. Joint Gate (`rx2=5`) + Up (`rx2=6`) Split-K Tensor-Core Pass (`mc5_tfq5_gu_part`)
@@ -334,18 +417,14 @@ __device__ __forceinline__ void mc5_tfq5_gu_part_body(
 
     const uint32_t* W_rb = W_e + (size_t)br * nbc * (64ull * TW);
     Mc5Tfq5LaneMeta<RATE_X2> lm;
-    uint32_t pf0 = 0u, pf1 = 0u;
-    if constexpr (RATE_X2 <= 8) {
-        lm.init(lane);
-        if (bc0 < bc1) {
-            const uint32_t* W0 = W_rb + (size_t)bc0 * (64ull * TW);
-            pf0 = mc5_tfq5_load_w_cs<RATE_X2>(W0 + (size_t)warp * TW, lane);
-            pf1 = mc5_tfq5_load_w_cs<RATE_X2>(W0 + (size_t)(8u + warp) * TW, lane);
-        }
+    lm.init(lane);
+    Mc5Tfq5HalfReg<RATE_X2> hreg;
+    if (bc0 < bc1) {
+        mc5_tfq5_load_half_reg<RATE_X2>(W_rb + (size_t)bc0 * (64ull * TW), tid, hreg);
     }
 
     for (int bc = bc0; bc < bc1; ++bc) {
-        const int stg = bc & 1;
+        const int stg = (bc - bc0) & 1;
         __half* sm_a = sm.buf.a[stg];
         float*  sm_sc = sm.sc[stg];
 
@@ -379,17 +458,23 @@ __device__ __forceinline__ void mc5_tfq5_gu_part_body(
             dst[lane + 64u] = __float2half_rn(__fmul_rn(v.z, inv_a));
             dst[lane + 96u] = __float2half_rn(__fmul_rn(v.w, inv_a));
         }
+        mc5_tfq5_store_half_smem<RATE_X2>(sm.w[0], tid, hreg);
         __syncthreads();
+
+        const uint32_t* W_blk = W_rb + (size_t)bc * (64ull * TW);
+        const uint32_t* W_nxt = (bc + 1 < bc1) ? (W_blk + (64ull * TW)) : nullptr;
+        mc5_tfq5_load_half_reg<RATE_X2>(W_blk + (size_t)(32u * TW), tid, hreg);
 
         const float s_lo = sm_sc[r_lo], s_hi = sm_sc[r_hi];
         float blk_acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-        const uint32_t* W_blk = W_rb + (size_t)bc * (64ull * TW);
-        if constexpr (RATE_X2 <= 8) {
-            const uint32_t* W_nxt = (bc + 1 < bc1) ? (W_blk + (64ull * TW)) : nullptr;
-            mc5_tfq5_mma_block_fp16_cs<RATE_X2>(blk_acc, W_blk, sm.lut, sm_a, warp, lane, lm, pf0, pf1, W_nxt);
-        } else {
-            mc5_tfq5_mma_block_fp16<RATE_X2>(blk_acc, W_blk, sm.lut, sm_a, warp, lane);
+        mc5_tfq5_mma_half_fp16_smem<RATE_X2>(blk_acc, sm.w[0], sm.lut, sm_a, 0u, warp, lane, lm);
+
+        mc5_tfq5_store_half_smem<RATE_X2>(sm.w[1], tid, hreg);
+        __syncthreads();
+        if (W_nxt != nullptr) {
+            mc5_tfq5_load_half_reg<RATE_X2>(W_nxt, tid, hreg);
         }
+        mc5_tfq5_mma_half_fp16_smem<RATE_X2>(blk_acc, sm.w[1], sm.lut, sm_a, 64u, warp, lane, lm);
 
         const uint16_t sc_raw = __ldg(&sc_e[br * nbc + bc]);
         const float fsc = __half2float(*reinterpret_cast<const __half*>(&sc_raw));
@@ -420,7 +505,9 @@ extern "C" __global__ __launch_bounds__(256, 3) void mc5_tfq5_gu_part(
     float* __restrict__ gu_part,
     unsigned long long gt_w_stride,
     unsigned long long up_w_stride,
-    int hidden, int moe_ni, int gt_rx2, int up_rx2, int sk_n
+    int hidden, int moe_ni, int gt_rx2, int up_rx2, int sk_n,
+    const unsigned long long* __restrict__ gt_offs,
+    const unsigned long long* __restrict__ up_offs
 ) {
     MC5_PDL_ENTRY();
     const int tid_tile = (int)blockIdx.x;
@@ -441,7 +528,10 @@ extern "C" __global__ __launch_bounds__(256, 3) void mc5_tfq5_gu_part(
     const int bc0 = (sk * nbc) / sk_n;
     const int bc1 = ((sk + 1) * nbc) / sk_n;
 
-    const uint32_t* W_e  = (gu == 0) ? (gt_w  + (size_t)e * gt_w_stride) : (up_w  + (size_t)e * up_w_stride);
+    const unsigned long long w_off = (gu == 0)
+        ? (gt_offs ? gt_offs[e] : ((unsigned long long)e * gt_w_stride))
+        : (up_offs ? up_offs[e] : ((unsigned long long)e * up_w_stride));
+    const uint32_t* W_e  = (gu == 0) ? (gt_w  + (size_t)w_off) : (up_w  + (size_t)w_off);
     const uint16_t* sc_e = (gu == 0) ? (gt_sc + (size_t)e * nbr * nbc)   : (up_sc + (size_t)e * nbr * nbc);
     const uint16_t* su_e = (gu == 0) ? (gt_su + (size_t)e * hidden)      : (up_su + (size_t)e * hidden);
     const uint32_t rx2 = (uint32_t)((gu == 0) ? gt_rx2 : up_rx2);
@@ -581,13 +671,10 @@ __device__ __forceinline__ void mc5_tfq5_down_body(
 
     const uint32_t* W_rb = W_e + (size_t)br * nbc * (64ull * TW);
     Mc5Tfq5LaneMeta<RATE_X2> lm;
-    uint32_t pf0 = 0u, pf1 = 0u;
-    if constexpr (RATE_X2 <= 8) {
-        lm.init(lane);
-        if (nbc > 0) {
-            pf0 = mc5_tfq5_load_w_cs<RATE_X2>(W_rb + (size_t)warp * TW, lane);
-            pf1 = mc5_tfq5_load_w_cs<RATE_X2>(W_rb + (size_t)(8u + warp) * TW, lane);
-        }
+    lm.init(lane);
+    Mc5Tfq5HalfReg<RATE_X2> hreg;
+    if (nbc > 0) {
+        mc5_tfq5_load_half_reg<RATE_X2>(W_rb, tid, hreg);
     }
 
     for (int bc = 0; bc < nbc; ++bc) {
@@ -600,17 +687,23 @@ __device__ __forceinline__ void mc5_tfq5_down_body(
             const uint2* s2 = reinterpret_cast<const uint2*>(act_rot + pair_idx * (size_t)moe_ni + bc * 128);
             reinterpret_cast<uint2*>(sm_a + m * 136)[lane] = s2[lane];
         }
+        mc5_tfq5_store_half_smem<RATE_X2>(sm.w[0], tid, hreg);
         __syncthreads();
+
+        const uint32_t* W_blk = W_rb + (size_t)bc * (64ull * TW);
+        const uint32_t* W_nxt = (bc + 1 < nbc) ? (W_blk + (64ull * TW)) : nullptr;
+        mc5_tfq5_load_half_reg<RATE_X2>(W_blk + (size_t)(32u * TW), tid, hreg);
 
         const float s_lo = sm_sc[r_lo], s_hi = sm_sc[r_hi];
         float blk_acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-        const uint32_t* W_blk = W_rb + (size_t)bc * (64ull * TW);
-        if constexpr (RATE_X2 <= 8) {
-            const uint32_t* W_nxt = (bc + 1 < nbc) ? (W_blk + (64ull * TW)) : nullptr;
-            mc5_tfq5_mma_block_fp16_cs<RATE_X2>(blk_acc, W_blk, sm.lut, sm_a, warp, lane, lm, pf0, pf1, W_nxt);
-        } else {
-            mc5_tfq5_mma_block_fp16<RATE_X2>(blk_acc, W_blk, sm.lut, sm_a, warp, lane);
+        mc5_tfq5_mma_half_fp16_smem<RATE_X2>(blk_acc, sm.w[0], sm.lut, sm_a, 0u, warp, lane, lm);
+
+        mc5_tfq5_store_half_smem<RATE_X2>(sm.w[1], tid, hreg);
+        __syncthreads();
+        if (W_nxt != nullptr) {
+            mc5_tfq5_load_half_reg<RATE_X2>(W_nxt, tid, hreg);
         }
+        mc5_tfq5_mma_half_fp16_smem<RATE_X2>(blk_acc, sm.w[1], sm.lut, sm_a, 64u, warp, lane, lm);
 
         const uint16_t sc_raw = __ldg(&sc_e[br * nbc + bc]);
         const float fsc = __half2float(*reinterpret_cast<const __half*>(&sc_raw));
@@ -637,7 +730,8 @@ extern "C" __global__ __launch_bounds__(256, 3) void mc5_tfq5_down(
     const int32_t* __restrict__ total_tiles,
     float* __restrict__ moe_yf,
     unsigned long long dn_w_stride,
-    int hidden, int moe_ni, int dn_rx2
+    int hidden, int moe_ni, int dn_rx2,
+    const unsigned long long* __restrict__ dn_offs
 ) {
     MC5_PDL_ENTRY();
     const int tid_tile = (int)blockIdx.x;
@@ -654,7 +748,8 @@ extern "C" __global__ __launch_bounds__(256, 3) void mc5_tfq5_down(
     const int e = tile.expert_id, p0 = tile.tok_off, cnt = tile.tok_cnt;
     const int nbc = moe_ni >> 7;
 
-    const uint32_t* W_e  = dn_w  + (size_t)e * dn_w_stride;
+    const unsigned long long dn_off = dn_offs ? dn_offs[e] : ((unsigned long long)e * dn_w_stride);
+    const uint32_t* W_e  = dn_w  + (size_t)dn_off;
     const uint16_t* sc_e = dn_sc + (size_t)e * nbr * nbc;
     const uint16_t* sv_e = dn_sv + (size_t)e * hidden + br * 128;
 
@@ -987,7 +1082,9 @@ extern "C" __global__ __launch_bounds__(256, 3) void mc5_tfq5_gu_swiglu_wide_fp8
     float* __restrict__ act_sc,
     unsigned long long gt_w_stride,
     unsigned long long up_w_stride,
-    int hidden, int moe_ni, int gt_rx2, int up_rx2
+    int hidden, int moe_ni, int gt_rx2, int up_rx2,
+    const unsigned long long* __restrict__ gt_offs,
+    const unsigned long long* __restrict__ up_offs
 ) {
     MC5_PDL_ENTRY();
     const int tid_tile = (int)blockIdx.x;
@@ -1013,7 +1110,8 @@ extern "C" __global__ __launch_bounds__(256, 3) void mc5_tfq5_gu_swiglu_wide_fp8
         for (int i = 0; i < 8; ++i) acc[ms][i] = 0.0f;
 
     {
-        const uint32_t* W_e  = gt_w  + (size_t)e * gt_w_stride;
+        const unsigned long long gt_off = gt_offs ? gt_offs[e] : ((unsigned long long)e * gt_w_stride);
+        const uint32_t* W_e  = gt_w  + (size_t)gt_off;
         const uint16_t* sc_e = gt_sc + (size_t)e * nbr * nbc;
         MC5_TFQ5_SWITCH_RATE_FP8((uint32_t)gt_rx2, mc5_tfq5_wide_fp8_gemm_body<R__>(
             W_e, sc_e, gt_fp8, gt_sc_in, sm.lut8, sm.x_scale, sm.buf.a, acc, p0, cnt, hidden, br));
@@ -1065,7 +1163,8 @@ extern "C" __global__ __launch_bounds__(256, 3) void mc5_tfq5_gu_swiglu_wide_fp8
         for (int i = 0; i < 8; ++i) acc[ms][i] = 0.0f;
 
     {
-        const uint32_t* W_e  = up_w  + (size_t)e * up_w_stride;
+        const unsigned long long up_off = up_offs ? up_offs[e] : ((unsigned long long)e * up_w_stride);
+        const uint32_t* W_e  = up_w  + (size_t)up_off;
         const uint16_t* sc_e = up_sc + (size_t)e * nbr * nbc;
         MC5_TFQ5_SWITCH_RATE_FP8((uint32_t)up_rx2, mc5_tfq5_wide_fp8_gemm_body<R__>(
             W_e, sc_e, up_fp8, up_sc_in, sm.lut8, sm.x_scale, sm.buf.a, acc, p0, cnt, hidden, br));
@@ -1160,7 +1259,9 @@ extern "C" __global__ __launch_bounds__(256, 2) void mc5_tfq5_gu_wide_fp8(
     float* __restrict__ gu_part,
     unsigned long long gt_w_stride,
     unsigned long long up_w_stride,
-    int hidden, int moe_ni, int gt_rx2, int up_rx2
+    int hidden, int moe_ni, int gt_rx2, int up_rx2,
+    const unsigned long long* __restrict__ gt_offs,
+    const unsigned long long* __restrict__ up_offs
 ) {
     MC5_PDL_ENTRY();
     const int tid_tile = (int)blockIdx.x;
@@ -1178,7 +1279,10 @@ extern "C" __global__ __launch_bounds__(256, 2) void mc5_tfq5_gu_wide_fp8(
     const Mc5MoeTile tile = tiles[tid_tile];
     const int e = tile.expert_id, p0 = tile.tok_off, cnt = tile.tok_cnt;
 
-    const uint32_t* W_e   = (gu == 0) ? (gt_w  + (size_t)e * gt_w_stride) : (up_w  + (size_t)e * up_w_stride);
+    const unsigned long long w_off = (gu == 0)
+        ? (gt_offs ? gt_offs[e] : ((unsigned long long)e * gt_w_stride))
+        : (up_offs ? up_offs[e] : ((unsigned long long)e * up_w_stride));
+    const uint32_t* W_e   = (gu == 0) ? (gt_w  + (size_t)w_off) : (up_w  + (size_t)w_off);
     const uint16_t* sc_e  = (gu == 0) ? (gt_sc + (size_t)e * nbr * nbc)   : (up_sc + (size_t)e * nbr * nbc);
     const uint32_t* a_u32 = (gu == 0) ? gt_fp8   : up_fp8;
     const float*    a_sc  = (gu == 0) ? gt_sc_in : up_sc_in;
@@ -1315,7 +1419,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void mc5_tfq5_down_wide_fp8(
     const int32_t* __restrict__ total_tiles,
     float* __restrict__ moe_yf,
     unsigned long long dn_w_stride,
-    int hidden, int moe_ni, int dn_rx2
+    int hidden, int moe_ni, int dn_rx2,
+    const unsigned long long* __restrict__ dn_offs
 ) {
     MC5_PDL_ENTRY();
     const int tid_tile = (int)blockIdx.x;
@@ -1332,7 +1437,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void mc5_tfq5_down_wide_fp8(
     const int e = tile.expert_id, p0 = tile.tok_off, cnt = tile.tok_cnt;
     const int nbc = moe_ni >> 7;
 
-    const uint32_t* W_e  = dn_w  + (size_t)e * dn_w_stride;
+    const unsigned long long dn_off = dn_offs ? dn_offs[e] : ((unsigned long long)e * dn_w_stride);
+    const uint32_t* W_e  = dn_w  + (size_t)dn_off;
     const uint16_t* sc_e = dn_sc + (size_t)e * nbr * nbc;
     const uint16_t* sv_e = dn_sv + (size_t)e * hidden + br * 128;
 
@@ -1401,7 +1507,8 @@ extern "C" __global__ __launch_bounds__(256, 3) void mc5_tfq5_down_wide_fp8_q161
     const int32_t* __restrict__ total_tiles,
     int32_t* __restrict__ out_q1615,
     unsigned long long dn_w_stride,
-    int hidden, int moe_ni, int dn_rx2
+    int hidden, int moe_ni, int dn_rx2,
+    const unsigned long long* __restrict__ dn_offs
 ) {
     MC5_PDL_ENTRY();
     const int tid_tile = (int)blockIdx.x;
@@ -1418,7 +1525,8 @@ extern "C" __global__ __launch_bounds__(256, 3) void mc5_tfq5_down_wide_fp8_q161
     const int e = tile.expert_id, p0 = tile.tok_off, cnt = tile.tok_cnt;
     const int nbc = moe_ni >> 7;
 
-    const uint32_t* W_e  = dn_w  + (size_t)e * dn_w_stride;
+    const unsigned long long dn_off = dn_offs ? dn_offs[e] : ((unsigned long long)e * dn_w_stride);
+    const uint32_t* W_e  = dn_w  + (size_t)dn_off;
     const uint16_t* sc_e = dn_sc + (size_t)e * nbr * nbc;
     const uint16_t* sv_e = dn_sv + (size_t)e * hidden + br * 128;
 
@@ -1483,7 +1591,7 @@ extern "C" __global__ __launch_bounds__(256, 3) void mc5_tfq5_down_wide_fp8_q161
 }
 
 // =============================================================================
-// 4. Raw BF16 Grouped MoE Reference Kernels (for `/models/MiniCPM5-15B-A2.5B` parity!)
+// 4. Raw BF16 Grouped MoE Reference Kernels (for `openbmb/MiniCPM5-15B-A2.5B` parity!)
 //    Weights stored in exact B32 BF16 layout per expert:
 //      `gt_w, up_w`: `[num_local_e][moe_ni/16][hidden/32][512]` u16
 //      `dn_w`:       `[num_local_e][hidden/16][moe_ni/32][512]` u16
@@ -1592,5 +1700,184 @@ extern "C" __global__ void __launch_bounds__(256) mc5_bf16_moe_down(
         float* dst = moe_yf + (size_t)(p0 + gid + 8) * hidden;
         *reinterpret_cast<float2*>(dst + n0) = make_float2(d0[2], d0[3]);
         *reinterpret_cast<float2*>(dst + n1) = make_float2(d1[2], d1[3]);
+    }
+}
+
+// ---- Tiered MoE Expert Streaming Doorbell & Lookahead Prefetch (0-ULP, CUDA-Graph safe) ----
+#define MC5_TIER_MAX_EXPERTS 1024
+
+struct alignas(64) Mc5TierDoorbell {
+    unsigned long long req_seq;
+    unsigned long long gpu_seq;
+    unsigned int       layer_id;
+    unsigned int       n_req;
+    unsigned int       _pad0[10];
+
+    unsigned long long ack_seq;
+    unsigned int       n_patches;
+    unsigned int       abort_flag;
+    unsigned int       _pad1[12];
+
+    unsigned long long prefetch_seq;
+    unsigned long long gpu_pf_seq;
+    unsigned int       prefetch_layer_id;
+    unsigned int       n_prefetch;
+    unsigned int       _pad2[10];
+
+    unsigned int       req_experts[MC5_TIER_MAX_EXPERTS];
+    unsigned int       patch_eid[MC5_TIER_MAX_EXPERTS];
+    unsigned long long patch_gt[MC5_TIER_MAX_EXPERTS];
+    unsigned long long patch_up[MC5_TIER_MAX_EXPERTS];
+    unsigned long long patch_dn[MC5_TIER_MAX_EXPERTS];
+    unsigned int       prefetch_experts[MC5_TIER_MAX_EXPERTS];
+};
+
+__device__ __forceinline__ unsigned int mc5_ld_sys_u32(const unsigned int* p) {
+    unsigned int v;
+    asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+__device__ __forceinline__ unsigned long long mc5_ld_sys_u64(const unsigned long long* p) {
+    unsigned long long v;
+    asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(p));
+    return v;
+}
+__device__ __forceinline__ void mc5_st_sys_u32(unsigned int* p, unsigned int v) {
+    asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+}
+
+// 1-block (256-thread) mapped GPU doorbell for MiniCPM5 TFQ5 decode & verify.
+// Reads local `tiles[0..total_tiles[0]].expert_id`, deduplicates via bitmask, rings host worker,
+// and patches `gt_word_offs / up_word_offs / dn_word_offs` in-place.
+extern "C" __global__ __launch_bounds__(256, 1) void mc5_tfq5_tier_doorbell(
+        Mc5TierDoorbell* __restrict__ db,
+        const Mc5MoeTile* __restrict__ tiles,
+        const int32_t* __restrict__ total_tiles,
+        unsigned long long* __restrict__ gt_word_offs,
+        unsigned long long* __restrict__ up_word_offs,
+        unsigned long long* __restrict__ dn_word_offs,
+        unsigned int layer_id,
+        unsigned int e_local) {
+    MC5_PDL_ENTRY();
+    __shared__ unsigned int s_seen[MC5_TIER_MAX_EXPERTS / 32u];
+    __shared__ unsigned int s_np;
+    const unsigned int tid = threadIdx.x;
+    if (tid < (MC5_TIER_MAX_EXPERTS / 32u)) {
+        s_seen[tid] = 0u;
+    }
+    if (tid == 0u) s_np = 0u;
+    __syncthreads();
+
+    const int nt = total_tiles[0];
+    const unsigned int cap = (e_local <= MC5_TIER_MAX_EXPERTS) ? e_local : MC5_TIER_MAX_EXPERTS;
+    for (int i = (int)tid; i < nt; i += 256) {
+        const int e = tiles[i].expert_id;
+        if (e >= 0 && (unsigned int)e < cap) {
+            atomicOr(&s_seen[(unsigned int)e >> 5], 1u << ((unsigned int)e & 31u));
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0u && nt > 0) {
+        unsigned int u = 0u;
+        const unsigned int nwords = (cap + 31u) >> 5;
+        for (unsigned int w = 0u; w < nwords && u < MC5_TIER_MAX_EXPERTS; ++w) {
+            unsigned int mask = s_seen[w];
+            while (mask != 0u && u < MC5_TIER_MAX_EXPERTS) {
+                const unsigned int b = (unsigned int)(__ffs(mask) - 1);
+                mask &= (mask - 1u);
+                mc5_st_sys_u32(&db->req_experts[u], (w << 5) | b);
+                u += 1u;
+            }
+        }
+        if (u > 0u) {
+            mc5_st_sys_u32(&db->layer_id, layer_id);
+            mc5_st_sys_u32(&db->n_req, u);
+            const unsigned long long next_seq = db->gpu_seq + 1ull;
+            db->gpu_seq = next_seq;
+            asm volatile("st.release.sys.global.u64 [%0], %1;"
+                         :: "l"(&db->req_seq), "l"(next_seq) : "memory");
+
+            for (;;) {
+                unsigned long long ack = 0ull;
+                asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
+                             : "=l"(ack) : "l"(&db->ack_seq) : "memory");
+                if (ack >= next_seq) break;
+                unsigned int ab = 0u;
+                asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
+                             : "=r"(ab) : "l"(&db->abort_flag) : "memory");
+                if (ab != 0u) break;
+                __nanosleep(64);
+            }
+
+            unsigned int np = mc5_ld_sys_u32(&db->n_patches);
+            if (np > MC5_TIER_MAX_EXPERTS) np = MC5_TIER_MAX_EXPERTS;
+            s_np = np;
+        }
+    }
+    __syncthreads();
+
+    const unsigned int np = s_np;
+    if (np == 0u) return;
+
+    for (unsigned int i = tid; i < np; i += 256u) {
+        const unsigned int e = mc5_ld_sys_u32(&db->patch_eid[i]);
+        if (e < e_local) {
+            gt_word_offs[e] = mc5_ld_sys_u64(&db->patch_gt[i]);
+            up_word_offs[e] = mc5_ld_sys_u64(&db->patch_up[i]);
+            dn_word_offs[e] = mc5_ld_sys_u64(&db->patch_dn[i]);
+        }
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        __threadfence();
+    }
+}
+
+// 1-block (256-thread) fire-and-forget pre-attention lookahead prefetch doorbell for MiniCPM5.
+extern "C" __global__ __launch_bounds__(256, 1) void mc5_tfq5_tier_prefetch(
+        Mc5TierDoorbell* __restrict__ db,
+        const int32_t* __restrict__ ids,
+        int total_pairs,
+        unsigned int layer_id,
+        int e_base,
+        unsigned int e_local) {
+    MC5_PDL_ENTRY();
+    __shared__ unsigned int s_seen[MC5_TIER_MAX_EXPERTS / 32u];
+    const unsigned int tid = threadIdx.x;
+    if (tid < (MC5_TIER_MAX_EXPERTS / 32u)) {
+        s_seen[tid] = 0u;
+    }
+    __syncthreads();
+
+    const unsigned int cap = (e_local <= MC5_TIER_MAX_EXPERTS) ? e_local : MC5_TIER_MAX_EXPERTS;
+    for (int i = (int)tid; i < total_pairs; i += 256) {
+        const int loc = ids[i] - e_base;
+        if (loc >= 0 && (unsigned int)loc < cap) {
+            atomicOr(&s_seen[(unsigned int)loc >> 5], 1u << ((unsigned int)loc & 31u));
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        unsigned int u = 0u;
+        const unsigned int nwords = (cap + 31u) >> 5;
+        for (unsigned int w = 0u; w < nwords && u < MC5_TIER_MAX_EXPERTS; ++w) {
+            unsigned int mask = s_seen[w];
+            while (mask != 0u && u < MC5_TIER_MAX_EXPERTS) {
+                const unsigned int b = (unsigned int)(__ffs(mask) - 1);
+                mask &= (mask - 1u);
+                mc5_st_sys_u32(&db->prefetch_experts[u], (w << 5) | b);
+                u += 1u;
+            }
+        }
+        if (u > 0u) {
+            mc5_st_sys_u32(&db->prefetch_layer_id, layer_id);
+            mc5_st_sys_u32(&db->n_prefetch, u);
+            const unsigned long long next_pf = db->gpu_pf_seq + 1ull;
+            db->gpu_pf_seq = next_pf;
+            asm volatile("st.release.sys.global.u64 [%0], %1;"
+                         :: "l"(&db->prefetch_seq), "l"(next_pf) : "memory");
+        }
     }
 }

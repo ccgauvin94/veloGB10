@@ -409,6 +409,7 @@ pub fn render(engine_alive: bool) -> String {
     o.push_str(&format!("velogb10_prefix_pool_restore_us_total {}\n", PFX_POOL_RESTORE_US.load(Relaxed)));
     o.push_str(&format!("velogb10_prefix_pool_misses_total {}\n", PFX_POOL_MISSES.load(Relaxed)));
     crate::turn_resume::render_metrics(&mut o); // TURNRESUME: velogb10_turn_*
+    crate::prefix_audit::render_metrics(&mut o); // --prefix-audit: velogb10_prefix_break_total{reason=...}
     crate::dsv41::engram::io_metrics::render(&mut o); // DSV41 EIO: velogb10_dsv41_engram_* (nothing unless an Engram runtime opened)
     crate::dsv41::fwd::receipts::render(&mut o); // DSV41 SL: velogb10_dsv41_fwd_calls_total (nothing unless a dsv41 forward ran)
     crate::dsv41::gpu::dspark::metrics::render(&mut o); // DSV41 DS: velogb10_dsv41_spec_* (nothing unless a DSpark round ran or a source was announced)
@@ -454,6 +455,10 @@ pub fn render(engine_alive: bool) -> String {
         o.push_str(&format!("velogb10_kv_vmm_evictions_total {}\n", crate::kv_vmm::EVICTIONS.load(R)));
         o.push_str(&format!("velogb10_kv_vmm_length_ends_total {}\n", crate::kv_vmm::LENGTH_ENDS.load(R)));
         o.push_str(&format!("velogb10_kv_vmm_waits_total {}\n", crate::kv_vmm::WAITS.load(R)));
+        o.push_str("# HELP velogb10_kv_vmm_forks_total active-lane prefix forks served by aliasing completely filled immutable pages (lazy KV pool across Qwen4, EXL3/FP4L, and Inkling-2)\n");
+        o.push_str(&format!("velogb10_kv_vmm_forks_total {}\n", crate::kv_vmm::FORKS.load(R)));
+        o.push_str("# HELP velogb10_kv_vmm_shared_pages extra mappings of physical pages currently aliased into another lane\n");
+        o.push_str(&format!("velogb10_kv_vmm_shared_pages {}\n", crate::kv_vmm::SHARED_PAGES.load(R)));
     }
     o.push_str("# HELP velogb10_vision_cache vision-tower embed cache (--vision-embed-cache-mb): bytes = merged embeddings held now; hits = images served from the cache (the tower never ran for them); misses = images that ran the tower and were inserted; evictions = images shifted out by the LRU cap\n");
     o.push_str(&format!("velogb10_vision_cache_bytes {}\n", VISION_CACHE_BYTES.load(Relaxed)));

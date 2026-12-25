@@ -39,7 +39,9 @@ impl GpuModel {
                     // static for the probe's lifetime, so the copy can't go stale (R14's class).
                     // Probe-only — never on a serving path (a CudaSlice::clone is alloc + dtod).
                     cases.push(Case { label: label.to_string(), m: *m, k: *k,
-                                      qw: qweight.clone(), sc: scales.clone(), gs: gs.clone() });
+                                      qw: qweight.copy_to_cuda(&self.dev).unwrap(),
+                                      sc: scales.copy_to_cuda(&self.dev).unwrap(),
+                                      gs: gs.clone() });
                 }
             };
             for (li, l) in self.layers.iter().enumerate() {
@@ -123,7 +125,7 @@ impl GpuModel {
             let d_out_o = unsafe { self.dev.alloc::<half::bf16>(8 * c.m) }.unwrap();
             self.dev.synchronize().unwrap();
 
-            let grid = (ntm.min(GB10_SMS * MMA_FP4_BLOCKS_PER_SM)) as u32;
+            let grid = (ntm.min(device_sm_count() * MMA_FP4_BLOCKS_PER_SM)) as u32;
             let launch_o = |out: &cudarc::driver::CudaSlice<half::bf16>| unsafe {
                 f_omma.clone().launch_on_stream(
                     &self.stream,
@@ -875,8 +877,8 @@ impl GpuModel {
         println!("=== probe-mxfp4-xchain: native (OMMA) vs bf16 chain, same real prompt ===");
         println!("  prompt {} tokens, decode {} greedy steps, {} layers, h={}", plen, max_new, self.layers.len(), h);
 
-        let mut state = self.new_batch_state(2, 2, max_seq_len);
-        let mut bufs = self.new_decode_buffers(2);
+        let mut state = self.new_batch_state(2, 2, max_seq_len).expect("alloc batch state");
+        let mut bufs = self.new_decode_buffers(2).expect("alloc decode buffers");
         self.dev.htod_sync_copy_into(&[0i32, 0], &mut bufs.slot_ids_dev).unwrap();
         self.dev.synchronize().unwrap();
 
@@ -1068,8 +1070,8 @@ impl GpuModel {
         let plen = prompt.len();
         let kv_stride = max_seq_len;
         crate::opts::set(crate::opt!("mxfp4-xchain-capture"), "1");
-        let mut state = self.new_batch_state(2, 2, max_seq_len);
-        let mut bufs = self.new_decode_buffers(2);
+        let mut state = self.new_batch_state(2, 2, max_seq_len).expect("alloc batch state");
+        let mut bufs = self.new_decode_buffers(2).expect("alloc decode buffers");
         self.dev.htod_sync_copy_into(&[0i32, 0], &mut bufs.slot_ids_dev).unwrap();
         self.dev.synchronize().unwrap();
         xchain_capture_reset();

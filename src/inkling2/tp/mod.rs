@@ -81,10 +81,10 @@ pub enum Op {
     WfdStep { lane: usize, tok: u32, pos: usize, graph: bool },
     SnapSave { lane: usize, pos: usize },
     SnapRestore { lane: usize, p: usize },
-    /// Archive lane's saved sliding+conv snap plus full-attention KV rows `[0..pos)` into cross-lane prefix pool `id`.
-    PoolSave { lane: usize, id: u64, pos: usize },
-    /// Restore cross-lane prefix pool entry `id` (sliding + full-attention KV + drafter) onto `lane` at `p`.
-    PoolRestore { lane: usize, id: u64, p: usize },
+    /// Archive lane's saved sliding+conv snap plus delta full-attention KV rows `[row_start..pos)` into cross-lane prefix pool `id`.
+    PoolSave { lane: usize, id: u64, pos: usize, #[serde(default)] row_start: usize },
+    /// Restore cross-lane prefix pool entry `id` (sliding + `PFXPOOL2` ancestor-to-leaf full-attention KV slices + drafter) onto `lane` at `p`.
+    PoolRestore { lane: usize, id: u64, p: usize, #[serde(default)] parts: Vec<(u64, usize, usize)> },
     /// Evict cross-lane prefix pool entries `ids` (cap or UMA pressure) and trim allocator.
     PoolDrop { ids: Vec<u64> },
     Shutdown,

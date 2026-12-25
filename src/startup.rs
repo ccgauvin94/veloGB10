@@ -7,9 +7,9 @@
 
 use serde_json::Value;
 
-pub const APP: &str = "gb10_inference";
+pub const APP: &str = "velo_inference";
 
-/// `gb10_inference v0.7.7 (veloGB10) — commit 32652817, kernel build …, source build …`
+/// `velo_inference v0.9.0 (VeloEngine) — commit 32652817, kernel build …, source build …`
 pub fn version_line() -> String {
     let commit = option_env!("TUNE_GIT_COMMIT").unwrap_or("unknown");
     let short = commit.get(..8).unwrap_or(commit);
@@ -18,7 +18,7 @@ pub fn version_line() -> String {
         Some("1") => " + uncommitted changes",
         _ => " (tree state unknown)",
     };
-    format!("{APP} v{} (veloGB10) — commit {short}{tree}, kernel build {}, source build {}",
+    format!("{APP} v{} (VeloEngine) — commit {short}{tree}, kernel build {}, source build {}",
             env!("CARGO_PKG_VERSION"), env!("KERNEL_BUILD_ID"), env!("SOURCE_BUILD_ID"))
 }
 
@@ -165,7 +165,9 @@ fn family(dir: &str) -> Family {
     if crate::ergo::config::is_ergo_dir(std::path::Path::new(dir)) { return Family::Other; } // ERGO: Amazon-FMR/Ergo 1.1T MXFP4 MoE
     if crate::minicpm5::config::is_minicpm5_dir(std::path::Path::new(dir)) { return Family::Other; } // MINICPM5: openbmb/MiniCPM5-15B-A2.5B
     if crate::flint::config::FlintConfig::is_flint_dir(std::path::Path::new(dir)) { return Family::Other; } // FLINT: nvfp4 + lossless stock bf12/bf16
+    if crate::muse_glimmer::config::MuseGlimmerConfig::is_muse_glimmer_dir(std::path::Path::new(dir)) { return Family::Other; } // MUSE_GLIMMER: nvfp4 + lossless stock bf12/bf16 + ViT
     if crate::kimi31::config::Kimi31Config::is_kimi31_dir(std::path::Path::new(dir)) { return Family::Other; } // KIMI31: EXL3 MCG/MUL1 + KDA + DSA + Latent MoE
+    if crate::nemochonk::config::is_nemochonk_dir(std::path::Path::new(dir)) { return Family::Other; } // NEMOCHONK: Mistral 5 GDP-J3 + DSA + LatentMoE (MXFP4 + VeloQ1 TFP5)
     if crate::exl3_serve::is_exl3_pack(dir) { return Family::Exl3; }
     // a single-file EXL3 pack has no index until the boot synthesizes one (cli_opts_bridge, after this block)
     let qc = read_json(&std::path::Path::new(dir).join("quantization_config.json"));
@@ -210,9 +212,39 @@ pub fn config_lines(args: &[String]) -> Vec<String> {
                         for (k, v) in crate::dsv41::boot::config_rows(p, tpw).unwrap_or_default() { row(&k, v); }
                         for (k, v) in crate::gemma4::boot::config_rows(p, tpw).unwrap_or_default() { row(&k, v); }
                         for (k, v) in crate::flint::boot::config_rows(p, tpw).unwrap_or_default() { row(&k, v); }
+                        for (k, v) in crate::muse_glimmer::boot::config_rows(p, tpw).unwrap_or_default() { row(&k, v); }
                         for (k, v) in crate::kimi31::boot::config_rows(p, tpw).unwrap_or_default() { row(&k, v); }
                     }
-                    None => row("model params", "no readable config.json".into()),
+                    None => {
+                        if let Ok(nc) = crate::nemochonk::config::NemoChonkConfig::from_dir(p) {
+                            row(
+                                "model params",
+                                format!(
+                                    "{}, {} blocks ({} GDP + {} DSA), hidden {}, {} experts ({} per token), vocab {}, trained context {}",
+                                    nc.variant_label(),
+                                    nc.blocks.len(),
+                                    nc.num_gdp_layers,
+                                    nc.num_dsa_layers,
+                                    nc.dim,
+                                    nc.moe.num_experts,
+                                    nc.moe.topk,
+                                    nc.vocab_size,
+                                    nc.max_position_embeddings
+                                ),
+                            );
+                            row(
+                                "weights",
+                                format!(
+                                    "{} experts + {} dense{}",
+                                    nc.pack_kind.as_str(),
+                                    val(args, "--dense-dtype").unwrap_or("bf12 (default)"),
+                                    if nc.mtp.is_some() { " + bundled MTP(depth=3)" } else { "" }
+                                ),
+                            );
+                        } else {
+                            row("model params", "no readable config.json".into());
+                        }
+                    }
                 }
             }
         }
@@ -240,9 +272,15 @@ pub fn config_lines(args: &[String]) -> Vec<String> {
     let is41 = dir.as_deref().map_or(false, |d| crate::dsv41::config::is_dsv41_dir(d));
     let isg4 = dir.as_deref().map_or(false, |d| crate::gemma4::config::Gemma4Config::is_gemma4_dir(std::path::Path::new(d)));
     let isk31 = dir.as_deref().map_or(false, |d| crate::kimi31::config::Kimi31Config::is_kimi31_dir(std::path::Path::new(d)));
-    let def_port = if isg4 || isk31 { "9000" } else { "8000" };
-    let def_batch = if isk31 {
+    let isnc = dir.as_deref().map_or(false, |d| crate::nemochonk::config::is_nemochonk_dir(std::path::Path::new(d)));
+    let ismg = dir.as_deref().map_or(false, |d| crate::muse_glimmer::config::MuseGlimmerConfig::is_muse_glimmer_dir(std::path::Path::new(d)));
+    let def_port = if isg4 || isk31 || isnc || ismg { "9000" } else { "8000" };
+    let def_batch = if isnc {
+        "32"
+    } else if isk31 {
         "1"
+    } else if ismg {
+        "4"
     } else if isg4 {
         if tp_world(args).and_then(|s| s.parse::<usize>().ok()).unwrap_or(1) >= 2 { "8" } else { "4" }
     } else {
@@ -252,17 +290,22 @@ pub fn config_lines(args: &[String]) -> Vec<String> {
         "auto (up to 262144, fits VRAM)"
     } else if isk31 {
         "131072"
+    } else if isnc || ismg {
+        "262144"
     } else {
         "4096"
     };
+    let def_max_tok = if isnc || ismg { "65536".to_string() } else { def("8192", "no cap, bounded by the context") };
     row("serving", format!("{}:{}, max-batch {}, max-seq-len {}, max-tokens {}, KV cache {}",
         host.as_deref().unwrap_or("0.0.0.0"), or_default(val(args, "--port"), def_port),
         or_default(val(args, "--max-batch"), def_batch), or_default(max_seq.as_deref(), def_ctx),
-        or_default(val(args, "--max-tokens"), &def("8192", "no cap, bounded by the context")),
+        or_default(val(args, "--max-tokens"), &def_max_tok),
         or_default(kv.as_deref(), if isg4 {
             "bf12 (lossless dual sliding+global)"
         } else if isk31 {
             "nvfp4-mla (NVFP4 NoPE MLA + INT8 indexer)"
+        } else if isnc {
+            "fp8 (per-128-group E4M3 DSA + FP32 GDP)"
         } else {
             "per model"
         })));
@@ -272,6 +315,10 @@ pub fn config_lines(args: &[String]) -> Vec<String> {
         "on (default for Gemma 4)".to_string()
     } else if isk31 {
         "on (default for Kimi-K3.1)".to_string()
+    } else if isnc {
+        "on (NemoChonk)".to_string()
+    } else if ismg {
+        "on (Muse-Glimmer)".to_string()
     } else {
         def("off", "on")
     }));
@@ -281,8 +328,9 @@ pub fn config_lines(args: &[String]) -> Vec<String> {
         crate::opts::get(crate::opt!("dsv41-draft-len")).as_deref()));
     let specg4 = dir.as_deref().and_then(|d| crate::gemma4::boot::speculation_row(std::path::Path::new(d), mtp.as_deref(), draft.as_deref()));
     let specfl = dir.as_deref().and_then(|d| crate::flint::boot::speculation_row(std::path::Path::new(d), mtp.as_deref(), draft.as_deref()));
+    let specmg = dir.as_deref().and_then(|d| crate::muse_glimmer::boot::speculation_row(std::path::Path::new(d), mtp.as_deref(), draft.as_deref()));
     let speck3 = dir.as_deref().and_then(|d| crate::kimi31::boot::speculation_row(std::path::Path::new(d), mtp.as_deref(), draft.as_deref()));
-    row("speculation", if let Some(t) = spec41.or(specg4).or(specfl).or(speck3) { t } else { format!("mtp {}, depth {}, source {}, draft dir {}",
+    row("speculation", if let Some(t) = spec41.or(specg4).or(specfl).or(specmg).or(speck3) { t } else { format!("mtp {}, depth {}, source {}, draft dir {}",
         or_default(mtp.as_deref(), "auto"), or_default(val(args, "--mtp-depth"), "auto"),
         or_default(val(args, "--spec-source"), "auto: a DFlash2 drafter when --draft-dir names one, else the model's MTP head"),
         draft.as_deref().unwrap_or("none")) });
@@ -298,7 +346,7 @@ mod tests {
     #[test]
     fn version_line_names_the_app_and_the_crate_version() {
         let v = version_line();
-        assert!(v.starts_with(&format!("{APP} v{} (veloGB10) — commit ", env!("CARGO_PKG_VERSION"))), "{v}");
+        assert!(v.starts_with(&format!("{APP} v{} (VeloEngine) — commit ", env!("CARGO_PKG_VERSION"))), "{v}");
         assert!(v.contains(env!("KERNEL_BUILD_ID")) && v.contains(env!("SOURCE_BUILD_ID")), "{v}");
         assert!(!v.contains('\n'));
     }

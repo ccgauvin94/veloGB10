@@ -156,19 +156,19 @@ pub fn b32_pack_bf12(bits: &[u16], n: usize, k: usize) -> Bf12B32 {
     let mut buf = vec![0u8; nt * tile_bytes];
     let mut tile_escs: Vec<Vec<u64>> = (0..nt).map(|_| Vec::new()).collect();
 
-    let th = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(8).clamp(1, 16);
-    let per = nt.div_ceil(th).max(1);
-    std::thread::scope(|sco| {
-        for (ci, (bchunk, echunk)) in buf
-            .chunks_mut(per * tile_bytes)
-            .zip(tile_escs.chunks_mut(per))
-            .enumerate()
-        {
-            let t0 = ci * per;
-            sco.spawn(move || {
-                pack_bf12_chunk(bits, n, k, g_cnt, tile_bytes, e_base, t0, bchunk, echunk);
-            });
-        }
+    // Dynamic big.LITTLE work-stealing across all online cores (eliminates A725 straggler tail
+    // during cold model load while remaining 0-ULP byte-identical to sequential packing).
+    let buf_ptr = crate::host_pool::SendMutPtr(buf.as_mut_ptr());
+    let esc_ptr = crate::host_pool::SendMutPtr(tile_escs.as_mut_ptr());
+    crate::host_pool::parallel_for_all_cores(nt, 4, 0, |t0, t1| {
+        let len = t1 - t0;
+        let (bchunk, echunk) = unsafe {
+            (
+                buf_ptr.slice_mut(t0 * tile_bytes, len * tile_bytes),
+                esc_ptr.slice_mut(t0, len),
+            )
+        };
+        pack_bf12_chunk(bits, n, k, g_cnt, tile_bytes, e_base, t0, bchunk, echunk);
     });
 
     let n_escapes: usize = tile_escs.iter().map(|v| v.len()).sum();
@@ -206,6 +206,57 @@ pub fn b32_unpack_bf12_lane(p: &Bf12B32, tile: usize, gg: usize, h: usize, lane:
             let exp = if code == 0 { 0u16 } else { (p.e_base + code - 1) as u16 };
             let s = sm[j] as u16;
             out[j] = ((s & 0x80) << 8) | (exp << 7) | (s & 0x7F);
+        }
+    }
+    out
+}
+
+/// CPU exact 0-ULP unpack of a B32-native lossless `bf12` matrix back to row-major `[n][k]` BF16 bits.
+pub fn b32_unpack_bf12_matrix(
+    buf: &[u8],
+    esc_off: &[i32],
+    esc_kv: &[u64],
+    e_base: u32,
+    n: usize,
+    k: usize,
+) -> Vec<u16> {
+    assert!(k % 32 == 0, "b32_unpack_bf12_matrix: K {k} not a multiple of 32");
+    let nt = n.div_ceil(16);
+    let g_cnt = k / 32;
+    assert_eq!(buf.len(), nt * g_cnt * 768, "b32_unpack_bf12_matrix: buf len mismatch");
+    assert_eq!(esc_off.len(), nt + 1, "b32_unpack_bf12_matrix: esc_off len mismatch");
+    let mut out = vec![0u16; n * k];
+    for tile in 0..nt {
+        let esc_slice = &esc_kv[esc_off[tile] as usize..esc_off[tile + 1] as usize];
+        for gg in 0..g_cnt {
+            let gbase = (tile * g_cnt + gg) * 768;
+            for h in 0..2usize {
+                for lane in 0..32usize {
+                    let (gid, tig) = (lane >> 2, lane & 3);
+                    let row = 16 * tile + 8 * h + gid;
+                    if row >= n {
+                        continue;
+                    }
+                    let sm = &buf[gbase + lane * 16 + h * 8..gbase + lane * 16 + h * 8 + 8];
+                    let eoff = gbase + 512 + lane * 8 + h * 4;
+                    let en = u32::from_le_bytes(buf[eoff..eoff + 4].try_into().unwrap());
+                    let dst = &mut out[row * k + 32 * gg + 8 * tig..row * k + 32 * gg + 8 * tig + 8];
+                    for j in 0..8usize {
+                        let code = (en >> (4 * j)) & 0xF;
+                        dst[j] = if code == 15 {
+                            let key = ((gg as u32) << 9) | ((h as u32) << 8) | ((lane as u32) << 3) | (j as u32);
+                            let idx = esc_slice
+                                .binary_search_by_key(&key, |&kv| (kv >> 16) as u32)
+                                .expect("bf12 escape missing");
+                            (esc_slice[idx] & 0xFFFF) as u16
+                        } else {
+                            let exp = if code == 0 { 0u16 } else { (e_base + code - 1) as u16 };
+                            let s = sm[j] as u16;
+                            ((s & 0x80) << 8) | (exp << 7) | (s & 0x7F)
+                        };
+                    }
+                }
+            }
         }
     }
     out
@@ -617,6 +668,8 @@ mod tests {
         }
         let packed = b32_pack_bf12(&bits, n, k);
         assert_eq!(packed.buf.len(), packed.ntiles * (k / 32) * 768);
+        let unpacked = b32_unpack_bf12_matrix(&packed.buf, &packed.esc_off, &packed.esc_kv, packed.e_base, n, k);
+        assert_eq!(unpacked, bits, "b32_unpack_bf12_matrix must be 0-ULP bit-identical");
         for t in 0..packed.ntiles {
             for gg in 0..k / 32 {
                 for h in 0..2 {

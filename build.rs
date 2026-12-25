@@ -17,30 +17,77 @@ use std::process::Command;
 /// It also swallowed nvcc failures with an eprintln and let the build go green on the stale PTX.
 /// A kernel that does not compile is now a build error, as it should always have been.
 fn main() {
-    println!("cargo:rustc-env=CUDA_ARCH=sm_121");
-    println!("cargo:rustc-env=CUDA_ARCHITECTURES=121");
-    println!("cargo:rustc-link-lib=cuda");
-    println!("cargo:rustc-link-lib=cudart");
-
+    const PTX_ARCH: &str = "sm_120f";
+    println!("cargo:rustc-env=CUDA_ARCH={PTX_ARCH}");
+    println!("cargo:rustc-env=CUDA_ARCHITECTURES=120;121");
     let cuda_home = std::env::var("CUDA_HOME").unwrap_or_else(|_| "/usr/local/cuda".to_string());
+    let cuda_lib64 = format!("{cuda_home}/lib64");
+    println!("cargo:rustc-link-search=native={cuda_lib64}");
+    println!("cargo:rustc-link-lib=cuda");
+    // Phase 0 / v0.9.0 release portability: statically link `libcudart_static.a` (+1.3 MiB) when
+    // available so the binary has zero `libcudart.so.13` runtime dependency on driver-only Linux
+    // desktops and CUDA 12.x containers, and embed `$ORIGIN` RUNPATH so bundled `lib/libcublas*.so.13`
+    // resolves automatically without `LD_LIBRARY_PATH`.
+    if PathBuf::from(&cuda_lib64).join("libcudart_static.a").is_file() {
+        println!("cargo:rustc-link-lib=static=cudart_static");
+        if PathBuf::from(&cuda_lib64).join("libculibos.a").is_file() {
+            println!("cargo:rustc-link-lib=static=culibos");
+        }
+        println!("cargo:rustc-link-lib=dl");
+        println!("cargo:rustc-link-lib=pthread");
+        println!("cargo:rustc-link-lib=rt");
+    } else {
+        println!("cargo:rustc-link-lib=cudart");
+    }
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        println!("cargo:rustc-link-arg=-Wl,--enable-new-dtags");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib:$ORIGIN/lib:/usr/local/cuda/lib64");
+    }
     println!("cargo:include={}/include", cuda_home);
 
     // ---- TP=2 comm transport shim (native/net_shim.c): flat C ABI over libibverbs + cudaHostAlloc ----
     // Keeps ibverbs struct complexity in C; src/net.rs is a thin FFI. Links libibverbs (data plane) and
-    // cudart (already linked) for cudaHostAlloc. Compiled into the crate; a compile error fails the build.
+    // cudart (already linked) for cudaHostAlloc. Gated by default feature `rdma` so TP=1 workstations
+    // (RTX PRO Blackwell / RTX 50-series) can build with `--no-default-features` without RDMA headers.
     println!("cargo:rerun-if-changed=native/net_shim.c");
     // SPLIT1 Wave 3: net_shim.c is include-split (`native/net_shim/*.inc`, one translation unit).
     for f in net_shim_sections() { println!("cargo:rerun-if-changed={f}"); }
     println!("cargo:rerun-if-changed=native/tp_doorbell.h");
+    if std::env::var_os("CARGO_FEATURE_RDMA").is_some() {
+        let mut cc_build = cc::Build::new();
+        cc_build
+            .file("native/net_shim.c")
+            .include("native")
+            .include(format!("{cuda_home}/include"))
+            .flag("-O3")
+            .warnings(false);
+        if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
+            // Emit ARMv9-A LSE atomics (ldadd/casal) + RCPC (ldapr) + BF16/I8MM/SVE2 on Grace GB10
+            // without enabling RNG (which -mcpu=neoverse-v2 turns on) and avoiding GCC 13's
+            // -mcpu=native ARMv8.0 fallback on unrecognized X925 MIDRs.
+            if cc_build.is_flag_supported("-march=armv9-a+bf16+i8mm+sve2").unwrap_or(false) {
+                cc_build.flag("-march=armv9-a+bf16+i8mm+sve2");
+                cc_build.flag_if_supported("-mtune=neoverse-v2");
+            } else {
+                cc_build.flag_if_supported("-march=armv8.2-a+lse+rcpc");
+            }
+        }
+        cc_build.compile("net_shim");
+        println!("cargo:rustc-link-lib=ibverbs");
+        println!("cargo:rustc-link-lib=mlx5");
+    }
+
+    // ---- Single-host multi-GPU IPC-SHM TP shim (native/net_shim_ipc.c): zero ibverbs dependency ----
+    // Built unconditionally so `--no-default-features` RTX workstations can still run single-host TP.
+    println!("cargo:rerun-if-changed=native/net_shim_ipc.c");
     cc::Build::new()
-        .file("native/net_shim.c")
+        .file("native/net_shim_ipc.c")
         .include("native")
         .include(format!("{cuda_home}/include"))
         .flag("-O3")
         .warnings(false)
-        .compile("net_shim");
-    println!("cargo:rustc-link-lib=ibverbs");
-    println!("cargo:rustc-link-lib=mlx5");
+        .compile("net_shim_ipc");
+    println!("cargo:rustc-link-lib=rt");
 
     let nvcc = PathBuf::from(&cuda_home).join("bin/nvcc");
     let kernel_dir = PathBuf::from("kernels");
@@ -52,54 +99,58 @@ fn main() {
     // --probe-mxfp4): the mxf4nvf4 mma and cvt.e2m1x2 are sm_121a family-specific features that
     // plain sm_121 REJECTS, so it gets its own arch per file (the serving manifest stays sm_121
     // and byte-identical — the non-destruction contract).
+    // Compile every kernel to family-specific `sm_120f` (CUDA 12.9+ / 13.0+ PTX ISA 8.8+), which
+    // enables all SM12x block-scaled FP4/FP8 MMA & e2m1x2 conversion instructions AND loads natively
+    // across both `sm_120` (RTX PRO Blackwell, RTX 50-series) and `sm_121` (DGX Spark / GB10).
     let kernels = [
-        ("gpu_batch.cu", "gpu_batch.ptx", "sm_121a"),
-        ("gpu_kernels.cu", "gpu_kernels.ptx", "sm_121"),
-        ("gpu_dsv4.cu", "gpu_dsv4.ptx", "sm_121"),
-        ("gpu_dsv4_attn.cu", "gpu_dsv4_attn.ptx", "sm_121"),
-        ("gpu_dsv4_comp.cu", "gpu_dsv4_comp.ptx", "sm_121"),
-        ("gpu_dflash.cu", "gpu_dflash.ptx", "sm_121"),
-        ("gpu_dspark.cu", "gpu_dspark.ptx", "sm_121"),
-        ("gpu_vision.cu", "gpu_vision.ptx", "sm_121"),
-        ("mxfp4_bench.cu", "mxfp4_bench.ptx", "sm_121a"),
-        ("gpu_mxfp4.cu", "gpu_mxfp4.ptx", "sm_121a"),
-        ("gpu_mxfp4_moe.cu", "gpu_mxfp4_moe.ptx", "sm_121a"),
+        ("gpu_batch.cu", "gpu_batch.ptx", PTX_ARCH),
+        ("gpu_kernels.cu", "gpu_kernels.ptx", PTX_ARCH),
+        ("gpu_dsv4.cu", "gpu_dsv4.ptx", PTX_ARCH),
+        ("gpu_dsv4_attn.cu", "gpu_dsv4_attn.ptx", PTX_ARCH),
+        ("gpu_dsv4_comp.cu", "gpu_dsv4_comp.ptx", PTX_ARCH),
+        ("gpu_dflash.cu", "gpu_dflash.ptx", PTX_ARCH),
+        ("gpu_dspark.cu", "gpu_dspark.ptx", PTX_ARCH),
+        ("gpu_vision.cu", "gpu_vision.ptx", PTX_ARCH),
+        ("mxfp4_bench.cu", "mxfp4_bench.ptx", PTX_ARCH),
+        ("gpu_mxfp4.cu", "gpu_mxfp4.ptx", PTX_ARCH),
+        ("gpu_mxfp4_moe.cu", "gpu_mxfp4_moe.ptx", PTX_ARCH),
         // PR veloGB10#4: NVFP4 W4A4 prefill kernels. Self-contained module (own helpers,
-        // own kernel_build_id), sm_121a like the other mxf4nvf4 OMMA users.
-        ("gpu_w4a4.cu", "gpu_w4a4.ptx", "sm_121a"),
+        // own kernel_build_id), sm_120f family target for mxf4nvf4 OMMA users.
+        ("gpu_w4a4.cu", "gpu_w4a4.ptx", PTX_ARCH),
         // S-A3-c: EXL3 weight-path GEMM (trellis decode fused into fp16 HMMA).
-        // Probe/bench-only module — loaded lazily by --probe-exl3-kernel / --probe-exl3-binv /
-        // --bench-exl3-gemm (mxfp4_bench precedent); NOT in the serving manifest.
-        // sm_121: fp16 mma.m16n8k16 + dp4a are baseline CC 12.1.
-        ("exl3_bench.cu", "exl3_bench.ptx", "sm_121"),
-        // CF-P1g (4.05 bpw): the same source with a `case 6` in every bit-width switch (see the file).
-        // NAIVE (PLAN/NAIVE_N05_PORT.md S3): the Naive-N0.5-Flash family module — copies of the EXL3
-        // kernels with half-integer trellis rates; loaded by src/naive/gpu.rs only.
-        ("gpu_naive.cu", "gpu_naive.ptx", "sm_121"),
-        // NAIVE S8: the DSpark drafter round (plain f16 weights, small-M mma GEMM, Markov + confidence);
-        // loaded by src/naive/drafter_gpu.rs only.
-        ("gpu_naive_draft.cu", "gpu_naive_draft.ptx", "sm_121"),
-        // DSV41 (PLAN/DSV41_PLAN_2026-11-18.md, leg I0): the DeepSeek-V4.1-Flash module; its sections are
-        // kernels/gpu_dsv41/*.cuh (bands per leg, see the .cu). sm_121a for the FP4 / FP8 block-scaled MMA.
-        ("gpu_dsv41.cu", "gpu_dsv41.ptx", "sm_121a"),
-        // FP4L (PLAN/FP4L_DESIGN.md): nvidia/Qwen3.8-Flash-Next-FP4-Local weight kernels (MXFP8 W8A16,
-        // f16-weight, NVFP4 experts) for the EXL3 trunk; sm_121a for the e2m1x2 -> f16x2 cvt (SM12x family form).
-        ("gpu_fp4l.cu", "gpu_fp4l.ptx", "sm_121a"),
-        // INKLING2 (PLAN/INKLING2_MINI_PORT.md): the Inkling-2 family module; sections are kernels/gpu_inkling2/*.cuh
-        // (bands per leg, see the .cu). sm_121a for the FP4 / FP8 expert paths. Loaded by src/inkling2/gpu/ only.
-        ("gpu_inkling2.cu", "gpu_inkling2.ptx", "sm_121a"),
-        // GEMMA4: Google Gemma 4 family module (kernels/gpu_gemma4/*.cuh, sm_121a PDL). Loaded by src/gemma4/gpu/ only.
-        ("gpu_gemma4.cu", "gpu_gemma4.ptx", "sm_121a"),
-        // LING32: inclusionAI/Ling-3.2-air (`bailing_moe_v3_vl`) module (ModelOpt MXFP8+NVFP4 + Stock FP8-b128 + KDA + Gated MLA).
-        ("gpu_ling32.cu", "gpu_ling32.ptx", "sm_121a"),
-        // ERGO: Amazon-FMR/Ergo (1.1T / 55B MXFP4 MoE) + Amazon-FMR/Ergo-dspark (3.24B block-8 DSpark) module.
-        ("gpu_ergo.cu", "gpu_ergo.ptx", "sm_121a"),
-        // MINICPM5: openbmb/MiniCPM5-15B-A2.5B (Asym-TFQ5 + Raw BF16) + DotH-DWarp-v1 (block-16 Markov/Conf/Edit/Tree) module.
-        ("gpu_minicpm5.cu", "gpu_minicpm5.ptx", "sm_121a"),
-        // FLINT: RecursiveSI/flint-v1.1 & flint-v1.1-nvfp4 (`model_type: "flint"`, ModelOpt NVFP4 + Lossless BF12/BF16 + SWA/Full + Sinks).
-        ("gpu_flint.cu", "gpu_flint.ptx", "sm_121a"),
-        // KIMI31: moonshotai/Kimi-K3.1-Pro (`kimi_k31` / `kimi_linear`) module (EXL3 MCG/MUL1 + BF16 + AttnRes + KDA + DSA + BF12 + SiTU + MoonViT + DSpark).
-        ("gpu_kimi31.cu", "gpu_kimi31.ptx", "sm_121a"),
+        ("exl3_bench.cu", "exl3_bench.ptx", PTX_ARCH),
+        // NAIVE (PLAN/NAIVE_N05_PORT.md S3): the Naive-N0.5-Flash family module.
+        ("gpu_naive.cu", "gpu_naive.ptx", PTX_ARCH),
+        // NAIVE S8: the DSpark drafter round (plain f16 weights, small-M mma GEMM, Markov + confidence).
+        ("gpu_naive_draft.cu", "gpu_naive_draft.ptx", PTX_ARCH),
+        // DSV41 (PLAN/DSV41_PLAN_2026-11-18.md, leg I0): DeepSeek-V4.1-Flash module.
+        ("gpu_dsv41.cu", "gpu_dsv41.ptx", PTX_ARCH),
+        // FP4L (PLAN/FP4L_DESIGN.md): FP4-Local weight kernels (MXFP8 W8A16, f16-weight, NVFP4 experts).
+        ("gpu_fp4l.cu", "gpu_fp4l.ptx", PTX_ARCH),
+        // INKLING2 (PLAN/INKLING2_MINI_PORT.md): Inkling-2 family module.
+        ("gpu_inkling2.cu", "gpu_inkling2.ptx", PTX_ARCH),
+        // GEMMA4: Google Gemma 4 family module (kernels/gpu_gemma4/*.cuh, PDL).
+        ("gpu_gemma4.cu", "gpu_gemma4.ptx", PTX_ARCH),
+        // LING32: inclusionAI/Ling-3.2-air (`bailing_moe_v3_vl`) module.
+        ("gpu_ling32.cu", "gpu_ling32.ptx", PTX_ARCH),
+        // GLM53: zai-org/GLM-5.3 (`glm_moe_dsa`) + GLM-5.3-Flash (`glm5_next`) unified SM12x PDL module.
+        ("gpu_glm53.cu", "gpu_glm53.ptx", PTX_ARCH),
+        // ERGO: Amazon-FMR/Ergo (1.1T / 55B MXFP4 MoE) + Amazon-FMR/Ergo-dspark module.
+        ("gpu_ergo.cu", "gpu_ergo.ptx", PTX_ARCH),
+        // MINICPM5: openbmb/MiniCPM5-15B-A2.5B + DotH-DWarp-v1 module.
+        ("gpu_minicpm5.cu", "gpu_minicpm5.ptx", PTX_ARCH),
+        // FLINT: RecursiveSI/flint-v1.1 & flint-v1.1-nvfp4 module.
+        ("gpu_flint.cu", "gpu_flint.ptx", PTX_ARCH),
+        // KIMI31: moonshotai/Kimi-K3.1-Pro (`kimi_k31` / `kimi_linear`) module.
+        ("gpu_kimi31.cu", "gpu_kimi31.ptx", PTX_ARCH),
+        // HIDRAFT: Universal Hierarchical Drafter KV kernels shared across all SWA-drafter families.
+        ("gpu_hidraft.cu", "gpu_hidraft.ptx", PTX_ARCH),
+        // NEMOCHONK: Mistral 5 NemoChonk (Nano-95B-A7B & Flash-422B-A24B) module.
+        ("gpu_nemochonk.cu", "gpu_nemochonk.ptx", PTX_ARCH),
+        // HY4: Hy4-flash-VeloQ1 module.
+        ("gpu_hy4.cu", "gpu_hy4.ptx", PTX_ARCH),
+        // MUSE_GLIMMER: Meta Muse-Glimmer-1.5-30B family module.
+        ("gpu_muse_glimmer.cu", "gpu_muse_glimmer.ptx", PTX_ARCH),
     ];
 
     for (src_name, _, _) in &kernels {
@@ -380,7 +431,7 @@ fn main() {
             }
         }
     }
-    for f in ["native/net_shim.c", "Cargo.lock", "Cargo.toml", "build.rs"] {
+    for f in ["native/net_shim.c", "native/net_shim_ipc.c", "Cargo.lock", "Cargo.toml", "build.rs"] {
         src_files.push(f.to_string());
     }
     // DSV41 (leg INT1): the Engram layout reference dump is compiled in by src/dsv41/engram/manifest.rs
@@ -521,7 +572,7 @@ fn main() {
         push_job(src_name, dst_name, arch, &[]);
     }
     // TurboQuant b=3 K variant (GB10_KV_TQ=3): `gpu_batch.cu -DTQ_B3`
-    push_job("gpu_batch.cu", "gpu_batch_b3.ptx", "sm_121a", &["-DTQ_B3"]);
+    push_job("gpu_batch.cu", "gpu_batch_b3.ptx", PTX_ARCH, &["-DTQ_B3"]);
 
     // Largest source trees first so heavy modules (`exl3_bench.cu`, `gpu_dsv41.cu`, `gpu_inkling2.cu`) start immediately.
     jobs.sort_by(|a, b| b.weight.cmp(&a.weight));
@@ -663,7 +714,20 @@ fn kernel_sections(src_name: &str) -> Vec<String> {
             .map(|n| format!("{dir}/{n}")).collect(),
         Err(_) => Vec::new(),
     };
+    if let Ok(src_text) = std::fs::read_to_string(format!("kernels/{src_name}")) {
+        for line in src_text.lines() {
+            if let Some(rest) = line.trim().strip_prefix("#include \"") {
+                if let Some(inc) = rest.split('"').next() {
+                    let full = format!("kernels/{inc}");
+                    if !full.starts_with(&format!("{dir}/")) && std::path::Path::new(&full).is_file() {
+                        v.push(full);
+                    }
+                }
+            }
+        }
+    }
     v.sort();
+    v.dedup();
     v
 }
 

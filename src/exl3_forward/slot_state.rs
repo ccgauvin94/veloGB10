@@ -232,9 +232,14 @@ impl FwdModel {
         let l = Launcher { dev: &self.dev, stream: &self.stream };
         let grid = |n: usize| (((n + 255) / 256) as u32, 1, 1);
         // KVPOOL: a reset lane's position rows are dead (every caller prefills from row 0 next, write-before-read):
-        // hand their pages back to the pool before anything below touches the lane.
+        // privatize any aliased PROT_READ floor pages first, drop pages past floor, and ensure private floor
+        // mappings exist before `xq_memset_u16` touches `head.kv` below.
         let lazy = self.vmm_lazy();
-        if lazy { self.vmm_truncate(slot, 0)?; }
+        if lazy {
+            self.vmm_privatize_past(slot, 0)?;
+            self.vmm_truncate(slot, 0)?;
+            self.vmm_ensure(slot, VMM_FLOOR_ROWS)?;
+        }
         for cs in &self.conv_state {
             let n = per_conv as i64;
             xqlaunch!(l, "xq_memset_f32", grid(per_conv), (256, 1, 1), 0,
@@ -304,6 +309,42 @@ impl FwdModel {
     /// Prefix cache: restore slot's recurrent state (+ carry into `psc`) from its snapshot.
     pub fn restore_slot(&self, slot: usize, psc: &mut PrefillScratch) -> Result<()> {
         self.copy_slot_state(slot, psc, false)
+    }
+    /// Active-lane fork: restore `dst`'s live recurrent state (+ carry into `psc`) from `src`'s
+    /// immutable prompt-end snapshot while `src` continues decoding untouched.
+    pub fn restore_slot_from(&self, src: usize, dst: usize, psc: &mut PrefillScratch) -> Result<()> {
+        let snap = self.snap.as_ref().context("prefix snapshots not allocated")?;
+        anyhow::ensure!(src < self.width && dst < self.width,
+            "restore_slot_from: slot out of range ({src} -> {dst}, width {})", self.width);
+        let cfg = &self.tc;
+        let l = Launcher { dev: &self.dev, stream: &self.stream };
+        let grid = |n: usize| ((((n as u64) + 255) / 256) as u32, 1, 1);
+        let per_conv = (cfg.key_dim() * 2 + cfg.value_dim()) * cfg.conv_kernel;
+        let per_s = cfg.lin_num_v_heads * cfg.lin_k_dim * cfg.lin_v_dim;
+        let rw = cfg.hc_count.max(1) * cfg.hidden_size;
+        let mut cp = |live: u64, sn: u64, n: usize| -> Result<()> {
+            let doff = (dst * n) as i64;
+            let soff = (src * n) as i64;
+            xqlaunch!(l, "xq_copy_f32", grid(n), (256, 1, 1), 0, (live, sn, n as i64, doff, soff))?;
+            Ok(())
+        };
+        for (lv, sv) in self.conv_state.iter().zip(snap.conv.iter()) {
+            cp(*lv.device_ptr() as u64, *sv.device_ptr() as u64, per_conv)?;
+        }
+        for (lv, sv) in self.s_state.iter().zip(snap.s.iter()) {
+            cp(*lv.device_ptr() as u64, *sv.device_ptr() as u64, per_s)?;
+        }
+        cp(*self.ple_state.device_ptr() as u64, *snap.ple.device_ptr() as u64, 10240 * 9 / 2)?;
+        if psc.hfill_carry.len() >= rw {
+            xqlaunch!(l, "xq_copy_f32", grid(rw), (256, 1, 1), 0,
+                (*psc.hfill_carry.device_ptr() as u64, *snap.carry.device_ptr() as u64,
+                 rw as i64, 0i64, (src * rw) as i64))?;
+        }
+        let mut live = self.ple_hist.lock().unwrap();
+        let sh = snap.hist.lock().unwrap();
+        live[dst * 2] = sh[src * 2];
+        live[dst * 2 + 1] = sh[src * 2 + 1];
+        Ok(())
     }
     pub fn prefix_snapshots(&self) -> bool { self.snap.is_some() }
     // ---------------------------------------------------------- LANERES2: --kv-spill
@@ -481,58 +522,70 @@ impl FwdModel {
     pub fn vmm_lazy(&self) -> bool {
         self.vmm.as_ref().map_or(false, |v| v.lock().unwrap().mode() == crate::kv_vmm::Mode::Lazy)
     }
-    /// KVPOOL: lane `slot` is about to touch position rows `< rows` (written or read). Maps what is missing, with
-    /// `VMM_MARGIN_ROWS` ahead (a round's draft chain, the dense-v3 last-tile prefetch and the pooled-key block all
-    /// reach a little past the lane's position). The fast path is one atomic load. Err = the pool is exhausted
-    /// (nothing unmapped; the caller frees a lane or fails the request).
+    /// KVPOOL: lane `slot` is about to touch position rows `< rows` (written or read). Transactional:
+    /// checks up-front `pages_needed_union <= free_pages()` before modifying any page table.
     pub fn vmm_ensure(&self, slot: usize, rows: usize) -> Result<()> {
         let Some(v) = self.vmm.as_ref() else { return Ok(()) };
         use std::sync::atomic::Ordering::Relaxed;
         anyhow::ensure!(slot < self.width, "kv-vmm: slot {slot} >= width {}", self.width);
         let want = crate::kv_vmm::rows_grid(rows + VMM_MARGIN_ROWS, self.max_pos);
         if want <= self.vmm_rows[slot].load(Relaxed) { return Ok(()); }
-        let mut g = v.lock().unwrap();
-        if g.mode() == crate::kv_vmm::Mode::Full { self.vmm_rows[slot].store(self.max_pos, Relaxed); return Ok(()); }
-        self.dev.bind_to_thread()?;
         let planes = self.pool_planes(slot)?;
-        for &(at, rb, div, cap) in &planes {
-            // pooled planes: one block of read-ahead, clamped to the lane's kernel extent (pool_planes IS the kernel geometry)
-            if let Err(e) = g.ensure(at, plane_units(want, div, cap) * rb) {
-                // pool exhausted part-way: give back what this call mapped, so the lane is exactly as before (its
-                // counters still describe it; eviction and vmm_truncate see every page it holds)
-                let (r, p) = (self.vmm_rows[slot].load(Relaxed), self.vmm_pool_rows[slot].load(Relaxed));
-                vmm_rollback(&mut g, &planes, r, r.max(p));
-                return Err(e);
-            }
+        let ranges: Vec<(u64, usize)> = planes.iter()
+            .map(|&(at, rb, div, cap)| (at, plane_units(want, div, cap) * rb)).collect();
+        let mut g = v.lock().unwrap();
+        if g.mode() == crate::kv_vmm::Mode::Full {
+            self.vmm_rows[slot].store(self.max_pos, Relaxed);
+            self.vmm_pool_rows[slot].store(self.max_pos, Relaxed);
+            self.vmm_hw_rows[slot].store(self.max_pos, Relaxed);
+            self.vmm_hw_pool_rows[slot].store(self.max_pos, Relaxed);
+            return Ok(());
+        }
+        let need = g.pages_needed_union(&ranges)?;
+        if need > g.free_pages() {
+            anyhow::bail!("kv-vmm: pool exhausted (need {need} pages, {} free)", g.free_pages());
+        }
+        self.dev.bind_to_thread()?;
+        self.vmm_hw_rows[slot].fetch_max(want, Relaxed);
+        self.vmm_hw_pool_rows[slot].fetch_max(want, Relaxed);
+        for (at, len) in ranges {
+            g.ensure(at, len)?;
         }
         self.vmm_rows[slot].store(want, Relaxed);
         self.vmm_pool_rows[slot].fetch_max(want, Relaxed);
+        crate::kv_vmm::MAPPED_BYTES.store(g.mapped_bytes() as u64, Relaxed);
         Ok(())
     }
-    /// KVPOOL: the lanes of one multi-lane launch reach position rows `< rows` between them. The mixed-row pooled
-    /// scorer (`qsa_score_pooled_mr`, gpu_batch.cu) prefetches the FIRST row's lane out to the group's largest block
-    /// count before its per-row guard, and the plain step orders short lanes first: a short lane's pooled-key planes
-    /// must be mapped out to the longest lane of the launch. Pooled keys only (64 B a row on Flash-Next: 64 MiB a lane
-    /// at a 1M window) — never the KV or raw-key planes.
+    /// KVPOOL: the lanes of one multi-lane launch reach position rows `< rows` between them.
+    /// Transactional: checks up-front `pages_needed_union <= free_pages()` before mapping.
     pub fn vmm_ensure_pooled(&self, slot: usize, rows: usize) -> Result<()> {
         let Some(v) = self.vmm.as_ref() else { return Ok(()) };
         use std::sync::atomic::Ordering::Relaxed;
         anyhow::ensure!(slot < self.width, "kv-vmm: slot {slot} >= width {}", self.width);
         let want = crate::kv_vmm::rows_grid(rows + VMM_MARGIN_ROWS, self.max_pos);
         if want <= self.vmm_pool_rows[slot].load(Relaxed) { return Ok(()); }
-        let mut g = v.lock().unwrap();
-        if g.mode() == crate::kv_vmm::Mode::Full { self.vmm_pool_rows[slot].store(self.max_pos, Relaxed); return Ok(()); }
-        self.dev.bind_to_thread()?;
         let planes = self.pool_planes(slot)?;
-        for &(at, rb, div, cap) in &planes {
-            if div <= 1 { continue; }
-            if let Err(e) = g.ensure(at, (want.div_ceil(div) + 1).min(cap) * rb) {
-                let (r, p) = (self.vmm_rows[slot].load(Relaxed), self.vmm_pool_rows[slot].load(Relaxed));
-                vmm_rollback(&mut g, &planes, r, r.max(p));
-                return Err(e);
-            }
+        let ranges: Vec<(u64, usize)> = planes.iter()
+            .filter(|&&(_, _, div, _)| div > 1)
+            .map(|&(at, rb, div, cap)| (at, (want.div_ceil(div) + 1).min(cap) * rb))
+            .collect();
+        let mut g = v.lock().unwrap();
+        if g.mode() == crate::kv_vmm::Mode::Full {
+            self.vmm_pool_rows[slot].store(self.max_pos, Relaxed);
+            self.vmm_hw_pool_rows[slot].store(self.max_pos, Relaxed);
+            return Ok(());
+        }
+        let need = g.pages_needed_union(&ranges)?;
+        if need > g.free_pages() {
+            anyhow::bail!("kv-vmm: pool exhausted (need {need} pooled pages, {} free)", g.free_pages());
+        }
+        self.dev.bind_to_thread()?;
+        self.vmm_hw_pool_rows[slot].fetch_max(want, Relaxed);
+        for (at, len) in ranges {
+            g.ensure(at, len)?;
         }
         self.vmm_pool_rows[slot].store(want, Relaxed);
+        crate::kv_vmm::MAPPED_BYTES.store(g.mapped_bytes() as u64, Relaxed);
         Ok(())
     }
     /// KVPOOL: `vmm_ensure` for every lane of one launch at its own position + the pooled-key planes of all of them
@@ -547,32 +600,37 @@ impl FwdModel {
         Ok(())
     }
     /// KVPOOL: lane `slot` no longer needs rows `>= keep` (0 = the lane is empty): return their pages to the pool.
-    /// `VMM_FLOOR_ROWS` stay mapped on every lane (boot probes, diagnostics and the prime cross-checks touch the first
-    /// rows of a lane without a request). Synchronizes the device first: no queued kernel may still read those rows.
+    /// Driven by monotonic `vmm_hw_*` so slots whose `vmm_rows` was reset to 0 by privatization or rollback never leak.
     pub fn vmm_truncate(&self, slot: usize, keep: usize) -> Result<()> {
         let Some(v) = self.vmm.as_ref() else { return Ok(()) };
         use std::sync::atomic::Ordering::Relaxed;
         let keep = crate::kv_vmm::rows_grid(keep.max(VMM_FLOOR_ROWS) + VMM_MARGIN_ROWS, self.max_pos);
-        if keep >= self.vmm_rows[slot].load(Relaxed) && keep >= self.vmm_pool_rows[slot].load(Relaxed) { return Ok(()); }
+        if keep >= self.vmm_hw_rows[slot].load(Relaxed)
+            && keep >= self.vmm_hw_pool_rows[slot].load(Relaxed)
+            && keep >= self.vmm_rows[slot].load(Relaxed)
+            && keep >= self.vmm_pool_rows[slot].load(Relaxed)
+        {
+            return Ok(());
+        }
         let mut g = v.lock().unwrap();
         if g.mode() == crate::kv_vmm::Mode::Full { return Ok(()); }
         self.dev.bind_to_thread()?;
         self.dev.synchronize()?;
         unsafe { cudarc::driver::result::stream::synchronize(self.stream.stream)?; }
-        // Publish the reduced counts BEFORE the first unmap: if an unmap fails part-way, the next ensure must not
-        // take its fast path over rows that are already gone (pages still mapped are simply skipped by it).
-        self.vmm_rows[slot].store(keep, Relaxed);
-        self.vmm_pool_rows[slot].store(keep, Relaxed);
+        // Publish reduced contiguous counts BEFORE the first unmap.
+        self.vmm_rows[slot].fetch_min(keep, Relaxed);
+        self.vmm_pool_rows[slot].fetch_min(keep, Relaxed);
         for (at, rb, div, cap) in self.pool_planes(slot)? {
-            // pooled planes keep the partial-group block too (see vmm_ensure); `cap` is the lane's kernel extent
             let k = plane_units(keep, div, cap);
             g.drop_range(at + (k * rb) as u64, (cap - k) * rb)?;
         }
+        self.vmm_hw_rows[slot].store(keep, Relaxed);
+        self.vmm_hw_pool_rows[slot].store(keep, Relaxed);
+        crate::kv_vmm::MAPPED_BYTES.store(g.mapped_bytes() as u64, Relaxed);
+        crate::kv_vmm::SHARED_PAGES.store(g.shared_mappings() as u64, Relaxed);
         Ok(())
     }
-    /// TPPOOL (design v3 step 4): how many pool pages `vmm_ensure(slot, rows)` would map right now. Dry run over the
-    /// same planes, grid and unit math as the real call (`plane_units`), counted as the union the real call's sequence
-    /// of `ensure`s maps. 0 = the fast path (or no lazy pool). Changes nothing.
+    /// TPPOOL (design v3 step 4): how many pool pages `vmm_ensure(slot, rows)` would map right now.
     pub fn vmm_pages_needed(&self, slot: usize, rows: usize) -> Result<usize> {
         let Some(v) = self.vmm.as_ref() else { return Ok(0) };
         use std::sync::atomic::Ordering::Relaxed;
@@ -585,13 +643,14 @@ impl FwdModel {
             .map(|(at, rb, div, cap)| (at, plane_units(want, div, cap) * rb)).collect();
         g.pages_needed_union(&ranges)
     }
-    /// TPPOOL (design v3 step 4): how many pool pages `vmm_truncate(slot, keep)` would return right now (only pages
-    /// wholly inside each dropped range, as `drop_range` frees them; a lane at its floor frees 0). Changes nothing.
+    /// TPPOOL (design v3 step 4): how many pool pages `vmm_truncate(slot, keep)` would return right now.
     pub fn vmm_pages_freed(&self, slot: usize, keep: usize) -> Result<usize> {
         let Some(v) = self.vmm.as_ref() else { return Ok(0) };
         use std::sync::atomic::Ordering::Relaxed;
         let keep = crate::kv_vmm::rows_grid(keep.max(VMM_FLOOR_ROWS) + VMM_MARGIN_ROWS, self.max_pos);
-        if keep >= self.vmm_rows[slot].load(Relaxed) && keep >= self.vmm_pool_rows[slot].load(Relaxed) { return Ok(0); }
+        if keep >= self.vmm_hw_rows[slot].load(Relaxed) && keep >= self.vmm_hw_pool_rows[slot].load(Relaxed) {
+            return Ok(0);
+        }
         let g = v.lock().unwrap();
         if g.mode() == crate::kv_vmm::Mode::Full { return Ok(0); }
         let mut n = 0;
@@ -601,23 +660,271 @@ impl FwdModel {
         }
         Ok(n)
     }
+    /// Read-only dry-run: exact physical pages freed by truncating `victims` sequentially down
+    /// to the slot floor (tracks cumulative refcount decrements across idle-to-idle shared pages).
+    pub fn vmm_victims_pages_freed(&self, victims: &[usize]) -> Result<usize> {
+        if victims.is_empty() { return Ok(0); }
+        let Some(v) = self.vmm.as_ref() else { return Ok(0) };
+        let g = v.lock().unwrap();
+        if g.mode() != crate::kv_vmm::Mode::Lazy { return Ok(0); }
+        let keep = crate::kv_vmm::rows_grid(VMM_FLOOR_ROWS + VMM_MARGIN_ROWS, self.max_pos);
+        let mut lists = Vec::with_capacity(victims.len());
+        for &slot in victims {
+            let mut ranges = Vec::new();
+            for (at, rb, div, cap) in self.pool_planes(slot)? {
+                let k = plane_units(keep, div, cap);
+                if k < cap {
+                    ranges.push((at + (k * rb) as u64, (cap - k) * rb));
+                }
+            }
+            lists.push(ranges);
+        }
+        g.pages_freed_seq(&lists)
+    }
+    /// Exact new pool pages a non-fork admission on `slot` for `rows` tokens (keeping `[0..keep_rows)`)
+    /// needs: unmapped pages inside `extent(rows)` plus aliased pages inside `extent(rows)` past
+    /// `keep_rows` that privatization will unmap (freeing 0 while `refs > 1`) and refill privately.
+    pub fn vmm_slot_net_pages_needed(&self, slot: usize, rows: usize, keep_rows: usize) -> Result<usize> {
+        let Some(v) = self.vmm.as_ref() else { return Ok(0) };
+        let g = v.lock().unwrap();
+        if g.mode() != crate::kv_vmm::Mode::Lazy { return Ok(0); }
+        let want = crate::kv_vmm::rows_grid(rows + VMM_MARGIN_ROWS, self.max_pos);
+        let planes = self.pool_planes(slot)?;
+        let ext_ranges: Vec<(u64, usize)> = planes.iter()
+            .map(|&(at, rb, div, cap)| (at, plane_units(want, div, cap) * rb)).collect();
+        let unmapped = g.pages_needed_union(&ext_ranges)?;
+        let write_ranges = exl3_write_ranges_past(&planes, keep_rows);
+        let shared_in_write = g.shared_pages_touched_union(&write_ranges)?;
+        let shared_in_ext = g.shared_pages_touched_union(&ext_ranges)?;
+        Ok(unmapped.saturating_add(shared_in_write.min(shared_in_ext)))
+    }
+    /// Exact net pool pages an active-lane fork from `src` into `dst` (reusing `reuse`,
+    /// extending to `rows`) needs: `total_pages(dst, extent(rows)) - shared_pages - priv_mapped`.
+    pub fn vmm_fork_pages_needed(&self, src: usize, dst: usize, reuse: usize, rows: usize) -> Result<usize> {
+        let Some(v) = self.vmm.as_ref() else { return Ok(0) };
+        let g = v.lock().unwrap();
+        if g.mode() != crate::kv_vmm::Mode::Lazy { return Ok(0); }
+        let want = crate::kv_vmm::rows_grid(rows + VMM_MARGIN_ROWS, self.max_pos);
+        let dst_planes = self.pool_planes(dst)?;
+        let ext_ranges: Vec<(u64, usize)> = dst_planes.iter()
+            .map(|&(at, rb, div, cap)| (at, plane_units(want, div, cap) * rb)).collect();
+        let total = crate::gpu::kv_pool_geom::union_pages(&ext_ranges);
+        let plan = self.build_alias_plan(src, dst, reuse)?;
+        let priv_mapped = g.private_pages_mapped_union(&ext_ranges)?;
+        Ok(total.saturating_sub(plan.shared_pages()).saturating_sub(priv_mapped))
+    }
+    /// Distinct straddling aliased pages that `vmm_privatize_past(slot, keep_rows)` needs to
+    /// COW-refill privately.
+    pub fn vmm_cow_pages_needed(&self, slot: usize, keep_rows: usize) -> Result<usize> {
+        let Some(v) = self.vmm.as_ref() else { return Ok(0) };
+        let g = v.lock().unwrap();
+        if g.mode() != crate::kv_vmm::Mode::Lazy { return Ok(0); }
+        let page = crate::kv_vmm::PAGE as u64;
+        let planes = self.pool_planes(slot)?;
+        let mut seen = std::collections::HashSet::new();
+        for (at, _len) in exl3_write_ranges_past(&planes, keep_rows) {
+            if at % page != 0 && g.is_shared_page(at) {
+                seen.insert(at - at % page);
+            }
+        }
+        Ok(seen.len())
+    }
+    /// Unmap every aliased page `slot` would write when resuming at `keep_rows` (using floor
+    /// block boundary for `qsa_pool`), COW-preserving any straddling page prefix through the
+    /// pre-allocated 2 MiB staging buffer. Transactional on COW pool headroom.
+    pub fn vmm_privatize_past(&self, slot: usize, keep_rows: usize) -> Result<usize> {
+        let Some(v) = self.vmm.as_ref() else { return Ok(0) };
+        use std::sync::atomic::Ordering::Relaxed;
+        anyhow::ensure!(slot < self.width, "kv-vmm: slot {slot} >= width {}", self.width);
+        let planes = self.pool_planes(slot)?;
+        let write_ranges = exl3_write_ranges_past(&planes, keep_rows);
+        let mut g = v.lock().unwrap();
+        if g.mode() != crate::kv_vmm::Mode::Lazy { return Ok(0); }
+        if g.shared_pages_touched_union(&write_ranges)? == 0 {
+            return Ok(0);
+        }
+        let page = crate::kv_vmm::PAGE as u64;
+        let mut cow_pages = std::collections::HashSet::new();
+        for &(at, _len) in &write_ranges {
+            if at % page != 0 && g.is_shared_page(at) {
+                cow_pages.insert(at - at % page);
+            }
+        }
+        if cow_pages.len() > g.free_pages() {
+            anyhow::bail!(
+                "kv-vmm: pool exhausted (COW privatize needs {} pages, {} free)",
+                cow_pages.len(), g.free_pages());
+        }
+        let cow_ptr = *self.vmm_cow_buf.as_ref()
+            .context("kv-vmm: missing pre-allocated COW staging buffer")?.device_ptr() as u64;
+        self.dev.bind_to_thread()?;
+        self.dev.synchronize()?;
+        unsafe { cudarc::driver::result::stream::synchronize(self.stream.stream)?; }
+        // Contiguous fast-path no longer holds; reset `vmm_rows` while PRESERVING `vmm_hw_*`.
+        self.vmm_rows[slot].store(0, Relaxed);
+        self.vmm_pool_rows[slot].store(0, Relaxed);
+        let stream = self.stream.stream;
+        let mut n = 0usize;
+        for (at, len) in write_ranges {
+            let cow = if at % page != 0 && g.is_shared_page(at) {
+                let page_at = at - at % page;
+                let keep_b = (at - page_at) as usize;
+                unsafe {
+                    cudarc::driver::result::memcpy_dtod_async(cow_ptr, page_at, keep_b, stream)?;
+                    cudarc::driver::result::stream::synchronize(stream)?;
+                }
+                Some((page_at, keep_b))
+            } else {
+                None
+            };
+            n += g.privatize_range(at, len)?;
+            if let Some((page_at, keep_b)) = cow {
+                g.ensure(page_at, crate::kv_vmm::PAGE)?;
+                unsafe {
+                    cudarc::driver::result::memcpy_dtod_async(page_at, cow_ptr, keep_b, stream)?;
+                    cudarc::driver::result::stream::synchronize(stream)?;
+                }
+            }
+        }
+        crate::kv_vmm::MAPPED_BYTES.store(g.mapped_bytes() as u64, Relaxed);
+        crate::kv_vmm::SHARED_PAGES.store(g.shared_mappings() as u64, Relaxed);
+        Ok(n)
+    }
+    fn build_alias_plan(&self, src: usize, dst: usize, reuse: usize) -> Result<Exl3AliasPlan> {
+        let ratio = if self.cfg.has_indexer() { self.cfg.indexer_compress_ratio.max(1) } else { 1 };
+        let sp = self.pool_planes_typed(src)?;
+        let dp = self.pool_planes_typed(dst)?;
+        anyhow::ensure!(sp.len() == dp.len(), "kv-vmm: src/dst plane count mismatch");
+        let zipped: Vec<(u64, u64, usize, usize, usize, bool)> = sp.into_iter().zip(dp)
+            .map(|((sa, rb, div, cap, is_qk), (da, _, _, _, _))| (sa, da, rb, div, cap, is_qk))
+            .collect();
+        Ok(plan_exl3_alias_ranges(&zipped, reuse, ratio))
+    }
+    /// Active-lane fork: privatize `dst`, then alias every interior page-aligned immutable 2 MiB
+    /// page of `src`'s `[0..reuse)` prefix into `dst` (protected `PROT_READ` in hardware).
+    /// Handles 128K, 256K, AND 320K (odd-MiB segment boundaries copy 1 MiB head privately).
+    pub fn vmm_alias_fork(&self, src: usize, dst: usize, reuse: usize) -> Result<Exl3AliasPlan> {
+        use std::sync::atomic::Ordering::Relaxed;
+        anyhow::ensure!(src != dst, "kv-vmm: alias fork source == destination slot {src}");
+        self.vmm_privatize_past(dst, 0)?;
+        let v = self.vmm.as_ref().context("kv-vmm: alias fork without a pool")?;
+        let plan = self.build_alias_plan(src, dst, reuse)?;
+        anyhow::ensure!(plan.shared_pages() > 0 || plan.copy_bytes() > 0,
+            "kv-vmm: alias fork of {reuse} tokens has nothing to alias or copy");
+        let mut g = v.lock().unwrap();
+        anyhow::ensure!(g.mode() == crate::kv_vmm::Mode::Lazy, "kv-vmm: alias fork is lazy-pool only");
+        self.dev.bind_to_thread()?;
+        self.dev.synchronize()?;
+        unsafe { cudarc::driver::result::stream::synchronize(self.stream.stream)?; }
+        let want = crate::kv_vmm::rows_grid(reuse + VMM_MARGIN_ROWS, self.max_pos);
+        self.vmm_hw_rows[dst].fetch_max(want, Relaxed);
+        self.vmm_hw_pool_rows[dst].fetch_max(want, Relaxed);
+        if plan.shared_pages() == 0 {
+            return Ok(plan);
+        }
+        self.vmm_rows[dst].store(0, Relaxed);
+        self.vmm_pool_rows[dst].store(0, Relaxed);
+        // Drop dst's existing private pages covering the interior aligned regions first.
+        for r in &plan.ranges {
+            if r.shared_len > 0 {
+                g.drop_range(r.dst_at + r.head_copy as u64, r.shared_len)?;
+            }
+        }
+        let mut done: Vec<(u64, usize)> = Vec::new();
+        for r in &plan.ranges {
+            if r.shared_len == 0 { continue; }
+            let sa = r.src_at + r.head_copy as u64;
+            let da = r.dst_at + r.head_copy as u64;
+            match g.alias_range(sa, da, r.shared_len) {
+                Ok(_) => done.push((da, r.shared_len)),
+                Err(e) => {
+                    for (at, len) in done { let _ = g.drop_range(at, len); }
+                    crate::kv_vmm::MAPPED_BYTES.store(g.mapped_bytes() as u64, Relaxed);
+                    crate::kv_vmm::SHARED_PAGES.store(g.shared_mappings() as u64, Relaxed);
+                    return Err(e);
+                }
+            }
+        }
+        crate::kv_vmm::MAPPED_BYTES.store(g.mapped_bytes() as u64, Relaxed);
+        crate::kv_vmm::SHARED_PAGES.store(g.shared_mappings() as u64, Relaxed);
+        Ok(plan)
+    }
+    /// Drop `dst`'s aliased mappings on a failed fork while preserving `vmm_hw_*` for clean truncate.
+    pub fn vmm_alias_rollback(&self, dst: usize, plan: &Exl3AliasPlan) {
+        let Some(v) = self.vmm.as_ref() else { return };
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut g = v.lock().unwrap();
+        if g.mode() != crate::kv_vmm::Mode::Lazy { return; }
+        let _ = self.dev.bind_to_thread();
+        let _ = self.dev.synchronize();
+        unsafe { let _ = cudarc::driver::result::stream::synchronize(self.stream.stream); }
+        self.vmm_rows[dst].store(0, Relaxed);
+        self.vmm_pool_rows[dst].store(0, Relaxed);
+        for r in &plan.ranges {
+            if r.shared_len > 0 {
+                let _ = g.drop_range(r.dst_at + r.head_copy as u64, r.shared_len);
+            }
+        }
+        crate::kv_vmm::MAPPED_BYTES.store(g.mapped_bytes() as u64, Relaxed);
+        crate::kv_vmm::SHARED_PAGES.store(g.shared_mappings() as u64, Relaxed);
+    }
+    /// Copy each plane's unaligned head/tail bytes and zero any partial-block `qsa_keys` tail
+    /// `[reuse .. ceil(reuse/ratio)*ratio)` on `self.stream`.
+    pub fn vmm_copy_fork_tail(&self, plan: &Exl3AliasPlan) -> Result<()> {
+        let stream = self.stream.stream;
+        for r in &plan.ranges {
+            if r.head_copy > 0 {
+                unsafe {
+                    cudarc::driver::result::memcpy_dtod_async(r.dst_at, r.src_at, r.head_copy, stream)?;
+                }
+            }
+            if r.tail_copy > 0 {
+                let off = (r.head_copy + r.shared_len) as u64;
+                unsafe {
+                    cudarc::driver::result::memcpy_dtod_async(
+                        r.dst_at + off, r.src_at + off, r.tail_copy, stream)?;
+                }
+            }
+            if r.zero_tail > 0 {
+                let zoff = (r.head_copy + r.shared_len + r.tail_copy) as u64;
+                unsafe {
+                    let st = cudarc::driver::sys::cuMemsetD8Async(
+                        (r.dst_at + zoff) as cudarc::driver::sys::CUdeviceptr, 0, r.zero_tail, stream);
+                    anyhow::ensure!(st == cudarc::driver::sys::CUresult::CUDA_SUCCESS,
+                        "kv-vmm: qsa_keys tail zero failed: {st:?}");
+                }
+            }
+        }
+        Ok(())
+    }
     /// TPPOOL (design v3 step 4): unmapped pages left in the lazy pool (None = no lazy pool).
     pub fn vmm_free_pages(&self) -> Option<usize> {
         let g = self.vmm.as_ref()?.lock().unwrap();
         (g.mode() == crate::kv_vmm::Mode::Lazy).then(|| g.free_pages())
     }
+    /// Extra mappings beyond the first for physical pages currently aliased across lanes.
+    pub fn vmm_shared_mappings(&self) -> usize {
+        self.vmm.as_ref().map_or(0, |v| v.lock().unwrap().shared_mappings())
+    }
     /// KVPOOL: (pool bytes, mapped bytes, reserved bytes) — None when the pool is off.
     pub fn vmm_stats(&self) -> Option<(usize, usize, usize)> {
         self.vmm.as_ref().map(|v| { let g = v.lock().unwrap(); (g.pool_bytes(), g.mapped_bytes(), g.reserved_bytes()) })
     }
-    /// KVPOOL: rows of `slot` currently mapped.
+    /// KVPOOL: rows of `slot` currently guaranteed contiguously mapped.
     pub fn vmm_rows_mapped(&self, slot: usize) -> usize {
         self.vmm_rows.get(slot).map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed))
     }
+    /// KVPOOL: monotonic high-water rows of `slot` (used by idle victim ordering so privatized
+    /// or rolled-back slots still get evicted and can never leak pages past floor).
+    pub fn vmm_high_water_rows(&self, slot: usize) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        let a = self.vmm_hw_rows.get(slot).map_or(0, |x| x.load(Relaxed));
+        let b = self.vmm_hw_pool_rows.get(slot).map_or(0, |x| x.load(Relaxed));
+        a.max(b)
+    }
 
-    /// PFXPOOL2: the positional planes of `slot`, in `spill_regions` order: (address of the slot's unit 0, bytes per
-    /// unit, rows per unit, units in the plane). A unit is a row, or a pooled QSA block of `indexer_compress_ratio` rows.
-    fn pool_planes(&self, slot: usize) -> Result<Vec<(u64, usize, usize, usize)>> {
+    /// PFXPOOL2 / Tier 2C: positional planes of `slot` tagged with `is_qsa_keys`.
+    fn pool_planes_typed(&self, slot: usize) -> Result<Vec<(u64, usize, usize, usize, bool)>> {
         let w = self.width;
         anyhow::ensure!(slot < w, "pool: slot {slot} >= width {w}");
         let mut v = Vec::new();
@@ -625,21 +932,27 @@ impl FwdModel {
         let nblk = qsa_nblk_stride(self.max_pos, ratio); // issue #41: the kernels' lane stride (was ceil)
         let kv_rb = kv_rowbytes(self.kv_fmt, self.tc.head_dim);
         let hdx_b = self.cfg.indexer_head_dim * 2;
-        let mut add = |base: u64, bytes: usize, cap: usize, rb: usize, div: usize| -> Result<()> {
-            for (at, _) in spill_row_regions(base, bytes, w, slot, cap, rb, 0)? { v.push((at, rb, div, cap)); }
+        let mut add = |base: u64, bytes: usize, cap: usize, rb: usize, div: usize, is_qk: bool| -> Result<()> {
+            for (at, _) in spill_row_regions(base, bytes, w, slot, cap, rb, 0)? { v.push((at, rb, div, cap, is_qk)); }
             Ok(())
         };
-        for l in &self.k_cache { add(*l.device_ptr() as u64, l.len(), self.max_pos, kv_rb, 1)?; }
-        for l in &self.qsa_keys { if l.len() > 0 { add(*l.device_ptr() as u64, l.len() * 2, self.max_pos, hdx_b, 1)?; } }
-        for l in &self.qsa_pool { if l.len() > 0 { add(*l.device_ptr() as u64, l.len() * 2, nblk, hdx_b, ratio)?; } }
+        for l in &self.k_cache { add(*l.device_ptr() as u64, l.len(), self.max_pos, kv_rb, 1, false)?; }
+        for l in &self.qsa_keys { if l.len() > 0 { add(*l.device_ptr() as u64, l.len() * 2, self.max_pos, hdx_b, 1, true)?; } }
+        for l in &self.qsa_pool { if l.len() > 0 { add(*l.device_ptr() as u64, l.len() * 2, nblk, hdx_b, ratio, false)?; } }
         if let Some(head) = self.mtp.as_ref() {
             if head.kv.len() > 0 {
-                add(*head.kv.device_ptr() as u64, head.kv.len(), self.max_pos, kv_rowbytes(self.kv_fmt, self.cfg.head_dim), 1)?;
+                add(*head.kv.device_ptr() as u64, head.kv.len(), self.max_pos, kv_rowbytes(self.kv_fmt, self.cfg.head_dim), 1, false)?;
             }
-            if let Some(k) = head.qsa_keys.as_ref() { add(*k.device_ptr() as u64, k.len() * 2, self.max_pos, hdx_b, 1)?; }
-            if let Some(pl) = head.qsa_pool.as_ref() { add(*pl.device_ptr() as u64, pl.len() * 2, nblk, hdx_b, ratio)?; }
+            if let Some(k) = head.qsa_keys.as_ref() { add(*k.device_ptr() as u64, k.len() * 2, self.max_pos, hdx_b, 1, true)?; }
+            if let Some(pl) = head.qsa_pool.as_ref() { add(*pl.device_ptr() as u64, pl.len() * 2, nblk, hdx_b, ratio, false)?; }
         }
         Ok(v)
+    }
+
+    /// PFXPOOL2: the positional planes of `slot`, in `spill_regions` order: (address of the slot's unit 0, bytes per
+    /// unit, rows per unit, units in the plane). A unit is a row, or a pooled QSA block of `indexer_compress_ratio` rows.
+    fn pool_planes(&self, slot: usize) -> Result<Vec<(u64, usize, usize, usize)>> {
+        Ok(self.pool_planes_typed(slot)?.into_iter().map(|(at, rb, div, cap, _)| (at, rb, div, cap)).collect())
     }
 
     /// PFXPOOL2: rows a pool entry of `tokens` cached positions holds (the spill tier's row count) and the row grid a
@@ -1117,13 +1430,199 @@ impl FwdModel {
 
 }
 
-/// KVPOOL: undo a failed `vmm_ensure` / `vmm_ensure_pooled`: unmap every page of the lane above the extent its counters
-/// already describe (`rows` for the KV / raw-key planes, `pooled` for the pooled-key planes), with the same per-plane
-/// formula as `vmm_truncate`. No device sync: the pages it can drop were mapped by the failed call itself, so no queued
-/// kernel references them. Best effort: an unmap error leaves the page registered (Drop still frees it).
-fn vmm_rollback(g: &mut crate::kv_vmm::KvVmm, planes: &[(u64, usize, usize, usize)], rows: usize, pooled: usize) {
+fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+fn lcm_usize(a: usize, b: usize) -> usize {
+    if a == 0 || b == 0 { 0 } else { (a / gcd_usize(a, b)).saturating_mul(b) }
+}
+
+/// Align virtual `max_pos` up under `--kv-pool lazy` (0 extra physical KV bytes) so every lane's
+/// K/V (`2*nkv*max_pos*kv_rb`) and QSA-key (`max_pos*hdx_b`) slot strides are multiples of 2 MiB.
+pub(crate) fn lazy_vmm_aligned_max_pos(max_pos: usize, kv_rb: usize, hdx_b: usize) -> usize {
+    let page = crate::kv_vmm::PAGE;
+    let kv_step = page / gcd_usize(2 * kv_rb.max(1), page);
+    let qk_step = if hdx_b > 0 { page / gcd_usize(hdx_b, page) } else { 1 };
+    let step = lcm_usize(kv_step, qk_step).max(1);
+    let aligned = max_pos.div_ceil(step).saturating_mul(step);
+    if aligned > max_pos && check_max_pos_packable(aligned).is_ok() {
+        aligned
+    } else {
+        max_pos
+    }
+}
+
+/// One positional segment's 3-piece interior aliasing plan for an EXL3/FP4L active-lane fork:
+/// `[0..head_copy)` copied privately (handles odd-MiB segment boundaries at 320K),
+/// `[head_copy..head_copy+shared_len)` page-aligned zero-copy alias (hardware `PROT_READ`),
+/// `[head_copy+shared_len..total)` copied privately, plus optional `zero_tail` for partial-block `qsa_keys`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exl3AliasRange {
+    pub src_at: u64,
+    pub dst_at: u64,
+    pub head_copy: usize,
+    pub shared_len: usize,
+    pub tail_copy: usize,
+    pub zero_tail: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Exl3AliasPlan {
+    pub ranges: Vec<Exl3AliasRange>,
+}
+
+impl Exl3AliasPlan {
+    pub fn shared_pages(&self) -> usize {
+        self.ranges.iter().map(|r| r.shared_len / crate::kv_vmm::PAGE).sum()
+    }
+    pub fn copy_bytes(&self) -> usize {
+        self.ranges.iter().map(|r| r.head_copy + r.tail_copy).sum()
+    }
+}
+
+/// Pure 3-piece interior aliasing planner (unit-tested with no GPU across 128K, 256K, 320K, and `qsa_pool`).
+pub(crate) fn plan_exl3_alias_ranges(
+    planes: &[(u64, u64, usize, usize, usize, bool)],
+    reuse: usize,
+    ratio: usize,
+) -> Exl3AliasPlan {
+    let page = crate::kv_vmm::PAGE;
+    let page64 = page as u64;
+    let ratio = ratio.max(1);
+    let mut ranges = Vec::with_capacity(planes.len());
+    for &(src_at, dst_at, rb, div, cap, is_qk) in planes {
+        // Pooled QSA planes MUST use floor (`reuse / div`) so any partial pooled block at `reuse`
+        // is never aliased RO (suffix prefill recomputes that block in `qsa_pool_range_b`).
+        let imm_units = if div > 1 { (reuse / div).min(cap) } else { reuse.min(cap) };
+        let total = imm_units * rb;
+        let zero_tail = if is_qk && ratio > 1 {
+            let aligned_end = (reuse.div_ceil(ratio) * ratio).min(cap);
+            aligned_end.saturating_sub(imm_units) * rb
+        } else {
+            0
+        };
+        if total == 0 && zero_tail == 0 {
+            continue;
+        }
+        let (head_copy, shared_len, tail_copy) = if total >= page && src_at % page64 == dst_at % page64 {
+            let phase = (src_at % page64) as usize;
+            let head = if phase == 0 { 0 } else { page - phase };
+            if total >= head + page {
+                let rem = total - head;
+                let shared = (rem / page) * page;
+                (head, shared, rem - shared)
+            } else {
+                (0, 0, total)
+            }
+        } else {
+            (0, 0, total)
+        };
+        ranges.push(Exl3AliasRange { src_at, dst_at, head_copy, shared_len, tail_copy, zero_tail });
+    }
+    Exl3AliasPlan { ranges }
+}
+
+/// Write ranges a resuming EXL3/FP4L lane writes from `keep_rows` onward (uses floor block index
+/// for `qsa_pool` so any straddling pooled block is privatized before `qsa_pool_range_b`).
+fn exl3_write_ranges_past(planes: &[(u64, usize, usize, usize)], keep_rows: usize) -> Vec<(u64, usize)> {
+    let mut out = Vec::with_capacity(planes.len());
     for &(at, rb, div, cap) in planes {
-        let k = (if div > 1 { pooled.div_ceil(div) + 1 } else { rows }).min(cap);
-        let _ = g.drop_range(at + (k * rb) as u64, (cap - k) * rb);
+        let keep_units = if div > 1 { (keep_rows / div).min(cap) } else { keep_rows.min(cap) };
+        if keep_units < cap {
+            out.push((at + (keep_units * rb) as u64, (cap - keep_units) * rb));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod alias_plan_tests {
+    use super::*;
+    use crate::kv_vmm::PAGE;
+
+    #[test]
+    fn alias_plan_256k_aligned_and_qsa_pool_floor() {
+        let base = 0x1_0000_0000u64;
+        let max_pos = 262_144usize;
+        let kv_rb = 272usize; // q8 KV row
+        let seg_b = max_pos * kv_rb; // 68 MiB (multiple of 2 MiB)
+        let hdx_b = 256usize; // bf16 QSA key row
+        let ratio = 16usize;
+        let nblk = max_pos / ratio;
+        let qk_seg = max_pos * hdx_b; // 64 MiB
+        let qp_seg = nblk * hdx_b; // 4 MiB
+        let planes = vec![
+            (base, base + (2 * seg_b) as u64, kv_rb, 1, max_pos, false),
+            (base + 0x4000_0000, base + 0x4000_0000 + qk_seg as u64, hdx_b, 1, max_pos, true),
+            (base + 0x8000_0000, base + 0x8000_0000 + qp_seg as u64, hdx_b, ratio, nblk, false),
+        ];
+        // reuse = 100_005 (not a multiple of ratio=16):
+        // - KV: 100_005 * 272 = 27_201_360 -> 12 full 2 MiB pages (25_165_824), 2_035_536 tail
+        // - qsa_keys: 100_005 * 256 = 25_601_280 -> 12 full pages, zero_tail = 11 * 256 = 2816
+        // - qsa_pool: floor(100_005/16) = 6250 blocks * 256 = 1_600_000 (< 2 MiB -> 0 shared, copy 1_600_000)
+        let plan = plan_exl3_alias_ranges(&planes, 100_005, ratio);
+        assert_eq!(plan.ranges.len(), 3);
+        assert_eq!(plan.ranges[0].head_copy, 0);
+        assert_eq!(plan.ranges[0].shared_len, 12 * PAGE);
+        assert_eq!(plan.ranges[0].tail_copy, 100_005 * kv_rb - 12 * PAGE);
+        assert_eq!(plan.ranges[0].zero_tail, 0);
+        assert_eq!(plan.ranges[1].head_copy, 0);
+        assert_eq!(plan.ranges[1].shared_len, 12 * PAGE);
+        assert_eq!(plan.ranges[1].zero_tail, (100_016 - 100_005) * hdx_b);
+        assert_eq!(plan.ranges[2].shared_len, 0);
+        assert_eq!(plan.ranges[2].tail_copy, (100_005 / ratio) * hdx_b);
+    }
+
+    #[test]
+    fn alias_plan_320k_odd_mib_segment_uses_3_piece_interior_aliasing() {
+        let base = 0x2_0000_0000u64;
+        let max_pos = 327_680usize;
+        let kv_rb = 272usize;
+        let seg_b = max_pos * kv_rb; // 85 MiB (odd MiB!)
+        assert_eq!(seg_b % PAGE, 1 << 20);
+        // Slot stride for 2*nkv=4 segments = 340 MiB (even -> 2 MiB aligned!), so odd segment
+        // starts at +1 MiB on BOTH src and dst!
+        let slot_b = 4 * seg_b;
+        let src_odd = base + seg_b as u64;
+        let dst_odd = base + (slot_b + seg_b) as u64;
+        assert_eq!(src_odd % PAGE as u64, 1 << 20);
+        assert_eq!(dst_odd % PAGE as u64, 1 << 20);
+        // qsa_pool at 320K: nblk = 20480, qp_seg = 5 MiB (odd!) -> src_slot0 % PAGE == 0,
+        // dst_slot1 % PAGE == 1 MiB -> phase mismatch -> copy-only fallback!
+        let qp_base = 0x4_0000_0000u64;
+        let qp_seg = (max_pos / 16) * 256; // 5 MiB
+        let planes = vec![
+            (src_odd, dst_odd, kv_rb, 1, max_pos, false),
+            (qp_base, qp_base + qp_seg as u64, 256, 16, max_pos / 16, false),
+        ];
+        let plan = plan_exl3_alias_ranges(&planes, 32_768, 16);
+        // Odd KV segment: 32_768 * 272 = 8_912_896 B (8.5 MiB) -> 1 MiB head + 6 MiB (3 pages) interior + 1.5 MiB tail!
+        assert_eq!(plan.ranges[0].head_copy, 1 << 20);
+        assert_eq!(plan.ranges[0].shared_len, 3 * PAGE);
+        assert_eq!(plan.ranges[0].tail_copy, 32_768 * kv_rb - (1 << 20) - 3 * PAGE);
+        assert_eq!((src_odd + plan.ranges[0].head_copy as u64) % PAGE as u64, 0);
+        assert_eq!((dst_odd + plan.ranges[0].head_copy as u64) % PAGE as u64, 0);
+        // Phase-mismatched qsa_pool falls back cleanly to copy-only.
+        assert_eq!(plan.ranges[1].head_copy, 0);
+        assert_eq!(plan.ranges[1].shared_len, 0);
+        assert_eq!(plan.ranges[1].tail_copy, (32_768 / 16) * 256);
+    }
+
+    #[test]
+    fn lazy_vmm_max_pos_aligns_odd_headroom_for_zero_copy_aliasing() {
+        // --max-seq-len 262144 passes max_pos=262145 (+1 headroom); q8 (272 B) + QSA (256 B)
+        // aligns to 327680 so slot_stride % 2 MiB == 0 for both K/V and QSA-key planes.
+        assert_eq!(lazy_vmm_aligned_max_pos(262_145, 272, 256), 327_680);
+        assert_eq!(lazy_vmm_aligned_max_pos(131_073, 272, 256), 196_608);
+        assert_eq!(lazy_vmm_aligned_max_pos(262_145, 144, 256), 327_680);
+        assert_eq!(lazy_vmm_aligned_max_pos(262_145, 512, 256), 270_336);
+        // Near MAX_PACKED_POS where rounding up would overflow 20-bit packings: stays packable.
+        assert_eq!(lazy_vmm_aligned_max_pos(1_048_575, 272, 256), 1_048_575);
     }
 }

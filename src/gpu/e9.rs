@@ -79,14 +79,18 @@ pub(super) fn e11_raw_kernels() -> Option<&'static E11RawKernels> {
         for name in ["gemm_moe_mma_fp4_fold_pdl", "gemm_moe_mma_fp4_fold", "gemm_moe_mma_fp4_fold_u4",
                      "gemm_moe_mma_fp4_fold_x2", "gemm_moe_mma_fp4_fold_rast",
                      "gemm_moe_mma_fp4_fold_lb5", "gemm_moe_mma_fp4_fold_lb4",
-                     "tfq5_moe_build_tiles_b", "tfq5_moe_gu_part_b", "tfq5_moe_gu_epilogue_b",
-                     "tfq5_moe_down_b", "tfq5_moe_combine_bf16_b",
+                     "tfq5_moe_build_tiles_b", "tfq5_tier_doorbell_b", "tfq5_tier_down_wait_b", "tfq5_tier_prefetch_b",
+                     "tfq5_tier_doorbell_cpu_b", "tfq5_tier_cpu_add_bf16_b", "tfq5_moe_prep_gu_fp16_b", "tfq5_moe_gu_part_b", "tfq5_moe_gu_part_pre_b",
+                     "tfq5_moe_gu_epilogue_b", "tfq5_moe_down_b", "tfq5_moe_down_part_b", "tfq5_moe_down_epilogue_b", "tfq5_moe_down_m_b", "tfq5_moe_combine_bf16_b",
                      "tfq5_moe_build_tiles_bm64_b", "tfq5_moe_gu_wide_fp8_b",
                      "tfq5_moe_gu_epilogue_fp8_b", "tfq5_moe_down_wide_fp8_b",
                      "tfq5_moe_build_tiles_bm64_wt_b", "tfq5_moe_build_tiles_bm128_wt_b", "tfq5_moe_prep_gu_fp8_b",
                      "tfq5_moe_gu_swiglu_wide_fp8_b", "tfq5_moe_gu_swiglu_wide_fp8_bm128_b",
-                     "tfq5_moe_down_wide_fp8_bf16_b", "tfq5_moe_down_wide_fp8_bf16_m_b", "tfq5_moe_down_wide_fp8_bm128_bf16_b",
-                     "gdn_chunk_tc_v2_b"] {
+                     "tfq5_moe_down_wide_fp8_bf16_b", "tfq5_moe_down_wide_fp8_bf16_m_b", "tfq5_moe_down_wide_fp8_f32_m_b", "tfq5_moe_down_wide_fp8_det_m_b", "tfq5_f32_to_bf16_b", "tfq5_moe_down_wide_fp8_bm128_bf16_b",
+                     "tfq5_moe_prep_gu_fp4_b", "tfq5_moe_gu_swiglu_wide_fp4_b",
+                     "tfq5_moe_down_wide_fp4_b", "tfq5_moe_down_wide_fp4_bf16_b", "tfq5_moe_down_wide_fp4_bf16_m_b",
+                     "tfq5_moe_gu_swiglu_wide128_fp4_b", "tfq5_moe_down_wide128_fp4_bf16_b",
+                     "gdn_chunk_tc_v2_b", "gdn_chunk_tc_v2_vc64_b", "delta_step_tree_dfs_ro"] {
             let cname = std::ffi::CString::new(name).unwrap();
             let mut f: sys::CUfunction = std::ptr::null_mut();
             let r = unsafe { sys::cuModuleGetFunction(&mut f, module, cname.as_ptr()) };
@@ -99,12 +103,36 @@ pub(super) fn e11_raw_kernels() -> Option<&'static E11RawKernels> {
                             54272,
                         )
                     };
-                } else if name == "tfq5_moe_down_wide_fp8_bf16_m_b" {
+                } else if name == "tfq5_moe_gu_swiglu_wide128_fp4_b" {
+                    let _ = unsafe {
+                        sys::cuFuncSetAttribute(
+                            f,
+                            sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                            66560,
+                        )
+                    };
+                } else if name == "tfq5_moe_down_wide_fp8_bf16_m_b" || name == "tfq5_moe_down_wide_fp4_bf16_m_b" || name == "tfq5_moe_down_wide_fp8_f32_m_b" || name == "tfq5_moe_down_wide_fp8_det_m_b" {
                     let _ = unsafe {
                         sys::cuFuncSetAttribute(
                             f,
                             sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                             49152,
+                        )
+                    };
+                } else if name == "gdn_chunk_tc_v2_vc64_b" {
+                    let _ = unsafe {
+                        sys::cuFuncSetAttribute(
+                            f,
+                            sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                            48128,
+                        )
+                    };
+                } else if name == "delta_step_tree_dfs_ro" {
+                    let _ = unsafe {
+                        sys::cuFuncSetAttribute(
+                            f,
+                            sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                            53248,
                         )
                     };
                 }

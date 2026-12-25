@@ -1,6 +1,6 @@
 // gpu_flint/30_attn_kv.cuh — Flint 1.1 Hybrid Attention (HD=128, 32Q / 4KV GQA):
 //   - Fused QK RMSNorm + conditional NeoX RoPE (`skip_rope` on 14 full-attn layers) + KV cache write
-//   - Supports 3 KV cache formats (`kv_mode`: 0 = BF16, 1 = Lossless 12-bit BF12, 2 = Per-head FP8 E4M3)
+//   - Supports 4 KV cache formats (`kv_mode`: 0 = BF16, 1 = Lossless 12-bit BF12, 2 = Per-head FP8 E4M3, 3 = Block-16 inline NVFP4)
 //   - Learned per-head attention sinks (`softmax_offset[nq]`): exact online softmax initialization
 //     `(m = sink[h], l = 1.0f, acc = 0.0f)` with zero numerical overflow (`fa4-learned-sink-fix` equivalent)
 //   - Split-KV decode/verify (`M <= 16`, single-pass on 35 SWA layers, fixed-order split-merge on 14 full layers)
@@ -30,6 +30,22 @@ __device__ __forceinline__ float fl_kv_bf12_dec(uint32_t sm, uint32_t code, uint
     const uint32_t nz = -(uint32_t)(code != 0u);
     const uint32_t bits = ((((sm & 0x80u) << 24) | ((sm & 0x7Fu) << 16) | ((base_m1 + code) << 23)) & nz);
     return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ float fl_kv_e2m1_f(uint32_t c) {
+    uint32_t h2;
+    const uint16_t packed = (uint16_t)(c & 0xFu);
+    asm("{ .reg .b8 b0, b1; mov.b16 {b0, b1}, %1; cvt.rn.f16x2.e2m1x2 %0, b0; }"
+        : "=r"(h2) : "h"(packed));
+    return __half2float(*reinterpret_cast<const __half*>(&h2));
+}
+
+__device__ __forceinline__ uint8_t fl_kv_cvt_e2m1x2_canon(float lo, float hi) {
+    uint32_t b;
+    asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; cvt.u32.u8 %0, q; }"
+        : "=r"(b) : "f"(lo), "f"(hi));
+    b &= 0x77u | (((b & 0x77u) + 0x77u) & 0x88u);
+    return (uint8_t)b;
 }
 
 __device__ __forceinline__ void fl_kv_store_head128(
@@ -67,7 +83,7 @@ __device__ __forceinline__ void fl_kv_store_head128(
         dst[128 + lane]      = nib0;
         dst[128 + 32 + lane] = nib1;
         if (lane == 0) kv_meta[head_idx] = (uint8_t)base;
-    } else {
+    } else if (kv_mode == 2) {
         float amax = 0.f;
         #pragma unroll
         for (int i = 0; i < 4; ++i) amax = fmaxf(amax, fabsf(reg[i]));
@@ -80,6 +96,25 @@ __device__ __forceinline__ void fl_kv_store_head128(
             dst[i * 32 + lane] = fl_f32_to_e4m3(reg[i] * inv);
         }
         if (lane == 0) kv_f32[head_idx] = sc;
+    } else {
+        // kv_mode == 3: inline block-16 E2M1 + UE4M3 NVFP4 (72 B/head = 64 B nibbles + 8 B scales).
+        // For each i in 0..4, reg[i] is element (i * 32 + lane), so lanes 0..15 = block 2*i and lanes 16..31 = block 2*i+1.
+        uint8_t* dst = kv_u8 + head_idx * 72;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float amax = fabsf(reg[i]);
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 8));
+            const uint8_t sc = (amax > 0.f) ? fl_f32_to_e4m3(amax * (1.0f / 6.0f)) : (uint8_t)0;
+            const float s = fl_e4m3_to_f32(sc);
+            const float inv = (s > 0.f) ? (1.0f / s) : 0.f;
+            const float scaled = reg[i] * inv;
+            const float peer_scaled = __shfl_xor_sync(0xFFFFFFFFu, scaled, 1);
+            if ((lane & 1) == 0) dst[i * 16 + (lane >> 1)] = fl_kv_cvt_e2m1x2_canon(scaled, peer_scaled);
+            if ((lane & 15) == 0) dst[64 + i * 2 + (lane >> 4)] = sc;
+        }
     }
 }
 
@@ -104,11 +139,20 @@ __device__ __forceinline__ void fl_kv_load_head128(
         out[1] = fl_kv_bf12_dec(__ldg(src + 32 + lane), nib0 >> 4,   base_m1);
         out[2] = fl_kv_bf12_dec(__ldg(src + 64 + lane), nib1 & 0xFu, base_m1);
         out[3] = fl_kv_bf12_dec(__ldg(src + 96 + lane), nib1 >> 4,   base_m1);
-    } else {
+    } else if (kv_mode == 2) {
         const uint8_t* src = kv_u8 + head_idx * 128;
         const float sc = __ldg(kv_f32 + head_idx);
         #pragma unroll
         for (int i = 0; i < 4; ++i) out[i] = fl_e4m3_to_f32(__ldg(src + i * 32 + lane)) * sc;
+    } else {
+        const uint8_t* src = kv_u8 + head_idx * 72;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float sc = fl_e4m3_to_f32(__ldg(src + 64 + i * 2 + (lane >> 4)));
+            const uint32_t b = __ldg(src + i * 16 + (lane >> 1));
+            const uint32_t nib = (lane & 1) ? (b >> 4) : (b & 0xFu);
+            out[i] = fl_kv_e2m1_f(nib) * sc;
+        }
     }
 }
 
@@ -527,6 +571,18 @@ extern "C" __global__ __launch_bounds__(32) void flint_attn_prefill_exact(
     }
 }
 
+// Certunda (2612.12468): exact integer power-of-2 rescaling + fast base-2 exp for online softmax.
+__device__ __forceinline__ float fl_pow2_nonpos(float d) {
+    if (d <= -126.0f) return 0.0f;
+    const int k = __float2int_rn(d);
+    return __uint_as_float((unsigned)(127 + k) << 23);
+}
+__device__ __forceinline__ float fl_exp2_fast(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
 // =============================================================================
 // 4. Tiled Tensor-Core FlashAttention Prefill (`flint_attn_prefill_tc`, 14 full-attention layers!)
 //    Grid: `(nq, ceil(rows / 64), 1)`, Block: `128` (4 warps x 16 queries = 64 queries/CTA).
@@ -594,8 +650,13 @@ extern "C" __global__ __launch_bounds__(128) void flint_attn_prefill_tc(
     const int qpos_a   = (qa_glob < rows) ? row_pos[qa_glob] : -1;
     const int qpos_b   = (qb_glob < rows) ? row_pos[qb_glob] : -1;
 
-    float m_a = sink_val, m_b = sink_val;
-    float l_a = 1.0f,     l_b = 1.0f;
+    // Certunda (2612.12468): base-2 score scaling + integer ceiling running max initialized from sink.
+    const float scale_log2 = scale * 1.4426950408889634074f;
+    const float sink_log2  = sink_val * 1.4426950408889634074f;
+    const float m_init = (sink_log2 > -1e29f) ? ceilf(sink_log2) : -1e30f;
+    const float l_init = (sink_log2 > -1e29f) ? fl_exp2_fast(sink_log2 - m_init) : 0.f;
+    float m_a = m_init, m_b = m_init;
+    float l_a = l_init, l_b = l_init;
     float acc_o[16][4];
     #pragma unroll
     for (int d = 0; d < 16; ++d) {
@@ -650,15 +711,15 @@ extern "C" __global__ __launch_bounds__(128) void flint_attn_prefill_tc(
             const int c00 = p0 + 2 * tig, c01 = c00 + 1;
             const int c10 = p0 + 8 + 2 * tig, c11 = c10 + 1;
 
-            s0[0] = (qa_glob < rows && c00 >= min_a && c00 <= qpos_a) ? (s0[0] * scale) : -3.402823466e+38f;
-            s0[1] = (qa_glob < rows && c01 >= min_a && c01 <= qpos_a) ? (s0[1] * scale) : -3.402823466e+38f;
-            s1[0] = (qa_glob < rows && c10 >= min_a && c10 <= qpos_a) ? (s1[0] * scale) : -3.402823466e+38f;
-            s1[1] = (qa_glob < rows && c11 >= min_a && c11 <= qpos_a) ? (s1[1] * scale) : -3.402823466e+38f;
+            s0[0] = (qa_glob < rows && c00 >= min_a && c00 <= qpos_a) ? (s0[0] * scale_log2) : -3.402823466e+38f;
+            s0[1] = (qa_glob < rows && c01 >= min_a && c01 <= qpos_a) ? (s0[1] * scale_log2) : -3.402823466e+38f;
+            s1[0] = (qa_glob < rows && c10 >= min_a && c10 <= qpos_a) ? (s1[0] * scale_log2) : -3.402823466e+38f;
+            s1[1] = (qa_glob < rows && c11 >= min_a && c11 <= qpos_a) ? (s1[1] * scale_log2) : -3.402823466e+38f;
 
-            s0[2] = (qb_glob < rows && c00 >= min_b && c00 <= qpos_b) ? (s0[2] * scale) : -3.402823466e+38f;
-            s0[3] = (qb_glob < rows && c01 >= min_b && c01 <= qpos_b) ? (s0[3] * scale) : -3.402823466e+38f;
-            s1[2] = (qb_glob < rows && c10 >= min_b && c10 <= qpos_b) ? (s1[2] * scale) : -3.402823466e+38f;
-            s1[3] = (qb_glob < rows && c11 >= min_b && c11 <= qpos_b) ? (s1[3] * scale) : -3.402823466e+38f;
+            s0[2] = (qb_glob < rows && c00 >= min_b && c00 <= qpos_b) ? (s0[2] * scale_log2) : -3.402823466e+38f;
+            s0[3] = (qb_glob < rows && c01 >= min_b && c01 <= qpos_b) ? (s0[3] * scale_log2) : -3.402823466e+38f;
+            s1[2] = (qb_glob < rows && c10 >= min_b && c10 <= qpos_b) ? (s1[2] * scale_log2) : -3.402823466e+38f;
+            s1[3] = (qb_glob < rows && c11 >= min_b && c11 <= qpos_b) ? (s1[3] * scale_log2) : -3.402823466e+38f;
 
             float rmax_a = fmaxf(fmaxf(s0[0], s0[1]), fmaxf(s1[0], s1[1]));
             float rmax_b = fmaxf(fmaxf(s0[2], s0[3]), fmaxf(s1[2], s1[3]));
@@ -667,20 +728,21 @@ extern "C" __global__ __launch_bounds__(128) void flint_attn_prefill_tc(
                 rmax_a = fmaxf(rmax_a, __shfl_xor_sync(0xFFFFFFFFu, rmax_a, off));
                 rmax_b = fmaxf(rmax_b, __shfl_xor_sync(0xFFFFFFFFu, rmax_b, off));
             }
-            const float m_new_a = fmaxf(m_a, rmax_a);
-            const float m_new_b = fmaxf(m_b, rmax_b);
-            const float alpha_a = expf(__fsub_rn(m_a, m_new_a));
-            const float alpha_b = expf(__fsub_rn(m_b, m_new_b));
+            const bool any_a = rmax_a > -1e29f, any_b = rmax_b > -1e29f;
+            const float m_new_a = any_a ? fmaxf(m_a, ceilf(rmax_a)) : m_a;
+            const float m_new_b = any_b ? fmaxf(m_b, ceilf(rmax_b)) : m_b;
+            const float alpha_a = (any_a && m_a > -1e29f) ? fl_pow2_nonpos(__fsub_rn(m_a, m_new_a)) : (any_a ? 0.f : 1.f);
+            const float alpha_b = (any_b && m_b > -1e29f) ? fl_pow2_nonpos(__fsub_rn(m_b, m_new_b)) : (any_b ? 0.f : 1.f);
 
-            const float p00_a = (s0[0] > -1e37f) ? expf(__fsub_rn(s0[0], m_new_a)) : 0.f;
-            const float p01_a = (s0[1] > -1e37f) ? expf(__fsub_rn(s0[1], m_new_a)) : 0.f;
-            const float p10_a = (s1[0] > -1e37f) ? expf(__fsub_rn(s1[0], m_new_a)) : 0.f;
-            const float p11_a = (s1[1] > -1e37f) ? expf(__fsub_rn(s1[1], m_new_a)) : 0.f;
+            const float p00_a = (s0[0] > -1e37f) ? __bfloat162float(__float2bfloat16_rn(fl_exp2_fast(__fsub_rn(s0[0], m_new_a)))) : 0.f;
+            const float p01_a = (s0[1] > -1e37f) ? __bfloat162float(__float2bfloat16_rn(fl_exp2_fast(__fsub_rn(s0[1], m_new_a)))) : 0.f;
+            const float p10_a = (s1[0] > -1e37f) ? __bfloat162float(__float2bfloat16_rn(fl_exp2_fast(__fsub_rn(s1[0], m_new_a)))) : 0.f;
+            const float p11_a = (s1[1] > -1e37f) ? __bfloat162float(__float2bfloat16_rn(fl_exp2_fast(__fsub_rn(s1[1], m_new_a)))) : 0.f;
 
-            const float p00_b = (s0[2] > -1e37f) ? expf(__fsub_rn(s0[2], m_new_b)) : 0.f;
-            const float p01_b = (s0[3] > -1e37f) ? expf(__fsub_rn(s0[3], m_new_b)) : 0.f;
-            const float p10_b = (s1[2] > -1e37f) ? expf(__fsub_rn(s1[2], m_new_b)) : 0.f;
-            const float p11_b = (s1[3] > -1e37f) ? expf(__fsub_rn(s1[3], m_new_b)) : 0.f;
+            const float p00_b = (s0[2] > -1e37f) ? __bfloat162float(__float2bfloat16_rn(fl_exp2_fast(__fsub_rn(s0[2], m_new_b)))) : 0.f;
+            const float p01_b = (s0[3] > -1e37f) ? __bfloat162float(__float2bfloat16_rn(fl_exp2_fast(__fsub_rn(s0[3], m_new_b)))) : 0.f;
+            const float p10_b = (s1[2] > -1e37f) ? __bfloat162float(__float2bfloat16_rn(fl_exp2_fast(__fsub_rn(s1[2], m_new_b)))) : 0.f;
+            const float p11_b = (s1[3] > -1e37f) ? __bfloat162float(__float2bfloat16_rn(fl_exp2_fast(__fsub_rn(s1[3], m_new_b)))) : 0.f;
 
             float rsum_a = p00_a + p01_a + p10_a + p11_a;
             float rsum_b = p00_b + p01_b + p10_b + p11_b;

@@ -192,9 +192,23 @@ impl Costs {
         }).collect()
     }
 
-    /// Linear interpolation over measured row counts; beyond the ends, the nearest slope.
+    /// Linear interpolation over measured row counts; when `verify` only holds discrete CUDA-graph
+    /// bucket measurements (e.g. `{1, 4, 8, 16, 24}`), BudgetSpec (`arXiv:2612.17739`) snaps unmeasured
+    /// `rows` to its real executed graph bucket `G = dsv41_ceil_bucket(rows)` so free padding slots
+    /// inside a bucket are priced at 0 incremental verify cost.
     pub fn verify_ms(&self, rows: usize) -> Option<f64> {
         if let Some(v) = self.verify.get(&rows) { return Some(*v); }
+        let g = dsv41_ceil_bucket(rows);
+        if g > rows {
+            if let Some(&vg) = self.verify.get(&g) {
+                // Only snap to the ceiling bucket when the table is sparse (no interior non-bucket
+                // rows measured in `(prev_bucket..g)`), preserving exact linear interpolation on dense tables.
+                let dense_interior = self.verify.range(rows..g).next().is_some();
+                if !dense_interior && self.verify.range(..rows).next_back().map_or(true, |(&a, _)| dsv41_ceil_bucket(a) == a) {
+                    return Some(vg);
+                }
+            }
+        }
         let below = self.verify.range(..rows).next_back();
         let above = self.verify.range(rows..).next();
         match (below, above) {
@@ -267,10 +281,37 @@ pub fn prefix_survivals(hz: &[(f64, f64)], k: usize) -> Vec<f64> {
 /// Expected tokens of a k-draft round: `1 + S_1 + ... + S_k` (prefix survivals; see `prefix_survivals`).
 pub fn expected_tokens(hz: &[(f64, f64)], k: usize) -> f64 { 1.0 + prefix_survivals(hz, k).iter().sum::<f64>() }
 
+/// BudgetSpec (`arXiv:2612.17739`): discrete CUDA-graph / MMA-tile verify buckets for `dsv41`.
+#[inline]
+pub fn dsv41_ceil_bucket(rows: usize) -> usize {
+    const BUCKETS: [usize; 8] = [1, 2, 4, 8, 12, 16, 24, 32];
+    for &b in &BUCKETS {
+        if rows <= b {
+            return b;
+        }
+    }
+    rows
+}
+
 /// The landing chances of one lane's drafts: the prefix products of `sigmoid(z_i + offset)` (theirs: `survivals`).
 pub fn conf_chances(z: &[f32], offset: f64) -> Vec<f64> {
     let mut c = 1.0f64;
     z.iter().map(|&x| { c *= 1.0 / (1.0 + (-(x as f64 + offset)).exp()); c }).collect()
+}
+
+/// BudgetSpec (`arXiv:2612.17739`) per-depth calibrated landing chances (`F`-measurable: uses
+/// ONLY historical `cal_j` from prior completed rounds, never current-round drafts -> 100% lossless
+/// stopping rule at both `T = 0` and `T > 0`!).
+pub fn conf_chances_cal(z: &[f32], offset: f64, cal_at: impl Fn(usize) -> f64) -> Vec<f64> {
+    let mut c = 1.0f64;
+    z.iter()
+        .enumerate()
+        .map(|(i, &x)| {
+            let p = (1.0 / (1.0 + (-(x as f64 + offset)).exp())) * cal_at(i);
+            c *= p.clamp(0.0, 1.0);
+            c
+        })
+        .collect()
 }
 
 /// One `conf` decision (the receipt of a round).
@@ -382,7 +423,10 @@ impl Policy {
     pub fn choose_conf(&mut self, z: &[Vec<f32>], depth: usize) -> Option<Choice> {
         let lanes = z.len().max(1);
         let cmax = depth.min(MAX_K).min((self.max_rows / lanes).saturating_sub(1));
-        let ch: Vec<Vec<f64>> = z.iter().map(|v| conf_chances(&v[..depth.min(v.len())], self.conf_offset)).collect();
+        let ch: Vec<Vec<f64>> = z
+            .iter()
+            .map(|v| conf_chances_cal(&v[..depth.min(v.len())], self.conf_offset, |i| self.cal_budget(i)))
+            .collect();
         let o = self.overhead_ms(lanes);
         let mut te: Vec<(f64, f64)> = Vec::with_capacity(cmax + 1);
         for c in 0..=cmax {
@@ -437,7 +481,7 @@ impl Policy {
         let probs: Vec<Vec<f64>> = z.iter().enumerate().map(|(i, v)| {
             let h = held.get(i).copied().unwrap_or(depth).min(depth).min(v.len());
             if h < depth.min(v.len()) { capped += 1; }
-            conf_chances(&v[..h], 0.0)
+            conf_chances_cal(&v[..h], 0.0, |j| self.cal_budget(j))
         }).collect();
         let la = if self.stop == Stop::Lookahead { Some(LOOKAHEAD_M) } else { None };
         let a = super::alloc::allocate_with_lookahead(&probs, |d| self.price_total(lanes, d, depth), self.round_rows(lanes), la)?;
@@ -465,6 +509,14 @@ impl Policy {
         let (s, a) = self.conf_cal[i];
         let n = self.hz[i].1;
         if n >= MIN_OBS && s > 0.0 { (a / s).clamp(0.2, 5.0) } else { 1.0 }
+    }
+
+    /// BudgetSpec (`arXiv:2612.17739`) bounded per-depth calibration multiplier (`F`-measurable:
+    /// reads ONLY historical `conf_cal` & `hz` from prior rounds, 1.0 until `MIN_OBS` rounds observed).
+    fn cal_budget(&self, i: usize) -> f64 {
+        let (s, a) = self.conf_cal[i];
+        let n = self.hz[i].1;
+        if n >= MIN_OBS && s > 0.0 { (a / s).clamp(0.5, 1.35) } else { 1.0 }
     }
 
     /// Confidence-scheduled lengths: `sig[l][i]` = sigmoid(confidence) of lane l's draft i (the drafter ran all
@@ -1041,5 +1093,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn budgetspec_dsv41_per_depth_cal_and_bucket_snapping() {
+        assert_eq!(dsv41_ceil_bucket(1), 1);
+        assert_eq!(dsv41_ceil_bucket(3), 4);
+        assert_eq!(dsv41_ceil_bucket(5), 8);
+        assert_eq!(dsv41_ceil_bucket(9), 12);
+        assert_eq!(dsv41_ceil_bucket(17), 24);
+        // Sparse bucket-only verify table snaps unmeasured interior rows to the real executed bucket.
+        let mut c = Costs::default();
+        c.verify.insert(1, 16.0);
+        c.verify.insert(4, 20.0);
+        c.verify.insert(8, 24.0);
+        assert_eq!(c.verify_ms(3), Some(20.0));
+        assert_eq!(c.verify_ms(5), Some(24.0));
+        assert_eq!(c.verify_ms(7), Some(24.0));
+        // Overconfident deep slots (pred=0.90, obs=0.45 at depth 2+) tighten choose_conf via cal_budget(i).
+        let mut p = Policy::with_rule(Mode::Auto, false, Rule::Conf, costs());
+        p.overhead.insert(1, 0.0);
+        let z = vec![vec![2.2f32, 2.2, 2.2, 2.2, 2.2]];
+        let raw_ch = p.choose_conf(&z, 5).unwrap();
+        for _ in 0..20 {
+            p.record(5, 1);
+            p.record_conf(&[0.9, 0.9, 0.9, 0.9, 0.9], 1);
+        }
+        let cal_ch = p.choose_conf(&z, 5).unwrap();
+        assert!(
+            cal_ch.expected < raw_ch.expected,
+            "BudgetSpec per-depth cal_j must lower overconfident expected yield: {} vs {}",
+            cal_ch.expected,
+            raw_ch.expected
+        );
     }
 }

@@ -43,6 +43,7 @@ impl Exl3Scheduler {
         if self.df2.is_some() { return Some("df2"); }
         if self.reserve.is_some() { return Some("lane_reserve"); }
         if self.wp16_xcheck { return Some("wp16_xcheck"); }
+        if crate::numerics::numerics_bitwise() { return Some("numerics_bitwise"); }
         if self.model.pack_pf_unsupported().is_some() { return Some("model"); }
         None
     }

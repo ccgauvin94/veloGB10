@@ -1,11 +1,11 @@
 #!/bin/bash
-# VeloEngine TP node (each peer box). Run this on the peer and forget it.
+# veloGB10 TP node (each peer box). Run this on the peer and forget it.
 #
 # The node needs NO options and NO model directory: the head ships everything at sync
 # (model blobs to a content-addressed cache, the TP config, the MTP cost table, stop tokens).
 # It is a RESIDENT supervisor: one clean child process per head session, and it re-arms by
 # itself when the head goes away — you never restart it between runs. Kill the supervisor
-# (pkill -x velo_inference) to stop the node.
+# (pkill -x gb10_inference) to stop the node.
 #
 # Usage (v0.7.3: flags only — the old PORT=... environment overrides are GONE):
 #   ./run_tp_node.sh [--port 29500] [--rdma-dev DEV] [--dry-run] [--help]
@@ -16,12 +16,8 @@
 #   --help         this text
 set -euo pipefail
 SDIR="$(cd "$(dirname "$0")" && pwd)"
-# Binary name is velo_inference (v0.8.7+); gb10_inference is the pre-rename name,
-# still accepted so this launcher keeps working beside an older deploy.
-if [ -x "$SDIR/velo_inference" ]; then cd "$SDIR"; BIN="./velo_inference"          # deployed dir
-elif [ -x "$SDIR/gb10_inference" ]; then cd "$SDIR"; BIN="./gb10_inference"        # legacy deployed dir
-elif [ -x "$SDIR/../target/release/velo_inference" ]; then cd "$SDIR/.."; BIN="./target/release/velo_inference"   # repo root
-else cd "$SDIR/.."; BIN="./target/release/gb10_inference"; fi                     # legacy repo root
+if [ -x "$SDIR/gb10_inference" ]; then cd "$SDIR"; BIN="./gb10_inference"          # deployed dir
+else cd "$SDIR/.."; BIN="./target/release/gb10_inference"; fi                     # repo root
 [ -x "$BIN" ] || { echo "ERROR: no binary at $BIN (build or stage it first)" >&2; exit 1; }
 
 PORT=29500
@@ -51,5 +47,5 @@ if [ "$DRY_RUN" -eq 1 ]; then
   exit 0
 fi
 
-echo "=== VeloEngine TP NODE — resident on port $PORT (zero config; head ships everything) ==="
+echo "=== veloGB10 TP NODE — resident on port $PORT (zero config; head ships everything) ==="
 exec "$BIN" "${ARGS[@]}"

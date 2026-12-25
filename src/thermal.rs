@@ -137,6 +137,9 @@ pub fn start() -> bool {
     PEAK_DC.store(t0, Relaxed);
     ZONES.store(paths.len() as u32, Relaxed);
     let spawned = std::thread::Builder::new().name("thermal".into()).spawn(move || {
+        // Keep the 4 Hz thermal sampler on efficiency cores (non-proxy A725s on GB10) so periodic
+        // sysfs reads never wake an idle 3.9 GHz Cortex-X925 core.
+        crate::cpu_affinity::pin_little_background();
         // the median of the last three readings (750 ms): a single-sample zone glitch (seen on GB10: 93 C -> 76 C in one
         // second with nothing running) never pauses work; real heating persists across samples and passes
         let mut last = [t0; 3];

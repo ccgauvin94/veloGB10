@@ -19,12 +19,14 @@ __device__ __forceinline__ float d41_load_w(const void* w, unsigned fmt, int i) 
     return __bfloat162float(((const __nv_bfloat16*)w)[i]);
 }
 
-// fp32 -> e2m1 code (round to nearest EVEN code) of |v| <= 6; ties: .25->0 .75->1 1.25->1 1.75->2 2.5->2 3.5->4 5->4.
-// The sign bit is set only for a non-zero magnitude (the reference stores -0 as +0).
-__device__ __forceinline__ unsigned d41_e2m1_code(float v) {
-    const float a = fabsf(v);
-    unsigned m = (a > 0.25f) + (a >= 0.75f) + (a > 1.25f) + (a >= 1.75f) + (a > 2.5f) + (a >= 3.5f) + (a > 5.0f);
-    return m | ((v < 0.0f && m) ? 8u : 0u);
+// Two fp32 -> packed e2m1x2 byte via Blackwell sm_121a cvt.rn.satfinite.e2m1x2.f32 (ties to even,
+// saturating at +-6), canonicalizing -0.0 (0x8) to +0.0 (0x0) so reference bit tests match 100%.
+__device__ __forceinline__ unsigned char d41_cvt_e2m1x2_canon(float lo, float hi) {
+    unsigned b;
+    asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; cvt.u32.u8 %0, q; }"
+        : "=r"(b) : "f"(lo), "f"(hi));
+    b &= 0x77u | (((b & 0x77u) + 0x77u) & 0x88u);
+    return (unsigned char)b;
 }
 __device__ __forceinline__ float d41_clamp6(float v) { return fminf(fmaxf(v, -6.0f), 6.0f); }
 

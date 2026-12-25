@@ -34,6 +34,7 @@ pub mod exl3;
 pub mod native;
 pub mod partials;
 pub mod plain;
+pub mod tfq5;
 
 use crate::dsv41::census::classify::{split_of, Logical, Role, Split, TensorClass};
 use crate::dsv41::census::{Census, LinearFormat};
@@ -74,10 +75,12 @@ impl RowClass {
 
 /// Which backend holds a linear.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum BackendKind { Exl3, Native, Plain }
+pub enum BackendKind { Exl3, Native, Plain, Tfq5 }
 
 impl BackendKind {
-    pub fn name(self) -> &'static str { match self { BackendKind::Exl3 => "exl3", BackendKind::Native => "native", BackendKind::Plain => "plain" } }
+    pub fn name(self) -> &'static str {
+        match self { BackendKind::Exl3 => "exl3", BackendKind::Native => "native", BackendKind::Plain => "plain", BackendKind::Tfq5 => "tfq5" }
+    }
 }
 
 /// A raw device pointer (CUdeviceptr). The contract does not depend on cudarc's slice types.
@@ -152,6 +155,8 @@ pub struct MoeWeight {
     pub swiglu_limit: f32,
     /// [local expert][w1, w2, w3]
     pub experts: Vec<[DenseWeight; 3]>,
+    /// Variable-rate `Asym-TFQ5` (`VeloQ1`) routed-expert payload (present iff backend == `BackendKind::Tfq5`).
+    pub tfq5: Option<std::sync::Arc<tfq5::D41Tfq5Layer>>,
 }
 
 /// The routing of a call: ids i32 [rows, top_k] (global expert ids) and weights f32 [rows, top_k]
@@ -220,7 +225,7 @@ impl WeightPlan {
     /// `exl3 46703, plain 55` etc.
     pub fn summary(&self) -> String {
         let mut v: Vec<String> = Vec::new();
-        for b in [BackendKind::Exl3, BackendKind::Native, BackendKind::Plain] {
+        for b in [BackendKind::Exl3, BackendKind::Native, BackendKind::Plain, BackendKind::Tfq5] {
             let n = self.count(b);
             if n > 0 { v.push(format!("{} {n}", b.name())); }
         }
@@ -231,7 +236,7 @@ impl WeightPlan {
 /// The three stub backends (they state what they will hold; every op returns a clear error naming
 /// the leg that implements it).
 pub fn backends() -> Vec<Box<dyn Dsv41Weights>> {
-    vec![Box::new(exl3::Exl3Weights), Box::new(native::NativeWeights), Box::new(plain::PlainWeights)]
+    vec![Box::new(exl3::Exl3Weights), Box::new(native::NativeWeights), Box::new(plain::PlainWeights), Box::new(tfq5::Tfq5Weights)]
 }
 
 #[cfg(test)]
@@ -254,7 +259,8 @@ mod tests {
         let fmts = [LinearFormat::Exl3 { k: 3, mul1: true, suh: true, svh: true },
                     LinearFormat::Fp8Block { bo: 32, bi: 32, scale: "F8_E8M0".into() },
                     LinearFormat::Fp4 { block: 32, scale: "F8_E8M0".into(), scale2: false },
-                    LinearFormat::Plain("BF16".into())];
+                    LinearFormat::Plain("BF16".into()),
+                    LinearFormat::Tfq5 { min_rate: 3, max_rate: 8 }];
         let bs = backends();
         for f in &fmts {
             let holders: Vec<BackendKind> = bs.iter().filter(|b| b.holds(f)).map(|b| b.kind()).collect();

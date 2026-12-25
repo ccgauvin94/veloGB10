@@ -179,7 +179,7 @@ pub(super) fn pool(cx: &Cx, rng: &mut Rng, n: usize, tp: usize, k2: usize, top_k
         // slice-resident tensors with the logical (full) shape: the shard names the slice; logical inter stays 2304
         d[0].out = 2304; d[2].out = 2304; d[1].inn = 2304;
         d[0].shard = Shard::Out(0..nb * 128); d[2].shard = Shard::Out(0..nb * 128); d[1].shard = Shard::In(0..nb * 128); d }).collect();
-    let mw = MoeWeight { layer, n_experts: n, local: 0..n, top_k, dim: 5120, inter: 2304, swiglu_limit: 10.0, experts };
+    let mw = MoeWeight { layer, n_experts: n, local: 0..n, top_k, dim: 5120, inter: 2304, swiglu_limit: 10.0, experts, tfq5: None };
     Ok(Pool { lins, mw, tp, k2 })
 }
 

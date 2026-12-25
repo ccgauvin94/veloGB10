@@ -40,25 +40,57 @@ fn main() {
             gb10_inference::self_update::boot_check();
         }
     }
-    // Issue #33: a --model-dir that looks like a Hugging Face repo id (org/name, no path
-    // separators of its own) resolves to the newest LOCAL snapshot under the HF cache before
-    // any mode reads it. No network: an uncached id fails loudly here, naming the roots
-    // searched and the download command.
+    // Issue #33 (expanded v0.9.0): resolve any model/drafter/engram/classifier flag that looks
+    // like a Hugging Face repo id (org/name, when not already an existing local path) to the
+    // newest LOCAL snapshot under the HF cache before any mode reads it.
     let mut args: Vec<String> = args;
-    for i in 0..args.len().saturating_sub(1) {
-        if args[i] == "--model-dir" || (args[i].starts_with("--model-dir=") && false) {
-            let v = &args[i + 1];
-            if gb10_inference::hf_cache::looks_like_repo_id(v) {
-                match gb10_inference::hf_cache::resolve(v, None) {
+    const HF_DIR_FLAGS: &[&str] = &[
+        "--model-dir",
+        "--draft-dir",
+        "--engram-dir",
+        "--glm53-litetree-dir",
+        "--cognitive-classifier-dir",
+    ];
+    let mut idx = 1usize;
+    while idx < args.len() {
+        let mut split_eq: Option<(&'static str, String)> = None;
+        let mut next_val: Option<&'static str> = None;
+        for &fl in HF_DIR_FLAGS {
+            if args[idx] == fl && idx + 1 < args.len() {
+                next_val = Some(fl);
+                break;
+            }
+            if let Some(rest) = args[idx].strip_prefix(fl).and_then(|s| s.strip_prefix('=')) {
+                split_eq = Some((fl, rest.to_string()));
+                break;
+            }
+        }
+        if let Some(fl) = next_val {
+            let v = args[idx + 1].clone();
+            if !std::path::Path::new(&v).exists() && gb10_inference::hf_cache::looks_like_repo_id(&v) {
+                match gb10_inference::hf_cache::resolve(&v, None) {
                     Ok(p) => {
                         let ps = p.display().to_string();
-                        eprintln!("[hf] --model-dir {v} -> local snapshot {ps}");
-                        args[i + 1] = ps;
+                        eprintln!("[hf] {fl} {v} -> local snapshot {ps}");
+                        args[idx + 1] = ps;
                     }
                     Err(e) => { eprintln!("FATAL: {e}"); std::process::exit(2); }
                 }
             }
+            idx += 2;
+            continue;
         }
+        if let Some((fl, v)) = split_eq {
+            if !std::path::Path::new(&v).exists() && gb10_inference::hf_cache::looks_like_repo_id(&v) {
+                match gb10_inference::hf_cache::resolve(&v, None) {
+                    Ok(p) => {
+                        args[idx] = format!("{fl}={}", p.display());
+                    }
+                    Err(_) => {} // handled cleanly below or left for parse_cli error reporting
+                }
+            }
+        }
+        idx += 1;
     }
     // CLI-1 (AGENTS §7): every engine option is a command-line flag. An environment variable the
     // engine used to read is refused here, loudly, naming its flag; then the registry is filled
@@ -108,10 +140,16 @@ fn main() {
     // site below — a node is never given --df2-block by hand.)
     let df2_block_arg = parse_arg(&args, "--df2-block");
     if let Some(v) = df2_block_arg {
-        let b: usize = v.parse().unwrap_or_else(|_| {
-            panic!("--df2-block must be 8 or 16 (got '{v}')")
+        let is_family_df2_pack = parse_arg(&args, "--model-dir").map_or(false, |d| {
+            gb10_inference::nemochonk::serve::is_nemochonk_pack(d)
+                || gb10_inference::gemma4::serve::is_gemma4_pack(d)
         });
-        gb10_inference::dflash2::set_block(b).unwrap_or_else(|e| panic!("--df2-block: {e}"));
+        if !is_family_df2_pack {
+            let b: usize = v.parse().unwrap_or_else(|_| {
+                panic!("--df2-block must be 8 or 16 (got '{v}')")
+            });
+            gb10_inference::dflash2::set_block(b).unwrap_or_else(|e| panic!("--df2-block: {e}"));
+        }
     }
     // DWarp-v1 adaptive depth (`--df2-adapt`) + CUDA-graphed 2-branch Pivot-Tree (`--df2-tree-adapt`):
     // Live-benchmarked across TP=1/4/8 (`T=1.0` & `T=0.0`), both strictly beat static verify width
@@ -150,10 +188,10 @@ fn main() {
     if is_dwarp_head
         && df2_block_arg.is_none()
         && gb10_inference::dflash2::dwarp_adapt_enabled()
-        && is_multi_tp
+        && (is_multi_tp || gb10_inference::gpu::is_high_sm_gpu())
     {
         gb10_inference::dflash2::set_block(16)
-            .unwrap_or_else(|e| panic!("dwarp-v1 multi-tp adapt block 16: {e}"));
+            .unwrap_or_else(|e| panic!("dwarp-v1 auto block 16: {e}"));
     }
     let edit_arg = parse_arg(&args, "--df2-edit");
     if let Some(v) = edit_arg {
@@ -203,10 +241,16 @@ fn main() {
     // PR veloGB10#4 (memwatch): host-memory watchdog for the unified-memory box — a process
     // that EXITS under pressure frees everything; the kernel OOM path can hang the machine.
     // --mem-watchdog-gb=<floor> (default 5, 0 = off).
-    gb10_inference::memwatch::start();
-    // S-B14: the 1 Hz unified-memory timeline (--mem-trace=1) — starts at boot so the
-    // serve-prep sink window is fully covered by the trace, not just the phase probes.
-    gb10_inference::memwatch::trace_loop();
+    // Never start it inside the lightweight resident `--node` supervisor (no CUDA/UMA state):
+    // otherwise a child `--node --once` session pressing UMA causes the parent listener on
+    // `:29500` to exit as well.
+    let is_resident_node = is_node && !args.iter().any(|a| a == "--once");
+    if !is_resident_node {
+        gb10_inference::memwatch::start();
+        // S-B14: the 1 Hz unified-memory timeline (--mem-trace=1) — starts at boot so the
+        // serve-prep sink window is fully covered by the trace, not just the phase probes.
+        gb10_inference::memwatch::trace_loop();
+    }
 
     // ---- PLAN/TRIPWIRE_SPEC.md (P10 W2): the permanent host-side OOB / alloc tripwire --------
     // `--tripwire <off|observe|assert>` sets the posture; `--pool-census` turns on the per-alloc
@@ -313,6 +357,14 @@ fn main() {
     // Pure prefill timing (TTFT proxy) at a given sequence length. Profile with nsys for the kernel
     // breakdown. `--bench-prefill --model-dir <d> --seq-len N`.
     if args.iter().any(|a| a == "--bench-prefill") {
+        match gb10_inference::hy4::cli::try_dispatch(&args) {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => {
+                gb10_inference::boot_report::error(&format!("hy4 prefill bench failed: {e:#}"));
+                gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+            }
+        }
         run_bench_prefill(&args);
         return;
     }
@@ -320,7 +372,11 @@ fn main() {
     // PP-prefill (PLAN/14) two-box roles: layer-split pipeline prefill across 2 GB10s.
     if args.iter().any(|a| a == "--pp-node") {
         let dir = parse_arg(&args, "--model-dir").expect("--pp-node requires --model-dir");
-        gb10_inference::pp::pp_node(&dir).expect("pp-node");
+        if gb10_inference::nemochonk::pp::is_nemochonk_dir(std::path::Path::new(&dir)) {
+            gb10_inference::nemochonk::pp::pp_node(&dir).expect("nemochonk pp-node");
+        } else {
+            gb10_inference::pp::pp_node(&dir).expect("pp-node");
+        }
         return;
     }
     if args.iter().any(|a| a == "--pp-bench-prefill") {
@@ -335,7 +391,13 @@ fn main() {
             .unwrap_or_default();
         // split == 0 = "half", resolved INSIDE pp_bench_head after its model load — do NOT
         // pre-load here just to count layers (that delays the listener by a whole model load).
-        gb10_inference::pp::pp_bench_head(&dir, seq_len, reps, split, verify, &chunks).expect("pp-bench-head");
+        if gb10_inference::nemochonk::pp::is_nemochonk_dir(std::path::Path::new(&dir)) {
+            gb10_inference::nemochonk::pp::pp_bench_head(&dir, seq_len, reps, split, verify, &chunks)
+                .expect("nemochonk pp-bench-head");
+        } else {
+            gb10_inference::pp::pp_bench_head(&dir, seq_len, reps, split, verify, &chunks)
+                .expect("pp-bench-head");
+        }
         return;
     }
 
@@ -637,7 +699,8 @@ fn main() {
     }
     if args.iter().any(|a| a == "--probe-binv") {
         let dir = parse_arg(&args, "--model-dir").expect("--probe-binv requires --model-dir <DIR>");
-        let (gpu, _) = load_model_gpu(dir, None, 1);
+        let (mut gpu, _) = load_model_gpu(dir, None, 1);
+        gpu.unify_fp8_k32_inplace();
         if !gpu.probe_binv() { std::process::exit(1); }
         return;
     }
@@ -646,7 +709,8 @@ fn main() {
     if args.iter().any(|a| a == "--probe-dispatch") {
         let dir = parse_arg(&args, "--model-dir").expect("--probe-dispatch requires --model-dir <DIR>");
         gb10_inference::dispatch_assert::set_posture(gb10_inference::dispatch_assert::POSTURE_ASSERT);
-        let (gpu, _) = load_model_gpu(dir, None, 1);
+        let (mut gpu, _) = load_model_gpu(dir, None, 1);
+        gpu.unify_fp8_k32_inplace();
         if !gpu.probe_dispatch() { std::process::exit(1); }
         return;
     }
@@ -995,6 +1059,33 @@ fn main() {
         });
         return;
     }
+    // Phase 1 Tier-IO exit-gate probe: Dual-QoS O_DIRECT io_uring (Ring A + Ring B), mincore zero
+    // page-cache verification, SlackTier plans, and optional real .tffp5 XXH64 streaming check.
+    //   ./velo_inference --probe-tier-io [--tier-io-dir <NVMe dir>] [--tier-io-mb 512]
+    //                    [--tier-io-sec 3] [--model-dir <optional VeloQ1/VeloQ2 pack>]
+    if args.iter().any(|a| a == "--probe-tier-io") {
+        let mut pa = gb10_inference::tier_io::bench::ProbeTierIoArgs::default();
+        if let Some(d) = parse_arg(&args, "--tier-io-dir") {
+            pa.work_dir = std::path::PathBuf::from(d);
+        }
+        if let Some(mb) = parse_arg(&args, "--tier-io-mb").and_then(|v| v.parse::<usize>().ok()) {
+            pa.file_mb = mb;
+        }
+        if let Some(sec) = parse_arg(&args, "--tier-io-sec").and_then(|v| v.parse::<u64>().ok()) {
+            pa.duration_sec = sec;
+        }
+        if let Some(md) = parse_arg(&args, "--model-dir") {
+            pa.model_dir = Some(std::path::PathBuf::from(md));
+        }
+        if let Some(se) = parse_arg(&args, "--tier-io-experts").and_then(|v| v.parse::<usize>().ok()) {
+            pa.sample_experts = se;
+        }
+        gb10_inference::tier_io::bench::run_probe(&pa).unwrap_or_else(|e| {
+            eprintln!("TIER_IO_PROBE_FAIL: {e:#}");
+            std::process::exit(1);
+        });
+        return;
+    }
     // INKLING2 S6: the bundled drafter vs its CPU oracle, greedy speculative == plain, acceptance and speed (GPU, one box).
     //   ./gb10_inference --probe-inkling2-mtp --model-dir <stock pack> [--inkling2-mtp-tokens N] [--inkling2-mtp-oracle]
     //                    [--inkling2-mtp-dump DIR]
@@ -1096,10 +1187,36 @@ fn main() {
         }
         return;
     }
+    // HY4 probes & Hy4 --bench-mtp (--probe-hy4-cpu, --probe-hy4-pack, --probe-hy4-shard-plan, --probe-hy4-gpu, --hy4-gen-synth)
+    match gb10_inference::hy4::cli::try_dispatch(&args) {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(e) => {
+            gb10_inference::boot_report::error(&format!("hy4 cli failed: {e:#}"));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+        }
+    }
+    // GLM53 probes (--probe-glm53-cpu, --probe-glm53-pack, --probe-glm53-shard-plan)
+    match gb10_inference::glm53::cli::try_dispatch(&args) {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(e) => {
+            gb10_inference::boot_report::error(&format!("glm53 probe failed: {e:#}"));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+        }
+    }
     // FLINT probes (--probe-flint-pack, --probe-flint-binv, --probe-flint-xchain, --probe-flint-shard-plan, --probe-flint-tp-loopback)
     if let Some(res) = gb10_inference::flint::cli::try_dispatch(&args) {
         if let Err(e) = res {
             gb10_inference::boot_report::error(&format!("flint probe failed: {e:#}"));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+        }
+        return;
+    }
+    // MUSE_GLIMMER probes (--probe-muse-pack, --probe-muse-binv, --probe-muse-shard-plan, --probe-muse-tp-loopback, --probe-muse-vision, --probe-muse-df2)
+    if let Some(res) = gb10_inference::muse_glimmer::cli::try_dispatch(&args) {
+        if let Err(e) = res {
+            gb10_inference::boot_report::error(&format!("muse_glimmer probe failed: {e:#}"));
             gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
         }
         return;
@@ -2296,6 +2413,10 @@ fn main() {
     }
     if args.iter().any(|a| a == "--df2-quant-fidelity") {
         run_df2_quant_fidelity(&args);
+        return;
+    }
+    if args.iter().any(|a| a == "--df2-dump-calib") {
+        run_df2_dump_calib(&args);
         return;
     }
     if args.iter().any(|a| a == "--quantize") {

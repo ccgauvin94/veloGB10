@@ -937,7 +937,7 @@ pub fn probe_census(dir: &str) -> anyhow::Result<()> {
 pub const MUL1: u32 = 0x83DCD12D;
 pub const MUL1_K_INV_BITS: u16 = 0x1EEE;
 pub const MUL1_K_BIAS_BITS: u16 = 0xC931;
-/// MCG codebook multiplier (exllamav3 codebook.cuh `decode_3inst<1>` / `wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC`).
+/// MCG codebook multiplier (exllamav3 codebook.cuh `decode_3inst<1>` / GLM-5.3 / Kimi-K3.1).
 pub const MCG: u32 = 0xCBAC1FED;
 
 /// EXL3 trellis codebook family.
@@ -950,7 +950,14 @@ pub enum Codebook {
 }
 
 impl Codebook {
-    pub fn as_str(self) -> &'static str {
+    pub const fn kernel_id(self) -> i32 {
+        match self {
+            Codebook::Mcg => 1,
+            Codebook::Mul1 => 2,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
         match self {
             Codebook::Mul1 => "mul1",
             Codebook::Mcg => "mcg",

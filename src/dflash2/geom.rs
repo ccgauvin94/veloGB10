@@ -305,8 +305,12 @@ pub fn is_dwarp_v2_dir(dir: &str) -> bool {
     if ver != Some("qwen4-dwarp-v1") {
         return false;
     }
+    if v.get("dwarp_v2_trained").and_then(|x| x.as_bool()) == Some(true) {
+        return true;
+    }
     if let Some(src_sha) = v.get("df2_quant_source_sha256").and_then(|x| x.as_str()) {
-        return src_sha.eq_ignore_ascii_case(super::QWEN4_35B_DWARP_V2_SHA256);
+        return src_sha.eq_ignore_ascii_case(super::QWEN4_35B_DWARP_V2_SHA256)
+            || src_sha.eq_ignore_ascii_case(super::QWEN4_35B_DWARP_V2_VELOQ2_SHA256);
     }
     p.join("probe_result.json").exists()
 }

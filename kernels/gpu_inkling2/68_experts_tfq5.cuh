@@ -482,11 +482,110 @@ extern "C" __global__ __launch_bounds__(256) void ink2_tfq5_moe_prep_w13(
     }
 }
 
+__device__ __forceinline__ uint4 ink2_tfq5_ld_cs_u4(const uint4* p) {
+    uint4 v;
+    asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+
+// ST-MOE-056: 128-bit LDG.E.CS.128 coalesced half-block register staging + direct SMEM unpack
+// (0 warp shuffles, L2 evict-first streaming, 0-ULP bit-exact, 4B fallback for synthetic tests).
+template <int RATE_X2>
+struct Ink2Tfq5HalfReg { uint4 r0; };
+template <> struct Ink2Tfq5HalfReg<9>  { uint4 r0, r1; };
+template <> struct Ink2Tfq5HalfReg<10> { uint4 r0, r1; };
+
+template <int RATE_X2>
+__device__ __forceinline__ void ink2_tfq5_load_half_reg(
+        const uint32_t* __restrict__ g_src, uint32_t tid, Ink2Tfq5HalfReg<RATE_X2>& reg) {
+    constexpr uint32_t HALF_U4 = 32u * static_cast<uint32_t>(RATE_X2);
+    if ((reinterpret_cast<uintptr_t>(g_src) & 15u) == 0u) {
+        const uint4* s4 = reinterpret_cast<const uint4*>(g_src);
+        if constexpr (HALF_U4 <= 256u) {
+            if (tid < HALF_U4) reg.r0 = ink2_tfq5_ld_cs_u4(&s4[tid]);
+        } else {
+            reg.r0 = ink2_tfq5_ld_cs_u4(&s4[tid]);
+            if (tid + 256u < HALF_U4) reg.r1 = ink2_tfq5_ld_cs_u4(&s4[tid + 256u]);
+        }
+    } else {
+        auto ld4 = [&](uint32_t idx) -> uint4 {
+            const uint32_t* p = g_src + (idx << 2);
+            return make_uint4(ink2_tfq5_ld_cs_u32(p + 0u), ink2_tfq5_ld_cs_u32(p + 1u),
+                              ink2_tfq5_ld_cs_u32(p + 2u), ink2_tfq5_ld_cs_u32(p + 3u));
+        };
+        if constexpr (HALF_U4 <= 256u) {
+            if (tid < HALF_U4) reg.r0 = ld4(tid);
+        } else {
+            reg.r0 = ld4(tid);
+            if (tid + 256u < HALF_U4) reg.r1 = ld4(tid + 256u);
+        }
+    }
+}
+
+template <int RATE_X2>
+__device__ __forceinline__ void ink2_tfq5_store_half_smem(
+        uint32_t* __restrict__ sm_dst, uint32_t tid, const Ink2Tfq5HalfReg<RATE_X2>& reg) {
+    constexpr uint32_t HALF_U4 = 32u * static_cast<uint32_t>(RATE_X2);
+    uint4* d4 = reinterpret_cast<uint4*>(sm_dst);
+    if constexpr (HALF_U4 <= 256u) {
+        if (tid < HALF_U4) d4[tid] = reg.r0;
+    } else {
+        d4[tid] = reg.r0;
+        if (tid + 256u < HALF_U4) d4[tid + 256u] = reg.r1;
+    }
+}
+
+template <int RATE_X2>
+__device__ __forceinline__ void ink2_tfq5_unpack_fp16_smem(
+        const uint32_t* __restrict__ wp, const uint16_t* __restrict__ sm_lut,
+        const Ink2Tfq5LaneMeta<RATE_X2>& lm,
+        uint32_t& b0_lo, uint32_t& b1_lo, uint32_t& b0_hi, uint32_t& b1_hi) {
+    constexpr uint32_t R  = static_cast<uint32_t>(RATE_X2);
+    constexpr uint32_t KO = Ink2Tfq5LaneMeta<RATE_X2>::KO;
+    const uint32_t t0 = lm.widx_eq0 ? 0x00005A5Au : (lm.widx_le_nw ? wp[lm.src0] : 0u);
+    const uint32_t t1 = lm.widx1_le_nw ? wp[lm.src1] : 0u;
+    const uint32_t hi32 = __funnelshift_l(t1, t0, lm.off);
+    uint32_t lo32 = 0u;
+    if constexpr (Ink2Tfq5LaneMeta<RATE_X2>::NEEDS_LO) {
+        const uint32_t t2 = lm.widx2_le_nw ? wp[lm.src2] : 0u;
+        lo32 = __funnelshift_l(t2, t1, lm.off);
+    }
+    const uint32_t s0 = ink2_tfq5_ext16_c<48u - 0u * R>(hi32, lo32);
+    const uint32_t s1 = ink2_tfq5_ext16_c<48u - 0u * R - KO>(hi32, lo32);
+    const uint32_t s2 = ink2_tfq5_ext16_c<48u - 1u * R>(hi32, lo32);
+    const uint32_t s3 = ink2_tfq5_ext16_c<48u - 1u * R - KO>(hi32, lo32);
+    const uint32_t s4 = ink2_tfq5_ext16_c<48u - 2u * R>(hi32, lo32);
+    const uint32_t s5 = ink2_tfq5_ext16_c<48u - 2u * R - KO>(hi32, lo32);
+    const uint32_t s6 = ink2_tfq5_ext16_c<48u - 3u * R>(hi32, lo32);
+    const uint32_t s7 = ink2_tfq5_ext16_c<48u - 3u * R - KO>(hi32, lo32);
+    b0_lo = ink2_tfq5_pack_u16(sm_lut[(s0 * 0x61C88647u) >> 21], sm_lut[(s1 * 0x61C88647u) >> 21]);
+    b1_lo = ink2_tfq5_pack_u16(sm_lut[(s2 * 0x61C88647u) >> 21], sm_lut[(s3 * 0x61C88647u) >> 21]);
+    b0_hi = ink2_tfq5_pack_u16(sm_lut[(s4 * 0x61C88647u) >> 21], sm_lut[(s5 * 0x61C88647u) >> 21]);
+    b1_hi = ink2_tfq5_pack_u16(sm_lut[(s6 * 0x61C88647u) >> 21], sm_lut[(s7 * 0x61C88647u) >> 21]);
+}
+
+template <int RATE_X2>
+__device__ __forceinline__ void ink2_tfq5_mma_half_fp16_smem(
+        float (&blk_acc)[8], const uint32_t* __restrict__ W_sm,
+        const uint16_t* __restrict__ sm_lut, const __half* __restrict__ sm_a,
+        uint32_t kc_base, uint32_t warp, uint32_t lane, const Ink2Tfq5LaneMeta<RATE_X2>& lm) {
+    constexpr uint32_t TW = 4u * static_cast<uint32_t>(RATE_X2);
+    #pragma unroll
+    for (uint32_t t = 0u; t < 4u; ++t) {
+        const uint32_t* wp = W_sm + (8u * t + warp) * TW;
+        uint32_t b0_lo, b1_lo, b0_hi, b1_hi;
+        ink2_tfq5_unpack_fp16_smem<RATE_X2>(wp, sm_lut, lm, b0_lo, b1_lo, b0_hi, b1_hi);
+        ink2_tfq5_mma_f16_16x16x16(blk_acc, sm_a, kc_base + t * 16u, b0_lo, b1_lo, b0_hi, b1_hi, lane);
+    }
+}
+
 struct alignas(16) Ink2Tfq5DecSm {
-    uint16_t lut[2048];
-    float    a_scale[2][16];
-    int      pairs[16];
-    __half   a[2][16 * 136];
+    uint16_t    lut[2048];
+    float       a_scale[2][16];
+    int         pairs[16];
+    __half      a[2][16 * 136];
+    alignas(16) uint32_t w[2][32 * 40];
 };
 
 template <int RATE_X2>
@@ -510,8 +609,10 @@ __device__ __forceinline__ void ink2_tfq5_grouped_proj_persistent(
 
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     const uint32_t* W_rb = W_e + (size_t)br * nbc * (64ull * TW);
-    uint32_t pf0 = (nbc > 0) ? ink2_tfq5_load_w_cs<RATE_X2>(W_rb + (size_t)warp * TW, lane) : 0u;
-    uint32_t pf1 = (nbc > 0) ? ink2_tfq5_load_w_cs<RATE_X2>(W_rb + (size_t)(8u + warp) * TW, lane) : 0u;
+    Ink2Tfq5HalfReg<RATE_X2> hreg;
+    if (nbc > 0) {
+        ink2_tfq5_load_half_reg<RATE_X2>(W_rb, tid, hreg);
+    }
 
     const uint16_t* sc_row = sc_e + (size_t)br * nbc;
     for (int bc = 0; bc < nbc; ++bc) {
@@ -524,14 +625,25 @@ __device__ __forceinline__ void ink2_tfq5_grouped_proj_persistent(
             const uint2* s2 = reinterpret_cast<const uint2*>(x_rot + (size_t)pair * K + bc * 128);
             reinterpret_cast<uint2*>(sm_a + m * 136)[lane] = s2[lane];
         }
+        ink2_tfq5_store_half_smem<RATE_X2>(sm.w[0], tid, hreg);
         __syncthreads();
+
+        const uint32_t* W_blk = W_rb + (size_t)bc * (64ull * TW);
+        const uint32_t* W_nxt = (bc + 1 < nbc) ? (W_blk + (64ull * TW)) : nullptr;
+        ink2_tfq5_load_half_reg<RATE_X2>(W_blk + (size_t)(32u * TW), tid, hreg);
 
         const float s_lo = sm_sc[r_lo];
         const float s_hi = sm_sc[r_hi];
         float blk_acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-        const uint32_t* W_blk = W_rb + (size_t)bc * (64ull * TW);
-        const uint32_t* W_nxt = (bc + 1 < nbc) ? (W_blk + (64ull * TW)) : nullptr;
-        ink2_tfq5_mma_block_fp16<RATE_X2>(blk_acc, W_blk, sm.lut, sm_a, warp, lane, lm, pf0, pf1, W_nxt);
+        ink2_tfq5_mma_half_fp16_smem<RATE_X2>(blk_acc, sm.w[0], sm.lut, sm_a, 0u, warp, lane, lm);
+
+        ink2_tfq5_store_half_smem<RATE_X2>(sm.w[1], tid, hreg);
+        __syncthreads();
+        if (W_nxt != nullptr) {
+            ink2_tfq5_load_half_reg<RATE_X2>(W_nxt, tid, hreg);
+        }
+        ink2_tfq5_mma_half_fp16_smem<RATE_X2>(blk_acc, sm.w[1], sm.lut, sm_a, 64u, warp, lane, lm);
+
         const float fsc = __half2float(*reinterpret_cast<const __half*>(&sc_row[bc]));
         const float fl = __fmul_rn(fsc, s_lo);
         const float fh = __fmul_rn(fsc, s_hi);
@@ -1671,4 +1783,390 @@ extern "C" __global__ __launch_bounds__(256) void ink2_tfq5_moe_q1516_to_f32_zer
         (float)v.y * INV_Q1516,
         (float)v.z * INV_Q1516,
         (float)v.w * INV_Q1516);
+}
+
+
+// =============================================================================
+// Phase 3 Tiered MoE Expert Streaming — Mapped Host-Device Doorbell & Lookahead
+// =============================================================================
+// Layout MUST match `src/moe_tier/doorbell.rs::TierDoorbell` byte-for-byte.
+#define INK2_TIER_MAX_EXPERTS 1024u
+
+struct __align__(64) Ink2TierDoorbell {
+    // Cacheline 0 (bytes 0..64): GPU -> Host exact doorbell request header
+    unsigned long long req_seq;
+    unsigned long long gpu_seq;
+    unsigned int       layer_id;
+    unsigned int       n_req;
+    unsigned int       pad0[10];
+
+    // Cacheline 1 (bytes 64..128): Host -> GPU reply header
+    unsigned long long ack_seq;
+    unsigned int       n_patches;
+    unsigned int       abort_flag;
+    unsigned long long down_ack_seq;
+    unsigned int       pad1[10];
+
+    // Cacheline 2 (bytes 128..192): GPU -> Host fire-and-forget lookahead prefetch header
+    unsigned long long prefetch_seq;
+    unsigned long long gpu_pf_seq;
+    unsigned int       prefetch_layer_id;
+    unsigned int       n_prefetch;
+    unsigned int       pad2[10];
+
+    // Payloads (64-byte aligned, starting at byte 192)
+    unsigned int       req_experts[INK2_TIER_MAX_EXPERTS];
+    unsigned int       patch_eid[INK2_TIER_MAX_EXPERTS];
+    unsigned long long patch_gt[INK2_TIER_MAX_EXPERTS];
+    unsigned long long patch_up[INK2_TIER_MAX_EXPERTS];
+    unsigned long long patch_dn[INK2_TIER_MAX_EXPERTS];
+    unsigned int       prefetch_experts[INK2_TIER_MAX_EXPERTS];
+};
+
+__device__ __forceinline__ unsigned int ink2_ld_sys_u32(const unsigned int* p) {
+    unsigned int v;
+    asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+
+__device__ __forceinline__ unsigned long long ink2_ld_sys_u64(const unsigned long long* p) {
+    unsigned long long v;
+    asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+    return v;
+}
+
+__device__ __forceinline__ void ink2_st_sys_u32(unsigned int* p, unsigned int v) {
+    asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+}
+
+// 1-block (256-thread) CUDA-graph-safe paging doorbell launched immediately after
+// `ink2_tfq5_moe_plan_dec` and before `ink2_tfq5_moe_w13_grouped` on tiered Inkling-2 TFQ5 layers.
+extern "C" __global__ __launch_bounds__(256, 1) void ink2_tfq5_tier_doorbell(
+        Ink2TierDoorbell* __restrict__ db,
+        const int* __restrict__ tile_loc,
+        const int* __restrict__ ntiles,
+        unsigned long long* __restrict__ w1_word_offs,
+        unsigned long long* __restrict__ w3_word_offs,
+        unsigned long long* __restrict__ w2_word_offs,
+        unsigned int layer_id,
+        unsigned int e_local) {
+    INK2_PDL_ENTRY();
+    __shared__ unsigned int s_np;
+    const unsigned int tid = threadIdx.x;
+
+    if (tid == 0u) {
+        s_np = 0u;
+        const int nt = ntiles[0];
+        if (nt > 0) {
+            unsigned int u = 0u;
+            int prev = -1;
+            for (int i = 0; i < nt && u < INK2_TIER_MAX_EXPERTS; ++i) {
+                const int e = tile_loc[i];
+                if (e >= 0 && (unsigned int)e < e_local && e != prev) {
+                    ink2_st_sys_u32(&db->req_experts[u], (unsigned int)e);
+                    u += 1u;
+                    prev = e;
+                }
+            }
+            if (u > 0u) {
+                ink2_st_sys_u32(&db->layer_id, layer_id);
+                ink2_st_sys_u32(&db->n_req, u);
+                const unsigned long long next_seq = db->gpu_seq + 1ull;
+                db->gpu_seq = next_seq;
+                asm volatile("st.release.sys.global.u64 [%0], %1;"
+                             :: "l"(&db->req_seq), "l"(next_seq) : "memory");
+
+                for (;;) {
+                    unsigned long long ack = 0ull;
+                    asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
+                                 : "=l"(ack) : "l"(&db->ack_seq) : "memory");
+                    if (ack >= next_seq) break;
+                    unsigned int ab = 0u;
+                    asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
+                                 : "=r"(ab) : "l"(&db->abort_flag) : "memory");
+                    if (ab != 0u) break;
+                    __nanosleep(64);
+                }
+
+                unsigned int np = ink2_ld_sys_u32(&db->n_patches);
+                if (np > INK2_TIER_MAX_EXPERTS) np = INK2_TIER_MAX_EXPERTS;
+                s_np = np;
+            }
+        }
+    }
+    __syncthreads();
+
+    const unsigned int np = s_np;
+    if (np == 0u) return;
+
+    for (unsigned int i = tid; i < np; i += 256u) {
+        const unsigned int e = ink2_ld_sys_u32(&db->patch_eid[i]);
+        if (e < e_local) {
+            w1_word_offs[e] = ink2_ld_sys_u64(&db->patch_gt[i]);
+            w3_word_offs[e] = ink2_ld_sys_u64(&db->patch_up[i]);
+            w2_word_offs[e] = ink2_ld_sys_u64(&db->patch_dn[i]);
+        }
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        __threadfence();
+    }
+}
+
+// Phase 4 MoEpic vertical-split barrier launched right before W2 when `split=on`.
+extern "C" __global__ __launch_bounds__(32, 1) void ink2_tfq5_tier_down_wait(
+        Ink2TierDoorbell* __restrict__ db) {
+    INK2_PDL_ENTRY();
+    if (threadIdx.x == 0u) {
+        const unsigned long long target = db->gpu_seq;
+        for (;;) {
+            unsigned long long ack = 0ull;
+            asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
+                         : "=l"(ack) : "l"(&db->down_ack_seq) : "memory");
+            if (ack >= target) break;
+            unsigned int ab = 0u;
+            asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
+                         : "=r"(ab) : "l"(&db->abort_flag) : "memory");
+            if (ab != 0u) break;
+            __nanosleep(64);
+        }
+        __threadfence();
+    }
+}
+
+// 1-block (256-thread) fire-and-forget pre-attention lookahead prefetch doorbell for Inkling-2.
+extern "C" __global__ __launch_bounds__(256, 1) void ink2_tfq5_tier_prefetch(
+        Ink2TierDoorbell* __restrict__ db,
+        const int* __restrict__ ids,
+        int total_pairs,
+        unsigned int layer_id,
+        int e_base,
+        unsigned int e_local) {
+    INK2_PDL_ENTRY();
+    __shared__ unsigned int s_seen[INK2_TIER_MAX_EXPERTS / 32u];
+    const unsigned int tid = threadIdx.x;
+    if (tid < (INK2_TIER_MAX_EXPERTS / 32u)) {
+        s_seen[tid] = 0u;
+    }
+    __syncthreads();
+
+    const unsigned int cap = (e_local <= INK2_TIER_MAX_EXPERTS) ? e_local : INK2_TIER_MAX_EXPERTS;
+    for (int i = (int)tid; i < total_pairs; i += 256) {
+        const int loc = ids[i] - e_base;
+        if (loc >= 0 && (unsigned int)loc < cap) {
+            atomicOr(&s_seen[(unsigned int)loc >> 5], 1u << ((unsigned int)loc & 31u));
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        unsigned int u = 0u;
+        const unsigned int nwords = (cap + 31u) >> 5;
+        for (unsigned int w = 0u; w < nwords && u < INK2_TIER_MAX_EXPERTS; ++w) {
+            unsigned int mask = s_seen[w];
+            while (mask != 0u && u < INK2_TIER_MAX_EXPERTS) {
+                const unsigned int b = (unsigned int)(__ffs(mask) - 1);
+                mask &= (mask - 1u);
+                ink2_st_sys_u32(&db->prefetch_experts[u], (w << 5) | b);
+                u += 1u;
+            }
+        }
+        if (u > 0u) {
+            ink2_st_sys_u32(&db->prefetch_layer_id, layer_id);
+            ink2_st_sys_u32(&db->n_prefetch, u);
+            const unsigned long long next_pf = db->gpu_pf_seq + 1ull;
+            db->gpu_pf_seq = next_pf;
+            asm volatile("st.release.sys.global.u64 [%0], %1;"
+                         :: "l"(&db->prefetch_seq), "l"(next_pf) : "memory");
+        }
+    }
+}
+
+// ---- Phase 4 Discrete Live AVX-512/AVX2 Cold-Expert CPU Co-Execution -------
+// ABI MUST match `src/moe_tier/cpu_cold.rs::CpuColdBuf` byte-for-byte!
+struct alignas(64) Ink2CpuColdBuf {
+    unsigned int x_dtype;
+    unsigned int m_tokens;
+    unsigned int hidden;
+    unsigned int top_k;
+    int e0;
+    int e1;
+    unsigned int act_kind;
+    unsigned int _pad0a;
+    float act_p0;
+    float act_p1;
+    unsigned int _pad0b[6];
+
+    unsigned long long cpu_done_seq;
+    unsigned int cpu_n_skip;
+    unsigned int cpu_abort;
+    unsigned int _pad1[12];
+
+    int top_ids[32];
+    float top_wts[32];
+    unsigned int cpu_skip_eids[32];
+    unsigned int x_raw[2 * 8192];
+    float y_f32[2 * 8192];
+};
+
+// Runs BEFORE `ink2_tfq5_moe_plan_dec` when `m <= 2` on discrete RTX + DDR5 hosts with
+// `cold-cpu` active: copies `x[m, H]` + `(ids, wts)` into mapped host memory, rings `TierDoorbell`
+// with `TIER_LAYER_FLAG_CPU_COLD`, patches `w1/w3/w2_word_offs`, and masks CPU-assigned experts
+// to `-1` in `ids` so the unmodified GPU MoE pipeline runs concurrently with CPU AVX-512 workers!
+extern "C" __global__ __launch_bounds__(256, 1) void ink2_tfq5_tier_doorbell_cpu(
+        Ink2TierDoorbell* __restrict__ db,
+        Ink2CpuColdBuf* __restrict__ cbuf,
+        const float* __restrict__ x_f32,
+        int* __restrict__ ids,
+        const float* __restrict__ wts,
+        unsigned long long* __restrict__ w1_word_offs,
+        unsigned long long* __restrict__ w3_word_offs,
+        unsigned long long* __restrict__ w2_word_offs,
+        unsigned int layer_id_flags,
+        int m_tokens,
+        int top_k,
+        int hidden,
+        int e0,
+        unsigned int e_local,
+        float beta,
+        float linear_beta) {
+    INK2_PDL_ENTRY();
+    __shared__ unsigned int s_np;
+    __shared__ unsigned int s_nskip;
+    __shared__ unsigned int s_skip[32];
+    const unsigned int tid = threadIdx.x;
+    const unsigned int total_x = (unsigned int)(m_tokens * hidden);
+    const unsigned int total_p = (unsigned int)(m_tokens * top_k);
+
+    for (unsigned int i = tid; i < total_x; i += 256u) {
+        ink2_st_sys_u32(&cbuf->x_raw[i], __float_as_uint(x_f32[i]));
+    }
+    if (tid < total_p && tid < 32u) {
+        ink2_st_sys_u32((unsigned int*)&cbuf->top_ids[tid], (unsigned int)ids[tid]);
+        ink2_st_sys_u32((unsigned int*)&cbuf->top_wts[tid], __float_as_uint(wts[tid]));
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        s_np = 0u;
+        s_nskip = 0u;
+        ink2_st_sys_u32(&cbuf->x_dtype, 0u);
+        ink2_st_sys_u32(&cbuf->m_tokens, (unsigned int)m_tokens);
+        ink2_st_sys_u32(&cbuf->hidden, (unsigned int)hidden);
+        ink2_st_sys_u32(&cbuf->top_k, (unsigned int)top_k);
+        ink2_st_sys_u32((unsigned int*)&cbuf->e0, (unsigned int)e0);
+        ink2_st_sys_u32((unsigned int*)&cbuf->e1, (unsigned int)(e0 + (int)e_local));
+        ink2_st_sys_u32(&cbuf->act_kind, 1u);
+        ink2_st_sys_u32((unsigned int*)&cbuf->act_p0, __float_as_uint(beta));
+        ink2_st_sys_u32((unsigned int*)&cbuf->act_p1, __float_as_uint(linear_beta));
+
+        unsigned int u = 0u;
+        for (unsigned int p = 0u; p < total_p && p < 32u; ++p) {
+            const int loc = ids[p] - e0;
+            if (loc >= 0 && (unsigned int)loc < e_local) {
+                bool dup = false;
+                for (unsigned int j = 0u; j < u; ++j) {
+                    if (s_skip[j] == (unsigned int)loc) { dup = true; break; }
+                }
+                if (!dup && u < 32u) {
+                    s_skip[u] = (unsigned int)loc;
+                    ink2_st_sys_u32(&db->req_experts[u], (unsigned int)loc);
+                    u += 1u;
+                }
+            }
+        }
+        if (u > 0u) {
+            ink2_st_sys_u32(&db->layer_id, layer_id_flags);
+            ink2_st_sys_u32(&db->n_req, u);
+            const unsigned long long next_seq = db->gpu_seq + 1ull;
+            db->gpu_seq = next_seq;
+            asm volatile("st.release.sys.global.u64 [%0], %1;"
+                         :: "l"(&db->req_seq), "l"(next_seq) : "memory");
+            for (;;) {
+                unsigned long long ack = 0ull;
+                asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
+                             : "=l"(ack) : "l"(&db->ack_seq) : "memory");
+                if (ack >= next_seq) break;
+                unsigned int ab = 0u;
+                asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
+                             : "=r"(ab) : "l"(&db->abort_flag) : "memory");
+                if (ab != 0u) break;
+                __nanosleep(64);
+            }
+            unsigned int np = ink2_ld_sys_u32(&db->n_patches);
+            if (np > INK2_TIER_MAX_EXPERTS) np = INK2_TIER_MAX_EXPERTS;
+            s_np = np;
+            unsigned int nsk = ink2_ld_sys_u32(&cbuf->cpu_n_skip);
+            if (nsk > 32u) nsk = 32u;
+            s_nskip = nsk;
+            for (unsigned int j = 0u; j < nsk; ++j) {
+                s_skip[j] = ink2_ld_sys_u32(&cbuf->cpu_skip_eids[j]);
+            }
+        } else {
+            ink2_st_sys_u32(&cbuf->cpu_n_skip, 0u);
+        }
+    }
+    __syncthreads();
+
+    const unsigned int np = s_np;
+    for (unsigned int i = tid; i < np; i += 256u) {
+        const unsigned int e = ink2_ld_sys_u32(&db->patch_eid[i]);
+        if (e < e_local) {
+            w1_word_offs[e] = ink2_ld_sys_u64(&db->patch_gt[i]);
+            w3_word_offs[e] = ink2_ld_sys_u64(&db->patch_up[i]);
+            w2_word_offs[e] = ink2_ld_sys_u64(&db->patch_dn[i]);
+        }
+    }
+    const unsigned int nsk = s_nskip;
+    if (nsk > 0u && tid < total_p && tid < 32u) {
+        const int loc = ids[tid] - e0;
+        if (loc >= 0) {
+            for (unsigned int j = 0u; j < nsk; ++j) {
+                if ((unsigned int)loc == s_skip[j]) {
+                    ids[tid] = -1;
+                    break;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        __threadfence();
+    }
+}
+
+// Epilogue launched right after `ink2_tfq5_moe_post_reduce`: exits in ~0.2 us when `cpu_n_skip==0`,
+// else waits for `cpu_done_seq` and accumulates CPU AVX-512 FP32 partial outputs into `out_f32`.
+extern "C" __global__ __launch_bounds__(256, 1) void ink2_tfq5_tier_cpu_add(
+        const Ink2TierDoorbell* __restrict__ db,
+        const Ink2CpuColdBuf* __restrict__ cbuf,
+        float* __restrict__ out_f32,
+        int total_elems) {
+    INK2_PDL_ENTRY();
+    __shared__ unsigned int s_active;
+    const unsigned int tid = threadIdx.x;
+    if (tid == 0u) {
+        const unsigned int nsk = ink2_ld_sys_u32(&cbuf->cpu_n_skip);
+        s_active = nsk;
+        if (nsk > 0u) {
+            const unsigned long long target = db->gpu_seq;
+            for (;;) {
+                unsigned long long done = 0ull;
+                asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
+                             : "=l"(done) : "l"(&cbuf->cpu_done_seq) : "memory");
+                if (done >= target) break;
+                unsigned int ab = 0u;
+                asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
+                             : "=r"(ab) : "l"(&cbuf->cpu_abort) : "memory");
+                if (ab != 0u) { s_active = 0u; break; }
+                __nanosleep(64);
+            }
+        }
+    }
+    __syncthreads();
+    if (s_active == 0u) return;
+    for (int i = (int)tid; i < total_elems; i += 256) {
+        const unsigned int bits = ink2_ld_sys_u32((const unsigned int*)&cbuf->y_f32[i]);
+        out_f32[i] = __fadd_rn(out_f32[i], __uint_as_float(bits));
+    }
 }

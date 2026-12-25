@@ -346,7 +346,7 @@ __device__ __forceinline__ void a3fg_flash_body(
     __syncwarp();
 
     const XqKv kc = xq_kv_make(kcvc, max_pos, hd, nkv, slot, kvh);
-    if (kc.fmt >= XQ_KV_Q8) {   // WP25 q8: this warp's q row into the cache's rotated basis
+    if (xq_kv_is_h32(kc.fmt)) {   // WP25 q8: this warp's q row into the cache's rotated basis
 #pragma unroll
         for (int i = 0; i < PL; i++) qf[r][lane + 32 * i] = xq_h32r(qf[r][lane + 32 * i], lane);
         __syncwarp();
@@ -374,6 +374,7 @@ __device__ __forceinline__ void a3fg_flash_body(
                 case XQ_KV_F16: a3fg_stage_v<XQ_KV_F16, HD, BT, BKV, KPAD, VEC == 2>(Ks, Vs, kc, jt, pbase, tid); break;
                 case XQ_KV_FP8: a3fg_stage_v<XQ_KV_FP8, HD, BT, BKV, KPAD, VEC == 2>(Ks, Vs, kc, jt, pbase, tid); break;
                 case XQ_KV_Q4K: a3fg_stage_v<XQ_KV_Q4K, HD, BT, BKV, KPAD, VEC == 2>(Ks, Vs, kc, jt, pbase, tid); break;
+                case XQ_KV_NVFP4: a3fg_stage_v<XQ_KV_NVFP4, HD, BT, BKV, KPAD, VEC == 2>(Ks, Vs, kc, jt, pbase, tid); break;
                 default:        a3fg_stage_v<XQ_KV_Q8, HD, BT, BKV, KPAD, VEC == 2>(Ks, Vs, kc, jt, pbase, tid); break;
             }
         } else {
@@ -550,7 +551,7 @@ extern "C" __global__ void xq_attn_pf_qstage(__half* __restrict__ qs, const __ha
     float q = qn[e];
     if (e < h2)        q = qn[e] * c[e] - qn[e + h2] * s[e];
     else if (e < rdim) { const int d = e - h2; q = qn[e] * c[d] + qn[d] * s[d]; }
-    if (xq_kv_fmt(mpf) >= XQ_KV_Q8) q = xq_h32r(q, lane);   // WP25 q8: into the cache's rotated basis
+    if (xq_kv_is_h32(xq_kv_fmt(mpf))) q = xq_h32r(q, lane);   // WP25 q8: into the cache's rotated basis
     qs[((long long)t * nh + head) * hd + e] = __float2half_rn(q);
 }
 
@@ -618,7 +619,19 @@ xq_attn_pf_tc256(float* __restrict__ of, const __half* __restrict__ qs, const fl
     #pragma unroll
     for (int j = 0; j < HD / 8; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;
     float m0 = -1e30f, m1 = -1e30f, l0 = 0.f, l1 = 0.f;
-    const float rsqrt_hd = rsqrtf((float)HD);
+    // Certunda (2612.12468): integer ceiling base-2 running max -> exact power-of-2 rescaling
+    // and tile-invariant FP16 P rounding before P*V.
+    const float rsqrt_hd_log2 = rsqrtf((float)HD) * 1.4426950408889634074f;
+    auto pow2_nonpos = [](float d) -> float {
+        if (d <= -126.0f) return 0.0f;
+        const int k = __float2int_rn(d);
+        return __uint_as_float((unsigned)(127 + k) << 23);
+    };
+    auto exp2_fast = [](float x) -> float {
+        float y;
+        asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+        return y;
+    };
 
     for (int s0 = 0; s0 <= kmax; s0 += XQ_PFTC_BC) {
         __syncthreads();                                   // the previous tile's readers are done
@@ -665,14 +678,14 @@ xq_attn_pf_tc256(float* __restrict__ of, const __half* __restrict__ qs, const fl
             }
         }
 
-        // ===== online softmax (attn_prefill_fa_b's guards) =====
+        // ===== online softmax (Certunda integer ceiling base-2 running max) =====
         const bool masked_tile = (s0 + XQ_PFTC_BC > pos0 + t0);
         float mx0 = -1e30f, mx1 = -1e30f;
         #pragma unroll
         for (int j = 0; j < 4; j++) {
             #pragma unroll
             for (int e = 0; e < 4; e++) {
-                float v = s[j][e] * rsqrt_hd;
+                float v = s[j][e] * rsqrt_hd_log2;
                 if (masked_tile) {
                     const int key = s0 + 8 * j + 2 * (lane & 3) + (e & 1);
                     if (key > (e < 2 ? qpos0 : qpos1)) v = -1e30f;
@@ -686,15 +699,17 @@ xq_attn_pf_tc256(float* __restrict__ of, const __half* __restrict__ qs, const fl
         mx1 = fmaxf(mx1, __shfl_xor_sync(~0u, mx1, 1));
         mx1 = fmaxf(mx1, __shfl_xor_sync(~0u, mx1, 2));
         const bool any0 = mx0 > -1e29f, any1 = mx1 > -1e29f;
-        const float mn0 = fmaxf(m0, mx0), mn1 = fmaxf(m1, mx1);
-        const float al0 = (any0 && m0 > -1e29f) ? __expf(m0 - mn0) : (any0 ? 0.f : 1.f);
-        const float al1 = (any1 && m1 > -1e29f) ? __expf(m1 - mn1) : (any1 ? 0.f : 1.f);
+        const float mn0 = any0 ? fmaxf(m0, ceilf(mx0)) : m0;
+        const float mn1 = any1 ? fmaxf(m1, ceilf(mx1)) : m1;
+        const float al0 = (any0 && m0 > -1e29f) ? pow2_nonpos(m0 - mn0) : (any0 ? 0.f : 1.f);
+        const float al1 = (any1 && m1 > -1e29f) ? pow2_nonpos(m1 - mn1) : (any1 ? 0.f : 1.f);
         float su0 = 0.f, su1 = 0.f;
         #pragma unroll
         for (int j = 0; j < 4; j++) {
             #pragma unroll
             for (int e = 0; e < 4; e++) {
-                const float p = (s[j][e] > -1e29f) ? __expf(s[j][e] - (e < 2 ? mn0 : mn1)) : 0.f;
+                const float p_raw = (s[j][e] > -1e29f) ? exp2_fast(s[j][e] - (e < 2 ? mn0 : mn1)) : 0.f;
+                const float p = __half2float(__float2half_rn(p_raw));
                 s[j][e] = p;
                 if (e < 2) su0 += p; else su1 += p;
             }
@@ -821,7 +836,18 @@ xq_attn_pf_tc256p(float* __restrict__ of, const __half* __restrict__ qs, const f
     #pragma unroll
     for (int j = 0; j < HD / 8; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;
     float m0 = -1e30f, m1 = -1e30f, l0 = 0.f, l1 = 0.f;
-    const float rsqrt_hd = rsqrtf((float)HD);
+    // Certunda (2612.12468): identical integer ceiling base-2 running max -> bitwise == xq_attn_pf_tc256.
+    const float rsqrt_hd_log2 = rsqrtf((float)HD) * 1.4426950408889634074f;
+    auto pow2_nonpos = [](float d) -> float {
+        if (d <= -126.0f) return 0.0f;
+        const int k = __float2int_rn(d);
+        return __uint_as_float((unsigned)(127 + k) << 23);
+    };
+    auto exp2_fast = [](float x) -> float {
+        float y;
+        asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+        return y;
+    };
 
     const int rb = (int)kc.rb;                             // host: rb % 16 == 0, rb <= 512
     const int nc16 = rb >> 4;
@@ -876,14 +902,14 @@ xq_attn_pf_tc256p(float* __restrict__ of, const __half* __restrict__ qs, const f
             }
         }
 
-        // ===== online softmax (attn_prefill_fa_b's guards) =====
+        // ===== online softmax (Certunda integer ceiling base-2 running max) =====
         const bool masked_tile = (s0 + XQ_PFTC_BC > pos0 + t0);
         float mx0 = -1e30f, mx1 = -1e30f;
         #pragma unroll
         for (int j = 0; j < 4; j++) {
             #pragma unroll
             for (int e = 0; e < 4; e++) {
-                float v = s[j][e] * rsqrt_hd;
+                float v = s[j][e] * rsqrt_hd_log2;
                 if (masked_tile) {
                     const int key = s0 + 8 * j + 2 * (lane & 3) + (e & 1);
                     if (key > (e < 2 ? qpos0 : qpos1)) v = -1e30f;
@@ -897,15 +923,17 @@ xq_attn_pf_tc256p(float* __restrict__ of, const __half* __restrict__ qs, const f
         mx1 = fmaxf(mx1, __shfl_xor_sync(~0u, mx1, 1));
         mx1 = fmaxf(mx1, __shfl_xor_sync(~0u, mx1, 2));
         const bool any0 = mx0 > -1e29f, any1 = mx1 > -1e29f;
-        const float mn0 = fmaxf(m0, mx0), mn1 = fmaxf(m1, mx1);
-        const float al0 = (any0 && m0 > -1e29f) ? __expf(m0 - mn0) : (any0 ? 0.f : 1.f);
-        const float al1 = (any1 && m1 > -1e29f) ? __expf(m1 - mn1) : (any1 ? 0.f : 1.f);
+        const float mn0 = any0 ? fmaxf(m0, ceilf(mx0)) : m0;
+        const float mn1 = any1 ? fmaxf(m1, ceilf(mx1)) : m1;
+        const float al0 = (any0 && m0 > -1e29f) ? pow2_nonpos(m0 - mn0) : (any0 ? 0.f : 1.f);
+        const float al1 = (any1 && m1 > -1e29f) ? pow2_nonpos(m1 - mn1) : (any1 ? 0.f : 1.f);
         float su0 = 0.f, su1 = 0.f;
         #pragma unroll
         for (int j = 0; j < 4; j++) {
             #pragma unroll
             for (int e = 0; e < 4; e++) {
-                const float p = (s[j][e] > -1e29f) ? __expf(s[j][e] - (e < 2 ? mn0 : mn1)) : 0.f;
+                const float p_raw = (s[j][e] > -1e29f) ? exp2_fast(s[j][e] - (e < 2 ? mn0 : mn1)) : 0.f;
+                const float p = __half2float(__float2half_rn(p_raw));
                 s[j][e] = p;
                 if (e < 2) su0 += p; else su1 += p;
             }

@@ -16,8 +16,25 @@ impl GpuModel {
                           state: &mut BatchGpuState, slot: usize, kv_stride: usize,
                           pos_start: usize, ckpt_slot: Option<usize>,
                           penalty: Option<VerifyPenalty>) -> (Vec<u32>, B) {
+        self.verify_forward_chain_impl(pool, tokens, state, slot, kv_stride, pos_start, ckpt_slot, penalty, false)
+    }
+
+    /// Zero-checkpoint read-only GDN chain verify (`gdn_ro = true` when `gdn_forest_replay_enabled()`):
+    /// skips writing `(N-1) * 60 MiB` `mid_s` checkpoints into `s_state`; caller commits accepted span
+    /// via `commit_or_append_gdn_forest` + `copy_gdn_conv_slot`.
+    pub fn verify_forward_ro(&self, pool: &mut Pool, tokens: &[u32],
+                             state: &mut BatchGpuState, slot: usize, kv_stride: usize,
+                             pos_start: usize, ckpt_slot: Option<usize>,
+                             penalty: Option<VerifyPenalty>) -> (Vec<u32>, B) {
+        self.verify_forward_chain_impl(pool, tokens, state, slot, kv_stride, pos_start, ckpt_slot, penalty, true)
+    }
+
+    fn verify_forward_chain_impl(&self, pool: &mut Pool, tokens: &[u32],
+                                 state: &mut BatchGpuState, slot: usize, kv_stride: usize,
+                                 pos_start: usize, ckpt_slot: Option<usize>,
+                                 penalty: Option<VerifyPenalty>, chain_ro: bool) -> (Vec<u32>, B) {
         let _f9x_vcall = if f9_xhash_active() { f9_x_new_call() } else { usize::MAX };
-        let r = self.verify_forward_topo(pool, tokens, state, slot, kv_stride, pos_start, ckpt_slot, penalty, None);
+        let r = self.verify_forward_topo_impl(pool, tokens, state, slot, kv_stride, pos_start, ckpt_slot, penalty, None, chain_ro);
         if f9_xhash_active() && tokens.len() <= 8 {
             let h = self.cfg.hidden_size;
             let n = tokens.len();
@@ -68,6 +85,15 @@ impl GpuModel {
                           state: &mut BatchGpuState, slot: usize, kv_stride: usize,
                           pos_start: usize, ckpt_slot: Option<usize>,
                           penalty: Option<VerifyPenalty>, topo: Option<&TreeTopo>) -> (Vec<u32>, B) {
+        self.verify_forward_topo_impl(pool, tokens, state, slot, kv_stride, pos_start, ckpt_slot, penalty, topo, false)
+    }
+
+    fn verify_forward_topo_impl(&self, pool: &mut Pool, tokens: &[u32],
+                          state: &mut BatchGpuState, slot: usize, kv_stride: usize,
+                          pos_start: usize, ckpt_slot: Option<usize>,
+                          penalty: Option<VerifyPenalty>, topo: Option<&TreeTopo>, chain_ro: bool) -> (Vec<u32>, B) {
+        let chain_ro = chain_ro && topo.is_none() && self.gdn_forest_replay_enabled();
+        let mode = if chain_ro { VERIFY_MODE_CHAIN_RO } else { 0usize };
         let nl = topo.and_then(|t| t.slot.as_ref()).map(|slots| {
             let mut seen = [false; MAX_VERIFY];
             let mut cnt = 0usize;
@@ -78,55 +104,53 @@ impl GpuModel {
             cnt.max(1)
         }).unwrap_or(1);
         self.set_verify_moe_budget(nl);
-        // E13: the CHAIN verify (topo == None) runs as a captured CUDA graph — the whole GPU side
-        // (params expansion, embed, layers, logits, penalty, argmax) is ONE launch. The graph is
-        // keyed by (width, ckpt_slot, has_penalty, state graph_epoch): all host-varying inputs
-        // (tokens, pos_start, slot) live in persistent device buffers rewritten per replay; max_pc
-        // is pinned to kv_stride (a launch BOUND, always correct over-estimated). The graph_epoch
-        // term ties the capture to the exact state it captured (its KV/GDN pointers are baked into
-        // the graph) — without it a fresh state per τ rep replays into freed memory (B8 blocker B).
-        // Trees, the stochastic verify, and --no-verify-graph keep the eager path. Escape hatch on
-        // purpose: a captured-verify bug would be invisible to every gate that only ever runs it —
-        // the first-line repro is --no-verify-graph=1.
-        // W2 (Phase 13): a captured verify graph encodes the kernel sequence from CAPTURE time —
-        // it has no JSON-schema mask launch in it, so replaying it would emit UNCONSTRAINED
-        // tokens while the FSM advanced underneath (observed in the first W2 boot). Whenever a
-        // mask is armed, take the eager path (which launches the mask before argmax/spec_verify).
         if topo.is_none() && self.verify_mask_ptrs().is_some() {
-            return self.verify_forward_topo_eager(pool, tokens, state, slot, kv_stride, pos_start,
-                                                  ckpt_slot, penalty, topo);
+            return self.verify_forward_topo_eager_mode(pool, tokens, state, slot, kv_stride, pos_start,
+                                                       ckpt_slot, penalty, topo, mode);
         }
         if topo.is_none() && crate::opts::var(crate::opt!("no-verify-graph")).is_err() && self.decode_graphs_supported() {
             let n = tokens.len();
-            let key = (n, 0usize, ckpt_slot.unwrap_or(usize::MAX), penalty.is_some(), state.graph_epoch);
+            let key = (n, mode, ckpt_slot.unwrap_or(usize::MAX), penalty.is_some(), state.graph_epoch);
             let have = self.verify_graphs.lock().unwrap().contains_key(&key);
             if have {
+                if chain_ro {
+                    self.sync_gdn_j_lens(state);
+                }
                 // host: params + tokens into the persistent buffers, replay, read preds, copy resid.
                 let params = [pos_start as i32, slot as i32, n as i32, self.cfg.conv_kernel as i32, 0i32];
                 let toks_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
-                unsafe {
-                    cudarc::driver::result::memcpy_htod_async(*self.verify_params.device_ptr() as cudarc::driver::sys::CUdeviceptr, &params, self.stream.stream).expect("htod verify params");
-                    cudarc::driver::result::memcpy_htod_async(*self.sc_tok.device_ptr() as cudarc::driver::sys::CUdeviceptr, &toks_i32[..], self.stream.stream).expect("htod verify tokens");
+                {
+                    let mut ring = self.dma_ring().lock();
+                    let mut up = ring.begin_upload(&self.stream);
+                    up.push_slice(*self.verify_params.device_ptr() as u64, &params).expect("dma verify params");
+                    up.push_slice(*self.sc_tok.device_ptr() as u64, &toks_i32[..]).expect("dma verify tokens");
+                    up.commit().expect("dma verify commit");
                 }
                 {
                     let graphs = self.verify_graphs.lock().unwrap();
                     graphs.get(&key).unwrap().launch();
                     VERIFY_GRAPH_REPLAYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                self.sync_stream();
-                let tids = self.dev.dtoh_sync_copy(&self.sc_tok).unwrap();
-                let preds: Vec<u32> = tids.into_iter().take(n).map(|x| x as u32).collect();
                 let mw = self.mtp_hidden_width();
                 let vout = pool.get_bf16(mw * n);
                 unsafe {
                     cudarc::driver::result::memcpy_dtod_async(*vout.device_ptr() as cudarc::driver::sys::CUdeviceptr,
                         *self.verify_resid.device_ptr() as cudarc::driver::sys::CUdeviceptr, mw * n * 2, self.stream.stream).expect("dtod verify resid");
                 }
+                let ticket = {
+                    let mut ring = self.dma_ring().lock();
+                    let mut rb = ring.begin_readback(&self.stream);
+                    rb.push_dev(*self.sc_tok.device_ptr() as u64, n * 4).expect("rb verify tok");
+                    rb.commit().expect("rb verify tok commit")
+                };
+                self.sync_stream();
+                let tids: Vec<i32> = self.dma_ring().lock().readback_vec(&ticket, 0);
+                let preds: Vec<u32> = tids.into_iter().map(|x| x as u32).collect();
                 return (preds, vout);
             }
             // First verify at this key: eager answer (warms the pool), then capture for next time.
-            let out = self.verify_forward_topo_eager(pool, tokens, state, slot, kv_stride, pos_start, ckpt_slot, penalty, topo);
-            if let Some(g) = self.capture_verify_graph(pool, state, slot, kv_stride, pos_start, n, 0, ckpt_slot, penalty) {
+            let out = self.verify_forward_topo_eager_mode(pool, tokens, state, slot, kv_stride, pos_start, ckpt_slot, penalty, topo, mode);
+            if let Some(g) = self.capture_verify_graph(pool, state, slot, kv_stride, pos_start, n, mode, ckpt_slot, penalty) {
                 {
                     let mut graphs = self.verify_graphs.lock().unwrap();
                     graphs.insert(key, g);
@@ -135,7 +159,7 @@ impl GpuModel {
             }
             return out;
         }
-        self.verify_forward_topo_eager(pool, tokens, state, slot, kv_stride, pos_start, ckpt_slot, penalty, topo)
+        self.verify_forward_topo_eager_mode(pool, tokens, state, slot, kv_stride, pos_start, ckpt_slot, penalty, topo, mode)
     }
 
     /// CUDA-graphed greedy 2-branch Pivot-Tree verify (`[anchor, A1..A_{a_len}, B1..B_{b_len}]`).
@@ -156,29 +180,42 @@ impl GpuModel {
             && self.decode_graphs_supported();
         let key = (n, a_len, ckpt_slot.unwrap_or(usize::MAX), penalty.is_some(), state.graph_epoch);
         if use_graph && self.verify_graphs.lock().unwrap().contains_key(&key) {
+            if self.gdn_forest_replay_enabled() {
+                self.sync_gdn_j_lens(state);
+            }
             let params = [pos_start as i32, slot as i32, n as i32, self.cfg.conv_kernel as i32, a_len as i32];
             let toks_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
-            unsafe {
-                cudarc::driver::result::memcpy_htod_async(*self.verify_params.device_ptr() as cudarc::driver::sys::CUdeviceptr, &params, self.stream.stream).expect("htod tree2 params");
-                cudarc::driver::result::memcpy_htod_async(*self.sc_tok.device_ptr() as cudarc::driver::sys::CUdeviceptr, &toks_i32[..], self.stream.stream).expect("htod tree2 tokens");
+            {
+                let mut ring = self.dma_ring().lock();
+                let mut up = ring.begin_upload(&self.stream);
+                up.push_slice(*self.verify_params.device_ptr() as u64, &params).expect("dma tree2 params");
+                up.push_slice(*self.sc_tok.device_ptr() as u64, &toks_i32[..]).expect("dma tree2 tokens");
+                up.commit().expect("dma tree2 commit");
             }
             {
                 let graphs = self.verify_graphs.lock().unwrap();
                 graphs.get(&key).unwrap().launch();
                 VERIFY_GRAPH_REPLAYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            self.sync_stream();
-            let tids = self.dev.dtoh_sync_copy(&self.sc_tok).unwrap();
-            let preds: Vec<u32> = tids.into_iter().take(n).map(|x| x as u32).collect();
             let mw = self.mtp_hidden_width();
             let vout = pool.get_bf16(mw * n);
             unsafe {
                 cudarc::driver::result::memcpy_dtod_async(*vout.device_ptr() as cudarc::driver::sys::CUdeviceptr,
                     *self.verify_resid.device_ptr() as cudarc::driver::sys::CUdeviceptr, mw * n * 2, self.stream.stream).expect("dtod tree2 resid");
             }
+            let ticket = {
+                let mut ring = self.dma_ring().lock();
+                let mut rb = ring.begin_readback(&self.stream);
+                rb.push_dev(*self.sc_tok.device_ptr() as u64, n * 4).expect("rb tree2 tok");
+                rb.commit().expect("rb tree2 tok commit")
+            };
+            self.sync_stream();
+            let tids: Vec<i32> = self.dma_ring().lock().readback_vec(&ticket, 0);
+            let preds: Vec<u32> = tids.into_iter().map(|x| x as u32).collect();
             return (preds, vout);
         }
-        let topo = self.topo_from_parent(&parent, pos_start);
+        let mut topo = self.topo_from_parent(&parent, pos_start);
+        topo.gdn_ro = self.gdn_forest_replay_enabled();
         let out = self.verify_forward_topo_eager(pool, tokens, state, slot, kv_stride, pos_start, ckpt_slot, penalty, Some(&topo));
         if use_graph {
             if let Some(g) = self.capture_verify_graph(pool, state, slot, kv_stride, pos_start, n, a_len, ckpt_slot, penalty) {
@@ -196,13 +233,20 @@ impl GpuModel {
                           state: &mut BatchGpuState, slot: usize, kv_stride: usize,
                           pos_start: usize, ckpt_slot: Option<usize>,
                           penalty: Option<VerifyPenalty>, topo: Option<&TreeTopo>) -> (Vec<u32>, B) {
+        self.verify_forward_topo_eager_mode(pool, tokens, state, slot, kv_stride, pos_start, ckpt_slot, penalty, topo, 0)
+    }
+
+    fn verify_forward_topo_eager_mode(&self, pool: &mut Pool, tokens: &[u32],
+                          state: &mut BatchGpuState, slot: usize, kv_stride: usize,
+                          pos_start: usize, ckpt_slot: Option<usize>,
+                          penalty: Option<VerifyPenalty>, topo: Option<&TreeTopo>, mode: usize) -> (Vec<u32>, B) {
         let cfg = &self.cfg;
         let vocab = cfg.vocab_size;
         let _h = cfg.hidden_size;
         let n = tokens.len();
 
         let allow_local = self.can_dist_vocab_tail(n, cfg.lm_head_fp32, self.verify_mask_ptrs().is_some());
-        let (logits, residual) = self.verify_forward_core_topo_int(pool, tokens, state, slot, kv_stride, pos_start, ckpt_slot, topo, true, false, allow_local, 0);
+        let (logits, residual) = self.verify_forward_core_topo_int(pool, tokens, state, slot, kv_stride, pos_start, ckpt_slot, topo, true, false, allow_local, mode);
 
         // Optional repetition/presence/frequency penalty (so MTP greedy lanes keep their penalty →
         // no repetition). All n verify positions share the lane's committed-history penalty.
@@ -290,6 +334,39 @@ impl GpuModel {
             flag: &self.in_verify,
             prev: self.in_verify.swap(true, std::sync::atomic::Ordering::Relaxed),
         };
+        // Multi-lane packed speculative verify (`nl >= 6 && n >= 16`) packs independent requests
+        // (never exercised by solo `--probe-binv` `nl == 1` or `--bench-lanes` `nl <= 5`): enable
+        // throughput-oriented `c=8..32` dispatch (throttled TFQ5 split-K -> unlocks SMEM-cached
+        // `tfq5_moe_down_m_b` on high-SM RTX GPUs + Tensor-Core BF16 router GEMM) while keeping
+        // solo `c=1`, `--probe-binv`, and `--bench-lanes` 0.0000000 bit-identical.
+        // CRITICAL: during CUDA-graph capture (`capture == true`), `topo` is `None` while
+        // `tree2_a_len` carries the exact forest mode (`VERIFY_MODE_FOREST[_RO/_UNIFORM_BASE+nl]`).
+        // Previously checking only `topo.slot` forced `packed_multi_lane = false` inside captured
+        // `c=8..32` forest graphs, freezing unthrottled `sk_n=4, sk_dn=2` and `gemm_bf16_vec_b`!
+        let packed_multi_lane = !crate::numerics::numerics_bitwise()
+            && tokens.len() >= 16
+            && (if let Some(slots) = topo.and_then(|t| t.slot.as_ref()) {
+                let mut seen = [false; MAX_VERIFY];
+                let mut distinct = 0usize;
+                let mut hit = false;
+                for &s in slots {
+                    let u = s as usize;
+                    if u < MAX_VERIFY && !seen[u] {
+                        seen[u] = true;
+                        distinct += 1;
+                        if distinct >= 6 { hit = true; break; }
+                    }
+                }
+                hit
+            } else if let Some(nl) = verify_mode_forest_lanes(tree2_a_len) {
+                nl >= 6
+            } else {
+                capture && is_verify_mode_forest(tree2_a_len) && tokens.len() >= 24
+            });
+        let _in_conc_guard = InVerifyGuard {
+            flag: &self.in_concurrent_decode,
+            prev: self.in_concurrent_decode.swap(packed_multi_lane, std::sync::atomic::Ordering::Relaxed),
+        };
         // A verify wider than MAX_VERIFY does not fail -- it QUIETLY FALLS OFF A CLIFF. `gemm_act`
         // dispatches batch > MAX_VERIFY to the PREFILL path, which (a) dequantizes every weight into
         // scratch on every single step, and (b) finishes on cuBLAS, which is NOT batch-invariant. So a
@@ -340,7 +417,10 @@ impl GpuModel {
         // [pos_start, slot, n, ck] there pre-replay); tokens are read from sc_tok; the backbone
         // hidden builds in the persistent verify_resid. Everything below is kernel-only.
         let capture = capture && topo.is_none();
-        let is_forest_cap = capture && tree2_a_len == VERIFY_MODE_FOREST;
+        let is_chain_ro = is_verify_mode_chain_ro(tree2_a_len);
+        let is_forest_cap = capture && is_verify_mode_forest(tree2_a_len);
+        let is_ragged_forest_cap = is_forest_cap && verify_mode_forest_lanes(tree2_a_len).is_none();
+        let is_tree2 = tree2_a_len > 0 && !is_verify_mode_forest(tree2_a_len) && !is_chain_ro;
         let chain_pos: Vec<i32> = (pos_start as i32..(pos_start + n) as i32).collect();
         let pos_i32: Vec<i32> = topo.map(|t| t.kv_pos.clone()).unwrap_or_else(|| chain_pos.clone());
         let rope_i32: Vec<i32> = topo.map(|t| t.rope.clone()).unwrap_or_else(|| chain_pos.clone());
@@ -353,8 +433,8 @@ impl GpuModel {
             // Wave 4A: Forest capture leaves `sc_*` untouched — host uploads all 7 per-column
             // topology arrays async pre-replay so ONE graph per width `n` serves arbitrary b=2..4!
             if !is_forest_cap {
-                let kname = if tree2_a_len > 0 { "verify_tree2_params_b" } else { "verify_chain_params_b" };
-                blaunch!(self, kname, (1u32,1,1), (32u32,1,1), 0,
+                let kname = if is_tree2 { "verify_tree2_params_b" } else { "verify_chain_params_b" };
+                blaunch!(self, kname, (1u32,1,1), (64u32,1,1), 0,
                     (*self.verify_params.device_ptr() as u64, *self.sc_pos.device_ptr() as u64,
                      *self.sc_rope.device_ptr() as u64, *self.sc_slot.device_ptr() as u64,
                      *self.sc_winsrc.device_ptr() as u64, *self.sc_parent.device_ptr() as u64,
@@ -376,7 +456,10 @@ impl GpuModel {
         // final conv window to its own slot — else a non-last lane's conv state goes stale after a full
         // accept (the s-state is handled per-lane by delta_step_prefill's commit; conv was the gap). A
         // single tree/chain is one segment (0, n): byte-identical to the old single call.
-        let lane_segs: Vec<(usize, usize)> = {
+        let lane_segs: Vec<(usize, usize)> = if let Some(nl) = is_forest_cap.then(|| verify_mode_forest_lanes(tree2_a_len)).flatten() {
+            let d = n / nl;
+            (0..nl).map(|k| (k * d, d)).collect()
+        } else {
             let raw_par: Vec<i32> = topo.map(|t| t.parent.clone())
                 .unwrap_or_else(|| (0..n as i32).map(|t| t - 1).collect());
             let mut segs = Vec::new();
@@ -461,7 +544,7 @@ impl GpuModel {
             self.sync_stream();
         }
         let inj: Option<S> = if q4 { Some(pool.get(hcn * n)) } else { None };
-        let residual = if capture { None } else { Some(self.embed_batch_resid(tokens)) };
+        let residual = if capture { None } else { Some(self.embed_batch_resid_vision_pooled(pool, tokens, None, 0)) };
         let res_ptr = if capture {
             let rp = *self.verify_resid.device_ptr() as u64;
             self.embed_gather_resid(pool, rp, *self.sc_tok.device_ptr() as u64, n);
@@ -479,6 +562,18 @@ impl GpuModel {
                 (d(&normed), res_ptr, d(&self.layers[0].input_ln), h as i32, n as i32, fbits(cfg.rms_eps)));
         }
         let mut hc_pend: Option<B> = None;
+        let mut gdn_idx: usize = 0;
+        let forest_ro_requested = if capture {
+            is_verify_mode_forest_ro(tree2_a_len)
+                || is_chain_ro
+                || (is_tree2 && self.gdn_forest_replay_enabled())
+        } else {
+            is_chain_ro || topo.map(|t| t.gdn_ro).unwrap_or(false)
+        };
+        if forest_ro_requested && !capture && self.gdn_forest_replay_enabled() {
+            self.sync_gdn_j_lens(state);
+        }
+        let hidraft_buf = self.ensure_hidraft_trunk(kv_stride, state.kv_slots);
         for (li, layer) in self.layers.iter().enumerate() {
             if q4 {
                 if let Some(ple) = &layer.ple {
@@ -525,6 +620,9 @@ impl GpuModel {
             // (K1-only + tp_reduce_resnorm_b) when they are single-barrier; the FFN site needs the
             // fused-residual config too (§4 — its unfused add_residual_b + rmsnorm_b chain has a
             // different rounding placement, so a fused run with the unfused config is not bit-equal).
+            // Phase 3 lookahead prefetch: 0-overhead no-op when resident; overlaps L's NVMe/L2
+            // expert reads with L's attention/GDN/QSA mixer (0-ULP exact, 0 graph recaptures).
+            self.moe_tier_prefetch_layer(pool, res_ptr, layer, n);
             let reduce_fuse = self.tp_reduce_fuse_on();
             let mixer = match layer.layer_type {
                 LayerType::LinearAttention => {
@@ -590,35 +688,85 @@ impl GpuModel {
                             qkv = Some(qkvb); z = Some(zb); b = Some(bb); a = Some(ab);
                         }
                     }
+                    let uniform_forest = !is_ragged_forest_cap
+                        && !lane_segs.is_empty()
+                        && (lane_segs.len() >= 2 || forest_ro_requested)
+                        && lane_segs.iter().enumerate().all(|(k, &(s, l))| l == lane_segs[0].1 && s == k * l)
+                        && lane_segs.len() * lane_segs[0].1 == n;
+                    let ragged_forest = !uniform_forest && (is_forest_cap || (topo.is_some() && lane_segs.len() > 1));
+                    let has_branch = is_tree2
+                        || is_verify_mode_tree_dfs_ro(tree2_a_len)
+                        || topo.map(|t| t.parent.iter().enumerate().any(|(c, &p)| c > 0 && p != c as i32 - 1 && p != -1)).unwrap_or(false);
+                    let use_tree_dfs_ro = lane_segs.len() == 1
+                        && has_branch
+                        && forest_ro_requested
+                        && gdn_mode == GdnStateMode::Fp32
+                        && self.gdn_forest_replay_enabled()
+                        && kd == 128
+                        && vd % GDN_C == 0
+                        && n <= 32;
+                    let use_forest_ro = !use_tree_dfs_ro
+                        && (uniform_forest || ragged_forest) && forest_ro_requested
+                        && gdn_mode == GdnStateMode::Fp32 && self.gdn_forest_replay_enabled();
+                    let cur_gdn_idx = gdn_idx;
+                    gdn_idx += 1;
                     // conv1d is a causal depthwise STENCIL, not a recurrence: out[t] reads in[t-3..t].
-                    // It is now fully parallel over (channel, position), which forced it out of place --
-                    // a thread reads inputs its neighbours are writing. So: convolve into a fresh buffer,
-                    // swap, and carry the final window back into `state` in a separate launch (the main
-                    // kernel reads `state` from every thread; writing it there would race).
-                    let mut convo = pool.get_bf16(conv_dim * n);
+                    // Under read-only forest or Light-First DFS tree verify, write directly to persistent
+                    // `replay.qkv_slab` (0 extra memory traffic, no pool alloc) so journal/commit replays it.
+                    let (convo_pool, convo_ptr): (Option<B>, u64) = if use_forest_ro || use_tree_dfs_ro {
+                        (None, self.gdn_forest_replay().qkv_layer_ptr(cur_gdn_idx))
+                    } else {
+                        let c = pool.get_bf16(conv_dim * n);
+                        let p = d(&c);
+                        (Some(c), p)
+                    };
                     // F0: the conv reads the qkv VIEW (in_stride = mtot) under the default, else the
-                    // packed qkv; the convolved rows always land in the fresh packed `convo`.
+                    // packed qkv; the convolved rows always land in `convo_ptr`.
                     let (conv_in_ptr, conv_in_stride): (u64, usize) = match &fused_qkv {
                         Some(f) => (d(f), mtot),
                         None => (d(qkv.as_ref().expect("qkv")), conv_dim),
                     };
                     blaunch!(self, "conv1d_prefill", grid(conv_dim * n), (256,1,1), 0,
-                        (d(&convo), conv_in_ptr, conv_ptr, d(&la.conv1d),
+                        (convo_ptr, conv_in_ptr, conv_ptr, d(&la.conv1d),
                          conv_dim as i32, ck as i32, n as i32, mid_conv_ptr, winsrc_ptr, slot_ids_ptr, conv_in_stride as i32));
                     // Per-lane conv-state carry: commit each lane's final window to ITS slot (see lane_segs).
-                    for &(seg_start, seg_len) in &lane_segs {
-                        let ws_carry = if topo.is_some() || tree2_a_len > 0 { winsrc_ptr } else { 0u64 };
-                        blaunch!(self, "conv1d_prefill_state", grid(conv_dim), (256,1,1), 0,
+                    // - Uniform forest: ONE launch with grid_y = num_lanes.
+                    // - Ragged forest (capture OR eager): ONE launch (`conv1d_prefill_state_forest`)
+                    //   with grid_y = n resolving lane tails on device from `sc_parent` — zero stale
+                    //   conv_state across dynamic ragged `(m_0..m_{p-1})` splits in captured graphs!
+                    if uniform_forest {
+                        let seg_len = lane_segs[0].1;
+                        let ws_carry = if topo.is_some() || is_tree2 || is_forest_cap { winsrc_ptr } else { 0u64 };
+                        blaunch!(self, "conv1d_prefill_state", (grid(conv_dim).0, lane_segs.len() as u32, 1), (256,1,1), 0,
                             (conv_ptr, conv_in_ptr, conv_dim as i32, ck as i32,
-                             (seg_start + seg_len - 1) as i32, seg_len as i32, slot_ids_ptr, conv_in_stride as i32, ws_carry));
+                             (seg_len - 1) as i32, seg_len as i32, slot_ids_ptr, conv_in_stride as i32, ws_carry));
+                    } else if ragged_forest {
+                        blaunch!(self, "conv1d_prefill_state_forest", (grid(conv_dim).0, n as u32, 1), (256,1,1), 0,
+                            (conv_ptr, conv_in_ptr, conv_dim as i32, ck as i32, n as i32,
+                             slot_ids_ptr, conv_in_stride as i32, winsrc_ptr, parent_ptr));
+                    } else {
+                        for &(seg_start, seg_len) in &lane_segs {
+                            let ws_carry = if topo.is_some() || is_tree2 || is_forest_cap { winsrc_ptr } else { 0u64 };
+                            blaunch!(self, "conv1d_prefill_state", grid(conv_dim), (256,1,1), 0,
+                                (conv_ptr, conv_in_ptr, conv_dim as i32, ck as i32,
+                                 (seg_start + seg_len - 1) as i32, seg_len as i32, slot_ids_ptr, conv_in_stride as i32, ws_carry));
+                        }
                     }
                     let core = pool.get_bf16(lin_nh * vd * n);
-                    let (gdn_k, gdn_c) = match gdn_mode {
-                        GdnStateMode::Fp32 => gdn_prefill_c(lin_nh, vd),
-                        GdnStateMode::Ruiz => ("delta_step_prefill_ruiz", 32usize),
-                        GdnStateMode::Q8Ef => ("delta_step_prefill_q8ef", 32usize),
+                    let (gdn_k, gdn_c) = if use_forest_ro {
+                        ("delta_step_prefill_ro", 32usize)
+                    } else {
+                        match gdn_mode {
+                            GdnStateMode::Fp32 => gdn_prefill_c(lin_nh, vd),
+                            GdnStateMode::Ruiz => ("delta_step_prefill_ruiz", 32usize),
+                            GdnStateMode::Q8Ef => ("delta_step_prefill_q8ef", 32usize),
+                        }
                     };
-                    let (nchunk, smem) = gdn_launch_c(kd, vd, gdn_c);
+                    let (nchunk, smem) = if gdn_k == "delta_step_prefill_ro" || gdn_k == "delta_step_prefill" {
+                        gdn_launch_reg(kd, vd)
+                    } else {
+                        gdn_launch_c(kd, vd, gdn_c)
+                    };
                     // b/a pointers: packed buffers, or the fused views pre-offset past [qkv|z] + h0.
                     // Split path: replicated-full b/a — offset to THIS rank's head band (bf16 rows).
                     let (b_ptr, a_ptr): (u64, u64) = match &fused_qkv {
@@ -629,16 +777,105 @@ impl GpuModel {
                     };
                     let ba_stride = if fused_qkv.is_some() { mtot } else { nh_src };
                     let stride_pack = ((conv_dim as u32) << 15) | (ba_stride as u32);
-                    blaunch!(self, gdn_k, ((lin_nh*nchunk) as u32,1,1), (kd as u32,1,1), smem,
-                        (d(&core), d(&convo), s_ptr, b_ptr, a_ptr, stride_pack as i32, (kd as i32) | ((vd as i32) << 16),
-                         d(&la.a_log), d(&la.dt_bias), (n as i32 & 0xFFFFFF) | ((self.eff_lin_k_heads() as i32 & 0xFF) << 24),
-                         mid_s_ptr, parent_ptr));
+                    let gdn_gy = if uniform_forest && !use_tree_dfs_ro {
+                        lane_segs.len() as u32
+                    } else if ragged_forest && !use_tree_dfs_ro {
+                        n as u32
+                    } else {
+                        1u32
+                    };
+                    if !use_forest_ro && !use_tree_dfs_ro {
+                        if let Some(cs) = ckpt_slot {
+                            assert!(cs + n <= state.s_state_slots + 1,
+                                "verify s_state ckpt band overflow: ckpt_slot {cs} + width {n} needs {} GDN s_state slots, \
+                                 state has {} (enable gdn_ro or allocate s_state verify checkpoints)",
+                                cs + n - 1, state.s_state_slots);
+                        }
+                    }
+                    let gdn_aux_ptr = if use_forest_ro || use_tree_dfs_ro {
+                        self.gdn_forest_replay().j_desc_ptr(cur_gdn_idx)
+                    } else {
+                        mid_s_ptr
+                    };
+                    if use_tree_dfs_ro {
+                        // Light-First DFS GDN tree verify: ZERO global `mid_s` DRAM traffic!
+                        let n_forks = if is_tree2 {
+                            1usize
+                        } else if is_verify_mode_tree_dfs_ro(tree2_a_len) {
+                            3usize
+                        } else if let Some(t) = topo {
+                            let mut kids = [0u8; MAX_VERIFY];
+                            for &p in &t.parent {
+                                if p >= 0 && (p as usize) < MAX_VERIFY {
+                                    kids[p as usize] = kids[p as usize].saturating_add(1);
+                                }
+                            }
+                            kids.iter().filter(|&&c| c >= 2).count()
+                        } else {
+                            2usize
+                        };
+                        let want_slots: usize = if n_forks <= 1 { 1 } else if n <= 13 { 2 } else { 3 };
+                        let nchunk_dfs = vd / GDN_C;
+                        let grid_x = (lin_nh * nchunk_dfs) as u32;
+                        let kd_vd_i32 = (kd as i32) | ((vd as i32) << 16);
+                        let raw_opt = if want_slots >= 3 {
+                            e11_raw_kernels().and_then(|rk| rk.by_name.get("delta_step_tree_dfs_ro").copied())
+                        } else {
+                            None
+                        };
+                        let nslots = if want_slots >= 3 && raw_opt.is_none() { 2 } else { want_slots };
+                        let smem_dfs = (2048 + nslots * 16384) as u32;
+                        let n_nkh_dfs = (n as i32 & 0xFFFF)
+                            | ((nslots as i32 & 0xFF) << 16)
+                            | ((self.eff_lin_k_heads() as i32 & 0xFF) << 24);
+                        if let Some(raw_fn) = raw_opt {
+                            let mut a0 = d(&core);
+                            let mut a1 = convo_ptr;
+                            let mut a2 = s_ptr;
+                            let mut a3 = b_ptr;
+                            let mut a4 = a_ptr;
+                            let mut a5 = stride_pack as i32;
+                            let mut a6 = kd_vd_i32;
+                            let mut a7 = d(&la.a_log);
+                            let mut a8 = d(&la.dt_bias);
+                            let mut a9 = n_nkh_dfs;
+                            let mut a10 = gdn_aux_ptr;
+                            let mut a11 = parent_ptr;
+                            let mut params: [*mut std::ffi::c_void; 12] = [
+                                &mut a0 as *mut _ as *mut _, &mut a1 as *mut _ as *mut _,
+                                &mut a2 as *mut _ as *mut _, &mut a3 as *mut _ as *mut _,
+                                &mut a4 as *mut _ as *mut _, &mut a5 as *mut _ as *mut _,
+                                &mut a6 as *mut _ as *mut _, &mut a7 as *mut _ as *mut _,
+                                &mut a8 as *mut _ as *mut _, &mut a9 as *mut _ as *mut _,
+                                &mut a10 as *mut _ as *mut _, &mut a11 as *mut _ as *mut _,
+                            ];
+                            let r = unsafe {
+                                cudarc::driver::sys::cuLaunchKernel(
+                                    raw_fn, grid_x, 1, 1, kd as u32, 1, 1, smem_dfs,
+                                    self.stream.stream, params.as_mut_ptr(), std::ptr::null_mut(),
+                                )
+                            };
+                            assert_eq!(r, cudarc::driver::sys::CUresult::CUDA_SUCCESS,
+                                "cuLaunchKernel(delta_step_tree_dfs_ro, nslots=3): {r:?}");
+                        } else {
+                            blaunch!(self, "delta_step_tree_dfs_ro", (grid_x, 1, 1), (kd as u32, 1, 1), smem_dfs,
+                                (d(&core), convo_ptr, s_ptr, b_ptr, a_ptr, stride_pack as i32, kd_vd_i32,
+                                 d(&la.a_log), d(&la.dt_bias), n_nkh_dfs, gdn_aux_ptr, parent_ptr));
+                        }
+                    } else {
+                        blaunch!(self, gdn_k, ((lin_nh*nchunk) as u32, gdn_gy, 1), (kd as u32,1,1), smem,
+                            (d(&core), convo_ptr, s_ptr, b_ptr, a_ptr, stride_pack as i32, (kd as i32) | ((vd as i32) << 16),
+                             d(&la.a_log), d(&la.dt_bias), (n as i32 & 0xFFFFFF) | ((self.eff_lin_k_heads() as i32 & 0xFF) << 24),
+                             gdn_aux_ptr, parent_ptr));
+                    }
                     if state_tap_active() && !capture {
-                        let cv = self.dev.dtoh_sync_copy(&convo).unwrap_or_default();
-                        let co = self.dev.dtoh_sync_copy(&core).unwrap_or_default();
-                        state_tap_gdn(cv, co);
-                        if n <= 4 {
-                            state_tap_s(self.dev.dtoh_sync_copy(state.s_state[li].as_ref().unwrap()).unwrap_or_default());
+                        if let Some(cp) = convo_pool.as_ref() {
+                            let cv = self.dev.dtoh_sync_copy(cp).unwrap_or_default();
+                            let co = self.dev.dtoh_sync_copy(&core).unwrap_or_default();
+                            state_tap_gdn(cv, co);
+                            if n <= 4 {
+                                state_tap_s(self.dev.dtoh_sync_copy(state.s_state[li].as_ref().unwrap()).unwrap_or_default());
+                            }
                         }
                     }
                     let gnormed = pool.get_bf16(value_dim * n);
@@ -662,7 +899,7 @@ impl GpuModel {
                     if let Some(x) = z { pool.release_bf16(x, value_dim*n); }
                     if let Some(x) = b { pool.release_bf16(x, lin_nh*n); }
                     if let Some(x) = a { pool.release_bf16(x, lin_nh*n); }
-                    pool.release_bf16(convo, conv_dim * n);
+                    if let Some(c) = convo_pool { pool.release_bf16(c, conv_dim * n); }
                     pool.release_bf16(core, lin_nh*vd*n); pool.release_bf16(gnormed, value_dim*n);
                     match fused {
                         Some(FusedPartial::F32(p)) => ReduceOut::Fused(FusedReduce { sink: out, partial: Some(p), mode: 1 }),
@@ -679,11 +916,14 @@ impl GpuModel {
                     let qg_dim = nh*hd*qmul;
                     let kv_dim = nkv*hd;
                     let mtot = if self.attn_shard_factor() > 1 { qg_dim + 2*kv_dim } else { AttnIn::fused_m(cfg) };
+                    let ht_here = hidraft_buf.filter(|ht| ht.mid_fa_layer == li);
+                    let ht_dense_mean = ht_here.and_then(|ht| ht.k_page_mean.as_ref().map(|km| (ht, km)));
                     // F0/F4: see full_attn_batch — the fused qkv output IS [token, [q|k|v]] (views
                     // under the default); the escapes + TQ/K8v4/SealKV keep the packed split.
                     let old_pipeline = crate::opts::var(crate::opt!("no-qkv-view")).is_ok()
                         || crate::opts::var(crate::opt!("no-fused-perhead-rope")).is_ok()
-                        || matches!(self.kv_mode(), KVCacheMode::Tq | KVCacheMode::K8v4 | KVCacheMode::K8v8 | KVCacheMode::SealKvK4v2 | KVCacheMode::SealKvK2v2);
+                        || ht_dense_mean.is_some()
+                        || matches!(self.kv_mode(), KVCacheMode::Tq | KVCacheMode::K8v4 | KVCacheMode::K8v8 | KVCacheMode::Nvfp4 | KVCacheMode::SealKvK4v2 | KVCacheMode::SealKvK2v2 | KVCacheMode::SealKvMixed);
                     let mut qg: Option<B> = None;
                     let mut k: Option<B> = None;
                     let mut vbuf: Option<B> = None;
@@ -737,10 +977,16 @@ impl GpuModel {
                         (None, None) => unreachable!("q source"),
                     };
                     let eps = fbits(cfg.rms_eps);
+                    let hidraft_qsa_stage = ht_here.map(|ht| (d(&ht.stage_scores), ht.page_stride));
                     // qwen4_exp QSA: per-column selection in rank space (path / col_pos_start aware).
-                    let qsa_sel: Option<(S, S)> = self.qsa_in(state, fa, li, kv_stride, rope_dev_ptr, path_ptr, col_pos_start_ptr)
-                        .map(|qs| self.qsa_select_cols(pool, qs.idx, &normed, qs.keys_ptr, kv_stride, pos_dev_ptr,
-                                                       qs.logical_ptr, slot_ids_ptr, qs.path_ptr, qs.cps_ptr, &cos, &sin, n, kv_stride));
+                    // Pure single-slot chain verify has identity path[b][d]=d, so passing path_ptr=0
+                    // routes it through the pooled-key scorer (`qsa_score_pooled_mr`) matching decode
+                    // bit-for-bit and avoiding O(context) raw-key recompute.
+                    let qsa_path_ptr = if topo.is_none() && !is_tree2 && !is_forest_cap { 0 } else { path_ptr };
+                    let qsa_sel: Option<(S, S)> = self.qsa_in(state, fa, li, kv_stride, rope_dev_ptr, qsa_path_ptr, col_pos_start_ptr)
+                        .map(|qs| self.qsa_select_cols(pool, qs.idx, &normed, qs.keys_ptr, qs.pool_ptr, qs.pool_sc_ptr, qs.compact_ring, kv_stride, pos_dev_ptr,
+                                                       qs.logical_ptr, slot_ids_ptr, qs.path_ptr, qs.cps_ptr, &cos, &sin, n, kv_stride,
+                                                       hidraft_qsa_stage));
                     let qsa_sel_ptrs: Option<(u64, u64)> = qsa_sel.as_ref().map(|(a, b)| (d(a), d(b)));
                     let attn = if !old_pipeline {
                         if let Some(fb) = &fused_qkv {
@@ -812,6 +1058,21 @@ impl GpuModel {
                         } else {
                             blaunch!(self, "rmsnorm_rope_b", ((n*nh) as u32,1,1), (hd as u32,1,1), (hd*4) as u32, (q_ptr, d(&fa.q_norm), d(&cos), d(&sin), nh as i32, hd as i32, rdim as i32, n as i32, eps, 0i32, q_pitch as i32));
                             blaunch!(self, "rmsnorm_rope_b", ((n*nkv) as u32,1,1), (hd as u32,1,1), (hd*4) as u32, (d(kb), d(&fa.k_norm), d(&cos), d(&sin), nkv as i32, hd as i32, rdim as i32, n as i32, eps, 0i32, kv_dim as i32));
+                        }
+                        if let Some((ht, km)) = ht_dense_mean {
+                            let nh_nkv = ((nh as i32) << 16) | (nkv as i32);
+                            let q_scale = 1.0f32 / (hd as f32).sqrt();
+                            blaunch!(self, "hidraft_score_pages_from_mean_b",
+                                (n as u32, ht.page_stride.div_ceil(8).max(1) as u32, 1), (256, 1, 1), 0,
+                                (q_ptr, d(km), rope_dev_ptr, slot_ids_ptr, d(&ht.stage_scores),
+                                 n as i32, nh_nkv, hd as i32, ht.page_stride as i32, q_pitch as i32, q_scale));
+                            if self.attn_shard_factor() > 1 {
+                                self.tp_all_reduce_f32_ptr(d(&ht.stage_scores), n * ht.page_stride);
+                            }
+                            blaunch!(self, "hidraft_k_page_mean_update_b",
+                                (nkv as u32, 1, 1), (256, 1, 1), 0,
+                                (d(kb), d(km), rope_dev_ptr, slot_ids_ptr,
+                                 n as i32, nkv as i32, hd as i32, ht.page_stride as i32, kv_dim as i32));
                         }
                         let at = self.attn_dispatch(pool, qb, kb, vbn, nh*hd, false, &self.sc_pos, kc_ptr, vc_ptr,
                             slot_ids_ptr, kv_stride, kv_stride, n, None, path_ptr, rope_dev_ptr, col_pos_start_ptr, self.attn_shard_factor() > 1, self.kv_mode(), topo.is_none() && tree2_a_len == 0, qsa_sel_ptrs);
@@ -921,17 +1182,9 @@ impl GpuModel {
             // The wide branch survives only for a capture wider than the ring — never the verify
             // (n <= MAX_VERIFY == MAX_BLOCK) but kept for a caller that outgrows it.
             if let Some(tap) = &self.dflash_tap {
-                if let Some(k) = tap.tap_index(li) {
-                    if n <= crate::dflash::MAX_BLOCK {
+                if n <= crate::dflash::MAX_BLOCK {
+                    if let Some(k) = tap.tap_index(li) {
                         crate::dflash::tap_capture(&self.dev, self.stream.stream, tap, res_ptr, h, n, k);
-                    } else if let Some(w) = &tap.wide {
-                        let p0 = tap.wide_pos.load(std::sync::atomic::Ordering::Relaxed);
-                        if p0 + n <= tap.wide_stride {
-                            crate::dflash::tap_capture_to(&self.dev, self.stream.stream,
-                                *w.device_ptr() as u64, tap.nctx * h, p0, res_ptr, h, n, k);
-                        } else {
-                            crate::dflash::warn_wide_skip(p0, n, tap.wide_stride);
-                        }
                     }
                 }
             }

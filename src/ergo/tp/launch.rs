@@ -12,6 +12,7 @@ use crate::ergo::config::{
 use crate::ergo::gpu::weights::{ErgoDsparkDev, ErgoModelDev};
 use crate::ergo::gpu::ErgoKernels;
 use crate::ergo::model::forward::{ErgoDecodePenalties, ErgoGpuEngine};
+use crate::ergo::model::kv::{ErgoDsparkKvPool, ErgoKvPool};
 use crate::ergo::model::prefix::ErgoKvSnapshotStore;
 use crate::ergo::model::spec::{ErgoDraftSampleCfg, ErgoDsparkGpu, ErgoSpecController};
 use anyhow::{ensure, Context, Result};
@@ -93,6 +94,23 @@ pub enum ErgoTpOp {
     DsparkCommit {
         m: usize,
     },
+    /// Flush multi-lane DSpark taps + HiDraft scores for explicit `(row, lane_id)` pairs.
+    DsparkCommitBatch {
+        commit_pairs: Vec<(usize, usize)>,
+    },
+    /// Continuous-batching multi-lane (`1..=32`) heterogeneous `T >= 0` decode step + piggyback.
+    DecodeStepBatchVpTopS {
+        tokens: Vec<i32>,
+        positions: Vec<i32>,
+        lanes: Vec<i32>,
+        capture_taps: bool,
+        inv_temps: Vec<f32>,
+        penalties: Vec<ErgoDecodePenalties>,
+        #[serde(default)]
+        commit_pairs: Vec<(usize, usize)>,
+        #[serde(default)]
+        hist_bumps: Vec<(usize, Vec<u32>)>,
+    },
     DsparkDraft {
         lane_id: usize,
         anchor_tok: u32,
@@ -116,17 +134,35 @@ pub enum ErgoTpOp {
         #[serde(default)]
         hist_bump: Vec<u32>,
     },
+    /// Token-level JSON Schema FSM bitsets staged on GPU for the immediately following DecodeStep.
+    SchemaMask {
+        row_masks: Vec<Option<Vec<u32>>>,
+    },
     /// Lever 8B: Lockstep multi-slot UMA KV snapshot save/restore/clear across all TP ranks.
     PrefixSave {
         lane_id: usize,
         block_hash: u64,
         seq_len: usize,
+        #[serde(default)]
+        parent_hash: Option<u64>,
     },
     PrefixRestore {
         lane_id: usize,
         block_hash: u64,
     },
     PrefixClear,
+    /// Shared CUDA VMM KV pool lockstep ops (`--kv-pool lazy|full`).
+    VmmBootAgree {
+        digest: u64,
+    },
+    VmmPrepare {
+        lane_id: usize,
+        keep: usize,
+        want: usize,
+        truncate_first: bool,
+        #[serde(default)]
+        evict: Vec<usize>,
+    },
     /// Periodic idle heartbeat keeping peers alive without tripping transport watchdogs.
     IdleNop,
     Shutdown,
@@ -195,6 +231,7 @@ pub fn boot_head(args: &[String], model_dir: &Path, world: usize, opts: &ErgoOpt
         tpc.df2_draft_dir.clear();
     }
     crate::tp::set_tp_config(tpc.clone());
+    crate::kv_vmm::note_tp_role();
 
     crate::boot_report::notice(&format!(
         "ergo TP={world}: shipping pre-sliced {} shards from {} via RoCEv2 blob cache",
@@ -210,7 +247,7 @@ pub fn boot_head(args: &[String], model_dir: &Path, world: usize, opts: &ErgoOpt
     ));
 
     let watch = crate::cluster::watch_nodes_during_bring_up(&streams)?;
-    let dev = cudarc::driver::CudaDevice::new(0).context("CUDA device 0")?;
+    let dev = cudarc::driver::CudaDevice::new(crate::tp::cuda_device_ordinal()).context("CUDA device 0")?;
 
     // Preload gpu_ergo PTX BEFORE RDMA handshake so cold-JIT never stalls Velo-Fabric!
     let st_rdma = crate::boot_report::Stage::begin("velo-fabric");
@@ -225,21 +262,48 @@ pub fn boot_head(args: &[String], model_dir: &Path, world: usize, opts: &ErgoOpt
 
     let pack_kind = detect_ergo_pack_kind(&dir_abs, &cfg)?;
     let rank = ErgoRank::new_for_pack(0, world, &cfg, opts.moe_layout, pack_kind)?;
-    let model = ErgoModelDev::load(&dev, &dir_abs, &cfg, &rank, opts)?;
-
-    let (dspark_gpu, dspark_cfg, tap_layers) = match opts.draft_path {
+    crate::kv_vmm::note_tp_shards(ErgoRank::kv_heads_uniform(&cfg, world));
+    let kv_boot = ErgoKvPool::estimate_boot_bytes(
+        &cfg,
+        &rank,
+        opts.kv_dtype,
+        opts.max_lanes,
+        opts.max_seq_len,
+        true,
+    );
+    let dspark_meta = match opts.draft_path {
         Some(ref dd) if dd.is_dir() => {
             let dc = ErgoDsparkConfig::from_dir(dd)?;
             let drk = ErgoDsparkRank::new(0, world, &dc)?;
-            let ddev = ErgoDsparkDev::load(&dev, dd, &drk, opts.draft_dtype)?;
+            let db = ErgoDsparkKvPool::estimate_bytes(&dc, &drk, opts.max_lanes, opts.max_seq_len);
+            Some((dd.clone(), dc, drk, db))
+        }
+        _ => None,
+    };
+    let draft_boot = dspark_meta.as_ref().map_or(0, |x| x.3);
+    crate::memwatch::check_boot_kv_fit(
+        "ergo",
+        opts.max_lanes,
+        opts.max_seq_len,
+        kv_boot.saturating_add(draft_boot),
+        crate::memwatch::default_boot_headroom_bytes(false),
+    )?;
+    let model = ErgoModelDev::load(&dev, &dir_abs, &cfg, &rank, opts)?;
+
+    let (dspark_gpu, dspark_cfg, tap_layers) = match dspark_meta {
+        Some((dd, dc, drk, _)) => {
+            let ddev = ErgoDsparkDev::load(&dev, &dd, &drk, opts.draft_dtype)?;
             let taps = dc.target_layer_ids.clone();
             let dgpu = ErgoDsparkGpu::new(&dev, ddev, opts.max_lanes, opts.max_seq_len)?;
             (Some(dgpu), Some(dc), taps)
         }
-        _ => (None, None, ERGO_DSPARK_DEFAULT_TAPS.to_vec()),
+        None => (None, None, ERGO_DSPARK_DEFAULT_TAPS.to_vec()),
     };
 
-    let engine = ErgoGpuEngine::new(&dev, model, xport, opts.clone(), tap_layers)?;
+    let mut engine = ErgoGpuEngine::new_with_vmm(&dev, model, xport, opts.clone(), tap_layers, true)?;
+    if dspark_gpu.as_ref().is_some_and(|d| d.has_hidraft()) {
+        engine.ensure_hidraft()?;
+    }
     let spec = ErgoSpecController::new(dspark_gpu, opts.suffix_draft);
 
     // Wait for every peer node to report Ready.
@@ -254,6 +318,9 @@ pub fn boot_head(args: &[String], model_dir: &Path, world: usize, opts: &ErgoOpt
         let _ = st.set_nodelay(true);
     }
 
+    let digest = engine.kv.vmm_boot_digest();
+    broadcast_tp_op(&mut streams, &ErgoTpOp::VmmBootAgree { digest })?;
+
     Ok(ErgoHeadBoot {
         engine,
         spec,
@@ -264,15 +331,14 @@ pub fn boot_head(args: &[String], model_dir: &Path, world: usize, opts: &ErgoOpt
     })
 }
 
-/// Apply piggybacked DSpark tap commit & GPU penalty histogram bumps in lockstep.
-fn apply_piggyback(
+/// Apply piggybacked DSpark tap commits & per-lane GPU penalty histogram bumps in lockstep.
+pub(crate) fn apply_piggyback_batch(
     engine: &ErgoGpuEngine,
     spec: &ErgoSpecController,
-    prev_commit_m: usize,
-    hist_lane: usize,
-    hist_bump: &[u32],
+    commit_pairs: &[(usize, usize)],
+    hist_bumps: &[(usize, Vec<u32>)],
 ) -> Result<()> {
-    if prev_commit_m > 0 {
+    if !commit_pairs.is_empty() {
         if let Some(ref dspark) = spec.dspark {
             dspark.commit_taps_async(
                 engine.k,
@@ -280,15 +346,34 @@ fn apply_piggyback(
                 crate::ergo::gpu::dp(&engine.scratch.dspark_taps),
                 crate::ergo::gpu::dp(&engine.scratch.row_pos),
                 crate::ergo::gpu::dp(&engine.scratch.row_lane),
-                prev_commit_m,
+                commit_pairs.len(),
                 engine.opts.dspark_overlap,
             )?;
+            dspark.commit_hidraft_scores_rows(engine.k, &engine.scratch, commit_pairs)?;
         }
     }
-    if !hist_bump.is_empty() {
-        engine.hist_bump_lane(hist_lane, hist_bump)?;
+    for (lane_id, toks) in hist_bumps {
+        if !toks.is_empty() {
+            engine.hist_bump_lane(*lane_id, toks)?;
+        }
     }
     Ok(())
+}
+
+/// Apply piggybacked single-lane DSpark tap commit & GPU penalty histogram bumps in lockstep.
+pub(crate) fn apply_piggyback(
+    engine: &ErgoGpuEngine,
+    spec: &ErgoSpecController,
+    prev_commit_m: usize,
+    hist_lane: usize,
+    hist_bump: &[u32],
+) -> Result<()> {
+    let pairs: Vec<(usize, usize)> = (0..prev_commit_m).map(|r| (r, hist_lane)).collect();
+    if hist_bump.is_empty() {
+        apply_piggyback_batch(engine, spec, &pairs, &[])
+    } else {
+        apply_piggyback_batch(engine, spec, &pairs, &[(hist_lane, hist_bump.to_vec())])
+    }
 }
 
 /// Peer-node (`rank 1..world-1`) entry point called by `src/cli/tp_cluster.rs` when
@@ -305,19 +390,21 @@ pub fn run_node(
     };
 
     let payload = tpc.exl3_mode.strip_prefix(SERVE_PREFIX).unwrap_or("");
-    let opts = serde_json::from_str::<ErgoOptions>(payload)
+    let mut opts = serde_json::from_str::<ErgoOptions>(payload)
         .or_else(|_| {
             let argv: Vec<String> = serde_json::from_str(payload).unwrap_or_default();
             ErgoOptions::from_args(&argv)
         })
         .unwrap_or_default();
+    opts.max_lanes = opts.max_lanes.clamp(1, crate::ergo::config::MAX_LANES);
     let _ = crate::ergo::stage_cache::set_mode(&opts.stage_cache);
+    crate::kv_vmm::note_tp_role();
     let cfg = match ErgoConfig::from_dir(dir) {
         Ok(c) => c,
         Err(e) => return Err(fail(&mut stream, e)),
     };
 
-    let dev = match cudarc::driver::CudaDevice::new(0).context("CUDA device 0") {
+    let dev = match cudarc::driver::CudaDevice::new(crate::tp::cuda_device_ordinal()).context("CUDA device 0") {
         Ok(d) => d,
         Err(e) => return Err(fail(&mut stream, e)),
     };
@@ -334,6 +421,38 @@ pub fn run_node(
         let xport = ErgoXport::attach(&dev, ctx, cfg.hidden_size)?;
         let pack_kind = detect_ergo_pack_kind(dir, &cfg)?;
         let rank = ErgoRank::new_for_pack(xport.rank, xport.world, &cfg, opts.moe_layout, pack_kind)?;
+        crate::kv_vmm::note_tp_shards(ErgoRank::kv_heads_uniform(&cfg, rank.world));
+        let kv_boot = ErgoKvPool::estimate_boot_bytes(
+            &cfg,
+            &rank,
+            opts.kv_dtype,
+            opts.max_lanes,
+            opts.max_seq_len,
+            true,
+        );
+        let dspark_meta = if !tpc.df2_draft_dir.is_empty() {
+            let dd = Path::new(&tpc.df2_draft_dir);
+            ensure!(
+                dd.is_dir(),
+                "ergo-node rank {}: shipped draft dir '{}' missing on peer (refusing silent desync!)",
+                rank.rank,
+                dd.display()
+            );
+            let dc = ErgoDsparkConfig::from_dir(dd)?;
+            let drk = ErgoDsparkRank::new(rank.rank, rank.world, &dc)?;
+            let db = ErgoDsparkKvPool::estimate_bytes(&dc, &drk, opts.max_lanes, opts.max_seq_len);
+            Some((dd, dc, drk, db))
+        } else {
+            None
+        };
+        let draft_boot = dspark_meta.as_ref().map_or(0, |x| x.3);
+        crate::memwatch::check_boot_kv_fit(
+            "ergo-node",
+            opts.max_lanes,
+            opts.max_seq_len,
+            kv_boot.saturating_add(draft_boot),
+            crate::memwatch::default_boot_headroom_bytes(false),
+        )?;
         crate::rprintln!(
             "[ergo-node] rank {}/{} ({}, ep_mirror={}, dense={}, kv={}); shard {}",
             rank.rank,
@@ -345,16 +464,7 @@ pub fn run_node(
             dir.display()
         );
         let model = ErgoModelDev::load(&dev, dir, &cfg, &rank, &opts)?;
-        let (dspark_gpu, tap_layers) = if !tpc.df2_draft_dir.is_empty() {
-            let dd = Path::new(&tpc.df2_draft_dir);
-            ensure!(
-                dd.is_dir(),
-                "ergo-node rank {}: shipped draft dir '{}' missing on peer (refusing silent desync!)",
-                rank.rank,
-                dd.display()
-            );
-            let dc = ErgoDsparkConfig::from_dir(dd)?;
-            let drk = ErgoDsparkRank::new(rank.rank, rank.world, &dc)?;
+        let (dspark_gpu, tap_layers) = if let Some((dd, dc, drk, _)) = dspark_meta {
             let ddev = ErgoDsparkDev::load(&dev, dd, &drk, opts.draft_dtype)?;
             let taps = dc.target_layer_ids.clone();
             let dgpu = ErgoDsparkGpu::new(&dev, ddev, opts.max_lanes, opts.max_seq_len)?;
@@ -362,7 +472,10 @@ pub fn run_node(
         } else {
             (None, ERGO_DSPARK_DEFAULT_TAPS.to_vec())
         };
-        let engine = ErgoGpuEngine::new(&dev, model, xport, opts.clone(), tap_layers)?;
+        let mut engine = ErgoGpuEngine::new_with_vmm(&dev, model, xport, opts.clone(), tap_layers, true)?;
+        if dspark_gpu.as_ref().is_some_and(|d| d.has_hidraft()) {
+            engine.ensure_hidraft()?;
+        }
         let spec = ErgoSpecController::new(dspark_gpu, opts.suffix_draft);
         Ok((engine, spec))
     })();
@@ -381,6 +494,7 @@ pub fn run_node(
         engine.model.rank.world
     );
 
+    crate::thermal::start();
     crate::net::pin_thread(5);
     loop {
         let op: ErgoTpOp = match crate::cluster::recv_json(&mut stream) {
@@ -389,7 +503,9 @@ pub fn run_node(
         };
         match op {
             ErgoTpOp::PrefillChunk { tokens, start_pos, lane_id } => {
+                crate::thermal::pace();
                 engine.forward_prefill_chunk_with_dspark(&tokens, start_pos, lane_id, spec.dspark.as_ref())?;
+                crate::thermal::work_done();
             }
             ErgoTpOp::DecodeStep {
                 tokens,
@@ -403,6 +519,7 @@ pub fn run_node(
                 hist_lane,
                 hist_bump,
             } => {
+                crate::thermal::pace();
                 apply_piggyback(&engine, &spec, prev_commit_m, hist_lane, &hist_bump)?;
                 if !tree_mask.is_empty() {
                     let _ = engine.forward_decode_tree(
@@ -431,6 +548,7 @@ pub fn run_node(
                 hist_lane,
                 hist_bump,
             } => {
+                crate::thermal::pace();
                 apply_piggyback(&engine, &spec, prev_commit_m, hist_lane, &hist_bump)?;
                 if !tree_mask.is_empty() {
                     let _ = engine.forward_decode_tree_vp_top_s(
@@ -460,6 +578,9 @@ pub fn run_node(
             ErgoTpOp::HistReset { lane_id, tokens } => {
                 engine.hist_reset_lane(lane_id)?;
                 engine.hist_bump_lane(lane_id, &tokens)?;
+                if let Some(ref dspark) = spec.dspark {
+                    dspark.reset_hidraft_lane(lane_id);
+                }
             }
             ErgoTpOp::GatherLogits { row } => {
                 let _ = engine.gather_full_logits_row(row)?;
@@ -479,6 +600,30 @@ pub fn run_node(
                         engine.opts.dspark_overlap,
                     )?;
                 }
+            }
+            ErgoTpOp::DsparkCommitBatch { commit_pairs } => {
+                apply_piggyback_batch(&engine, &spec, &commit_pairs, &[])?;
+            }
+            ErgoTpOp::DecodeStepBatchVpTopS {
+                tokens,
+                positions,
+                lanes,
+                capture_taps,
+                inv_temps,
+                penalties,
+                commit_pairs,
+                hist_bumps,
+            } => {
+                crate::thermal::pace();
+                apply_piggyback_batch(&engine, &spec, &commit_pairs, &hist_bumps)?;
+                let _ = engine.forward_decode_vp_top_s_rows(
+                    &tokens,
+                    &positions,
+                    &lanes,
+                    capture_taps,
+                    &inv_temps,
+                    &penalties,
+                )?;
             }
             ErgoTpOp::DsparkDraft {
                 lane_id,
@@ -532,14 +677,18 @@ pub fn run_node(
                     )?;
                 }
             }
-            ErgoTpOp::PrefixSave { lane_id, block_hash, seq_len } => {
-                let _ = snap_store.save_lane(
+            ErgoTpOp::SchemaMask { row_masks } => {
+                engine.stage_schema_mask(&row_masks)?;
+            }
+            ErgoTpOp::PrefixSave { lane_id, block_hash, seq_len, parent_hash } => {
+                let _ = snap_store.save_lane_with_parent(
                     engine.k,
                     &engine.kv,
                     spec.dspark.as_ref().map(|d| &d.kv),
                     lane_id,
                     block_hash,
                     seq_len,
+                    parent_hash,
                 )?;
             }
             ErgoTpOp::PrefixRestore { lane_id, block_hash } => {
@@ -553,6 +702,25 @@ pub fn run_node(
             }
             ErgoTpOp::PrefixClear => {
                 snap_store.clear();
+            }
+            ErgoTpOp::VmmBootAgree { digest } => {
+                let local = engine.kv.vmm_boot_digest();
+                ensure!(
+                    local == digest,
+                    "FATAL: ergo TP --kv-pool boot mismatch on rank {}: local=0x{local:016x} head=0x{digest:016x}",
+                    engine.model.rank.rank
+                );
+            }
+            ErgoTpOp::VmmPrepare { lane_id, keep, want, truncate_first, evict } => {
+                let st = engine.k.stream.get();
+                for v in evict {
+                    engine.kv.vmm_truncate(v, 0, st)?;
+                }
+                if let Err(e) = engine.kv.vmm_prepare(lane_id, keep, want, truncate_first, st) {
+                    if !crate::kv_vmm::is_exhausted(&e) {
+                        return Err(e);
+                    }
+                }
             }
             ErgoTpOp::IdleNop => {
                 crate::ergo::serve::metrics::TP_IDLE_NOPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

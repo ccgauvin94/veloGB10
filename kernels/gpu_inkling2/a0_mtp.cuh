@@ -1397,8 +1397,8 @@ struct MtpCommitMeta {
     int tap_row[48];
     int lane[48];
     int pos[48];
-    int frnn_tap[16];
-    int frnn_lane[16];
+    int frnn_tap[32];
+    int frnn_lane[32];
 };
 
 // grid (B=8, nl, 1), block 256: embed anchor (r==0) + copy mask_embed (r==1..7) for all nl lanes in ONE launch.

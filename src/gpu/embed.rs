@@ -60,6 +60,13 @@ impl GpuModel {
                 "embed as block-128 FP8 is not a supported artifact layout (Qwen keeps embed bf16)"),
             W::Nvfp4Raw { .. } => unreachable!("Nvfp4Raw is MoE-experts-only"),
             W::Bf12 { .. } => unreachable!("embed stays BF16 (random row gather + DWarp borrow)"),
+            W::Int8Grp { .. } => unreachable!("embed stays BF16 (random row gather + DWarp borrow)"),
+            W::Mx8 { .. } => unreachable!("embed stays BF16 (random row gather + DWarp borrow)"),
+            W::Q2 { codes, scales, .. } => {
+                blaunch!(self, "embed_gather_q2_tiled_b", grid(h * batch), (256, 1, 1), 0,
+                    (out_ptr, *codes.device_ptr() as u64, *scales.device_ptr() as u64,
+                     toks_ptr, h as i32, batch as i32));
+            }
         }
     }
 
@@ -152,7 +159,7 @@ impl GpuModel {
                             pos_start: usize, need_logits: bool,
                             prompt_lp_targets: Option<&[i32]>) -> (u32, B, Option<Vec<f32>>) {
         self.prefill_batch_range_ex_snaps(pool, prompt, state, slot, kv_stride, pos_start,
-                                          0, self.layers.len(), None, need_logits, prompt_lp_targets, &[], false)
+                                          0, self.layers.len(), None, need_logits, prompt_lp_targets, &[], false, false)
     }
 
     /// Extended prefill with in-chunk multi-scale GDN/conv1d/PLE ring checkpoint capture
@@ -163,9 +170,10 @@ impl GpuModel {
                                   pos_start: usize, need_logits: bool,
                                   prompt_lp_targets: Option<&[i32]>,
                                   in_chunk_snaps: &[(usize, usize)],
-                                  need_residual: bool) -> (u32, B, Option<Vec<f32>>) {
+                                  need_residual: bool,
+                                  want_last_logits: bool) -> (u32, B, Option<Vec<f32>>) {
         self.prefill_batch_range_ex_snaps(pool, prompt, state, slot, kv_stride, pos_start,
                                           0, self.layers.len(), None, need_logits, prompt_lp_targets, in_chunk_snaps,
-                                          need_residual)
+                                          need_residual, want_last_logits)
     }
 }

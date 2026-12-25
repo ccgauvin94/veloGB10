@@ -3,23 +3,44 @@
 
 use super::*;
 
+/// Single-GPU (TP=1) serve: supports tiered EXL3 expert streaming (`src/moe_tier::BlobTierManager`)
+/// so the 147 GB Naive-N0.5 pack runs on 1x GB10 or 1x discrete RTX GPU + Host RAM.
+pub fn run_single(args: &[String], model_dir: &str) -> Result<()> {
+    run_head_impl(args, model_dir, None)
+}
+
 /// The head's serve: attach TP, load the shard, wait for the node, run HTTP + the one-at-a-time loop.
-pub fn run_head(args: &[String], model_dir: &str, ctx: crate::tp::TpContext, mut streams: Vec<std::net::TcpStream>,
+pub fn run_head(args: &[String], model_dir: &str, ctx: crate::tp::TpContext, streams: Vec<std::net::TcpStream>,
                 watch: crate::cluster::NodeWatch) -> Result<()> {
-    let world = ctx.world as usize;
+    run_head_impl(args, model_dir, Some((ctx, streams, watch)))
+}
+
+fn run_head_impl(
+    args: &[String],
+    model_dir: &str,
+    tp_bundle: Option<(crate::tp::TpContext, Vec<std::net::TcpStream>, crate::cluster::NodeWatch)>,
+) -> Result<()> {
+    let world = tp_bundle.as_ref().map_or(1usize, |(c, _, _)| c.world as usize);
     let pack = Arc::new(NaivePack::open(model_dir)?);
     let c = &pack.cfg;
     let port: u16 = crate::arg_value(args, "--port").and_then(|s| s.parse().ok()).unwrap_or(9000);
     let max_pos: usize = crate::arg_value(args, "--max-seq-len").and_then(|s| s.parse().ok()).unwrap_or(32768);
     ensure!(max_pos <= c.max_position_embeddings, "--max-seq-len {max_pos} exceeds the model's {}", c.max_position_embeddings);
-    let dev = CudaDevice::new(0).context("CudaDevice::new(0)")?;
+    let dev = CudaDevice::new(crate::tp::cuda_device_ordinal()).context("CudaDevice::new(crate::tp::cuda_device_ordinal())")?;
     super::gpu::load_module(&dev)?;
     super::gpu::set_pdl(pdl_flag(args));
     super::gpu::set_fuse(fuse_flag(args));
     let n_layers: usize = crate::arg_value(args, "--layers").and_then(|s| s.parse().ok()).unwrap_or(c.num_layers);
     let chunk: usize = crate::arg_value(args, "--prefill-chunk").and_then(|s| s.parse().ok()).unwrap_or(PREFILL_CHUNK);
     let spec = spec_cfg(args, model_dir);
-    let tp = NaiveTp::attach(&dev, ctx, c.hidden_size, chunk.max(MAX_ROWS))?;
+    let (tp, mut streams, watch) = match tp_bundle {
+        Some((ctx, streams, watch)) => (
+            Some(NaiveTp::attach(&dev, ctx, c.hidden_size, chunk.max(MAX_ROWS))?),
+            streams,
+            Some(watch),
+        ),
+        None => (None, Vec::new(), None),
+    };
     let (lanes, asked) = lanes_asked(args);
     if asked > lanes {
         println!("[naive-serve] asked for {asked} requests at once (--max-batch {asked}): the Naive server shares a step among at most \
@@ -33,7 +54,7 @@ pub fn run_head(args: &[String], model_dir: &str, ctx: crate::tp::TpContext, mut
                  if eng.per_lane_ctx() { "every lane keeps its own drafter context, so any request left alone speculates (--naive-lane-ctx on)" }
                  else { "one drafter context: only a request admitted into an idle engine speculates when alone (--naive-lane-ctx off, or no drafter)" });
     }
-    eng.model.tp = Some(tp);
+    eng.model.tp = tp;
     let prefix = prefix_flag(args);
     if prefix {
         eng.enable_prefix()?;
@@ -42,7 +63,10 @@ pub fn run_head(args: &[String], model_dir: &str, ctx: crate::tp::TpContext, mut
     }
     crate::metrics::NAIVE_PREFIX_ON.store(if eng.pfx_on() { 1 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
     let pfx_on = eng.pfx_on();
-    watch.disarm(&streams);
+    let kv_label = if eng.model.kv_nvfp4 { "nvfp4" } else { "f16" };
+    if let Some(w) = watch {
+        w.disarm(&streams);
+    }
     for (i, s) in streams.iter_mut().enumerate() {
         match crate::tp_serve::recv_serving(s).context("node Ready")? {
             crate::tp_serve::ServingMsg::Ready => crate::dprintln!("[naive-serve] node rank {} READY", i + 1),
@@ -55,9 +79,22 @@ pub fn run_head(args: &[String], model_dir: &str, ctx: crate::tp::TpContext, mut
     let model_name = crate::server::resolve_model_name(crate::arg_value(args, "--model-name"), crate::arg_value(args, "--served-model-name"), model_dir);
     let otel_sink = crate::otel::sink_from_args(args, &model_name, Some(world as u32))?;
     let (stx, mut srx) = tokio::sync::mpsc::unbounded_channel::<BatchRequest>();
+    let srv_reasoning = crate::reasoning_opts::ServerReasoningDefaults::from_args(args);
+    let srv_effort = match srv_reasoning.effort.as_deref() {
+        Some(raw) => crate::reasoning_opts::parse_effort_str(raw)
+            .map_err(|e| anyhow::anyhow!("--reasoning-effort: {e}"))?
+            .map(|lvl| lvl.as_openai_str().to_string()),
+        None => None,
+    };
+    let srv_thinking = match srv_reasoning.thinking {
+        Some(true) => crate::tokenizer::ThinkingMode::On,
+        Some(false) => crate::tokenizer::ThinkingMode::Off,
+        None => crate::tokenizer::ThinkingMode::Auto,
+    };
+    let gen_samp = crate::request_opts::load_gen_sampling_defaults(std::path::Path::new(model_dir), 1.0, 0.95, 0);
     let state = crate::server::AppState {
-        // the pack's generation_config: temperature 1.0, top_p 0.95, no top-k
-        sampling_defaults: crate::server::SamplingDefaults { think: (1.0, 0.95, 0), no_think: (1.0, 0.95, 0) },
+        // pack generation_config.json defaults (fallback: temperature 1.0, top_p 0.95, no top-k)
+        sampling_defaults: crate::server::SamplingDefaults { think: gen_samp, no_think: gen_samp },
         scheduler: stx,
         tokenizer: tok.clone(),
         model_name: model_name.clone(),
@@ -65,22 +102,23 @@ pub fn run_head(args: &[String], model_dir: &str, ctx: crate::tp::TpContext, mut
         default_rep_penalty: 1.0,
         default_presence_penalty: 0.0,
         default_frequency_penalty: 0.0,
-        reasoning_effort: None,
-        thinking: crate::tokenizer::ThinkingMode::Auto,
+        reasoning_effort: srv_effort,
+        thinking: srv_thinking,
         output_prompts: 0,
         max_seq_len: max_pos,
         decode_headroom: 0,
         // the message boundary (`ckpt_at`) places the Naive prefix snapshot
         prefix_cache: pfx_on,
-        // deferred schema start after </think> + full token-level JSON-schema masking
+        // deferred schema start after </think> + full token-level JSON-schema masking + exact logprobs
         schema_defer: true,
-        logprobs_ok: false,
+        logprobs_ok: true,
         schema_ok: true,
         vision_tower: None,
         vision_gpu: None,
         vision_cpu: false,
         stop_ids: stop_ids.clone(),
         otel: otel_sink.clone(),
+        epistemic: crate::epistemic::EpistemicRuntime::from_opts(),
     };
     let loop_detect = crate::ling32::serve::parse_loop_detect(args)?;
     let _ = crate::kelly_sched::set_from_args(args)?;
@@ -89,10 +127,32 @@ pub fn run_head(args: &[String], model_dir: &str, ctx: crate::tp::TpContext, mut
     crate::family_defaults::record_family("naive", world, vec![
         crate::family_defaults::resolved("max-batch", lanes.to_string()),
         crate::family_defaults::resolved("prefill-chunk", chunk.to_string()),
+        crate::family_defaults::resolved("kv-cache", kv_label),
         crate::family_defaults::resolved("prefix-cache", if pfx_on { "on" } else { "off" }),
     ]);
+    crate::metrics::kv_pool_init(lanes, max_pos);
+    {
+        if let Some(ref pool) = eng.model.vmm_pool {
+            crate::metrics::kv_pool_add_bytes(0, pool.pool_bytes() as u64);
+            crate::metrics::kv_pool_add_bytes(1, 0);
+            crate::metrics::kv_pool_add_bytes(2, 0);
+        } else {
+            use cudarc::driver::DeviceSlice;
+            let mut trunk_kv = 0u64;
+            let mut idx_keys = 0u64;
+            for l in &eng.model.layers {
+                trunk_kv = trunk_kv.saturating_add(((l.kc.len() + l.vc.len()) * 2) as u64);
+                if let Some(ref idx) = l.idx {
+                    idx_keys = idx_keys.saturating_add((idx.kq.len() + idx.ks.len() * 4) as u64);
+                }
+            }
+            crate::metrics::kv_pool_add_bytes(0, trunk_kv);
+            crate::metrics::kv_pool_add_bytes(1, idx_keys);
+            crate::metrics::kv_pool_add_bytes(2, 0);
+        }
+    }
     crate::thermal::start();
-    let _ = crate::cpu_affinity::apply_for_serve(args, &[5, 18, 19], "naive")?;
+    let _ = crate::cpu_affinity::apply_for_serve(args, &[5], "naive")?;
     println!("[naive-serve] TP={world} serving: single stream, head-authoritative tokens over the control stream, \
               fp32 doorbell all-reduces (2 per layer), lm_head replicated (head only), graphed decode step with GPU sampling; stop_ids {stop_ids:?}");
     std::thread::spawn(move || {
@@ -101,6 +161,13 @@ pub fn run_head(args: &[String], model_dir: &str, ctx: crate::tp::TpContext, mut
         // the node captures its graph after Ready; the head captures here, before the first request (its
         // graph holds the reduces, which are barriers: both ranks must capture at the same program point)
         if let Err(e) = eng.arm() { eprintln!("\n*** FATAL: decode graph capture failed: {e:#} ***\n"); std::process::exit(70); }
+        let vmm_digest = eng.vmm_boot_digest();
+        for n in streams.iter_mut() {
+            if let Err(e) = crate::cluster::send_json(n, &Ctl::VmmBootAgree { digest: vmm_digest }) {
+                crate::reprintln!("\n*** FATAL: VmmBootAgree send failed: {e:#} ***\n");
+                std::process::exit(70);
+            }
+        }
         if eng.lanes > 1 {
             if let Err(e) = serve_lanes(&mut eng, &mut srx, &stop_ids, loop_detect, think_markers.as_ref(), &mut streams) {
                 eprintln!("\n*** FATAL: the Naive TP head failed in the lanes loop: {e:#}. Exiting (70). ***\n");
@@ -119,7 +186,7 @@ pub fn run_head(args: &[String], model_dir: &str, ctx: crate::tp::TpContext, mut
         eprintln!("[naive-serve] request channel closed — session over");
         std::process::exit(0);
     });
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().context("tokio runtime")?;
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().context("tokio runtime")?;
     rt.block_on(async move {
         if let Some(sink) = otel_sink {
             tokio::spawn(crate::otel::run_sender(sink));
@@ -140,7 +207,7 @@ pub fn run_head(args: &[String], model_dir: &str, ctx: crate::tp::TpContext, mut
             ),
         };
         crate::boot_report::serving(&crate::boot_report::ServingLine {
-            family: "naive", model: &model_name, tp: world as u32, ctx: max_pos, batch: lanes, kv: "f16", prefix: if pfx_on { "on" } else { "off" }, mtp: "none",
+            family: "naive", model: &model_name, tp: world as u32, ctx: max_pos, batch: lanes, kv: kv_label, prefix: if pfx_on { "on" } else { "off" }, mtp: "none",
             spec: &spec_label, port, url: if url_l.starts_with("port ") { format!("http://0.0.0.0:{port}") } else { format!("http://{url_l}") },
         });
         crate::kv_vmm::bind_notice();
@@ -157,10 +224,16 @@ pub fn run_head(args: &[String], model_dir: &str, ctx: crate::tp::TpContext, mut
 pub fn run_node(model_dir: &str, max_pos: usize, n_layers: Option<usize>, chunk: usize, head_argv: &[String], ctx: crate::tp::TpContext, mut stream: std::net::TcpStream) -> Result<()> {
     let (rank, world) = (ctx.rank as usize, ctx.world as usize);
     let pack = Arc::new(NaivePack::open(model_dir)?);
-    let dev = CudaDevice::new(0).context("CudaDevice::new(0)")?;
+    let dev = CudaDevice::new(crate::tp::cuda_device_ordinal()).context("CudaDevice::new(crate::tp::cuda_device_ordinal())")?;
     super::gpu::load_module(&dev)?;
     super::gpu::set_pdl(pdl_flag(head_argv));
     super::gpu::set_fuse(fuse_flag(head_argv));
+    if matches!(
+        crate::arg_value(head_argv, "--kv-cache").map(|s| s.to_ascii_lowercase()).as_deref(),
+        Some("nvfp4" | "fp4")
+    ) {
+        crate::opts::set(crate::opt!("kv-cache"), "nvfp4");
+    }
     let spec = spec_cfg(head_argv, model_dir); // the node has no drafter: only the block size matters here
     let tp = NaiveTp::attach(&dev, ctx, pack.cfg.hidden_size, chunk.max(MAX_ROWS))?;
     let mut eng = Engine::load_spec_lanes(dev, &pack, Shard { rank, world }, max_pos, n_layers.unwrap_or(pack.cfg.num_layers), false, chunk, spec.as_ref(), lanes_flag(head_argv))?;
@@ -171,13 +244,13 @@ pub fn run_node(model_dir: &str, max_pos: usize, n_layers: Option<usize>, chunk:
     let stop_ids = tok.stop_token_ids(pack.cfg.eos_token_id);
     crate::tp_serve::send_serving(&mut stream, &crate::tp_serve::ServingMsg::Ready)?;
     crate::thermal::start();
-    let _ = crate::cpu_affinity::apply_for_serve(head_argv, &[5, 18, 19], "naive-node");
+    let _ = crate::cpu_affinity::apply_for_serve(head_argv, &[5], "naive-node");
     crate::net::pin_thread(5);
     eng.arm()?;
     crate::dprintln!("[naive-serve] node rank {rank}: Ready sent, graph armed — mirroring the head");
     loop {
         match crate::cluster::recv_json::<Ctl>(&mut stream).context("control stream (head gone?)")? {
-            Ctl::Admit { prompt, max_new, seed, sp, min_new, ignore_eos, reuse, snap, think_budget, schema: schema_wire } => {
+            Ctl::Admit { prompt, max_new, seed, sp, min_new, ignore_eos, reuse, snap, think_budget, schema: schema_wire, logprobs } => {
                 // the mirror: the same prefill, the same sampler (every rank derives the same token and the
                 // same stop decision from the exchanged values); the head's Tok messages are read one step
                 // LATE as a lockstep check, so the TCP hop is never on this rank's critical path
@@ -188,6 +261,9 @@ pub fn run_node(model_dir: &str, max_pos: usize, n_layers: Option<usize>, chunk:
                 eng.dec.set_vmask_row(&eng.model, 0, schema.as_ref().and_then(|s| s.allowed_bitset()).as_deref().map(|v| v.as_slice()))?;
                 let (t_raw, mut cancel) = eng.dec.sample_row(&eng.model, row)?;
                 let mut t = crate::think_budget::filter_tok(&mut tb, t_raw);
+                if let Some(top_n) = logprobs {
+                    let _ = eng.dec.compute_row_logprob(&eng.model, row, 0, t_raw, t, top_n)?;
+                }
                 let mut pos = prompt.len();
                 let mut gen = 0usize;
                 if eng.ver.is_some() {
@@ -214,9 +290,12 @@ pub fn run_node(model_dir: &str, max_pos: usize, n_layers: Option<usize>, chunk:
                     let mut host_draft = loops::NaiveHostDraft::new(&prompt, t, copy_on, copy_rec.as_mut());
                     while !stop0 {
                         crate::thermal::pace();
+                        if !eng.vmm_ensure_solo(pos, (pos + eng.block + 64).min(eng.max_pos))? {
+                            break;
+                        }
                         let mut from_plain = false;
                         let mut used_neural = false;
-                        let tb_spec_cap = if schema.is_some() { 0 } else { crate::think_budget::clamp_drafts(eng.block - 1, tb.as_ref()) };
+                        let tb_spec_cap = if schema.is_some() || logprobs.is_some() { 0 } else { crate::think_budget::clamp_drafts(eng.block - 1, tb.as_ref()) };
                         let (mut committed, a, c) = if guard.speculate() && tb_spec_cap > 0 {
                             if let Some(hd) = host_draft.propose(tb_spec_cap, copy_rec.as_mut(), suffix_on) {
                                 let k = hd.len().min(tb_spec_cap);
@@ -252,8 +331,12 @@ pub fn run_node(model_dir: &str, max_pos: usize, n_layers: Option<usize>, chunk:
                             from_plain = true;
                             (vec![nt], 0, c)
                         };
+                        let raw_first = committed[0];
                         if tb.is_some() {
                             for tok in &mut committed { *tok = crate::think_budget::filter_tok(&mut tb, *tok); }
+                        }
+                        if let Some(top_n) = logprobs {
+                            let _ = eng.step_row_logprob(1, 0, 0, raw_first, committed[0], top_n)?;
                         }
                         host_draft.commit(a, &committed, used_neural);
                         let toks_out: Vec<u32> = committed.clone();
@@ -310,9 +393,15 @@ pub fn run_node(model_dir: &str, max_pos: usize, n_layers: Option<usize>, chunk:
                     pending = Some((t, last));
                     if !is_stop { gen += 1; }
                     if last { break; }
+                    if !eng.vmm_ensure_solo(pos, (pos + 64).min(eng.max_pos))? {
+                        break;
+                    }
                     eng.dec.set_vmask_row(&eng.model, 0, schema.as_ref().and_then(|s| s.allowed_bitset()).as_deref().map(|v| v.as_slice()))?;
                     let (t_raw, c_next) = eng.decode_step(t, pos)?;
                     t = crate::think_budget::filter_tok(&mut tb, t_raw);
+                    if let Some(top_n) = logprobs {
+                        let _ = eng.step_row_logprob(1, 0, 0, t_raw, t, top_n)?;
+                    }
                     cancel = c_next;
                     pos += 1;
                 }
@@ -326,6 +415,16 @@ pub fn run_node(model_dir: &str, max_pos: usize, n_layers: Option<usize>, chunk:
                 }
             }
             Ctl::PoolDrop { ids } => { eng.drop_pool_ids(&ids); }
+            Ctl::VmmBootAgree { digest } => {
+                let local = eng.vmm_boot_digest();
+                ensure!(local == digest, "naive-node rank {rank}: kv-vmm boot digest mismatch (local {local:#x} != head {digest:#x})");
+            }
+            Ctl::VmmPrepare { slot, keep, want, victims } => {
+                eng.vmm_prepare_local(slot, keep, want, &victims)?;
+            }
+            Ctl::VmmFork { src, dst, reuse, want, victims } => {
+                eng.vmm_fork_local(src, dst, reuse, want, &victims)?;
+            }
             m @ Ctl::LIter { .. } => return node_lanes(&mut eng, &mut stream, &tok, m),
             Ctl::Shutdown => return Ok(()),
             other => bail!("unexpected {other:?} between requests"),

@@ -170,6 +170,132 @@ extern "C" __global__ void w4a4_quant_pack_b(
     }
 }
 
+// Fused MoE gather + quant + pack: reads L2-hot token-major `X[perm_tok[row]]` directly,
+// skipping `x_perm` (`604 MiB/layer` DRAM + `302 MiB` pool) and early-exiting past `poff[ne]`.
+// 0-ULP bit-identical to `moe_gather_x_b` + `w4a4_quant_pack_b`.
+extern "C" __global__ void w4a4_moe_gather_quant_pack_b(
+    const bf16* __restrict__ X, const int* __restrict__ perm_tok, const int* __restrict__ poff,
+    int ne, int K, int M, uint32_t* __restrict__ Bp, uint32_t* __restrict__ SFB, float x_gs)
+{
+    const int ks = blockIdx.x, q = blockIdx.y;
+    const int nks = gridDim.x;
+    const int real_m = poff[ne];
+    if (q * 8 >= real_m) return;
+    const int n = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2, t = lane & 3;
+    const int row = q * 8 + n;
+    __shared__ float sh[8][64];
+    const int tok = (row < real_m && row < M) ? perm_tok[row] : -1;
+    if (tok >= 0) {
+        const bf16* xr = X + (long long)tok * K + (long long)ks * 64;
+#pragma unroll
+        for (int i = 0; i < 2; i++) sh[n][lane * 2 + i] = b2f(xr[lane * 2 + i]) * x_gs;
+    } else {
+#pragma unroll
+        for (int i = 0; i < 2; i++) sh[n][lane * 2 + i] = 0.0f;
+    }
+    __syncthreads();
+    __shared__ uint8_t sc[8][4];
+    if (lane < 4) {
+        float amax = 0.f;
+#pragma unroll
+        for (int i = 0; i < 16; i++) amax = fmaxf(amax, fabsf(sh[n][lane * 16 + i]));
+        sc[n][lane] = e4m3_ceil(amax * (1.0f / 6.0f));
+    }
+    __syncthreads();
+    uint32_t b0 = 0, b1 = 0;
+    const uint8_t s0 = sc[g][t >> 1];
+    const uint8_t s1 = sc[g][2 + (t >> 1)];
+    const float inv0 = (s0 == 0) ? 0.f : (1.0f / ue4m3_f(s0));
+    const float inv1 = (s1 == 0) ? 0.f : (1.0f / ue4m3_f(s1));
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        unsigned cb = (unsigned)cvt_e2m1x2(sh[g][8 * t + 2 * j] * inv0, sh[g][8 * t + 2 * j + 1] * inv0);
+        b0 |= cb << (8 * j);
+    }
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        unsigned cb = (unsigned)cvt_e2m1x2(sh[g][32 + 8 * t + 2 * j] * inv1, sh[g][32 + 8 * t + 2 * j + 1] * inv1);
+        b1 |= cb << (8 * j);
+    }
+    Bp[((size_t)q * nks + ks) * 64 + lane * 2 + 0] = b0;
+    Bp[((size_t)q * nks + ks) * 64 + lane * 2 + 1] = b1;
+    if (t == 0) {
+        const uint32_t sfb = (uint32_t)sc[g][0]
+            | ((uint32_t)sc[g][1] << 8)
+            | ((uint32_t)sc[g][2] << 16)
+            | ((uint32_t)sc[g][3] << 24);
+        SFB[((size_t)q * nks + ks) * 8 + g] = sfb;
+    }
+}
+
+// Fused MoE SwiGLU + quant + pack: reads `gu_p [M, 2*I]` directly, computes `moe_silu_bf16_b`'s
+// exact `(g / (1 + __expf(-g))) * u` with BF16 round, skipping `h_p` (`151 MiB/layer` DRAM +
+// `75.5 MiB` pool) and early-exiting past `poff[ne]`. 0-ULP bit-identical to `moe_silu_bf16_b` + `w4a4_quant_pack_b`.
+extern "C" __global__ void w4a4_moe_silu_quant_pack_b(
+    const bf16* __restrict__ GU, const int* __restrict__ poff,
+    int ne, int I, int M, uint32_t* __restrict__ Bp, uint32_t* __restrict__ SFB, float x_gs)
+{
+    const int ks = blockIdx.x, q = blockIdx.y;
+    const int nks = gridDim.x;
+    const int real_m = poff[ne];
+    if (q * 8 >= real_m) return;
+    const int n = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2, t = lane & 3;
+    const int row = q * 8 + n;
+    __shared__ float sh[8][64];
+    if (row < real_m && row < M) {
+        const long long base = (long long)row * (2LL * I) + (long long)ks * 64;
+        const bf16* gr = GU + base;
+        const bf16* ur = GU + base + I;
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            const float gv = b2f(gr[lane * 2 + i]);
+            const float uv = b2f(ur[lane * 2 + i]);
+            const float hv = b2f(f2b((gv / (1.f + __expf(-gv))) * uv));
+            sh[n][lane * 2 + i] = hv * x_gs;
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < 2; i++) sh[n][lane * 2 + i] = 0.0f;
+    }
+    __syncthreads();
+    __shared__ uint8_t sc[8][4];
+    if (lane < 4) {
+        float amax = 0.f;
+#pragma unroll
+        for (int i = 0; i < 16; i++) amax = fmaxf(amax, fabsf(sh[n][lane * 16 + i]));
+        sc[n][lane] = e4m3_ceil(amax * (1.0f / 6.0f));
+    }
+    __syncthreads();
+    uint32_t b0 = 0, b1 = 0;
+    const uint8_t s0 = sc[g][t >> 1];
+    const uint8_t s1 = sc[g][2 + (t >> 1)];
+    const float inv0 = (s0 == 0) ? 0.f : (1.0f / ue4m3_f(s0));
+    const float inv1 = (s1 == 0) ? 0.f : (1.0f / ue4m3_f(s1));
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        unsigned cb = (unsigned)cvt_e2m1x2(sh[g][8 * t + 2 * j] * inv0, sh[g][8 * t + 2 * j + 1] * inv0);
+        b0 |= cb << (8 * j);
+    }
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        unsigned cb = (unsigned)cvt_e2m1x2(sh[g][32 + 8 * t + 2 * j] * inv1, sh[g][32 + 8 * t + 2 * j + 1] * inv1);
+        b1 |= cb << (8 * j);
+    }
+    Bp[((size_t)q * nks + ks) * 64 + lane * 2 + 0] = b0;
+    Bp[((size_t)q * nks + ks) * 64 + lane * 2 + 1] = b1;
+    if (t == 0) {
+        const uint32_t sfb = (uint32_t)sc[g][0]
+            | ((uint32_t)sc[g][1] << 8)
+            | ((uint32_t)sc[g][2] << 16)
+            | ((uint32_t)sc[g][3] << 24);
+        SFB[((size_t)q * nks + ks) * 8 + g] = sfb;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The 128x128 block GEMM core (gpu_mxfp4.cu v2 pipeline: 4-stage cp.async, 8 warps of 32x64,
 // smem-transposed token-major epilogue) with A fragments gathered from the standard tiled layout.
@@ -212,11 +338,12 @@ __device__ __forceinline__ uint32_t w4_gather(uint4 q, int j) {
     return __byte_perm(p01, p23, 0x5410);
 }
 
+template<bool SCATTER_ADD = false>
 __device__ __forceinline__ void w4a4_gemm_core(
     const uint8_t* __restrict__ wt, const uint8_t* __restrict__ sct, const float* __restrict__ gs,
     const uint32_t* __restrict__ Bp, const uint32_t* __restrict__ SFB,
     bf16* __restrict__ Out, int Mf, int K, int bm, int bn, int n_end, float out_scale,
-    uint8_t* smem)
+    uint8_t* smem, const int* __restrict__ perm_tok = nullptr, const float* __restrict__ perm_wt = nullptr)
 {
     const int nks = K >> 6;
     const int tid = threadIdx.x;
@@ -330,9 +457,21 @@ __device__ __forceinline__ void w4a4_gemm_core(
     }
 
     // smem-transpose epilogue (aliases the dead stages): token-major tile [128 tok][136 feat]
+    // (34,816 B) + optional scatter-add metadata sm_tok[128] & sm_wt[128] (1,024 B) <= 36,864 B.
     __syncthreads();
     bf16* tile = (bf16*)smem;
     const int TSTRIDE = 136;
+    int* sm_tok = (int*)(smem + 128 * TSTRIDE * 2);
+    float* sm_wt = (float*)(sm_tok + 128);
+    if constexpr (SCATTER_ADD) {
+        if (tid < 128) {
+            const int row = bn + tid;
+            const int tok = (row < n_end) ? perm_tok[row] : -1;
+            sm_tok[tid] = tok;
+            sm_wt[tid]  = (tok >= 0) ? perm_wt[row] : 0.0f;
+        }
+        __syncthreads();
+    }
 #pragma unroll
     for (int ma = 0; ma < 2; ma++) {
 #pragma unroll
@@ -342,7 +481,8 @@ __device__ __forceinline__ void w4a4_gemm_core(
                 int fl = wm * 32 + ma * 16 + g + 8 * (c >= 2);
                 int tl = wn * 64 + na * 8 + 2 * t + (c & 1);
                 const int gi = (bm + fl) < Mf ? ((bm + fl) >> 4) : ((Mf - 1) >> 4);
-                tile[tl * TSTRIDE + fl] = f2b(acc[ma][na][c] * gs[gi] * out_scale);
+                const float w_scale = SCATTER_ADD ? (gs[gi] * out_scale * sm_wt[tl]) : (gs[gi] * out_scale);
+                tile[tl * TSTRIDE + fl] = f2b(acc[ma][na][c] * w_scale);
             }
         }
     }
@@ -351,15 +491,37 @@ __device__ __forceinline__ void w4a4_gemm_core(
     for (int i = 0; i < 8; i++) {
         int idx = tid + i * 256;
         int tl = idx >> 4, f8 = (idx & 15) * 8;
-        int tok = bn + tl, feat = bm + f8;
-        if (tok >= n_end) continue;
-        if (feat + 7 < Mf) {
-            *(uint4*)(Out + (size_t)tok * Mf + feat) = *(const uint4*)(tile + tl * TSTRIDE + f8);
+        int feat = bm + f8;
+        if constexpr (SCATTER_ADD) {
+            const int dst_tok = sm_tok[tl];
+            if (dst_tok < 0) continue;
+            if (feat + 7 < Mf) {
+                const uint4 v = *(const uint4*)(tile + tl * TSTRIDE + f8);
+                uint32_t* dst = (uint32_t*)(Out + (size_t)dst_tok * Mf + feat);
+                asm volatile("red.relaxed.gpu.global.add.noftz.bf16x2 [%0], %1;" :: "l"(dst + 0), "r"(v.x) : "memory");
+                asm volatile("red.relaxed.gpu.global.add.noftz.bf16x2 [%0], %1;" :: "l"(dst + 1), "r"(v.y) : "memory");
+                asm volatile("red.relaxed.gpu.global.add.noftz.bf16x2 [%0], %1;" :: "l"(dst + 2), "r"(v.z) : "memory");
+                asm volatile("red.relaxed.gpu.global.add.noftz.bf16x2 [%0], %1;" :: "l"(dst + 3), "r"(v.w) : "memory");
+            } else {
+                for (int e = 0; e + 1 < 8; e += 2) {
+                    if (feat + e + 1 < Mf) {
+                        const uint32_t pair = *(const uint32_t*)(tile + tl * TSTRIDE + f8 + e);
+                        uint32_t* dst = (uint32_t*)(Out + (size_t)dst_tok * Mf + feat + e);
+                        asm volatile("red.relaxed.gpu.global.add.noftz.bf16x2 [%0], %1;" :: "l"(dst), "r"(pair) : "memory");
+                    }
+                }
+            }
         } else {
+            int tok = bn + tl;
+            if (tok >= n_end) continue;
+            if (feat + 7 < Mf) {
+                *(uint4*)(Out + (size_t)tok * Mf + feat) = *(const uint4*)(tile + tl * TSTRIDE + f8);
+            } else {
 #pragma unroll
-            for (int e = 0; e < 8; e++)
-                if (feat + e < Mf)
-                    Out[(size_t)tok * Mf + feat + e] = tile[tl * TSTRIDE + f8 + e];
+                for (int e = 0; e < 8; e++)
+                    if (feat + e < Mf)
+                        Out[(size_t)tok * Mf + feat + e] = tile[tl * TSTRIDE + f8 + e];
+            }
         }
     }
 }
@@ -530,14 +692,16 @@ extern "C" __global__ void w4a4_moe_tilemap_b(int* tmap, const int* __restrict__
     tmap[0] = t < tiles_max ? t : tiles_max;
 }
 
+// Grid: (ceil(M/128), tiles_max, 1) so all `bm` blocks of each 128-row tile launch together
+// and hit `Bp`/`SFB` in L2 (1x DRAM read instead of M/128x) while keeping multi-tile experts co-resident.
 extern "C" __global__ __launch_bounds__(256, 2) void w4a4_gemm_moe_b(
     bf16* __restrict__ Out, const uint8_t* __restrict__ wt, const uint8_t* __restrict__ sct,
     const float* __restrict__ gs, const uint32_t* __restrict__ Bp, const uint32_t* __restrict__ SFB,
     const int* __restrict__ tmap, const int* __restrict__ poff, int M, int K, int expert_base, float out_scale)
 {
-    const int tile = blockIdx.x;
+    const int tile = blockIdx.y;
     if (tile >= tmap[0]) return;
-    const int tiles_max = (gridDim.x);
+    const int tiles_max = (gridDim.y);
     const int e = tmap[1 + tile];
     const int row0 = tmap[1 + tiles_max + tile];
     const int n_end = poff[e + 1];
@@ -546,9 +710,40 @@ extern "C" __global__ __launch_bounds__(256, 2) void w4a4_gemm_moe_b(
     const uint8_t* wt_e = wt + (size_t)el * ntm * nks * 512;
     const uint8_t* sct_e = sct + (size_t)el * ntm * nks * 64;
     const float* gs_e = gs + (size_t)el * ntm;
-    const int bm = blockIdx.y * W4_BM;
+    const int bm = blockIdx.x * W4_BM;
     extern __shared__ uint8_t smem[];
-    w4a4_gemm_core(wt_e, sct_e, gs_e, Bp, SFB, Out, M, K, bm, row0, n_end, out_scale, smem);
+    w4a4_gemm_core<false>(wt_e, sct_e, gs_e, Bp, SFB, Out, M, K, bm, row0, n_end, out_scale, smem);
+}
+
+// Fused MoE Down GEMM + weighted scatter-add combine (`red.relaxed.gpu.global.add.noftz.bf16x2`),
+// eliminating `dn_p` (`604 MiB/layer` DRAM + `302 MiB` pool) and `moe_combine_grouped_b` for
+// wide non-bitwise prefill chunks (`ns > 2048`). Caller zeroes `Out [ns, M]` upfront.
+// `mk = ((uint64_t)M << 32) | (uint32_t)K`, `eb_os = ((uint64_t)(uint32_t)expert_base << 32) | float_bits(out_scale)`.
+extern "C" __global__ __launch_bounds__(256, 2) void w4a4_gemm_moe_down_combine_b(
+    bf16* __restrict__ Out, const uint8_t* __restrict__ wt, const uint8_t* __restrict__ sct,
+    const float* __restrict__ gs, const uint32_t* __restrict__ Bp, const uint32_t* __restrict__ SFB,
+    const int* __restrict__ tmap, const int* __restrict__ poff,
+    const int* __restrict__ perm_tok, const float* __restrict__ perm_wt,
+    uint64_t mk, uint64_t eb_os)
+{
+    const int tile = blockIdx.y;
+    if (tile >= tmap[0]) return;
+    const int M = (int)(mk >> 32);
+    const int K = (int)(mk & 0xFFFFFFFFull);
+    const int expert_base = (int)(eb_os >> 32);
+    const float out_scale = __uint_as_float((uint32_t)(eb_os & 0xFFFFFFFFull));
+    const int tiles_max = (gridDim.y);
+    const int e = tmap[1 + tile];
+    const int row0 = tmap[1 + tiles_max + tile];
+    const int n_end = poff[e + 1];
+    const int el = e - expert_base;
+    const int nks = K >> 6, ntm = M >> 4;
+    const uint8_t* wt_e = wt + (size_t)el * ntm * nks * 512;
+    const uint8_t* sct_e = sct + (size_t)el * ntm * nks * 64;
+    const float* gs_e = gs + (size_t)el * ntm;
+    const int bm = blockIdx.x * W4_BM;
+    extern __shared__ uint8_t smem[];
+    w4a4_gemm_core<true>(wt_e, sct_e, gs_e, Bp, SFB, Out, M, K, bm, row0, n_end, out_scale, smem, perm_tok, perm_wt);
 }
 
 // ---------------------------------------------------------------------------

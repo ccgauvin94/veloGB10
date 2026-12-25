@@ -17,7 +17,10 @@
 //! its own module from them, so per-function attributes keep affecting only the copy they
 //! were set on. Do not "share" a CUmodule across loader sites.
 
-/// `gpu_batch.cu` (sm_121): the trunk batch kernels, TurboQuant b=2 golden-anchored build
+//! All modules are compiled as family-specific `sm_120f` PTX (CUDA 12.9+ / 13.0+), which runs
+//! natively on both `sm_120` (RTX PRO Blackwell, RTX 50-series) and `sm_121` (DGX Spark / GB10).
+//!
+/// `gpu_batch.cu` (sm_120f): the trunk batch kernels, TurboQuant b=2 golden-anchored build
 /// (the `[kv-tq]=1` default).
 /// Stored as `pub static` (not `pub const`) so LLVM emits ONE `.rodata` copy per PTX module
 /// instead of inlining duplicate copies into every codegen unit (~350 MB binary & link savings!).
@@ -66,6 +69,8 @@ pub static GPU_DSV41: &str = include_str!("ptx/gpu_dsv41.ptx");
 pub static GPU_GEMMA4: &str = include_str!("ptx/gpu_gemma4.ptx");
 /// `gpu_ling32.cu` (sm_121a): the inclusionAI/Ling-3.2-air family kernels (src/ling32/gpu/mod.rs only).
 pub static GPU_LING32: &str = include_str!("ptx/gpu_ling32.ptx");
+/// `gpu_glm53.cu` (sm_121a): the zai-org/GLM-5.3 & GLM-5.3-Flash family kernels (src/glm53/gpu/mod.rs only).
+pub static GPU_GLM53: &str = include_str!("ptx/gpu_glm53.ptx");
 /// `gpu_ergo.cu` (sm_121a): Amazon-FMR/Ergo + Ergo-dspark family kernels (src/ergo/gpu/mod.rs only).
 pub static GPU_ERGO: &str = include_str!("ptx/gpu_ergo.ptx");
 /// `gpu_minicpm5.cu` (sm_121a): openbmb/MiniCPM5-15B-A2.5B + DotH-DWarp-v1 family kernels (src/minicpm5/gpu/mod.rs only).
@@ -74,3 +79,11 @@ pub static GPU_MINICPM5: &str = include_str!("ptx/gpu_minicpm5.ptx");
 pub static GPU_FLINT: &str = include_str!("ptx/gpu_flint.ptx");
 /// `gpu_kimi31.cu` (sm_121a): the moonshotai/Kimi-K3.1-Pro family kernels (src/kimi31/gpu/mod.rs only).
 pub static GPU_KIMI31: &str = include_str!("ptx/gpu_kimi31.ptx");
+/// `gpu_hidraft.cu` (sm_121a): universal UMA-HiDraft page-mean scorer, FP8 archive, and ring packer (src/hidraft.rs).
+pub static GPU_HIDRAFT: &str = include_str!("ptx/gpu_hidraft.ptx");
+/// `gpu_nemochonk.cu` (sm_121a): Mistral 5 NemoChonk (Nano-95B & Flash-422B) family kernels (src/nemochonk/gpu/mod.rs only).
+pub static GPU_NEMOCHONK: &str = include_str!("ptx/gpu_nemochonk.ptx");
+/// `gpu_hy4.cu` (sm_121a): HYV4Flash (`Hy4-flash-VeloQ1`) family kernels (src/hy4/gpu/mod.rs only).
+pub static GPU_HY4: &str = include_str!("ptx/gpu_hy4.ptx");
+/// `gpu_muse_glimmer.cu` (sm_120f): Meta Muse-Glimmer-1.5-30B family kernels (src/muse_glimmer/gpu/mod.rs only).
+pub static GPU_MUSE_GLIMMER: &str = include_str!("ptx/gpu_muse_glimmer.ptx");

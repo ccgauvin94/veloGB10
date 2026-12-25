@@ -156,7 +156,7 @@ pub(super) fn build_serve(args: &[String], model_dir: &str, tp: Option<crate::ex
             dense_v3: crate::exl3_forward::dense_v3_on(),
             kv_any: crate::lane_pack::kv_any(),
         }));
-        if crate::lane_pack::kv_any() && !matches!(kv_name, "q8" | "q4k") {
+        if crate::lane_pack::kv_any() && !matches!(kv_name, "q8" | "q4k" | "nvfp4") {
             crate::rprintln!("[exl3-serve] lane packing runs on --kv-cache {kv_name} (--lane-pack-kv any): UNGATED — no gate chain has run \
                               packed verifies on a {kv_name} cache yet; --lane-pack-kv q8 serves that cache without packed rounds");
         }
@@ -166,8 +166,11 @@ pub(super) fn build_serve(args: &[String], model_dir: &str, tp: Option<crate::ex
     // card's default). A request's reasoning_effort / chat_template_kwargs.enable_thinking wins.
     let reasoning_effort = match arg(args, "--reasoning-effort") {
         None => None,
-        Some(e @ ("none" | "no_think" | "low" | "medium" | "high" | "xhigh")) => Some(e.to_string()),
-        Some(other) => anyhow::bail!("--reasoning-effort must be none|low|medium|high|xhigh (got '{other}')"),
+        Some(raw) => match crate::reasoning_opts::parse_effort_str(raw) {
+            Ok(Some(lvl)) => Some(lvl.as_openai_str().to_string()),
+            Ok(None) => None,
+            Err(e) => anyhow::bail!("--reasoning-effort: {e}"),
+        },
     };
     let thinking = match arg(args, "--thinking") {
         None => crate::tokenizer::ThinkingMode::Auto,
@@ -193,7 +196,7 @@ pub(super) fn build_serve(args: &[String], model_dir: &str, tp: Option<crate::ex
             "f32" => 4.0,
             "f16" => 2.0,
             "fp8" => 1.0,
-            "q4k" => 0.5625,
+            "q4k" | "nvfp4" => 0.5625,
             _ => 1.0625,
         };
         let mode = match crate::opts::var(crate::opt!("ple-ram")).as_deref() { Ok("on") | Ok("ram") => "ram", Ok("off") | Ok("ssd") => "ssd", _ => "auto" };
@@ -364,14 +367,17 @@ pub(super) fn build_serve(args: &[String], model_dir: &str, tp: Option<crate::ex
     let st_tok = crate::boot_report::Stage::begin("tokenizer");
     let tok = QwenTokenizer::from_file(&format!("{}/tokenizer.json", model_dir.trim_end_matches('/')))?;
     st_tok.ok();
-    // Stop tokens = the §3 union: generation_config eos (int or list) + tokenizer/config eos.
-    let cfg_eos: u32 = {
-        let cfg: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(format!("{}/config.json", model_dir.trim_end_matches('/')))?,
-        )?;
-        cfg.get("eos_token_id").and_then(|e| e.as_u64()).unwrap_or(248046) as u32
-    };
-    let eos = tok.stop_token_ids(cfg_eos);
+    // Stop tokens = the §3 union: generation_config eos (int or list) + tokenizer/config eos (scalar or list).
+    let cfg_eos_ids = crate::request_opts::load_eos_token_ids(
+        std::path::Path::new(model_dir.trim_end_matches('/')),
+        &[248046],
+    );
+    let mut eos = tok.stop_token_ids(cfg_eos_ids[0]);
+    for id in cfg_eos_ids {
+        if !eos.contains(&id) {
+            eos.push(id);
+        }
+    }
     crate::dprintln!("[exl3-serve] stop_ids={eos:?}");
 
     let mtp_k = crate::exl3_forward::mtp_depth_default();
@@ -453,7 +459,10 @@ pub(super) fn build_serve(args: &[String], model_dir: &str, tp: Option<crate::ex
     let vrows = copy_span_scratch_vrows(crate::opts::on(crate::opt!("copy-span")),
                                         if tp_rank.is_some() { (tp_world as usize).max(2) } else { 1 }, spec_live,
                                         crate::opts::ranged(crate::opt!("copy-span-max-w")).map_or(0, |v| v as usize));
-    let mut sc = FwdModel::scratch_vrows(model.dev(), &model.cfg, width.max(mtp_k + 1).max(vrows), model.max_pos(), vrows)?;
+    // Decode/verify compute scratch stays bounded at <= 16 rows (`step_plain` micro-batches > 16
+    // via chunks(16)), while per-slot state windows (`taps_keep`, `pen_hist`) cover all `width` lanes.
+    let sc_width = width.min(16).max(mtp_k + 1).max(vrows);
+    let mut sc = FwdModel::scratch_vrows_slots(model.dev(), &model.cfg, sc_width, model.max_pos(), vrows, width)?;
     // S-A3-f-b: chunked prefill width (CLI --prefill-chunk; user-facing knob).
     // S-A3-f-d Item 2: default 512 -> 2048 — the matched-C table (7838 toks,
     // fixed flash256 kernel) shows 112 tok/s @ C=512 vs 234 @ C=2048 (the KV
@@ -952,6 +961,11 @@ the free memory that matters is the 'after the boot' figure of the PLE line belo
         vision_cpu: false,
         stop_ids: eos,
         otel,
+        epistemic: if tp_rank.is_none() || tp_rank == Some(0) {
+            crate::epistemic::EpistemicRuntime::from_opts()
+        } else {
+            None
+        },
     };
     let df2_engaged = sched.df2.is_some();
     crate::uma_mem::trim(model.dev());

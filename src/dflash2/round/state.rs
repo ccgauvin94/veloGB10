@@ -128,10 +128,11 @@ impl Df2Round {
     pub fn embed_probe(&mut self, anchor: u32) -> Result<Vec<f32>> {
         let toks: Vec<i32> = [anchor as i32].iter().copied()
             .chain(std::iter::repeat(crate::dflash2::mask_token_id() as i32).take(block() - 1)).collect();
-        self.dev.htod_sync_copy_into(&toks, &mut self.toks_blk)?;
+        unsafe { cudarc::driver::result::memcpy_htod_sync(d(&self.toks_blk), &toks).context("embed_probe toks")?; }
         self.embed_gather();
         self.dev.synchronize()?;
-        let h: Vec<bf16> = self.dev.dtoh_sync_copy(&self.blk.h)?;
+        let mut h: Vec<bf16> = self.dev.dtoh_sync_copy(&self.blk.h)?;
+        h.truncate(hidden() * block());
         Ok(h.iter().map(|x| x.to_f32()).collect())
     }
 
@@ -240,12 +241,12 @@ impl Df2Round {
         let gather_w = self.narrow.as_ref().map_or(hidden(), |_| trunk_hidden());
         let gather_dst = self.narrow.as_ref().map_or(dst_ptr, |ns| d(&ns.emb_trunk_scratch));
         match self.embed.expect("embed ptrs") {
-            BorrowedW::TwoStage { .. } | BorrowedW::ShortlistNvfp4 { .. } => {
-                // df2_borrow only ever wraps the HEAD in TwoStage/ShortlistNvfp4; never embed.
-                panic!("TwoStage/ShortlistNvfp4 borrow on the embed (contract violation)");
+            BorrowedW::TwoStage { .. } | BorrowedW::ShortlistNvfp4 { .. } | BorrowedW::Screen2Bit(_) => {
+                // df2_borrow only ever wraps the HEAD in TwoStage/ShortlistNvfp4/Screen2Bit; never embed.
+                panic!("TwoStage/ShortlistNvfp4/Screen2Bit borrow on the embed (contract violation)");
             }
-            BorrowedW::Fp8 { .. } => {
-                panic!("Fp8 borrow on the embed (contract violation)");
+            BorrowedW::Fp8 { .. } | BorrowedW::Mx8 { .. } => {
+                panic!("Fp8/Mx8 borrow on the embed (contract violation)");
             }
             BorrowedW::Nvfp4(p) => {
                 klaunch!(self, "embed_gather_fp4_tiled_b", grid(gather_w * n_cols), (256, 1, 1), 0,
@@ -417,10 +418,8 @@ impl Df2Round {
         };
         match self.head.expect("head ptrs") {
             BorrowedW::TwoStage { q, bf16_ptr } => {
-                let persistent = (crate::gpu::GB10_SMS * 6).min(v_rows / 16) as u32;
-                klaunch!(self, "gemm_mma_fp4_b", (persistent, 1, 1), (256, 1, 1), 0,
-                    (d(&self.logits), q.qweight, q.scales, q.gs,
-                     h_ptr, v_rows as i32, k_dim as i32, eff_levels as i32, 0u64, 0i32));
+                self.gemm_nvfp4_cols(d(&self.logits), q.qweight, q.scales, q.gs,
+                    h_ptr, v_rows, k_dim, eff_levels);
                 klaunch!(self, "df2_top256_b", (eff_levels as u32, 1, 1), (256, 1, 1), 0,
                     (d(&self.coarse_idx), d(&self.logits), v_rows as i32, eff_levels as i32));
                 klaunch!(self, "df2_head_rerank_b", (eff_levels as u32 * 256, 1, 1), (256, 1, 1), 0,
@@ -428,20 +427,35 @@ impl Df2Round {
                      h_ptr, v_rows as i32, k_dim as i32, eff_levels as i32));
             }
             BorrowedW::ShortlistNvfp4 { q, rows, .. } => {
-                let persistent = (crate::gpu::GB10_SMS * 6).min(rows / 16) as u32;
-                klaunch!(self, "gemm_mma_fp4_b", (persistent, 1, 1), (256, 1, 1), 0,
-                    (d(&self.logits), q.qweight, q.scales, q.gs,
-                     h_ptr, rows as i32, k_dim as i32, eff_levels as i32, 0u64, 0i32));
+                self.gemm_nvfp4_cols(d(&self.logits), q.qweight, q.scales, q.gs,
+                    h_ptr, rows, k_dim, eff_levels);
+            }
+            BorrowedW::Screen2Bit(p) => {
+                let ntiles = v_rows.div_ceil(16);
+                let gx = ntiles.div_ceil(4) as u32;
+                if eff_levels > 32 {
+                    klaunch!(self, "draft_lm_head_2bit_screen_n64_b", (gx, eff_levels.div_ceil(64) as u32, 1), (128, 1, 1), 0,
+                        (p.w2, p.s2, h_ptr, d(&self.logits), eff_levels as i32, k_dim as i32, v_rows as i32));
+                } else if eff_levels > 16 {
+                    klaunch!(self, "draft_lm_head_2bit_screen_n32_b", (gx, eff_levels.div_ceil(32) as u32, 1), (128, 1, 1), 0,
+                        (p.w2, p.s2, h_ptr, d(&self.logits), eff_levels as i32, k_dim as i32, v_rows as i32));
+                } else {
+                    klaunch!(self, "draft_lm_head_2bit_screen_b", (gx, eff_levels.div_ceil(16) as u32, 1), (128, 1, 1), 0,
+                        (p.w2, p.s2, h_ptr, d(&self.logits), eff_levels as i32, k_dim as i32, v_rows as i32));
+                }
             }
             BorrowedW::Nvfp4(p) => {
-                let persistent = (crate::gpu::GB10_SMS * 6).min(v_rows / 16) as u32;
-                klaunch!(self, "gemm_mma_fp4_b", (persistent, 1, 1), (256, 1, 1), 0,
-                    (d(&self.logits), p.qweight, p.scales, p.gs,
-                     h_ptr, v_rows as i32, k_dim as i32, eff_levels as i32, 0u64, 0i32));
+                self.gemm_nvfp4_cols(d(&self.logits), p.qweight, p.scales, p.gs,
+                    h_ptr, v_rows, k_dim, eff_levels);
             }
             BorrowedW::Fp8 { data, row_scale } => {
-                klaunch!(self, "gemm_mma_fp8_b", ((v_rows / 16) as u32, 1, 1), (256, 1, 1), 0,
+                klaunch!(self, "gemm_mma_fp8_b", ((v_rows / 16) as u32, eff_levels.div_ceil(16) as u32, 1), (256, 1, 1), 0,
                     (d(&self.logits), data, row_scale,
+                     h_ptr, v_rows as i32, k_dim as i32, eff_levels as i32, 0u64));
+            }
+            BorrowedW::Mx8 { data, blk_scale } => {
+                klaunch!(self, "gemm_mma_mx8_k32_b", ((v_rows / 16) as u32, eff_levels.div_ceil(16) as u32, 1), (256, 1, 1), 0,
+                    (d(&self.logits), data, blk_scale,
                      h_ptr, v_rows as i32, k_dim as i32, eff_levels as i32, 0u64));
             }
             BorrowedW::Bf16 { ptr } => {
@@ -478,6 +492,83 @@ impl Df2Round {
     }
 
     pub(super) fn head_and_top16_from(&self, h_raw_ptr: u64, eff_levels: usize) {
+        if let Some(BorrowedW::Screen2Bit(p)) = self.head {
+            let sel_k = selector_top_k();
+            let v_rows = self.vocab_tp.as_ref().map_or(vocab(), |vt| vt.v_local);
+            if let Some(ns) = &self.narrow {
+                self.gemm_dsp_n(&ns.h_up_scratch, &ns.head_proj, h_raw_ptr, trunk_hidden(), hidden(), eff_levels);
+            }
+            let (h_ptr, k_dim) = match &self.narrow {
+                Some(ns) => (d(&ns.h_up_scratch), trunk_hidden()),
+                None => (h_raw_ptr, hidden()),
+            };
+            let ntiles = v_rows.div_ceil(16);
+            let gx = ntiles.div_ceil(4) as u32;
+            if eff_levels > 32 {
+                klaunch!(self, "draft_lm_head_2bit_screen_n64_b", (gx, eff_levels.div_ceil(64) as u32, 1), (128, 1, 1), 0,
+                    (p.w2, p.s2, h_ptr, d(&self.logits), eff_levels as i32, k_dim as i32, v_rows as i32));
+            } else if eff_levels > 16 {
+                klaunch!(self, "draft_lm_head_2bit_screen_n32_b", (gx, eff_levels.div_ceil(32) as u32, 1), (128, 1, 1), 0,
+                    (p.w2, p.s2, h_ptr, d(&self.logits), eff_levels as i32, k_dim as i32, v_rows as i32));
+            } else {
+                klaunch!(self, "draft_lm_head_2bit_screen_b", (gx, eff_levels.div_ceil(16) as u32, 1), (128, 1, 1), 0,
+                    (p.w2, p.s2, h_ptr, d(&self.logits), eff_levels as i32, k_dim as i32, v_rows as i32));
+            }
+            klaunch!(self, "draft_shortlist_512_b", (eff_levels as u32, 1, 1), (256, 1, 1), 0,
+                (d(&self.logits), d(&self.sl512_ids), eff_levels as i32, v_rows as i32));
+            match p.rescore {
+                Screen2BitRescore::Nvfp4(q) => {
+                    klaunch!(self, "draft_rescore_nvfp4_b", (eff_levels as u32, 64, 1), (256, 1, 1), 0,
+                        (q.qweight, q.scales, q.gs, h_ptr, d(&self.sl512_ids), d(&self.sl512_vals),
+                         eff_levels as i32, k_dim as i32, v_rows as i32));
+                }
+                Screen2BitRescore::Bf12 { buf, esc_off, esc_kv, e_base } => {
+                    klaunch!(self, "draft_rescore_bf12_b", (eff_levels as u32, 64, 1), (256, 1, 1), 0,
+                        (buf, esc_off, esc_kv, e_base, h_ptr, d(&self.sl512_ids), d(&self.sl512_vals),
+                         eff_levels as i32, k_dim as i32, v_rows as i32));
+                }
+                Screen2BitRescore::Fp8 { data, row_scale } => {
+                    klaunch!(self, "draft_rescore_fp8_b", (eff_levels as u32, 64, 1), (256, 1, 1), 0,
+                        (data, row_scale, h_ptr, d(&self.sl512_ids), d(&self.sl512_vals),
+                         eff_levels as i32, k_dim as i32, v_rows as i32));
+                }
+                Screen2BitRescore::Mx8 { data, blk_scale } => {
+                    klaunch!(self, "draft_rescore_mx8_b", (eff_levels as u32, 64, 1), (256, 1, 1), 0,
+                        (data, blk_scale, h_ptr, d(&self.sl512_ids), d(&self.sl512_vals),
+                         eff_levels as i32, k_dim as i32, v_rows as i32));
+                }
+                Screen2BitRescore::Bf16 { ptr } => {
+                    klaunch!(self, "draft_rescore_bf16_b", (eff_levels as u32, 64, 1), (256, 1, 1), 0,
+                        (ptr, h_ptr, d(&self.sl512_ids), d(&self.sl512_vals),
+                         eff_levels as i32, k_dim as i32, v_rows as i32));
+                }
+            }
+            klaunch!(self, "draft_shortlist_topk_b", (eff_levels as u32, 1, 1), (256, 1, 1), 0,
+                (d(&self.out_vals), d(&self.out_ids), d(&self.sl512_ids), d(&self.sl512_vals),
+                 eff_levels as i32, sel_k as i32));
+            if let Some(vt) = &self.vocab_tp {
+                let stage = self.tp_top16_stage.as_ref().expect("tp_top16_stage");
+                let stage_ptr = d(stage);
+                let per_rank_u64 = eff_levels * sel_k;
+                let per_rank_bytes = per_rank_u64 * 8;
+                let own_ptr = stage_ptr + (vt.rank * per_rank_bytes) as u64;
+                klaunch!(self, "df2_pack_local_topk_b", grid(per_rank_u64), (256, 1, 1), 0,
+                    (own_ptr, d(&self.out_vals), d(&self.out_ids), vt.v_off as u32, per_rank_u64 as i32));
+                let spans: Vec<(usize, usize)> = (0..vt.world)
+                    .map(|r| (r * per_rank_bytes, per_rank_bytes))
+                    .collect();
+                vt.fabric.all_gather_bytes_raw(self.stream.stream, &self.stream, stage_ptr, &spans)
+                    .expect("df2 vocab-parallel Screen2Bit topK all-gather");
+                if sel_k == 64 {
+                    klaunch!(self, "df2_merge_top64_b", (eff_levels as u32, 1, 1), (256, 1, 1), 0,
+                        (d(&self.out_vals), d(&self.out_ids), stage_ptr, vt.world as i32, eff_levels as i32));
+                } else {
+                    klaunch!(self, "df2_merge_top16_b", (eff_levels as u32, 1, 1), (128, 1, 1), 0,
+                        (d(&self.out_vals), d(&self.out_ids), stage_ptr, vt.world as i32, eff_levels as i32));
+                }
+            }
+            return;
+        }
         self.head_logits_from(h_raw_ptr, eff_levels);
         let sel_k = selector_top_k();
         if let Some(vt) = &self.vocab_tp {
@@ -533,6 +624,9 @@ impl Df2Round {
         // rows still physically present must not be carried by a later request.
         self.ring_slot = None;
         self.ring_len = 0;
+        self.hd_q_total = 0;
+        self.hd_repacked_nprev = None;
+        self.hd_arch_complete = self.arch_cap > 0;
     }
 
     /// DF2_CARRY: the slot whose committed prefix the ring currently reflects (None = unproven).
@@ -631,7 +725,13 @@ impl Df2Round {
                 None
             };
             bank[owner] = Some(SavedSlotRing {
-                k_ring: ks, v_ring: vs, delta_ring: dr, ring_len: 0,
+                k_ring: ks,
+                v_ring: vs,
+                delta_ring: dr,
+                host_slab: None,
+                host_kv_bytes: 0,
+                host_dr_bytes: 0,
+                ring_len: 0,
             });
         }
         let saved = bank[owner].as_mut().unwrap();
@@ -656,6 +756,7 @@ impl Df2Round {
     /// Async D2D save of the currently active ring (`self.ring_slot`) into `self.slot_rings[owner]`.
     fn save_active_ring_to_bank(&mut self) {
         if !self.slot_ring_bank_enabled { return; }
+        self.restore_native_swa_ring_if_repacked();
         let Some(owner) = self.ring_slot else { return; };
         Self::save_active_into_bank(
             &self.dev, self.stream.stream, self.nkv_l,
@@ -668,6 +769,7 @@ impl Df2Round {
     /// `self.prompt_rings[phys]`, so stripped `<think>` reasoning or exact retries never break carry!
     pub fn snapshot_prompt_ring(&mut self, phys: usize) {
         if !self.slot_ring_bank_enabled || self.nprev == 0 { return; }
+        self.restore_native_swa_ring_if_repacked();
         Self::save_active_into_bank(
             &self.dev, self.stream.stream, self.nkv_l,
             &self.k_ring, &self.v_ring, self.dwarp.as_ref(),
@@ -679,6 +781,9 @@ impl Df2Round {
     /// prefill-end `prompt_rings[phys]`), preserving any different active slot into `slot_rings`.
     pub fn activate_slot_ring_ex(&mut self, phys: usize, reuse: usize, use_prompt_snap: bool) {
         if !use_prompt_snap && self.ring_slot == Some(phys) {
+            if reuse != self.nprev {
+                self.restore_native_swa_ring_if_repacked();
+            }
             self.rewind(reuse);
             return;
         }
@@ -712,6 +817,11 @@ impl Df2Round {
         self.ring_len = saved_len;
         self.nprev = reuse;
         self.slot_ring_swaps += 1;
+        self.hd_repacked_nprev = None;
+        if self.hd_arch_slot != Some(phys) {
+            self.hd_arch_complete = false;
+            self.hd_q_total = 0;
+        }
     }
 
     /// DF2_CARRY: prepare the active ring for a cold prime (`reuse == 0`) on `phys`, preserving
@@ -724,6 +834,7 @@ impl Df2Round {
         if let Some(Some(s)) = self.prompt_rings.get_mut(phys) { s.ring_len = 0; }
         if let Some(Some(p)) = self.pending_taps.get_mut(phys) { p.len = 0; }
         self.reset();
+        self.hd_arch_slot = Some(phys);
     }
 
     /// Phase P3: Prepare `phys` to refill the entire modulo ring from `start_pos` when a prefix
@@ -734,6 +845,138 @@ impl Df2Round {
         self.ring_slot = Some(phys);
         self.ring_len = start_pos;
         self.nprev = start_pos;
+        if start_pos > 0 {
+            self.hd_arch_complete = false;
+        }
+    }
+
+    /// UMA-HiDraft: commit accepted verify columns' middle-layer page scores into this round's
+    /// rolling `Q = 8` score ring (`strictly F_{t-1}-measurable -> 100% lossless at T > 0!`).
+    pub fn commit_hidraft_page_scores(
+        &mut self,
+        stage_scores_ptr: u64,
+        stage_page_stride: usize,
+        acc_cols: &[usize],
+    ) {
+        if stage_scores_ptr == 0
+            || acc_cols.is_empty()
+            || !self.hd_arch_complete
+            || self.arch_cap == 0
+            || self.ring_slot != self.hd_arch_slot
+        {
+            return;
+        }
+        let (Some(score_ring), Some(acc_buf)) = (self.hd_score_ring.as_ref(), self.hd_acc_cols.as_ref()) else {
+            return;
+        };
+        let n_acc = acc_cols.len().min(crate::gpu::MAX_VERIFY);
+        let n_pages = stage_page_stride.min(self.hd_page_stride);
+        if n_acc == 0 || n_pages == 0 {
+            return;
+        }
+        let mut h_cols = [0i32; crate::gpu::MAX_VERIFY];
+        for (i, &c) in acc_cols.iter().take(n_acc).enumerate() {
+            h_cols[i] = c as i32;
+        }
+        unsafe {
+            cudarc::driver::result::memcpy_htod_async(
+                d(acc_buf),
+                &h_cols[..n_acc],
+                self.stream.stream,
+            ).expect("df2 hidraft htod acc_cols");
+        }
+        let q_head = self.hd_q_total & 7;
+        klaunch!(self, "hidraft_commit_page_scores_b",
+            (n_acc as u32, n_pages.div_ceil(256).max(1) as u32, 1), (256, 1, 1), 0,
+            (stage_scores_ptr, d(acc_buf), d(score_ring),
+             n_acc as i32, q_head as i32, n_pages as i32,
+             stage_page_stride as i32, self.hd_page_stride as i32));
+        self.hd_q_total = self.hd_q_total.saturating_add(n_acc);
+        self.hd_repacked_nprev = None;
+    }
+
+    /// Restore the exact modulo SWA-2048 ring (`[nprev-2048..nprev]` at true absolute RoPE) from
+    /// the pre-RoPE FP8 archive if the active ring currently holds a HiDraft-repacked working set.
+    pub(super) fn restore_native_swa_ring_if_repacked(&mut self) {
+        let Some(repacked_nprev) = self.hd_repacked_nprev.take() else {
+            return;
+        };
+        let eff_len = crate::hidraft::HIDRAFT_EFFECTIVE_CTX;
+        if !self.hd_arch_complete || repacked_nprev < eff_len || repacked_nprev > self.arch_cap {
+            return;
+        }
+        let start = repacked_nprev - eff_len;
+        let h_pos: Vec<i32> = (start..repacked_nprev).map(|p| p as i32).collect();
+        if let Some(hd_pos) = self.hd_pos.as_mut() {
+            let _ = self.dev.htod_sync_copy_into(&h_pos, hd_pos);
+        } else {
+            return;
+        }
+        let hd_pos_ptr = d(self.hd_pos.as_ref().unwrap());
+        let nkv_hd = ((self.nkv_l as i32) << 16) | (head_dim() as i32);
+        let rs = ring_stride() as i32;
+        for li in 0..n_layers() {
+            klaunch!(self, "df2_hidraft_pack_ring_b",
+                ((eff_len * self.nkv_l) as u32, 1, 1), (128, 1, 1), 0,
+                (d(&self.arch_k_fp8[li]), d(&self.arch_k_sc[li]),
+                 d(&self.arch_v_fp8[li]), d(&self.arch_v_sc[li]),
+                 hd_pos_ptr, d(&self.cos_table), d(&self.sin_table),
+                 d(&self.k_ring[li]), d(&self.v_ring[li]),
+                 -(eff_len as i32), nkv_hd, rs));
+        }
+    }
+
+    /// UMA-HiDraft: when `nprev > 2048` and pre-RoPE archive + committed scores are ready,
+    /// select top-24 chronological `P = 64` far pages + `R = 512` local window, pack into the
+    /// SWA-2048 ring with contiguous RoPE `[0..2047]`, and return `eff_nprev = 2048` (preserving
+    /// ALL existing `T == 0` and `T > 0` captured CUDA graphs!). Returns `self.nprev` otherwise.
+    pub(super) fn prepare_hidraft_for_round(&mut self) -> usize {
+        if !self.hd_arch_complete
+            || !crate::hidraft::should_repack(self.nprev, self.arch_cap, self.hd_q_total)
+        {
+            return self.nprev;
+        }
+        if self.hd_repacked_nprev == Some(self.nprev) {
+            return crate::hidraft::HIDRAFT_EFFECTIVE_CTX;
+        }
+        let (Some(score_ring), Some(hd_pos)) = (self.hd_score_ring.as_ref(), self.hd_pos.as_ref()) else {
+            return self.nprev;
+        };
+        let eff_len = crate::hidraft::HIDRAFT_EFFECTIVE_CTX;
+        klaunch!(self, "df2_hidraft_select_pages_b", (1, 1, 1), (256, 1, 1), 0,
+            (d(score_ring), d(hd_pos), self.nprev as i32,
+             self.hd_q_total.min(crate::hidraft::HIDRAFT_QUERY_WINDOW) as i32,
+             self.hd_page_stride as i32));
+        let nkv_hd = ((self.nkv_l as i32) << 16) | (head_dim() as i32);
+        let rs = ring_stride() as i32;
+        for li in 0..n_layers() {
+            klaunch!(self, "df2_hidraft_pack_ring_b",
+                ((eff_len * self.nkv_l) as u32, 1, 1), (128, 1, 1), 0,
+                (d(&self.arch_k_fp8[li]), d(&self.arch_k_sc[li]),
+                 d(&self.arch_v_fp8[li]), d(&self.arch_v_sc[li]),
+                 d(hd_pos), d(&self.cos_table), d(&self.sin_table),
+                 d(&self.k_ring[li]), d(&self.v_ring[li]),
+                 eff_len as i32, nkv_hd, rs));
+        }
+        // Keep DWarp's anchor `delta_ring` row aligned with `(eff_nprev - 1) % ring() == ring() - 1`.
+        if let Some(dw) = &self.dwarp {
+            let src_row = (self.nprev - 1) % ring();
+            let dst_row = ring() - 1;
+            if src_row != dst_row {
+                let row_bytes = delta_rank() * 2;
+                let base = d(&dw.delta_ring);
+                unsafe {
+                    cudarc::driver::result::memcpy_dtod_async(
+                        base + (dst_row * row_bytes) as u64,
+                        base + (src_row * row_bytes) as u64,
+                        row_bytes,
+                        self.stream.stream,
+                    ).expect("df2 hidraft anchor delta_ring copy");
+                }
+            }
+        }
+        self.hd_repacked_nprev = Some(self.nprev);
+        eff_len
     }
 
     /// DF2_CARRY: invalidate `phys`'s ring claim(s) whose prefix no longer matches `live_at_admit`
@@ -757,9 +1000,32 @@ impl Df2Round {
         }
     }
 
-    /// Drop all ring claims for `phys` (e.g. after a failed prime).
+    /// Drop all ring claims for `phys` (e.g. after a failed prime or slot eviction).
     pub fn invalidate_slot_ring(&mut self, phys: usize) {
         self.invalidate_slot_ring_if_diverged(phys, 0, usize::MAX);
+    }
+
+    /// Drop ONLY `phys`'s live/active ring claim (`ring_slot`, `slot_rings[phys]`, `pending_taps[phys]`)
+    /// while leaving `prompt_rings[phys]` intact. Used by idle `<think>`-strip compaction when
+    /// `slot_ckpt_seq[phys]` is preserved so verbatim prompt retries (`reuse == plen`) keep DWarp carry.
+    pub fn invalidate_live_slot_ring_preserve_prompt(&mut self, phys: usize) {
+        if self.ring_slot == Some(phys) {
+            self.invalidate_ring();
+        }
+        if let Some(Some(s)) = self.slot_rings.get_mut(phys) {
+            s.ring_len = 0;
+        }
+        if let Some(Some(p)) = self.pending_taps.get_mut(phys) {
+            p.len = 0;
+        }
+    }
+
+    /// Drop ONLY `phys`'s prefill-end `prompt_rings[phys]` snapshot (used when `slot_ckpt_seq[phys]`
+    /// itself is cleared after its post-`base` prompt tail is overwritten).
+    pub fn clear_prompt_ring(&mut self, phys: usize) {
+        if let Some(Some(s)) = self.prompt_rings.get_mut(phys) {
+            s.ring_len = 0;
+        }
     }
 
     /// Number of per-slot ring bank swaps performed on this boot.
@@ -941,7 +1207,96 @@ impl Df2Round {
             }
         }
         let _ = self.dsync();
-        Some(SavedSlotRing { k_ring: ks, v_ring: vs, delta_ring: dr, ring_len: target_len })
+        Some(SavedSlotRing {
+            k_ring: ks,
+            v_ring: vs,
+            delta_ring: dr,
+            host_slab: None,
+            host_kv_bytes: 0,
+            host_dr_bytes: 0,
+            ring_len: target_len,
+        })
+    }
+
+    /// Host-RAM Tier-2 twin of `clone_slot_ring_for_pool`: archives `phys`'s DWarp ring into ONE
+    /// contiguous pinned Host-RAM slab (`0 B` GPU VRAM) via async D2H on `self.stream`.
+    pub fn clone_slot_ring_for_pool_host(&mut self, phys: usize, target_len: usize) -> Option<SavedSlotRing> {
+        if target_len == 0 { return None; }
+        let _ = self.flush_pending_slot(phys);
+        let r_cap = ring();
+        let valid = |len: usize| len >= target_len && (len == target_len || len <= r_cap);
+        let src_kind: Option<u8> = if self.ring_slot == Some(phys) && valid(self.ring_len) {
+            Some(0)
+        } else if self.slot_rings.get(phys).and_then(|o| o.as_ref()).is_some_and(|s| valid(s.ring_len)) {
+            Some(1)
+        } else if self.prompt_rings.get(phys).and_then(|o| o.as_ref()).is_some_and(|s| valid(s.ring_len)) {
+            Some(2)
+        } else {
+            None
+        };
+        let kind = src_kind?;
+        let nl = n_layers();
+        let kv_bytes = self.nkv_l * ring_stride() * head_dim() * 2;
+        let dr_bytes = if self.dwarp.is_some() { r_cap * delta_rank() * 2 } else { 0 };
+        let total = 2 * nl * kv_bytes + dr_bytes;
+        let mut slab = crate::moe_tier::slab::PinnedHostBuf::alloc(&self.dev, total, true).ok()?;
+        let stream = self.stream.stream;
+        let (src_k, src_v, src_dr): (&[CudaSlice<bf16>], &[CudaSlice<bf16>], Option<&CudaSlice<bf16>>) = match kind {
+            0 => (&self.k_ring, &self.v_ring, self.dwarp.as_ref().map(|dw| &dw.delta_ring)),
+            1 => {
+                let s = self.slot_rings[phys].as_ref().unwrap();
+                (&s.k_ring, &s.v_ring, s.delta_ring.as_ref())
+            }
+            _ => {
+                let s = self.prompt_rings[phys].as_ref().unwrap();
+                (&s.k_ring, &s.v_ring, s.delta_ring.as_ref())
+            }
+        };
+        let mut off = 0usize;
+        unsafe {
+            use cudarc::driver::sys as cu;
+            for li in 0..nl {
+                let r = cu::cuMemcpyDtoHAsync_v2(
+                    slab.as_mut_ptr().add(off) as *mut std::ffi::c_void,
+                    d(&src_k[li]) as cu::CUdeviceptr,
+                    kv_bytes,
+                    stream,
+                );
+                if r != cu::CUresult::CUDA_SUCCESS { return None; }
+                off += kv_bytes;
+            }
+            for li in 0..nl {
+                let r = cu::cuMemcpyDtoHAsync_v2(
+                    slab.as_mut_ptr().add(off) as *mut std::ffi::c_void,
+                    d(&src_v[li]) as cu::CUdeviceptr,
+                    kv_bytes,
+                    stream,
+                );
+                if r != cu::CUresult::CUDA_SUCCESS { return None; }
+                off += kv_bytes;
+            }
+            if let Some(src_d) = src_dr {
+                if dr_bytes > 0 {
+                    let r = cu::cuMemcpyDtoHAsync_v2(
+                        slab.as_mut_ptr().add(off) as *mut std::ffi::c_void,
+                        d(src_d) as cu::CUdeviceptr,
+                        dr_bytes,
+                        stream,
+                    );
+                    if r != cu::CUresult::CUDA_SUCCESS { return None; }
+                }
+            }
+        }
+        let _ = self.dsync();
+        Some(SavedSlotRing {
+            k_ring: Vec::new(),
+            v_ring: Vec::new(),
+            delta_ring: None,
+            host_slab: Some(slab),
+            host_kv_bytes: kv_bytes,
+            host_dr_bytes: dr_bytes,
+            ring_len: target_len,
+        })
     }
 
     /// Wave 4C: Restore an archived `PrefixPool` DWarp ring snapshot directly onto physical slot
@@ -951,22 +1306,68 @@ impl Df2Round {
         if self.ring_slot != Some(phys) {
             self.save_active_ring_to_bank();
         }
+        // Restoring an archived native SWA ring invalidates any prior HiDraft repack/archive
+        // state on the active ring so `save_active_ring_to_bank()` cannot overwrite the restored
+        // ring with an evicted conversation's FP8 archive.
+        self.hd_repacked_nprev = None;
+        self.hd_arch_complete = false;
         let kv_bytes = self.nkv_l * ring_stride() * head_dim() * 2;
         let dr_bytes = ring() * delta_rank() * 2;
         let stream = self.stream.stream;
-        unsafe {
-            for li in 0..n_layers() {
-                cudarc::driver::result::memcpy_dtod_async(
-                    d(&self.k_ring[li]), d(&saved.k_ring[li]), kv_bytes, stream,
-                ).expect("restore pool_ring k");
-                cudarc::driver::result::memcpy_dtod_async(
-                    d(&self.v_ring[li]), d(&saved.v_ring[li]), kv_bytes, stream,
-                ).expect("restore pool_ring v");
+        if let Some(slab) = &saved.host_slab {
+            let nl = n_layers();
+            let mut off = 0usize;
+            unsafe {
+                use cudarc::driver::sys as cu;
+                for li in 0..nl {
+                    let r = cu::cuMemcpyHtoDAsync_v2(
+                        d(&self.k_ring[li]) as cu::CUdeviceptr,
+                        slab.as_ptr().add(off) as *const std::ffi::c_void,
+                        saved.host_kv_bytes,
+                        stream,
+                    );
+                    assert_eq!(r, cu::CUresult::CUDA_SUCCESS, "restore host pool_ring k failed: {r:?}");
+                    off += saved.host_kv_bytes;
+                }
+                for li in 0..nl {
+                    let r = cu::cuMemcpyHtoDAsync_v2(
+                        d(&self.v_ring[li]) as cu::CUdeviceptr,
+                        slab.as_ptr().add(off) as *const std::ffi::c_void,
+                        saved.host_kv_bytes,
+                        stream,
+                    );
+                    assert_eq!(r, cu::CUresult::CUDA_SUCCESS, "restore host pool_ring v failed: {r:?}");
+                    off += saved.host_kv_bytes;
+                }
+                if let Some(dw) = &self.dwarp {
+                    if saved.host_dr_bytes > 0 {
+                        let r = cu::cuMemcpyHtoDAsync_v2(
+                            d(&dw.delta_ring) as cu::CUdeviceptr,
+                            slab.as_ptr().add(off) as *const std::ffi::c_void,
+                            saved.host_dr_bytes,
+                            stream,
+                        );
+                        assert_eq!(r, cu::CUresult::CUDA_SUCCESS, "restore host pool_ring delta failed: {r:?}");
+                    }
+                }
             }
-            if let (Some(dw), Some(src_dr)) = (&self.dwarp, &saved.delta_ring) {
-                cudarc::driver::result::memcpy_dtod_async(
-                    d(&dw.delta_ring), d(src_dr), dr_bytes, stream,
-                ).expect("restore pool_ring delta");
+            // Sync so `slab` is done being read before any future pool eviction drops it.
+            let _ = self.dsync();
+        } else {
+            unsafe {
+                for li in 0..n_layers() {
+                    cudarc::driver::result::memcpy_dtod_async(
+                        d(&self.k_ring[li]), d(&saved.k_ring[li]), kv_bytes, stream,
+                    ).expect("restore pool_ring k");
+                    cudarc::driver::result::memcpy_dtod_async(
+                        d(&self.v_ring[li]), d(&saved.v_ring[li]), kv_bytes, stream,
+                    ).expect("restore pool_ring v");
+                }
+                if let (Some(dw), Some(src_dr)) = (&self.dwarp, &saved.delta_ring) {
+                    cudarc::driver::result::memcpy_dtod_async(
+                        d(&dw.delta_ring), d(src_dr), dr_bytes, stream,
+                    ).expect("restore pool_ring delta");
+                }
             }
         }
         self.ring_slot = Some(phys);
@@ -981,11 +1382,37 @@ impl Df2Round {
     pub fn walk_out_ptrs(&self) -> (u64, u64) { (d(&self.walk_out_tok), d(&self.walk_out_q)) }
     pub fn walk_b_ptrs(&self) -> (u64, u64) { (d(&self.walk_b_tok), d(&self.walk_b_q)) }
 
+    /// Return `Some(saved_len)` if `prompt_rings[phys]` covers `[saved_len - ring(), base)`
+    /// (i.e. `saved_len >= base` and `saved_len - base < ring()` or unwrapped `saved_len <= ring()`),
+    /// so idle turn compaction rewinding to `base` and advancing forward preserves every carried
+    /// modulo ring slot once `nprev >= saved_len`.
+    pub fn prompt_ring_carry_len(&self, phys: usize, base: usize) -> Option<usize> {
+        if !self.slot_ring_bank_enabled || base == 0 {
+            return None;
+        }
+        let ps = self.prompt_rings.get(phys)?.as_ref()?;
+        let len = ps.ring_len;
+        if len >= base && (len <= ring() || len - base < ring()) {
+            Some(len)
+        } else {
+            None
+        }
+    }
+
     /// DF2_CARRY: bind the ring to `slot` at the CURRENT committed frontier. Called after the
     /// lane has primed and stepped, so `nprev` is the whole committed sequence this ring holds.
     pub fn note_ring(&mut self, slot: usize) {
         self.ring_slot = Some(slot);
         self.ring_len = self.nprev;
+    }
+
+    /// Like `note_ring`, but never lowers `ring_len` below `min_len` (used when rewinding a
+    /// carried `prompt_rings[slot]` slightly behind `saved_len` during interruptible idle
+    /// compaction so recycled positions `< saved_len - ring()` are never claimed intact until
+    /// `nprev >= saved_len`).
+    pub fn note_ring_at_least(&mut self, slot: usize, min_len: usize) {
+        self.ring_slot = Some(slot);
+        self.ring_len = self.nprev.max(min_len);
     }
 
     /// DF2_CARRY: drop the identity claim — the ring's contents can no longer be attributed to
@@ -1028,8 +1455,11 @@ impl Df2Round {
     /// The last chunk's k/v scratch AFTER inject (layer N-1's k post-rope / raw v),
     /// `[8, nkv*hd]` row-major — the probe's k-path gate.
     pub fn dump_kvc(&self) -> Result<(Vec<f32>, Vec<f32>)> {
-        let k: Vec<bf16> = self.dev.dtoh_sync_copy(&self.kc)?;
-        let v: Vec<bf16> = self.dev.dtoh_sync_copy(&self.vc)?;
+        let mut k: Vec<bf16> = self.dev.dtoh_sync_copy(&self.kc)?;
+        let mut v: Vec<bf16> = self.dev.dtoh_sync_copy(&self.vc)?;
+        let n = num_kv_heads() * head_dim() * block();
+        k.truncate(n);
+        v.truncate(n);
         Ok((k.iter().map(|x| x.to_f32()).collect(), v.iter().map(|x| x.to_f32()).collect()))
     }
 
@@ -1041,7 +1471,8 @@ impl Df2Round {
 
     /// The committed th rows `[nprev, 5120]` (bf16 values as f32; probe gate).
     pub fn dump_th(&self) -> Result<Vec<f32>> {
-        let t: Vec<bf16> = self.dev.dtoh_sync_copy(&self.th)?;
+        let mut t: Vec<bf16> = self.dev.dtoh_sync_copy(&self.th)?;
+        t.truncate(hidden() * block());
         Ok(t.iter().map(|x| x.to_f32()).collect())
     }
     pub fn max_c(&self) -> usize { self.max_c }

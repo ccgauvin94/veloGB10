@@ -166,6 +166,21 @@
 #define TP_LEN_PEER_OFF   (TP_LEN_LOCAL_OFF + TP_LEN_EPOCHS * 8)
 #define TP_RING_BASE      (TP_LEN_PEER_OFF + TP_LEN_EPOCHS * 8)
 
+/* Optional single-host PCIe BAR1 P2P peer ring table (NULL on RDMA and IPC-SHM; non-NULL on IPC-P2P).
+ * Keeps host-shm rings intact for legacy v1/Pipe paths while letting d41x GPU-validated kernels push
+ * payloads, tails, and reuse acks directly across PCIe BAR1 into peer VRAM with zero CPU proxy hops. */
+typedef struct TpP2pPeers {
+    unsigned char*      w2_recv[TP_NWAY_MAX_WORLD];       /* world==2: rank p's VRAM recv_ring (R * stride) */
+    unsigned char*      nway_recv[TP_NWAY_MAX_WORLD];     /* world>2:  rank p's VRAM nway_recv (rounds * R * stride) */
+    unsigned char*      oneshot_recv[TP_NWAY_MAX_WORLD];  /* world>2:  rank p's VRAM oneshot_recv (world * R * stride) */
+    unsigned long long* local_ack[TP_NWAY_MAX_WORLD];     /* in THIS rank's local VRAM: peer p posts consumed epoch here */
+    unsigned long long* peer_ack[TP_NWAY_MAX_WORLD];      /* in PEER p's VRAM: THIS rank posts consumed epoch there */
+    unsigned long long* peer_cpu_done[TP_NWAY_MAX_WORLD]; /* in PEER p's mapped shm: fallback for mixed v1/P2P reuse gate */
+    unsigned int        flags;                            /* bit 0 (1): direct VRAM P2P active for d41x GPU-recv */
+    unsigned int        _pad;
+    unsigned long long* epoch_host;                       /* mapped host shadow of dev_ctx_h->epoch */
+} TpP2pPeers;
+
 /* Device-side context. Written once by the host at init, then read by K1/K2; `epoch` is the device-side
  * barrier counter (the source of truth — this is what makes graph capture a no-op). Lives in mapped
  * pinned memory so the host can assert epoch == gpu_ready at graph instantiation (I8 tripwire).
@@ -204,7 +219,21 @@ typedef struct {
                                          * bitmask of QPs epoch e was posted to (K1-written). The
                                          * reuse gate at e reads [(e-R) % TP_QPMASK_SLOTS] to gate on
                                          * exactly Q(e-R). NULL at world==2.                        */
+    TpP2pPeers*         p2p;            /* Single-host PCIe BAR1 P2P peer table (NULL on RDMA / IPC-SHM). */
 } tp_dev_ctx;
+
+#ifdef __CUDACC__
+/* Update device-side epoch counter and, when tp_dev_ctx lives in local VRAM (IPC-P2P), post a
+ * relaxed system-scope shadow store to mapped host dev_ctx_h->epoch so host readers (agree/trace)
+ * always observe the exact epoch across all families and fallback paths with zero fence stalls. */
+static __device__ __forceinline__ void tp_ctx_set_epoch(tp_dev_ctx* c, unsigned long long e) {
+    c->epoch = e;
+    const TpP2pPeers* p2p = c->p2p;
+    if (p2p && p2p->epoch_host) {
+        asm volatile("st.relaxed.sys.b64 [%0], %1;" :: "l"(p2p->epoch_host), "l"(e) : "memory");
+    }
+}
+#endif
 
 /* GPU timestamp ring: TP_GTS_STRIDE u64 slots per epoch, indexed by epoch % TP_GTS_EPOCHS.
  * Bench-only; production runs pass gpu_ts = NULL and the kernels skip the writes. */

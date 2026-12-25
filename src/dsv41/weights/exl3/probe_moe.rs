@@ -16,7 +16,7 @@ pub(super) fn moe_weight_tp(ex: &[Ex], layer: u16, top_k: usize, tp: usize, rank
         let sh2 = if lo == 0 && hi == 2304 { Shard::Whole } else { Shard::In(lo..hi) };
         [x.l[0].dense("w1", 2304, 5120, sh13.clone()), x.l[1].dense("w2", 5120, 2304, sh2), x.l[2].dense("w3", 2304, 5120, sh13)]
     }).collect::<Vec<[DenseWeight; 3]>>();
-    MoeWeight { layer, n_experts: ex.len(), local: 0..ex.len(), top_k, dim: 5120, inter: 2304, swiglu_limit: 10.0, experts }
+    MoeWeight { layer, n_experts: ex.len(), local: 0..ex.len(), top_k, dim: 5120, inter: 2304, swiglu_limit: 10.0, experts, tfq5: None }
 }
 
 pub(super) struct Call<'a> { pub mw: &'a MoeWeight, pub sh: Option<&'a MoeWeight>, pub path: MoePath, pub pdl: bool, pub graph: bool, pub bf16: bool }

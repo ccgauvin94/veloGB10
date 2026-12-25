@@ -280,7 +280,7 @@ fn pack_tok() -> Option<crate::tokenizer::QwenTokenizer> {
     let candidates = [
         pack_path(),
         format!("{home}/ink2_base/models/Inkling-2-Mini"),
-        "/mnt/nas/SSD/models/Inkling-2-Mini/Inkling-2-Mini".to_string(),
+        "/models/Inkling-2-Mini/Inkling-2-Mini".to_string(),
     ];
     for dir in candidates {
         let p = format!("{dir}/tokenizer.json");

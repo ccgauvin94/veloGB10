@@ -32,6 +32,7 @@ pub(super) fn node_serve_tp(dir: &std::path::Path, head_ip: std::net::IpAddr, mu
     // k8v4 KV (int8-K + q4-V) — same SPMD rule; mutually exclusive with the two above.
     if tpc.kv_k8v4 { gb10_inference::opts::set(gb10_inference::opt!("kv-k8v4"), "1"); }
     if tpc.kv_k8v8 { gb10_inference::opts::set(gb10_inference::opt!("kv-k8v8"), "1"); }
+    if tpc.kv_nvfp4 { gb10_inference::opts::set(gb10_inference::opt!("kv-nvfp4"), "1"); }
     if tpc.kv_sealkv == 1 { gb10_inference::opts::set(gb10_inference::opt!("kv-sealkv"), "k4v2"); }
     else if tpc.kv_sealkv == 2 { gb10_inference::opts::set(gb10_inference::opt!("kv-sealkv"), "k2v2"); }
     // FFN-epilogue fusion (E14) must match on BOTH ranks — one-sided fusion rounds the residual
@@ -113,10 +114,11 @@ pub(super) fn node_serve_tp(dir: &std::path::Path, head_ip: std::net::IpAddr, mu
                  else if tpc.kv_sealkv == 2 { gb10_inference::gpu::KVCacheMode::SealKvK2v2 }
                  else if tpc.kv_tq { gb10_inference::gpu::KVCacheMode::Tq }
                  else if tpc.kv_k8v8 { gb10_inference::gpu::KVCacheMode::K8v8 }
+                 else if tpc.kv_nvfp4 { gb10_inference::gpu::KVCacheMode::Nvfp4 }
                  else if tpc.kv_k8v4 { gb10_inference::gpu::KVCacheMode::K8v4 }
                  else if tpc.kv_quant { gb10_inference::gpu::KVCacheMode::Q4 }
                  else { gb10_inference::gpu::KVCacheMode::Bf16 };
-        mem_budget_report(&dir.to_string_lossy(), &cfg, true, tpc.max_seq_len, tpc.max_batch, km);
+        mem_budget_report(&dir.to_string_lossy(), &cfg, tpc.world.max(1) as usize, tpc.max_seq_len, tpc.max_batch, km);
     }
     let (mut gpu, _cfg) = gb10_inference::gpu::GpuModel::load_from_dir_tp(&dir.to_string_lossy(), ctx.rank, ctx.world)?;
     let (rank, world, link) = ctx.into_parts();
@@ -153,20 +155,22 @@ pub(super) fn node_serve_tp(dir: &std::path::Path, head_ip: std::net::IpAddr, mu
             if tpc.df2_draft_dir.is_empty() {
                 eprintln!("NODE — no draft artifact was shipped by the head (df2_draft_dir empty) — \
                            matching the head's MTP fallback via the CalibTable outcome");
-            }
-            let draft_dir = tpc.df2_draft_dir.clone();
-            match load_df2_round_dir(&mut gpu, tpc.max_seq_len, &draft_dir,
-                                     tpc.df2_sha_pin.as_deref()) {
-                Some(x) => {
-                    println!("NODE — DFlash2 round RESIDENT (spec-source={}, draft-dir={}) — SPMD with the head",
-                             node_src.cli_name(), draft_dir);
-                    Some(x)
-                }
-                None => {
-                    eprintln!("NODE — DFlash2 round load FAILED (draft-dir {draft_dir}) — will match the \
-                               head's CalibTable outcome below (a head-side df2_round=true would then be a \
-                               loud bail)");
-                    None
+                None
+            } else {
+                let draft_dir = tpc.df2_draft_dir.clone();
+                match load_df2_round_dir(&mut gpu, tpc.max_seq_len, &draft_dir,
+                                         tpc.df2_sha_pin.as_deref()) {
+                    Some(x) => {
+                        println!("NODE — DFlash2 round RESIDENT (spec-source={}, draft-dir={}) — SPMD with the head",
+                                 node_src.cli_name(), draft_dir);
+                        Some(x)
+                    }
+                    None => {
+                        eprintln!("NODE — DFlash2 round load FAILED (draft-dir {draft_dir}) — will match the \
+                                   head's CalibTable outcome below (a head-side df2_round=true would then be a \
+                                   loud bail)");
+                        None
+                    }
                 }
             }
         } else { None };
@@ -199,6 +203,12 @@ pub(super) fn node_serve_tp(dir: &std::path::Path, head_ip: std::net::IpAddr, mu
     // barriers the head waits on — but DISCARDS its tables: both ranks drive MtpPolicy from the
     // head's numbers (shipped next as CalibTable), so the policy state cannot diverge. Skipped
     // exactly when the head skips it (same model head-presence, same --mtp force in the config).
+    // Phase 0: disarm early_round's tap capture during SPMD calibration so the node executes the
+    // exact same calibration graph/buffers as the head, and explicitly drop + sync calibration
+    // buffers so `cuMemGetInfo_v2` at `check_boot_kv_fit` is symmetric across all ranks.
+    if early_round.is_some() {
+        gpu.set_df2_capture_off();
+    }
     if gpu.mtp_present() && tpc.mtp_force != Some(false) {
         println!("NODE — SPMD MTP calibration (tables discarded; head's are shipped)...");
         let mut cpool = gb10_inference::gpu::Pool::new(gpu.dev().clone());
@@ -206,10 +216,19 @@ pub(super) fn node_serve_tp(dir: &std::path::Path, head_ip: std::net::IpAddr, mu
         // top context bucket's stride; GDN checkpoint slots (2..=N) are separately sized.
         let calib_points = gb10_inference::gpu::mtp_calib_ctx_points(tpc.max_seq_len);
         let calib_seq = *calib_points.last().unwrap();
-        let mut cstate = gpu.new_batch_state(1, 2 + gb10_inference::gpu::PROFILE_MAX_N, calib_seq);
+        let mut cstate = match gpu.new_batch_state(1, 2 + gb10_inference::gpu::PROFILE_MAX_N, calib_seq) {
+            Ok(s) => s,
+            Err(e) => {
+                gb10_inference::net::abort_link();
+                return Err(e);
+            }
+        };
         // TP boot barrier: every rank allocates cstate first and arrives before calibration's first all-reduce
         gb10_inference::net::boot_barrier(0xCA1B).expect("TP boot barrier before the MTP calibration");
         let _ = gpu.calibrate_mtp_r(&mut cpool, &mut cstate, &tpc.calib_prompt, calib_seq);
+        drop(cstate);
+        drop(cpool);
+        let _ = gpu.dev().synchronize();
     }
     let (head_r, df2_round): (Vec<(usize, Vec<(usize, f32)>)>, bool) = match recv_serving(&mut stream)? {
         ServingMsg::CalibTable { ctx_r, df2_round } => (
@@ -254,7 +273,10 @@ pub(super) fn node_serve_tp(dir: &std::path::Path, head_ip: std::net::IpAddr, mu
         (false, None) => None,
     };
     let (df2_round, df2_sink, df2_prime) = match (df2_round, early_round) {
-        (true, Some(x)) => (Some(x.0), Some(x.1), Some(x.2)),
+        (true, Some(x)) => {
+            gpu.set_df2_capture(x.1.clone());
+            (Some(x.0), Some(x.1), Some(x.2))
+        }
         (true, None) if gb10_inference::batch::is_df2_src(node_src) => anyhow::bail!(
             "NODE — the head ships df2_round=true but the DFlash2 round FAILED to load here \
              — a one-sided round would desync the verify all-reduces; refusing to serve \
@@ -267,11 +289,16 @@ pub(super) fn node_serve_tp(dir: &std::path::Path, head_ip: std::net::IpAddr, mu
         (false, Some(x)) => {
             drop(x);
             gpu.set_df2_capture_off();
+            gpu.release_unused_df2_full_head();
+            let _ = gpu.dev().synchronize();
             eprintln!("NODE — head's DFlash2 round did NOT load — dropping the speculative round; \
                        serving the MTP fallback in lockstep with the head");
             (None, None, None)
         }
-        (false, None) => (None, None, None),
+        (false, None) => {
+            gpu.release_unused_df2_full_head();
+            (None, None, None)
+        }
     };
     let (dr, ds, dp) = match dspark_round {
         Some(x) => (Some(x.0), Some(x.1), Some(x.2)),
@@ -280,7 +307,7 @@ pub(super) fn node_serve_tp(dir: &std::path::Path, head_ip: std::net::IpAddr, mu
     let mut scheduler = gb10_inference::batch::BatchScheduler::with_df2(
         gpu, tpc.max_batch, tpc.max_seq_len, tpc.eos.clone(), srx, policy,
         tpc.prefix_cache, tpc.ngram_draft, tpc.tree_draft, tpc.mtp_lanes,
-        df2_round, df2_sink, df2_prime, dr, ds, dp, None);
+        df2_round, df2_sink, df2_prime, dr, ds, dp, None)?;
     // P14 (TP-v1 leg): the DFlash v1 BLOCK lane must exist on EVERY rank. The node replays the
     // head's identical `decode_step` (SPMD mirror), and `dflash_lane_step` is part of that step:
     // a node without the lane would take the MTP branch instead, drafting different tokens AND
@@ -306,6 +333,10 @@ pub(super) fn node_serve_tp(dir: &std::path::Path, head_ip: std::net::IpAddr, mu
     scheduler.set_df2_carry(tpc.df2_carry);
     // P11 W5a: mirror the head's prefill schedule (SPMD — the op order must match the head's).
     scheduler.set_pf_inline(tpc.pf_sched_inline);
+    // Wave D2: mirror Kelly chunked-prefill mode, thinking-budget markers, and loop detector (SPMD).
+    gb10_inference::kelly_sched::set_chunked_prefill_mode_raw(tpc.kelly_chunk_mode);
+    scheduler.set_think_markers(tpc.think_markers.clone());
+    scheduler.set_loop_detect(tpc.loop_detect);
     // PLAN/25 Phase 0: run the coverage-trace op sequence in lockstep with the head when the
     // session was launched with --df2-step-dump; the node's step_dump stays None (no records).
     scheduler.set_cov_trace(tpc.df2_step_dump);

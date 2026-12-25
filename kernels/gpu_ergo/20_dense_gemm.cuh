@@ -1170,9 +1170,13 @@ extern "C" __global__ void __launch_bounds__(256) ergo_apply_penalties_batch(
     const int gid  = v0 + c;
     int cnt = lane_hist[(size_t)lane * hist_stride + c];
     const uint16_t tm = (tree_mask != nullptr && r < 16) ? tree_mask[r] : 0u;
-    for (int p = 1; p <= r; ++p) {
+    bool seen_anchor = false;
+    for (int p = 0; p <= r && p < 32; ++p) {
         if (tree_mask != nullptr && (p >= 16 || ((tm >> p) & 1u) == 0u)) continue;
-        if (row_lanes[p] == lane && row_toks[p] == gid) cnt += 1;
+        if (row_lanes[p] == lane) {
+            if (!seen_anchor) { seen_anchor = true; continue; }
+            if (row_toks[p] == gid) cnt += 1;
+        }
     }
     if (cnt <= 0) return;
     float l = logits[(size_t)r * ld + c];
@@ -1213,7 +1217,11 @@ extern "C" __global__ void __launch_bounds__(256) ergo_vp_top_s_extract_batch(
     const int* __restrict__ row_lanes,// nullable [rows] i32
     int hist_stride,
     float rep_pen, float freq_pen, float pres_pen,
-    const uint16_t* __restrict__ tree_mask // nullable [rows]
+    const uint16_t* __restrict__ tree_mask, // nullable [rows]
+    const float* __restrict__ row_inv_temp,  // nullable [rows]
+    const float* __restrict__ row_rep,       // nullable [rows]
+    const float* __restrict__ row_freq,      // nullable [rows]
+    const float* __restrict__ row_pres       // nullable [rows]
 ) {
     ERGO_PDL_ENTRY();
     __shared__ float  sm_v[8];
@@ -1233,7 +1241,11 @@ extern "C" __global__ void __launch_bounds__(256) ergo_vp_top_s_extract_batch(
     float* lr = logits + (size_t)row * ld;
     const int stride = 6 + 2 * k_loc;
     float* dst = out_pack + (size_t)row * stride;
-    const bool has_pen = (lane_hist != nullptr) && (rep_pen != 1.0f || freq_pen != 0.0f || pres_pen != 0.0f);
+    const float eff_rep  = (row_rep  != nullptr) ? row_rep[row]  : rep_pen;
+    const float eff_freq = (row_freq != nullptr) ? row_freq[row] : freq_pen;
+    const float eff_pres = (row_pres != nullptr) ? row_pres[row] : pres_pen;
+    const float eff_inv_temp = (row_inv_temp != nullptr) ? row_inv_temp[row] : inv_temp;
+    const bool has_pen = (lane_hist != nullptr) && (eff_rep != 1.0f || eff_freq != 0.0f || eff_pres != 0.0f);
 
     if (tid < 32) sm_hist[tid] = 0;
     if (has_pen) {
@@ -1243,9 +1255,11 @@ extern "C" __global__ void __launch_bounds__(256) ergo_vp_top_s_extract_batch(
             int np = 0;
             uint32_t bloom = 0u;
             const uint16_t tm = (tree_mask != nullptr && row < 16) ? tree_mask[row] : 0u;
-            for (int p = 1; p <= row && p < 32; ++p) {
+            bool seen_anchor = false;
+            for (int p = 0; p <= row && p < 32; ++p) {
                 if (tree_mask != nullptr && (p >= 16 || ((tm >> p) & 1u) == 0u)) continue;
                 if (row_lanes[p] == ln) {
+                    if (!seen_anchor) { seen_anchor = true; continue; }
                     const int gt = row_toks[p];
                     sm_pfx_toks[np++] = gt;
                     const int lc = gt - v0;
@@ -1304,10 +1318,10 @@ extern "C" __global__ void __launch_bounds__(256) ergo_vp_top_s_extract_batch(
                     }
                 }
                 if (__builtin_expect((hc.x | hc.y | hc.z | hc.w) != 0, 0)) {
-                    q.x = ergo_penalize_one(q.x, hc.x, rep_pen, freq_pen, pres_pen);
-                    q.y = ergo_penalize_one(q.y, hc.y, rep_pen, freq_pen, pres_pen);
-                    q.z = ergo_penalize_one(q.z, hc.z, rep_pen, freq_pen, pres_pen);
-                    q.w = ergo_penalize_one(q.w, hc.w, rep_pen, freq_pen, pres_pen);
+                    q.x = ergo_penalize_one(q.x, hc.x, eff_rep, eff_freq, eff_pres);
+                    q.y = ergo_penalize_one(q.y, hc.y, eff_rep, eff_freq, eff_pres);
+                    q.z = ergo_penalize_one(q.z, hc.z, eff_rep, eff_freq, eff_pres);
+                    q.w = ergo_penalize_one(q.w, hc.w, eff_rep, eff_freq, eff_pres);
                     lr4[c4] = q;
                 }
                 if (q.x > bv || (q.x == bv && g0     < bi)) { bv = q.x; bi = g0; }
@@ -1324,7 +1338,7 @@ extern "C" __global__ void __launch_bounds__(256) ergo_vp_top_s_extract_batch(
                 }
                 float v = lr[c];
                 if (cnt > 0) {
-                    v = ergo_penalize_one(v, cnt, rep_pen, freq_pen, pres_pen);
+                    v = ergo_penalize_one(v, cnt, eff_rep, eff_freq, eff_pres);
                     lr[c] = v;
                 }
                 if (v > bv || (v == bv && gid < bi)) { bv = v; bi = gid; }
@@ -1351,7 +1365,19 @@ extern "C" __global__ void __launch_bounds__(256) ergo_vp_top_s_extract_batch(
 
     const float max_v = sm_v[0];
     const int best_id = sm_i[0];
-    const float it = (inv_temp > 0.0f) ? inv_temp : 1.0f;
+    if (!isfinite(max_v)) {
+        if (tid == 0) {
+            const double zero = 0.0;
+            dst[0] = -INFINITY;
+            dst[1] = __int_as_float(best_id);
+            dst[2] = __int_as_float(__double2loint(zero));
+            dst[3] = __int_as_float(__double2hiint(zero));
+            dst[4] = -INFINITY;
+            dst[5] = __int_as_float(0);
+        }
+        return;
+    }
+    const float it = (eff_inv_temp > 0.0f) ? eff_inv_temp : 1.0f;
 
     // Pass 2: exact FP64 sum_exp + 31-bucket (0.5 nat step) histogram.
     // Eliminates 99.9% of shared-mem atomics (bucket 31 was unused!) & skips exp(-gap) < 1e-19 for gap >= 44.
@@ -1471,5 +1497,28 @@ extern "C" __global__ void __launch_bounds__(256) ergo_vp_top_s_extract_batch(
         dst[3] = __int_as_float(hi);
         dst[4] = final_cut;
         dst[5] = __int_as_float(final_cnt);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Token-level JSON Schema FSM bitset masking over vocab-sharded FP32 logits.
+// Grid: (ceil(vn / 256), rows, 1), Block: (256, 1, 1). Zero `.local` spills.
+// ---------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(256) void ergo_apply_schema_mask(
+    float* __restrict__ logits,          // [rows][ld] F32 (ld = rk.vn)
+    const uint32_t* __restrict__ words,  // [rows][nw] u32 bitsets
+    const int* __restrict__ flags,       // [rows] i32 (0 = unmasked, != 0 = masked)
+    int rows, int ld, int v0, int vn, int nw
+) {
+    ERGO_PDL_ENTRY();
+    const int row = (int)blockIdx.y;
+    if (row >= rows || flags[row] == 0) return;
+    const int i = (int)blockIdx.x * 256 + (int)threadIdx.x;
+    if (i >= vn) return;
+    const int t = v0 + i;
+    const int w = t >> 5;
+    const uint32_t* W = words + (size_t)row * (size_t)nw;
+    if (w >= nw || ((W[w] >> (t & 31)) & 1u) == 0u) {
+        logits[(size_t)row * (size_t)ld + (size_t)i] = -INFINITY;
     }
 }

@@ -46,6 +46,7 @@ pub struct Rendered {
     /// Filled by the vision stage (`vision::serve::prepare`): the preprocessed images and their spans in the EXPANDED `prompt_ids`.
     pub vision: Option<std::sync::Arc<crate::inkling2::vision::serve::VisionReq>>,
     pub effort: Effort,
+    pub think_budget_choice: crate::request_opts::BudgetChoice,
     pub catalogue: Catalogue,
     pub tools_offered: bool,
     pub tool_choice: ToolChoice,
@@ -134,10 +135,22 @@ pub fn render(body: &Value, d: &Defaults, tok: &QwenTokenizer) -> Result<Rendere
     let tools_in: Vec<Value> = match body.get("tools") { None | Some(Value::Null) => Vec::new(), Some(Value::Array(a)) => a.clone(),
         Some(_) => return Err(ApiError::bad("'tools' must be a list")) };
     let (choice, named) = tool_choice(body.get("tool_choice"))?;
+    let keep_none = crate::request_opts::keep_tools_when_none_enabled();
+    let prompt_has_tools = !tools_in.is_empty() && (choice != ToolChoice::None || keep_none);
     let offered = !tools_in.is_empty() && choice != ToolChoice::None;
-    let prompt_tools: Option<&[Value]> = if offered { Some(&tools_in) } else { None };
+    let prompt_tools: Option<&[Value]> = if prompt_has_tools { Some(&tools_in) } else { None };
     let mut catalogue = if offered { Catalogue::from_openai_tools(&tools_in) } else { Catalogue::default() };
     if let Some(n) = named.as_deref() { catalogue = catalogue.only(n); }
+    let tc_act = match (&choice, named.as_deref()) {
+        (ToolChoice::Auto, _) => crate::request_opts::ToolChoiceAction::Auto,
+        (ToolChoice::None, _) => crate::request_opts::ToolChoiceAction::None,
+        (ToolChoice::Required, _) => crate::request_opts::ToolChoiceAction::Required,
+        (ToolChoice::Named, Some(n)) => crate::request_opts::ToolChoiceAction::Named(n.to_string()),
+        (ToolChoice::Named, None) => crate::request_opts::ToolChoiceAction::Auto,
+    };
+    if let Some(line) = tc_act.force_line(prompt_has_tools, keep_none) {
+        crate::request_opts::append_force_line_to_chat_messages(&mut messages, &line);
+    }
     // reasoning effort: a name or a NUMBER, through the template kwargs (the shared render path sends an effort only as a string)
     let kw = body.get("chat_template_kwargs").filter(|v| !v.is_null());
     if let Some(k) = kw { if !k.is_object() { return Err(ApiError::bad("'chat_template_kwargs' must be an object")); } }
@@ -150,8 +163,35 @@ pub fn render(body: &Value, d: &Defaults, tok: &QwenTokenizer) -> Result<Rendere
         Some(Value::String(s)) if s.eq_ignore_ascii_case("end") => true,
         Some(other) => return Err(ApiError::bad(format!("'effort_position' {other} must be \"start\" or \"end\""))),
     };
-    let thinking_in = body.get("thinking").filter(|v| !v.is_null()).or_else(|| body.get("enable_thinking").filter(|v| !v.is_null()));
-    let eff = effort::resolve_with_thinking(kw, body.get("reasoning_effort"), thinking_in, d.effort.as_deref()).map_err(ApiError::bad)?;
+    let (nest_eff, nest_enabled, nest_budget) =
+        crate::reasoning_opts::parse_nested_reasoning(body.get("reasoning")).map_err(ApiError::bad)?;
+    let (_, think_obj_budget) =
+        crate::reasoning_opts::parse_thinking_switch(body.get("thinking")).map_err(ApiError::bad)?;
+    let b1 = crate::request_opts::parse_budget_choice(body.get("thinking_token_budget"), "thinking_token_budget", true)
+        .map_err(ApiError::bad)?;
+    let b2 = crate::request_opts::parse_budget_choice(body.get("think_budget"), "think_budget", true)
+        .map_err(ApiError::bad)?;
+    let think_budget_choice = b1
+        .or_else_choice(b2)
+        .or_else_choice(nest_budget.map_or(crate::request_opts::BudgetChoice::Unset, crate::request_opts::BudgetChoice::Cap))
+        .or_else_choice(think_obj_budget.map_or(crate::request_opts::BudgetChoice::Unset, crate::request_opts::BudgetChoice::Cap));
+    let nested_effort_val: Option<Value> = match body.get("reasoning") {
+        Some(Value::Object(o)) => o.get("effort").filter(|v| !v.is_null()).cloned(),
+        Some(v @ (Value::Number(_) | Value::String(_))) => Some(v.clone()),
+        _ => nest_eff.map(|e| Value::String(e.as_openai_str().to_string())),
+    };
+    let req_effort = body
+        .get("reasoning_effort")
+        .filter(|v| !v.is_null())
+        .or(nested_effort_val.as_ref());
+    let nested_think_val = nest_enabled.map(Value::Bool);
+    let thinking_in = body
+        .get("thinking")
+        .filter(|v| !v.is_null())
+        .or_else(|| body.get("enable_thinking").filter(|v| !v.is_null()))
+        .or(nested_think_val.as_ref());
+    let eff = effort::resolve_with_thinking(kw, req_effort, thinking_in, d.effort.as_deref())
+        .map_err(ApiError::bad)?;
     let mut kwargs = kw.cloned().unwrap_or_else(|| serde_json::json!({}));
     if let Some(obj) = kwargs.as_object_mut() {
         obj.remove("effort_position");
@@ -216,7 +256,10 @@ pub fn render(body: &Value, d: &Defaults, tok: &QwenTokenizer) -> Result<Rendere
     } else {
         tok.encode(&prompt_text, false)
     };
-    let prompt_ids = encoded.map_err(|e| ApiError::bad(format!("tokenizer: {e:#}")))?;
+    let trunc_limit = crate::request_opts::parse_truncate_prompt_tokens(body).map_err(ApiError::bad)?;
+    let mut prompt_ids = encoded.map_err(|e| ApiError::bad(format!("tokenizer: {e:#}")))?;
+    crate::request_opts::apply_truncate_prompt_tokens(&mut prompt_ids, trunc_limit, n_images > 0)
+        .map_err(ApiError::bad)?;
     if prompt_ids.is_empty() { return Err(ApiError::bad("the prompt is empty")); }
     if d.max_seq_len > 0 && prompt_ids.len() + 1 > d.max_seq_len {
         return Err(ApiError::bad(format!("this model's context is {} tokens; the prompt has {} (no room to generate). Shorten the messages or start the server with a larger --max-seq-len",
@@ -228,7 +271,7 @@ pub fn render(body: &Value, d: &Defaults, tok: &QwenTokenizer) -> Result<Rendere
     }
     let max_calls = match body.get("parallel_tool_calls") { Some(Value::Bool(false)) => Some(1), _ => None };
     Ok(Rendered {
-        prompt_text, prompt_ids, image_splices, n_images, image_urls, vision: None, effort: eff, catalogue, tools_offered: offered, tool_choice: choice,
+        prompt_text, prompt_ids, image_splices, n_images, image_urls, vision: None, effort: eff, think_budget_choice, catalogue, tools_offered: offered, tool_choice: choice,
         choice_unenforced: offered && matches!(choice, ToolChoice::Required | ToolChoice::Named),
         parse: ParseOptions { separate_reasoning: true, max_calls, start_in_text }, kwargs_desc,
     })

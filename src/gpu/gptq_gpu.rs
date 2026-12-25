@@ -657,8 +657,11 @@ impl GpuModel {
     pub fn gptq_w_nvfp4(&self, qw: &[u8], sc: &[u8], m: usize, k: usize, global_scale: f32) -> W {
         let (wt, st2) = crate::quant::repack_nvfp4_mma(qw, sc, m, k);
         let gsv = vec![1.0f32 / global_scale; m / 16];
-        W::Nvfp4 { qweight: self.dev.htod_sync_copy(&wt).unwrap(), scales: self.dev.htod_sync_copy(&st2).unwrap(),
-                   gs: self.dev.htod_sync_copy(&gsv).unwrap(), m, k }
+        W::Nvfp4 {
+            qweight: crate::vmm_arena::WeightBuf::from_cuda(self.dev.htod_sync_copy(&wt).unwrap()),
+            scales: crate::vmm_arena::WeightBuf::from_cuda(self.dev.htod_sync_copy(&st2).unwrap()),
+            gs: self.dev.htod_sync_copy(&gsv).unwrap(), m, k
+        }
     }
     /// Upload packed NVFP4 records as stacked MoE experts (raw layout).
     pub fn gptq_w_nvfp4_raw(&self, qw: &[u8], sc: &[u8], m: usize, k: usize, global_scale: f32) -> W {
@@ -668,7 +671,7 @@ impl GpuModel {
     pub fn gptq_w_bf16(&self, data: &[half::bf16]) -> W { W::Bf16(self.dev.htod_sync_copy(data).unwrap()) }
     pub fn gptq_w_fp8(&self, q: crate::quant::Fp8Tensor) -> W {
         let data = crate::quant::repack_fp8_mma(&q.qweight, q.m, q.k);
-        W::Fp8 { data: self.dev.htod_sync_copy(&data).unwrap(), row_scale: self.dev.htod_sync_copy(&q.row_scale).unwrap(), m: q.m, k: q.k, k32: false }
+        W::Fp8 { data: crate::vmm_arena::WeightBuf::from_cuda(self.dev.htod_sync_copy(&data).unwrap()), row_scale: self.dev.htod_sync_copy(&q.row_scale).unwrap(), m: q.m, k: q.k, k32: false }
     }
     pub fn gptq_upload_bf16(&self, data: &[half::bf16]) -> B { self.dev.htod_sync_copy(data).unwrap() }
     pub fn gptq_sync(&self) { self.sync_stream(); }

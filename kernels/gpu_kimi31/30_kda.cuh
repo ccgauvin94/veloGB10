@@ -1061,36 +1061,32 @@ extern "C" __global__ __launch_bounds__(256, 1) void k31_kda_wy_intra(
     }
 
     // 2B. 6 strictly lower off-diagonal 16x16 sub-blocks via Pre-Split FP16 TC
+    //     Flash-GDN2 (arXiv:2612.14177) midpoint-anchored decay:
+    //     anc = 0.5 * (G[bi][i] + G[bj+15][i]) satisfies G[gr_r] <= G[bi] <= anc <= G[bj+15] <= G[gr_c],
+    //     guaranteeing both exponents <= 0 (zero overflow) while doubling FP16 dynamic range on wide blocks!
     for (uint32_t bi = 16u; bi < 64u; bi += 16u) {
         if (bi >= Lc) break;
-        for (uint32_t idx = tid; idx < 2048u; idx += 256u) {
-            const uint32_t r       = idx >> 7u;
-            const uint32_t i       = idx & 127u;
-            const uint32_t seg     = i >> 3u;
-            const uint32_t swz_col = ((seg ^ (r & 7u)) << 3u) | (i & 7u);
-            const float anc        = sm.g.G[bi][i];
-            const uint32_t gr_r    = bi + r;
-            float vk = 0.0f, vq = 0.0f;
-            if (gr_r < Lc) {
-                const size_t gi = (size_t)(r0 + gr_r) * C + h_off + i;
-                const float ex_r = __expf(sm.g.G[gr_r][i] - anc);
-                vk = k_prep[gi] * ex_r;
-                vq = q_prep[gi] * ex_r;
-            }
-            k31_wy_split_f16(vk, sm.buf.h.kr_hi[r][swz_col], sm.buf.h.kr_lo[r][swz_col]);
-            k31_wy_split_f16(vq, sm.buf.h.qr_hi[r][swz_col], sm.buf.h.qr_lo[r][swz_col]);
-        }
-
         for (uint32_t bj = 0u; bj < bi; bj += 16u) {
             for (uint32_t idx = tid; idx < 2048u; idx += 256u) {
                 const uint32_t r       = idx >> 7u;
                 const uint32_t i       = idx & 127u;
                 const uint32_t seg     = i >> 3u;
                 const uint32_t swz_col = ((seg ^ (r & 7u)) << 3u) | (i & 7u);
-                const float anc        = sm.g.G[bi][i];
+                const float anc        = 0.5f * (sm.g.G[bi][i] + sm.g.G[bj + 15u][i]);
+                const uint32_t gr_r    = bi + r;
+                float vk = 0.0f, vq = 0.0f;
+                if (gr_r < Lc) {
+                    const size_t gi = (size_t)(r0 + gr_r) * C + h_off + i;
+                    const float ex_r = __expf(fminf(0.0f, sm.g.G[gr_r][i] - anc));
+                    vk = k_prep[gi] * ex_r;
+                    vq = q_prep[gi] * ex_r;
+                }
+                k31_wy_split_f16(vk, sm.buf.h.kr_hi[r][swz_col], sm.buf.h.kr_lo[r][swz_col]);
+                k31_wy_split_f16(vq, sm.buf.h.qr_hi[r][swz_col], sm.buf.h.qr_lo[r][swz_col]);
+
                 const uint32_t gr_c    = bj + r;
                 const float vc = (gr_c < Lc)
-                    ? (k_prep[(size_t)(r0 + gr_c) * C + h_off + i] * __expf(anc - sm.g.G[gr_c][i]))
+                    ? (k_prep[(size_t)(r0 + gr_c) * C + h_off + i] * __expf(fminf(0.0f, anc - sm.g.G[gr_c][i])))
                     : 0.0f;
                 k31_wy_split_f16(vc, sm.buf.h.kc_hi[r][swz_col], sm.buf.h.kc_lo[r][swz_col]);
             }

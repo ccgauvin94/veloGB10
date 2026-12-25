@@ -134,7 +134,7 @@ fn dsv41_pfx2_gpu_slice_short_and_long_tail_resumes_are_bit_identical() {
     let mut sp = TpSpec::new(&m, &comm, &cs, so.lanes).expect("TpSpec::new");
     sp.pen = Some(super::pen::Pen::new(&g, so.lanes, cfg.vocab, 0, cfg.vocab).expect("Pen::new"));
     let _ = sp.attach_markov_cache(&mut m).expect("attach_markov_cache");
-    let mut ts = TpServe::new(m, sp, &so, CedMode::Ced);
+    let mut ts = TpServe::new(m, sp, &so, CedMode::Ced).expect("TpServe::new");
 
     // Helper: run cold prefill + head bits + DSpark greedy Start + 3 speculative rounds on `toks`, returning
     // (state_hashes_after_prefill, head_bits, generated_tokens, snap_id_if_requested)
@@ -154,13 +154,13 @@ fn dsv41_pfx2_gpu_slice_short_and_long_tail_resumes_are_bit_identical() {
         let hd = ts.m.head_last(ts.m.lanes[lane].pos.min(1) * 0).ok(); // note: last_row is stored inside TpServe, check via head_last on r
         let _ = hd;
         if let Some(id) = snap_id {
-            let sd = ts.exec(Op::Snap { lane, id }, None).unwrap();
+            let sd = ts.exec(Op::Snap { lane, id, parent_id: 0 }, None).unwrap();
             assert!(sd.snap_full && sd.snap_tail && sd.snap_pos == total, "snap at {total}: {sd:?}");
         }
         let d0 = ts.exec(Op::Start { lane, temp: 0.0, seed: 42, pen: [0.0, 0.0, 1.0], suppress_eos: false }, None).unwrap();
         let mut gen = vec![d0.tok];
         for _ in 0..3 {
-            let rd = ts.exec(Op::Round { nl: lane + 1, mask: 1 << lane, copy: false, sup_mask: 0, obs: None }, None).unwrap();
+            let rd = ts.exec(Op::Round { nl: lane + 1, mask: 1 << lane, copy: false, has_sup: false, obs: None }, None).unwrap();
             gen.extend_from_slice(&rd.chains[lane]);
         }
         // Also capture exact greedy/lse/max_x bits on one probe token at `total + gen`? Even stronger: capture head_last right after prefill!
@@ -240,7 +240,7 @@ fn dsv41_pfx2_gpu_slice_short_and_long_tail_resumes_are_bit_identical() {
             let d0 = ts.exec(Op::Start { lane: 0, temp: 0.0, seed: 42, pen: [0.0, 0.0, 1.0], suppress_eos: false }, None).unwrap();
             let mut got_gen = vec![d0.tok];
             for _ in 0..3 {
-                let rd = ts.exec(Op::Round { nl: 1, mask: 1 << 0, copy: false, sup_mask: 0, obs: None }, None).unwrap();
+                let rd = ts.exec(Op::Round { nl: 1, mask: 1 << 0, copy: false, has_sup: false, obs: None }, None).unwrap();
                 got_gen.extend_from_slice(&rd.chains[0]);
             }
             assert_eq!(got_gen, want_gen, "p={p} at={at} (odd={}): DSpark speculative greedy continuation differs: got {got_gen:?} vs cold {want_gen:?}", at & 1 == 1);
@@ -264,7 +264,7 @@ fn dsv41_pfx2_gpu_slice_short_and_long_tail_resumes_are_bit_identical() {
                 let d0 = ts.exec(Op::Start { lane: 0, temp: 0.0, seed: 42, pen: [0.0, 0.0, 1.0], suppress_eos: false }, None).unwrap();
                 let mut got_gen = vec![d0.tok];
                 for _ in 0..3 {
-                    let rd = ts.exec(Op::Round { nl: 1, mask: 1 << 0, copy: false, sup_mask: 0, obs: None }, None).unwrap();
+                    let rd = ts.exec(Op::Round { nl: 1, mask: 1 << 0, copy: false, has_sup: false, obs: None }, None).unwrap();
                     got_gen.extend_from_slice(&rd.chains[0]);
                 }
                 assert_eq!(got_gen, want_gen, "ext 47->{ext_total}: DSpark greedy continuation differs");
@@ -295,7 +295,7 @@ fn dsv41_pfx2_gpu_slice_short_and_long_tail_resumes_are_bit_identical() {
                     samp.temperature = 0.0;
                     assert!(handle.submit(Job {
                         prompt: pr.clone(), max_new: 12, min_tokens: 0, sampling: samp, seed: 77, ignore_eos: true,
-                        starts_in_think: false, think_budget: None, schema: None,
+                        starts_in_think: false, think_budget: None, schema: None, logprobs: None,
                         cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)), tx, score: false,
                         vl_types: Vec::new(), vl_images: Vec::new(), image_spans: Vec::new(),
                     }).is_ok());
@@ -308,7 +308,7 @@ fn dsv41_pfx2_gpu_slice_short_and_long_tail_resumes_are_bit_identical() {
                             Out::Tok(t) => toks.push(t),
                             Out::Done { .. } => break,
                             Out::Failed(e) => { err = Some(e); break; }
-                            Out::Scores(_) => {}
+                            Out::Scores(_) | Out::Logprob(_) => {}
                         }
                     }
                     assert!(err.is_none(), "run {run} prompt #{pi}: {err:?}");

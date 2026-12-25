@@ -12,9 +12,12 @@ use super::dev::{Buf, Gpu};
 use crate::dsv41::census::classify::{Role, TensorClass};
 use crate::dsv41::census::{Census, Entry, LinearFormat};
 use crate::dsv41::weights::native::moe as nmoe;
+use crate::dsv41::weights::tfq5::{self, D41PwV5Gpu};
 use crate::dsv41::weights::{BackendKind, DenseWeight, DevPtr, DevTensor, MoeWeight, PlannedLinear, Shard, WeightPlan};
+use crate::vmm_arena::VmmArena;
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
 pub type LinKey = (TensorClass, Option<u16>);
 
@@ -56,6 +59,8 @@ pub struct Pack {
     pub plan: WeightPlan,
     pub reader: crate::exl3::ShardReader,
     by_key: HashMap<String, usize>,
+    pw_v5: OnceLock<Arc<D41PwV5Gpu>>,
+    vmm: OnceLock<Option<Arc<VmmArena>>>,
 }
 
 impl Pack {
@@ -67,7 +72,16 @@ impl Pack {
             c.dir.to_str().unwrap_or(""),
             crate::exl3::PREFETCH_WINDOW_UMA,
         );
-        Ok(Pack { c, plan, reader, by_key })
+        Ok(Pack { c, plan, reader, by_key, pw_v5: OnceLock::new(), vmm: OnceLock::new() })
+    }
+    fn tfq5_pw(&self, g: &Gpu) -> Result<Arc<D41PwV5Gpu>> {
+        if let Some(p) = self.pw_v5.get() { return Ok(p.clone()); }
+        let p = D41PwV5Gpu::load(g, &self.c.dir)?;
+        let _ = self.pw_v5.set(p.clone());
+        Ok(p)
+    }
+    fn tfq5_vmm(&self, g: &Gpu) -> Option<&Arc<VmmArena>> {
+        self.vmm.get_or_init(|| VmmArena::new(&g.dev).ok()).as_ref()
     }
     pub fn planned(&self, key: &str) -> Option<&PlannedLinear> { self.by_key.get(key).map(|&i| &self.plan.linears[i]) }
     pub fn is_exl3(&self) -> bool { self.c.modules.iter().any(|m| matches!(m.format, LinearFormat::Exl3 { .. })) }
@@ -156,7 +170,16 @@ pub fn load_layer(g: &Gpu, p: &Pack, l: usize) -> Result<LayerW> {
         }
     }
     let (n_routed, top_k) = c.cfg.moe_of(l);
-    if native_moe {
+    if let Some(tfq_info) = c.tfq5_layers.get(&(l as u16)) {
+        let pw = p.tfq5_pw(g)?;
+        let tfq = tfq5::load_tfq5_layer(g, &tfq_info.path, l, 1, 0, n_routed, c.cfg.hidden, c.cfg.moe_inter, pw, p.tfq5_vmm(g))?;
+        lw.bytes += tfq.bytes;
+        let mw = MoeWeight {
+            layer: l as u16, n_experts: n_routed, local: 0..n_routed, top_k, dim: c.cfg.hidden, inter: c.cfg.moe_inter,
+            swiglu_limit: c.cfg.swiglu_limit as f32, experts: Vec::new(), tfq5: Some(tfq),
+        };
+        lw.moe = Some((mw, BackendKind::Tfq5));
+    } else if native_moe {
         let (mw, buf) = load_native_moe(g, p, &ents, l, n_routed, top_k)?;
         lw.bytes += buf.iter().map(|b| b.bytes as u64).sum::<u64>();
         lw._arena.extend(buf);
@@ -168,7 +191,7 @@ pub fn load_layer(g: &Gpu, p: &Pack, l: usize) -> Result<LayerW> {
             ex.push([a.context("w1")?, b2.context("w2")?, c3.context("w3")?]);
         }
         let mw = MoeWeight { layer: l as u16, n_experts: n_routed, local: 0..n_routed, top_k, dim: c.cfg.hidden, inter: c.cfg.moe_inter,
-                             swiglu_limit: c.cfg.swiglu_limit as f32, experts: ex };
+                             swiglu_limit: c.cfg.swiglu_limit as f32, experts: ex, tfq5: None };
         lw.moe = Some((mw, moe_backend.context("experts without a backend")?));
     }
     Ok(lw)
@@ -249,6 +272,6 @@ fn load_native_moe(g: &Gpu, p: &Pack, ents: &[usize], l: usize, n: usize, top_k:
          dw(format!("layers.{l}.ffn.experts.{e}.w2"), TensorClass::ExpertW2, dim, inter, vec![t2]),
          dw(format!("layers.{l}.ffn.experts.{e}.w3"), TensorClass::ExpertW3, inter, dim, vec![])]
     }).collect();
-    let mw = MoeWeight { layer: l as u16, n_experts: n, local: 0..n, top_k, dim: c.cfg.hidden, inter: c.cfg.moe_inter, swiglu_limit: c.cfg.swiglu_limit as f32, experts };
+    let mw = MoeWeight { layer: l as u16, n_experts: n, local: 0..n, top_k, dim: c.cfg.hidden, inter: c.cfg.moe_inter, swiglu_limit: c.cfg.swiglu_limit as f32, experts, tfq5: None };
     Ok((mw, vec![d13, d2]))
 }

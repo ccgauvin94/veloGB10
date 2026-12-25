@@ -312,8 +312,7 @@ impl GpuModel {
         let stride_pack = ((conv_dim as u32) << 15) | (lin_nh as u32);
         let n_nkh = (n_bulk as i32 & 0xFFFFFF) | ((self.eff_lin_k_heads() as i32 & 0xFF) << 24);
         let (nchunk, smem) = gdn_launch(kd, vd);
-        let use_tc = Self::gdn_chunk2_prefill_on() && n_bulk >= 64 && kd == 128 && vd == 128
-            && self.gdn_chunk_tc_raw_fn.is_some();
+        let use_tc_v2 = Self::gdn_chunk2_prefill_on() && n_bulk >= 64 && kd == 128 && vd == 128;
 
         for li in (bank.cut_layer + 1)..self.layers.len() {
             let Some(emitter) = bank.layers[li].as_ref() else { continue; };
@@ -364,6 +363,9 @@ impl GpuModel {
                     } else if self.kv_k8v8 {
                         blaunch!(self, "write_kv_prefill_k8v8", grid(n_bulk * nkv * (hd / 16)), (256, 1, 1), 0,
                             (kc_ptr, vc_ptr, d(&k), d(&v), kv_stride as i32, nkv as i32, hd as i32, n_bulk as i32, pos_start as i32));
+                    } else if self.kv_nvfp4 {
+                        blaunch!(self, "write_kv_prefill_nvfp4", grid(n_bulk * nkv * (hd / 16)), (256, 1, 1), 0,
+                            (kc_ptr, vc_ptr, d(&k), d(&v), kv_stride as i32, nkv as i32, hd as i32, n_bulk as i32, pos_start as i32));
                     } else if self.kv_k8v4 {
                         blaunch!(self, "write_kv_prefill_k8v4", grid(n_bulk * nkv * (hd / 16)), (256, 1, 1), 0,
                             (kc_ptr, vc_ptr, d(&k), d(&v), kv_stride as i32, nkv as i32, hd as i32, n_bulk as i32, pos_start as i32));
@@ -376,12 +378,38 @@ impl GpuModel {
                     }
                     if let (Some(qe), Some(qk_buf)) = (qsa_k_emit, state.qsa_keys.get(li).and_then(|o| o.as_ref())) {
                         let hdx = cfg.indexer_head_dim;
+                        let ratio = cfg.indexer_compress_ratio.max(1);
                         let mut qk_em = pool.get_bf16(hdx * np);
                         self.gemm_act(qe, h_cut, &mut qk_em, h, hdx, n_bulk);
-                        let dst = *qk_buf.device_ptr() as u64 + ((slot * kv_stride + pos_start) * hdx * 2) as u64;
-                        unsafe {
-                            cudarc::driver::result::memcpy_dtod_async(dst, d(&qk_em), n_bulk * hdx * 2, self.stream.stream)
-                                .expect("seed qsa_k dtod");
+                        let keys_slot = *qk_buf.device_ptr() as u64 + (slot * QSA_RAW_RING * hdx * 2) as u64;
+                        let j0 = pos_start / ratio;
+                        let j1 = (pos_start + n_bulk) / ratio;
+                        if j1 > j0 {
+                            if let Some(idx) = layer.fa.as_ref().and_then(|fa| fa.indexer.as_ref()) {
+                                let nblk_plane = kv_stride / ratio;
+                                let (pool_slot, sc_slot, kname) = match state.qsa_idx_dtype {
+                                    QsaIdxDtype::Bf16 => (
+                                        *state.qsa_pool[li].as_ref().unwrap().device_ptr() as u64 + (slot * nblk_plane * hdx * 2) as u64,
+                                        0u64,
+                                        "qsa_pool_range_prefill_bf16_b",
+                                    ),
+                                    QsaIdxDtype::Q8 => (
+                                        *state.qsa_pool_q8[li].as_ref().unwrap().device_ptr() as u64 + (slot * nblk_plane * hdx) as u64,
+                                        *state.qsa_pool_sc[li].as_ref().unwrap().device_ptr() as u64 + (slot * nblk_plane * 4) as u64,
+                                        "qsa_pool_range_prefill_q8_b",
+                                    ),
+                                };
+                                blaunch!(self, kname, ((j1 - j0).div_ceil(8) as u32, 1, 1), (256, 1, 1), 0,
+                                    (pool_slot, sc_slot, keys_slot, d(&qk_em), d(&idx.params),
+                                     pos_start as i32, n_bulk as i32, hdx as i32, 0i32, -1i32));
+                            }
+                        }
+                        let tail_off = n_bulk.saturating_sub(QSA_RAW_RING);
+                        let n_write = n_bulk - tail_off;
+                        if n_write > 0 {
+                            blaunch!(self, "qsa_key_write_ring_b", grid(n_write * hdx), (256, 1, 1), 0,
+                                (keys_slot, d(&qk_em) + (tail_off * hdx * 2) as u64, 0u64, 0u64,
+                                 kv_stride as i32, (pos_start + tail_off) as i32, hdx as i32, 0i32, hdx as i32, n_write as i32));
                         }
                         pool.release_bf16(qk_em, hdx * np);
                     }
@@ -413,7 +441,7 @@ impl GpuModel {
 
                     let core = pool.get_bf16(lin_nh * vd * n_bulk);
                     let gdn_mode = self.gdn_layer_mode(li);
-                    if use_tc {
+                    if use_tc_v2 {
                         let s_tmp = if gdn_mode != GdnStateMode::Fp32 {
                             let tmp = pool.get(lin_nh * kd * vd);
                             let unpack_smem = ((kd * 33 + kd + 32) * 4) as u32;
@@ -422,48 +450,42 @@ impl GpuModel {
                             Some(tmp)
                         } else { None };
                         let s_work_ptr = s_tmp.as_ref().map(|t| *t.device_ptr()).unwrap_or(s_ptr);
-                        let kds = kd + 4;
-                        let qs = pool.get(n_bulk * lin_nh * kds);
-                        let ks = pool.get(n_bulk * lin_nh * kds);
-                        let vs = pool.get(n_bulk * lin_nh * vd);
-                        let ps = pool.get(n_bulk * lin_nh * 2);
-                        blaunch!(self, "gdn_prep_b", (n_bulk as u32, lin_nh as u32, 1), (kd as u32, 1, 1), (2 * kd * 4) as u32,
-                            (d(&convo), d(&b), d(&a), stride_pack as i32, (kd as i32) | ((vd as i32) << 16),
-                             d(&la.a_log), d(&la.dt_bias), n_nkh, d(&qs), d(&ks), d(&vs), d(&ps)));
-                        let f = self.gdn_chunk_tc_raw_fn.unwrap();
-                        let mut a_core = d(&core);
-                        let mut a_st = s_work_ptr;
-                        let mut a_qs = d(&qs);
-                        let mut a_ks = d(&ks);
-                        let mut a_vs = d(&vs);
-                        let mut a_ps = d(&ps);
-                        let mut a_kdvd = (kd as i32) | ((vd as i32) << 16);
-                        let mut a_n = n_nkh;
-                        let mut args: [*mut std::ffi::c_void; 8] = [
-                            &mut a_core as *mut u64 as *mut _, &mut a_st as *mut u64 as *mut _,
-                            &mut a_qs as *mut u64 as *mut _, &mut a_ks as *mut u64 as *mut _,
-                            &mut a_vs as *mut u64 as *mut _, &mut a_ps as *mut u64 as *mut _,
-                            &mut a_kdvd as *mut i32 as *mut _, &mut a_n as *mut i32 as *mut _,
+                        let grid_v2 = (lin_nh * 4) as u32;
+                        let smem_v2: u32 = 31504;
+                        let core_p = d(&core);
+                        let qkv_p = d(&convo);
+                        let b_p = d(&b);
+                        let a_p = d(&a);
+                        let stride_i = stride_pack as i32;
+                        let kd_vd_i = (kd as i32) | ((vd as i32) << 16);
+                        let alog_p = d(&la.a_log);
+                        let dtb_p = d(&la.dt_bias);
+                        let n_nk_i = n_nkh;
+                        let snap_ends_ptr = 0u64;
+                        let snap_ptrs_ptr = 0u64;
+                        let snap_cnt_i = 0i32;
+                        let mut gdn_params: [*mut std::ffi::c_void; 13] = [
+                            (&core_p as *const u64) as *mut _,
+                            (&s_work_ptr as *const u64) as *mut _,
+                            (&qkv_p as *const u64) as *mut _,
+                            (&b_p as *const u64) as *mut _,
+                            (&a_p as *const u64) as *mut _,
+                            (&stride_i as *const i32) as *mut _,
+                            (&kd_vd_i as *const i32) as *mut _,
+                            (&alog_p as *const u64) as *mut _,
+                            (&dtb_p as *const u64) as *mut _,
+                            (&n_nk_i as *const i32) as *mut _,
+                            (&snap_ends_ptr as *const u64) as *mut _,
+                            (&snap_ptrs_ptr as *const u64) as *mut _,
+                            (&snap_cnt_i as *const i32) as *mut _,
                         ];
-                        let mut cf = cudarc::driver::sys::CUlaunchConfig {
-                            gridDimX: (lin_nh * (vd / 64)) as u32, gridDimY: 1, gridDimZ: 1,
-                            blockDimX: 256, blockDimY: 1, blockDimZ: 1,
-                            sharedMemBytes: 83204,
-                            hStream: self.stream.stream,
-                            attrs: std::ptr::null_mut(), numAttrs: 0,
-                        };
-                        let r = unsafe { cudarc::driver::sys::cuLaunchKernelEx(&mut cf, f, args.as_mut_ptr(), std::ptr::null_mut()) };
-                        assert_eq!(r, cudarc::driver::sys::CUresult::CUDA_SUCCESS, "seed gdn_chunk_tc_b failed: {r:?}");
+                        self.tfq5_launch_raw_smem("gdn_chunk_tc_v2_b", (grid_v2, 1, 1), (256, 1, 1), smem_v2, &mut gdn_params);
                         if let Some(tmp) = s_tmp {
                             let pack_smem = ((kd * 33 + kd + 32) * 4) as u32;
                             blaunch!(self, "gdn_q8_pack_slot_b", ((lin_nh * (vd / 32)) as u32, 1, 1), (kd as u32, 1, 1), pack_smem,
                                 (s_ptr, d(&tmp), lin_nh as i32, kd as i32, vd as i32, gdn_mode.kernel_mode_id()));
                             pool.release(tmp, lin_nh * kd * vd);
                         }
-                        pool.release(qs, n_bulk * lin_nh * kds);
-                        pool.release(ks, n_bulk * lin_nh * kds);
-                        pool.release(vs, n_bulk * lin_nh * vd);
-                        pool.release(ps, n_bulk * lin_nh * 2);
                     } else {
                         let kname = match gdn_mode {
                             GdnStateMode::Fp32 => "delta_step_prefill",

@@ -9,6 +9,18 @@ pub(super) const MTP_EVAL_FIRST: u64 = 32;
 /// Decode steps to wait before re-probing a model whose acceptance had fallen below break-even
 /// (the workload may have changed — acceptance is not a fixed property of the model).
 pub(super) const MTP_RETRY_AFTER: u64 = 4096;
+/// BudgetSpec (`arXiv:2612.17739`): discrete CUDA-graph / MMA-tile verify buckets for native MTP.
+#[inline]
+pub fn mtp_ceil_bucket(d: usize) -> usize {
+    const BUCKETS: [usize; 6] = [1, 2, 4, 8, 12, 16];
+    for &b in &BUCKETS {
+        if d <= b {
+            return b;
+        }
+    }
+    d
+}
+
 /// A different depth must beat the current one by this factor to be worth switching to.
 pub(super) const MTP_DEPTH_MARGIN: f32 = 1.05;
 
@@ -135,6 +147,15 @@ impl MtpPolicy {
         if self.pin_depth.is_none() { self.depth = MAX_AUTO_DEPTH; }
     }
     pub fn active(&self) -> bool { self.active }
+    pub fn force(&self) -> Option<bool> { self.force }
+    /// True when speculation may run — either via the model's built-in MTP head (`self.active`)
+    /// or via an external speculative source (`dflash`, `dflash2*`, `dspark`) when no built-in head
+    /// is present and speculation was not explicitly forced off (`--no-mtp`).
+    pub fn ext_active(&self) -> bool {
+        let is_ext = matches!(self.spec_source, SpecSource::Dspark | SpecSource::DFlash)
+            || is_df2_src(self.spec_source);
+        self.active || (self.force != Some(false) && !self.head_present && is_ext)
+    }
     /// B8/G3: runtime switch (per lane-admission or policy window). Records the source and
     /// returns whether the DRAFT pass should run the block drafter this step. The serving loop
     /// consults this at admission + every eval window; the decision joins the agree hash.
@@ -263,6 +284,7 @@ impl MtpPolicy {
                 if use_ewma && d > self.depth + 1 && self.hz_ewma.get(d - 2).map_or(true, |&(_, n)| n < 4.0) {
                     continue;
                 }
+                let cur_r = self.r_at(self.depth, ctx);
                 let s = eval_yield(d) / r;
                 // Hysteresis, ASYMMETRIC (PLAN/10 #12, 2026-08-17): an UP-switch still needs the
                 // real margin — adjacent depths score within a fraction of a percent and flapping
@@ -274,7 +296,15 @@ impl MtpPolicy {
                 // real win: hazards [@1:44% @2:31% @3:26% @4:24%] (accept@4 = 0.54 × accept@1)
                 // with r(3)/r(4) = 1.26/1.39 made d3 strictly better, and the policy stayed at
                 // d4/d5 — the 5% margin outweighed the ~1% score gap. Down-margin 1.0.
-                let margin = if d < self.depth { 1.0 } else { MTP_DEPTH_MARGIN };
+                //
+                // BudgetSpec (`arXiv:2612.17739`): when `d > self.depth` shares the SAME executed
+                // CUDA-graph / MMA verify bucket (`mtp_ceil_bucket(d) == mtp_ceil_bucket(self.depth)`)
+                // with flat measured verify cost (`r <= cur_r * 1.02`), extra slots are free padding
+                // inside the bucket, so allow up-switch at margin 1.0 instead of blocking at 1.05.
+                let same_flat_bucket = d > self.depth
+                    && mtp_ceil_bucket(d) == mtp_ceil_bucket(self.depth)
+                    && r <= cur_r * 1.02;
+                let margin = if d < self.depth || same_flat_bucket { 1.0 } else { MTP_DEPTH_MARGIN };
                 if s > best * margin { best = s; best_d = d; }
             }
         }

@@ -63,7 +63,17 @@ pub fn snapshot_plan(prompt_len: usize, hit: usize, grid_snaps: usize, keep: usi
 /// rule that made it (the two rules give different bits, so their states must never mix).
 /// `image_spans` (leg VIS1): content digests and ranges of any image spans inside `0..snap.pos` so two distinct images with
 /// identical expanded token counts (`129264`) never collide in the prefix pool.
-struct Entry { id: u64, tokens: Vec<u32>, image_spans: Vec<ImageSpanKey>, snap: Snapshot, created: u64, used: u64, rule: u8 }
+struct Entry {
+    id: u64,
+    parent: Option<u64>,
+    depth: usize,
+    tokens: Vec<u32>,
+    image_spans: Vec<ImageSpanKey>,
+    snap: Snapshot,
+    created: u64,
+    used: u64,
+    rule: u8,
+}
 
 /// The attention split rule of this process (`--dsv41-attn-split`: 0 = exact, 1 = recipe); part of a kept state's key.
 pub fn attn_rule() -> u8 { (crate::opts::lookup("dsv41-attn-split").and_then(crate::opts::get).as_deref() == Some("recipe")) as u8 }
@@ -181,10 +191,16 @@ impl PrefixPool {
         match best {
             Some((i, pos)) => {
                 self.clock += 1;
-                self.entries[i].used = self.clock;
+                let t = self.clock;
+                let id = self.entries[i].id;
+                for anc in self.chain_ids(id) {
+                    if let Some(e) = self.entries.iter_mut().find(|e| e.id == anc) {
+                        e.used = t;
+                    }
+                }
                 self.hits += 1;
                 self.reused_tokens += pos as u64;
-                Some((self.entries[i].id, pos))
+                Some((id, pos))
             }
             None => { self.misses += 1; None }
         }
@@ -200,26 +216,119 @@ impl PrefixPool {
 
     pub fn snapshot(&self, id: u64) -> Option<&Snapshot> { self.entries.iter().find(|e| e.id == id).map(|e| &e.snap) }
 
-    fn remove_at(&mut self, i: usize) -> Entry {
-        let old = self.entries.remove(i);
-        self.bytes -= old.snap.bytes;
-        if old.snap.tail { self.tail_bytes -= old.snap.bytes; }
-        old
+    /// Ancestor chain `[id, parent, ...]` (nearest first).
+    pub fn chain_ids(&self, id: u64) -> Vec<u64> {
+        let mut out = Vec::new();
+        let mut cur = Some(id);
+        while let Some(cid) = cur {
+            if out.len() > crate::prefix_pool::PFXPOOL2_MAX_DEPTH + 2 || out.contains(&cid) {
+                break;
+            }
+            out.push(cid);
+            cur = self.entries.iter().find(|e| e.id == cid).and_then(|e| e.parent);
+        }
+        out
     }
 
-    /// Evict one entry: always `snap.tail == false` (LRU among non-tail) first; `snap.tail == true` (LRU among tail)
-    /// only when `allow_tail` is true and zero `snap.tail == false` entries remain.
-    fn evict_one(&mut self, allow_tail: bool) -> bool {
-        let victim = if allow_tail {
-            self.entries.iter().enumerate().min_by_key(|(_, e)| (e.snap.tail, e.used)).map(|(i, _)| i)
-        } else {
-            self.entries.iter().enumerate().filter(|(_, e)| !e.snap.tail).min_by_key(|(_, e)| e.used).map(|(i, _)| i)
-        };
+    /// All entry ids in the subtree rooted at `id` (`id` plus all descendants).
+    fn family_ids(&self, id: u64) -> Vec<u64> {
+        let mut out = vec![id];
+        let mut k = 0;
+        while k < out.len() {
+            let p = out[k];
+            for e in &self.entries {
+                if e.parent == Some(p) && !out.contains(&e.id) {
+                    out.push(e.id);
+                }
+            }
+            k += 1;
+        }
+        out
+    }
+
+    fn has_children(&self, id: u64) -> bool {
+        self.entries.iter().any(|e| e.parent == Some(id))
+    }
+
+    /// `PFXPOOL2`: find the deepest strict-prefix parent entry for `(tokens, spans)` with `depth < PFXPOOL2_MAX_DEPTH`.
+    /// When `is_tail == true`, only selects `tail == true` parents so `prune_unhit_mid` can never orphan a prompt-end state.
+    pub fn best_parent_vl(&self, tokens: &[u32], spans: &[ImageSpanKey], is_tail: bool) -> Option<(u64, usize)> {
+        let rule = attn_rule();
+        let mut best: Option<(u64, usize)> = None;
+        for e in &self.entries {
+            let p = e.snap.pos;
+            if p < BLOCK
+                || p >= tokens.len()
+                || e.rule != rule
+                || e.depth + 1 > crate::prefix_pool::PFXPOOL2_MAX_DEPTH
+            {
+                continue;
+            }
+            if is_tail && !e.snap.tail {
+                continue;
+            }
+            if inside_image_span(spans, p)
+                || e.tokens[..] != tokens[..p]
+                || e.image_spans != spans_covering(spans, p)
+            {
+                continue;
+            }
+            if best.map_or(true, |(_, bp)| p > bp) {
+                best = Some((e.id, p));
+            }
+        }
+        best
+    }
+
+    /// Remove entry `i` and all its descendants (so no child can ever reference an evicted parent).
+    fn remove_at(&mut self, i: usize) -> Vec<Entry> {
+        let fam = self.family_ids(self.entries[i].id);
+        let mut out = Vec::with_capacity(fam.len());
+        for fid in fam {
+            if let Some(k) = self.entries.iter().position(|e| e.id == fid) {
+                let old = self.entries.remove(k);
+                self.bytes -= old.snap.bytes;
+                if old.snap.tail { self.tail_bytes -= old.snap.bytes; }
+                out.push(old);
+            }
+        }
+        out
+    }
+
+    /// Evict one entry (with its descendants): always `tail == false` families first; `tail == true`
+    /// only when `allow_tail == true` and zero non-tail victims remain; never evicts `keep_parent` or its ancestors.
+    fn evict_one_keeping(&mut self, allow_tail: bool, keep_parent: Option<u64>) -> bool {
+        let protected: Vec<u64> = keep_parent.map_or_else(Vec::new, |pid| self.chain_ids(pid));
+        let victim = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                let fam = self.family_ids(e.id);
+                if !protected.is_empty() && fam.iter().any(|id| protected.contains(id)) {
+                    return None;
+                }
+                let fam_tail = fam.iter().any(|id| {
+                    self.entries.iter().find(|x| x.id == *id).is_some_and(|x| x.snap.tail)
+                });
+                if !allow_tail && fam_tail {
+                    return None;
+                }
+                Some((i, fam_tail, e.used))
+            })
+            .min_by_key(|&(_, fam_tail, used)| (fam_tail, used))
+            .map(|(i, _, _)| i);
         let Some(i) = victim else { return false };
-        let old = self.remove_at(i);
-        self.evictions += 1;
-        if old.snap.tail { self.tail_evictions += 1; }
+        let removed = self.remove_at(i);
+        for old in removed {
+            self.evictions += 1;
+            if old.snap.tail { self.tail_evictions += 1; }
+        }
         true
+    }
+
+    fn evict_one(&mut self, allow_tail: bool) -> bool {
+        self.evict_one_keeping(allow_tail, None)
     }
 
     /// Leg PFX2: whether a state of `bytes` fits without evicting any `snap.tail == true` entry when `is_tail == false`,
@@ -231,23 +340,37 @@ impl PrefixPool {
     /// Leg PFX2: pre-evict entries before `Forward::snapshot` allocates on the GPU. Returns false when the state
     /// cannot be admitted (over budget, or non-tail would displace a `tail == true` entry).
     pub fn prepare_insert(&mut self, bytes: u64, is_tail: bool) -> bool {
+        self.prepare_insert_keeping(bytes, is_tail, None)
+    }
+
+    pub fn prepare_insert_keeping(&mut self, bytes: u64, is_tail: bool, keep_parent: Option<u64>) -> bool {
         if !self.room_for_kind(bytes, is_tail) { return false; }
         while self.bytes.saturating_add(bytes) > self.budget {
-            if !self.evict_one(is_tail) { return false; }
+            if !self.evict_one_keeping(is_tail, keep_parent) { return false; }
         }
         true
     }
 
     /// Leg PFX2: `prepare_insert` keyed by `tokens` (text-only wrapper for `prepare_insert_for_vl`).
     pub fn prepare_insert_for(&mut self, tokens: &[u32], bytes: u64, is_tail: bool, is_full: bool) -> bool {
-        self.prepare_insert_for_vl(tokens, &[], bytes, is_tail, is_full)
+        self.prepare_insert_for_vl_keeping(tokens, &[], bytes, is_tail, is_full, None)
     }
 
-    /// Leg PFX2 / VIS1: `prepare_insert` keyed by `(tokens, spans)`: if the pool already holds an equal-or-stronger state
-    /// (`tail` covers everything; `Full` covers `Full` and `Encoder`), touches its LRU clock and returns `false` so the
-    /// engine skips copying a duplicate snapshot on the GPU; if a weaker state exists, drops it first so its bytes are
-    /// reclaimed before checking room or evicting other entries.
+    /// Leg PFX2 / VIS1: `prepare_insert` keyed by `(tokens, spans)`.
     pub fn prepare_insert_for_vl(&mut self, tokens: &[u32], spans: &[ImageSpanKey], bytes: u64, is_tail: bool, is_full: bool) -> bool {
+        self.prepare_insert_for_vl_keeping(tokens, spans, bytes, is_tail, is_full, None)
+    }
+
+    /// `prepare_insert_for_vl` while protecting `keep_parent` and its ancestor chain from eviction.
+    pub fn prepare_insert_for_vl_keeping(
+        &mut self,
+        tokens: &[u32],
+        spans: &[ImageSpanKey],
+        bytes: u64,
+        is_tail: bool,
+        is_full: bool,
+        keep_parent: Option<u64>,
+    ) -> bool {
         let pos = tokens.len();
         let min_pos = if is_tail { TAIL_MIN_POS } else { BLOCK };
         if pos < min_pos { return false; }
@@ -260,21 +383,38 @@ impl PrefixPool {
             let covers = e.snap.tail || (!is_tail && (!is_full || e.snap.min_suffix == 0));
             if covers {
                 self.clock += 1;
-                self.entries[i].used = self.clock;
+                let t = self.clock;
+                let eid = e.id;
+                for anc in self.chain_ids(eid) {
+                    if let Some(ae) = self.entries.iter_mut().find(|x| x.id == anc) {
+                        ae.used = t;
+                    }
+                }
                 return false;
             }
             self.remove_at(i);
         }
-        self.prepare_insert(bytes, is_tail)
+        self.prepare_insert_keeping(bytes, is_tail, keep_parent)
     }
 
     /// Keep `snap` (covering `tokens[..snap.pos]`) and return its pool entry id when kept.
     pub fn insert_id(&mut self, tokens: &[u32], snap: Snapshot) -> Option<u64> {
-        self.insert_id_vl(tokens, &[], snap)
+        self.insert_id_vl_with_parent(tokens, &[], snap, None)
     }
 
     /// Keep `snap` along with any image spans inside `0..snap.pos` and return its pool entry id when kept.
     pub fn insert_id_vl(&mut self, tokens: &[u32], spans: &[ImageSpanKey], snap: Snapshot) -> Option<u64> {
+        self.insert_id_vl_with_parent(tokens, spans, snap, None)
+    }
+
+    /// Keep `snap` with optional `PFXPOOL2` `parent` entry id (ancestor chain protected during eviction).
+    pub fn insert_id_vl_with_parent(
+        &mut self,
+        tokens: &[u32],
+        spans: &[ImageSpanKey],
+        snap: Snapshot,
+        parent: Option<u64>,
+    ) -> Option<u64> {
         let pos = snap.pos;
         let min_pos = if snap.tail { TAIL_MIN_POS } else { BLOCK };
         if pos < min_pos || tokens.len() < pos { return None; }
@@ -286,16 +426,37 @@ impl PrefixPool {
             if self.entries[i].snap.tail && !snap.tail { return None; }
             self.remove_at(i);
         }
+        let valid_parent = parent.and_then(|pid| self.entries.iter().find(|e| e.id == pid).map(|e| (pid, e.depth + 1)));
         if !self.room_for_kind(snap.bytes, snap.tail) { return None; }
         while self.bytes.saturating_add(snap.bytes) > self.budget {
-            if !self.evict_one(snap.tail) { return None; }
+            if !self.evict_one_keeping(snap.tail, valid_parent.map(|(p, _)| p)) { return None; }
         }
         self.clock += 1;
+        let t = self.clock;
         let id = self.next_id;
         self.next_id += 1;
         self.bytes += snap.bytes;
         if snap.tail { self.tail_bytes += snap.bytes; }
-        self.entries.push(Entry { id, tokens: tokens[..pos].to_vec(), image_spans: entry_spans, snap, created: self.clock, used: self.clock, rule });
+        let (p_id, depth) = match valid_parent {
+            Some((pid, d)) if self.entries.iter().any(|e| e.id == pid) => (Some(pid), d),
+            _ => (None, 0),
+        };
+        self.entries.push(Entry {
+            id,
+            parent: p_id,
+            depth,
+            tokens: tokens[..pos].to_vec(),
+            image_spans: entry_spans,
+            snap,
+            created: t,
+            used: t,
+            rule,
+        });
+        for anc in self.chain_ids(id) {
+            if let Some(ae) = self.entries.iter_mut().find(|x| x.id == anc) {
+                ae.used = t;
+            }
+        }
         self.inserts += 1;
         Some(id)
     }
@@ -322,9 +483,11 @@ impl PrefixPool {
         let mut dropped = 0usize;
         while cands.len() > keep_max || (self.bytes.saturating_mul(2) > self.budget && !cands.is_empty()) {
             let (_, id) = cands.pop().unwrap();
+            if self.has_children(id) {
+                continue;
+            }
             if let Some(i) = self.entries.iter().position(|e| e.id == id) {
-                self.remove_at(i);
-                dropped += 1;
+                dropped += self.remove_at(i).len();
             }
         }
         dropped
@@ -636,5 +799,48 @@ mod tests {
         assert_eq!(p.len(), 2);
         assert_eq!(p.lookup_skip_vl(&t[..700], &span_b, &[]).map(|x| x.1), Some(512));
         assert!(inside_image_span(&span_a, 100) && !inside_image_span(&span_a, 10) && !inside_image_span(&span_a, 199));
+    }
+
+    #[test]
+    fn dsv41_pfxpool2_parent_sharing_ancestor_protection_and_cascade() {
+        let mut p = PrefixPool::new(500, 134);
+        let t = toks(1024);
+        // Turn 1 (tail, 256 tok, 200 B)
+        let id1 = p
+            .insert_id_vl_with_parent(&t[..256], &[], Snapshot { pos: 256, bytes: 200, data: Box::new(()), min_suffix: 0, tail: true }, None)
+            .unwrap();
+        // Unrelated non-tail mid-prompt entry (256 tok, 200 B)
+        let other: Vec<u32> = (0..256u32).map(|x| 50_000 + x).collect();
+        let id_other = p
+            .insert_id_vl_with_parent(&other, &[], Snapshot { pos: 256, bytes: 200, data: Box::new(()), min_suffix: 0, tail: false }, None)
+            .unwrap();
+        assert_eq!(p.bytes(), 400);
+
+        // Turn 2 (tail, 512 tok) finds Turn 1 as parent (delta = 150 B, needs 50 B evicted -> evicts `other`, NEVER `id1`)
+        let (pid, ppos) = p.best_parent_vl(&t[..512], &[], true).unwrap();
+        assert_eq!((pid, ppos), (id1, 256));
+        assert!(p.prepare_insert_for_vl_keeping(&t[..512], &[], 150, true, true, Some(pid)));
+        assert!(p.snapshot(id1).is_some());
+        assert!(p.snapshot(id_other).is_none());
+        let id2 = p
+            .insert_id_vl_with_parent(&t[..512], &[], Snapshot { pos: 512, bytes: 150, data: Box::new(()), min_suffix: 0, tail: true }, Some(pid))
+            .unwrap();
+        assert_eq!(p.chain_ids(id2), vec![id2, id1]);
+        assert_eq!(p.bytes(), 350);
+
+        // Turn 3 (non-tail mid-prompt, 768 tok) chains off id2; pruning id2 MUST be skipped while id3 is alive!
+        let (pid2, ppos2) = p.best_parent_vl(&t[..768], &[], false).unwrap();
+        assert_eq!((pid2, ppos2), (id2, 512));
+        let id3 = p
+            .insert_id_vl_with_parent(&t[..768], &[], Snapshot { pos: 768, bytes: 100, data: Box::new(()), min_suffix: 0, tail: false }, Some(pid2))
+            .unwrap();
+        assert_eq!(p.chain_ids(id3), vec![id3, id2, id1]);
+        assert_eq!(p.prune_unhit_mid(&[id1, id2], 0), 0);
+
+        // Shrinking budget to 0 cascades cleanly with exact byte accounting (0 bytes, 0 tail_bytes)
+        p.set_budget(0);
+        assert_eq!(p.len(), 0);
+        assert_eq!(p.bytes(), 0);
+        assert_eq!(p.tail_bytes(), 0);
     }
 }

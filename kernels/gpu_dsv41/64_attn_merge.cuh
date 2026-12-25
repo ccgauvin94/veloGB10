@@ -125,7 +125,7 @@ extern "C" __global__ void __launch_bounds__(128) d41_attn_merge(const __grid_co
             const float4 vs = __ldcg(reinterpret_cast<const float4*>(pp + hl * D41_ATTN_D + d0));
             const float2 mls = __ldcg(reinterpret_cast<const float2*>(pp + D41_ATTN_HG * D41_ATTN_D) + hl);
             const float n = fmaxf(M, mls.x);
-            const float e = expf(M - n), f = expf(mls.x - n);
+            const float e = d41a_pow2_nonpos(M - n), f = d41a_pow2_nonpos(mls.x - n);
             Ls = __fmaf_rn(Ls, e, __fmul_rn(mls.y, f));
             o[0] = __fmaf_rn(o[0], e, __fmul_rn(vs.x, f));
             o[1] = __fmaf_rn(o[1], e, __fmul_rn(vs.y, f));
@@ -139,7 +139,7 @@ extern "C" __global__ void __launch_bounds__(128) d41_attn_merge(const __grid_co
             float so[4], sm, sl;
             d41a_ld_slot(pbase + (long long)s * D41_ATTN_PART_FLOATS, i0, hl, so, sm, sl);
             const float n = fmaxf(M, sm);
-            const float e = expf(M - n), f = expf(sm - n);
+            const float e = d41a_pow2_nonpos(M - n), f = d41a_pow2_nonpos(sm - n);
             Ls = __fmaf_rn(Ls, e, __fmul_rn(sl, f));
 #pragma unroll
             for (int k = 0; k < 4; ++k) o[k] = __fmaf_rn(o[k], e, __fmul_rn(so[k], f));
@@ -147,7 +147,7 @@ extern "C" __global__ void __launch_bounds__(128) d41_attn_merge(const __grid_co
         }
     }
     // d41a_epilogue's per-element sequence
-    const float Lf = __fadd_rn(Ls, expf(__ldg(a.sink + hg) - M));
+    const float Lf = __fadd_rn(Ls, d41a_exp2(__fmul_rn(__ldg(a.sink + hg), D41A_LOG2E) - M));
     float x[4];
 #pragma unroll
     for (int k = 0; k < 4; ++k) x[k] = __bfloat162float(__float2bfloat16_rn(d41a_div(o[k], Lf)));

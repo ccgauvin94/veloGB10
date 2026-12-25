@@ -46,13 +46,15 @@
             role_chunk: role_json(), completion_id: CID.into(), created: 1, model_name: MODEL.into(),
             stops: Vec::new(), think_open: "<think>", think_close: "</think>",
             starts_in_reasoning: sh.thinking,
-            tool_hold: sh.tools.then_some(TOOL_OPEN), parse_as_tool_calls: sh.tools,
+            tool_hold: sh.tools.then_some(TOOL_OPEN), parse_as_tool_calls: sh.tools, max_calls: None,
             literal_content: false,
             req_tools: sh.tools.then(|| vec![weather]),
             include_usage: sh.usage, prompt_len: 7, t0: std::time::Instant::now(), gen_log: None,
             tool_trace: None,
             scrub: crate::tool_scrub::Scrubber::new(crate::tool_scrub::Mode::Off, &[]),
             next_turn: None,
+            logprobs_bytes: None,
+            audit_snap: None,
         }
     }
 

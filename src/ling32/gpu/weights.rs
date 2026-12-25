@@ -17,7 +17,9 @@ use crate::ling32::tp::shard::{Rank, HEAD_DIM};
 use crate::shard_plan::{ShardInfo, SHARD_FILE};
 use anyhow::{bail, ensure, Context, Result};
 use cudarc::driver::{CudaDevice, CudaSlice};
-use std::collections::HashSet;
+use crate::moe_tier::BlobExpertReader;
+use std::collections::{HashMap, HashSet};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -217,6 +219,11 @@ pub enum RoutedExpertsWeight {
         gs2: CudaSlice<f32>,
         ni: usize,
         k: usize,
+        tier_layer: Option<usize>,
+        exp_byte_offs: Option<CudaSlice<u64>>,
+        slot_off_s13: u64,
+        slot_off_w2: u64,
+        slot_off_s2: u64,
     },
     /// Stock block-128 FP8 (expert-parallel: owns `[e0, e1)` with full `NI = 768`, zero split of 128x128 blocks).
     Fp8B128Ep {
@@ -423,6 +430,181 @@ pub struct ModelWeights {
     pub layers: Vec<LayerWeights>,
     pub mtp: Option<MtpWeights>,
     pub device_bytes: u64,
+    /// Optional format-agnostic `BlobTierManager` streaming trunk NVFP4 F128 routed experts (MTP stays resident).
+    pub blob_tier: Option<Arc<crate::moe_tier::BlobTierManager>>,
+}
+
+struct Ling32LayerExtents {
+    /// `(file_idx, base_off)` for `(gw, uw, gs, us, dw, ds)`.
+    tensors: [(usize, u64); 6],
+    full_ni: usize,
+    c0: usize,
+    c1: usize,
+    d_full_k2: usize,
+    d_pre: bool,
+}
+
+/// On-demand NVFP4 F128 reader+repacker for Ling-3.2-Air trunk routed experts (`BlobTierManager`).
+struct Ling32Nv4BlobReader {
+    files: Vec<std::fs::File>,
+    layers: Vec<Ling32LayerExtents>,
+    e_cnt: usize,
+    ni: usize,
+    k: usize,
+    d: usize,
+    slot_off_s13: u64,
+    slot_off_w2: u64,
+    slot_off_s2: u64,
+    payload_bytes: usize,
+}
+
+impl Ling32Nv4BlobReader {
+    fn open(
+        pack: &Ling32Pack,
+        cfg: &Ling32Config,
+        rank: &Rank,
+        presliced: &HashSet<String>,
+        moe_layers: &[usize],
+    ) -> Result<Self> {
+        ensure!(!moe_layers.is_empty(), "Ling32Nv4BlobReader: empty moe_layers");
+        let d = cfg.hidden_size;
+        let mut fmap: HashMap<usize, usize> = HashMap::new();
+        let mut files: Vec<std::fs::File> = Vec::new();
+        let mut layers = Vec::with_capacity(moe_layers.len());
+        let mut e_cnt = 0usize;
+        let mut ni_ref = 0usize;
+        let mut k_ref = 0usize;
+
+        for &layer in moe_layers {
+            let g_base = format!("model.layers.{layer}.mlp.experts.gate_proj");
+            let u_base = format!("model.layers.{layer}.mlp.experts.up_proj");
+            let d_base = format!("model.layers.{layer}.mlp.experts.down_proj");
+            let names = [
+                format!("{g_base}.weight"),
+                format!("{u_base}.weight"),
+                format!("{g_base}.weight_scale"),
+                format!("{u_base}.weight_scale"),
+                format!("{d_base}.weight"),
+                format!("{d_base}.weight_scale"),
+            ];
+            let gwr = pack.st.get(&names[0])?;
+            let (ec, full_ni, k2) = (gwr.shape[0], gwr.shape[1], gwr.shape[2]);
+            let pre = presliced.contains(&names[0]);
+            let (c0, c1) = if pre { (0, full_ni) } else { (rank.c0, rank.c1) };
+            let ni = c1 - c0;
+            let k = k2 * 2;
+            if e_cnt == 0 {
+                e_cnt = ec;
+                ni_ref = ni;
+                k_ref = k;
+            } else {
+                ensure!(ec == e_cnt && ni == ni_ref && k == k_ref, "Ling32Nv4BlobReader non-uniform MoE shape");
+            }
+            let dwr = pack.st.get(&names[4])?;
+            let d_full_k2 = dwr.shape[2];
+            let d_pre = presliced.contains(&names[4]);
+
+            let mut tensors = [(0usize, 0u64); 6];
+            for (mi, nm) in names.iter().enumerate() {
+                let tr = pack.st.get(nm)?;
+                let src_fi = tr.file as usize;
+                let fidx = if let Some(&idx) = fmap.get(&src_fi) {
+                    idx
+                } else {
+                    let p = pack.st.dir.join(&pack.st.file_names[src_fi]);
+                    let f = std::fs::File::open(&p)
+                        .with_context(|| format!("Ling32Nv4BlobReader open {}", p.display()))?;
+                    let idx = files.len();
+                    files.push(f);
+                    fmap.insert(src_fi, idx);
+                    idx
+                };
+                tensors[mi] = (fidx, tr.off);
+            }
+            layers.push(Ling32LayerExtents { tensors, full_ni, c0, c1, d_full_k2, d_pre });
+        }
+
+        let align256 = |v: usize| (v + 255) & !255;
+        let w13_b = (2 * ni_ref) * (k_ref / 2);
+        let s13_b = (2 * ni_ref) * (k_ref / 16);
+        let w2_b = d * (ni_ref / 2);
+        let s2_b = d * (ni_ref / 16);
+        let slot_off_s13 = align256(w13_b) as u64;
+        let slot_off_w2 = align256(slot_off_s13 as usize + s13_b) as u64;
+        let slot_off_s2 = align256(slot_off_w2 as usize + w2_b) as u64;
+        let payload_bytes = align256(slot_off_s2 as usize + s2_b);
+
+        Ok(Self {
+            files,
+            layers,
+            e_cnt,
+            ni: ni_ref,
+            k: k_ref,
+            d,
+            slot_off_s13,
+            slot_off_w2,
+            slot_off_s2,
+            payload_bytes,
+        })
+    }
+}
+
+impl BlobExpertReader for Ling32Nv4BlobReader {
+    fn format_label(&self) -> &'static str { "nvfp4-f128" }
+    fn num_layers(&self) -> usize { self.layers.len() }
+    fn experts_per_layer(&self) -> usize { self.e_cnt }
+    fn slot_payload_bytes(&self) -> usize { self.payload_bytes }
+    fn slot_sub_offs_bytes(&self) -> [u64; 3] { [0, 0, 0] }
+    fn offset_elem_bytes(&self) -> u64 { 1 }
+    fn read_expert_into(&self, layer_pos: usize, local_e: usize, dst: &mut [u8]) -> Result<()> {
+        let le = &self.layers[layer_pos];
+        let k2 = self.k / 2;
+        let k16 = self.k / 16;
+        let ni = self.ni;
+        let d = self.d;
+
+        let g_rel = ((local_e * le.full_ni + le.c0) * k2) as u64;
+        let gs_rel = ((local_e * le.full_ni + le.c0) * k16) as u64;
+        let mut gw = vec![0u8; ni * k2];
+        let mut uw = vec![0u8; ni * k2];
+        let mut gs = vec![0u8; ni * k16];
+        let mut us = vec![0u8; ni * k16];
+        self.files[le.tensors[0].0].read_exact_at(&mut gw, le.tensors[0].1 + g_rel)?;
+        self.files[le.tensors[1].0].read_exact_at(&mut uw, le.tensors[1].1 + g_rel)?;
+        self.files[le.tensors[2].0].read_exact_at(&mut gs, le.tensors[2].1 + gs_rel)?;
+        self.files[le.tensors[3].0].read_exact_at(&mut us, le.tensors[3].1 + gs_rel)?;
+
+        let pw = pair_gate_up_tiles(&gw, &uw, ni, k2);
+        let ps = pair_gate_up_tiles(&gs, &us, ni, k16);
+        let w13_b = 2 * ni * k2;
+        let s13_b = 2 * ni * k16;
+        let s13_off = self.slot_off_s13 as usize;
+        let (dst_w13, rest) = dst.split_at_mut(s13_off);
+        nv4_frag_into(&pw, &ps, 2 * ni, self.k, &mut dst_w13[..w13_b], &mut rest[..s13_b]);
+
+        let dw_stride = d * le.d_full_k2;
+        let ds_stride = d * (le.d_full_k2 / 8);
+        let mut ew = vec![0u8; dw_stride];
+        let mut es = vec![0u8; ds_stride];
+        self.files[le.tensors[4].0].read_exact_at(&mut ew, le.tensors[4].1 + (local_e * dw_stride) as u64)?;
+        self.files[le.tensors[5].0].read_exact_at(&mut es, le.tensors[5].1 + (local_e * ds_stride) as u64)?;
+        let (cw, cs) = if le.d_pre || (le.c0 == 0 && le.c1 == le.d_full_k2 * 2) {
+            (ew, es)
+        } else {
+            (
+                slice_byte_cols(&ew, d, le.d_full_k2, le.c0 / 2, le.c1 / 2),
+                slice_byte_cols(&es, d, le.d_full_k2 / 8, le.c0 / 16, le.c1 / 16),
+            )
+        };
+        let w2_off = self.slot_off_w2 as usize;
+        let s2_off = self.slot_off_s2 as usize;
+        let w2_b = d * (ni / 2);
+        let s2_b = d * (ni / 16);
+        let (_, tail) = dst.split_at_mut(w2_off);
+        let (dst_w2, tail2) = tail.split_at_mut(s2_off - w2_off);
+        nv4_frag_into(&cw, &cs, d, ni, &mut dst_w2[..w2_b], &mut tail2[..s2_b]);
+        Ok(())
+    }
 }
 
 #[inline]
@@ -840,7 +1022,12 @@ impl<'a> Loader<'a> {
         Ok((self.upload_u16(&uk)?, self.upload_u16(&uv)?))
     }
 
-    fn load_routed_experts(&mut self, layer: usize, cfg: &Ling32Config) -> Result<RoutedExpertsWeight> {
+    fn load_routed_experts(
+        &mut self,
+        layer: usize,
+        cfg: &Ling32Config,
+        tier_meta: Option<(usize, u64, u64, u64)>,
+    ) -> Result<RoutedExpertsWeight> {
         let d = cfg.hidden_size;
         match cfg.pack_format {
             PackFormat::ModelOptMixed => {
@@ -856,12 +1043,33 @@ impl<'a> Loader<'a> {
                 let k = k2 * 2;
                 let k16 = k / 16;
 
+                let gs2_raw = self.pack.read_f32(&format!("{g_base}.weight_scale_2"))?;
+                let gs13_vec: Vec<f32> = if gs2_raw.len() == 1 { vec![gs2_raw[0]; e_cnt] } else { gs2_raw };
+                let ds2_raw = self.pack.read_f32(&format!("{d_base}.weight_scale_2"))?;
+                let gs2_vec: Vec<f32> = if ds2_raw.len() == 1 { vec![ds2_raw[0]; e_cnt] } else { ds2_raw };
+
+                if let Some((tp, slot_off_s13, slot_off_w2, slot_off_s2)) = tier_meta {
+                    return Ok(RoutedExpertsWeight::Nv4 {
+                        w13: self.upload_u8(&[0u8])?,
+                        s13: self.upload_u8(&[0u8])?,
+                        gs13: self.upload_f32(&gs13_vec)?,
+                        w2: self.upload_u8(&[0u8])?,
+                        s2: self.upload_u8(&[0u8])?,
+                        gs2: self.upload_f32(&gs2_vec)?,
+                        ni,
+                        k,
+                        tier_layer: Some(tp),
+                        exp_byte_offs: None,
+                        slot_off_s13,
+                        slot_off_w2,
+                        slot_off_s2,
+                    });
+                }
+
                 let gw_all = self.pack.st.raw(&gw_name)?;
                 let uw_all = self.pack.st.raw(&format!("{u_base}.weight"))?;
                 let gs_all = self.pack.st.raw(&format!("{g_base}.weight_scale"))?;
                 let us_all = self.pack.st.raw(&format!("{u_base}.weight_scale"))?;
-                let gs2_raw = self.pack.read_f32(&format!("{g_base}.weight_scale_2"))?;
-                let gs13_vec: Vec<f32> = if gs2_raw.len() == 1 { vec![gs2_raw[0]; e_cnt] } else { gs2_raw };
 
                 let mut w13_all = vec![0u8; e_cnt * (2 * ni) * k2];
                 let mut s13_all = vec![0u8; e_cnt * (2 * ni) * k16];
@@ -880,8 +1088,6 @@ impl<'a> Loader<'a> {
                 let (d_full_k2, d_pre) = (dwr.shape[2], self.is_presliced(&dw_name));
                 let dw_all = self.pack.st.raw(&dw_name)?;
                 let ds_all = self.pack.st.raw(&format!("{d_base}.weight_scale"))?;
-                let ds2_raw = self.pack.read_f32(&format!("{d_base}.weight_scale_2"))?;
-                let gs2_vec: Vec<f32> = if ds2_raw.len() == 1 { vec![ds2_raw[0]; e_cnt] } else { ds2_raw };
 
                 let mut w2_all = vec![0u8; e_cnt * d * (ni / 2)];
                 let mut s2_all = vec![0u8; e_cnt * d * (ni / 16)];
@@ -912,6 +1118,11 @@ impl<'a> Loader<'a> {
                     gs2: self.upload_f32(&gs2_vec)?,
                     ni,
                     k,
+                    tier_layer: None,
+                    exp_byte_offs: None,
+                    slot_off_s13: 0,
+                    slot_off_w2: 0,
+                    slot_off_s2: 0,
                 })
             }
             PackFormat::StockFp8B128 => {
@@ -1050,7 +1261,12 @@ impl<'a> Loader<'a> {
         })
     }
 
-    fn load_mlp(&mut self, l: usize, cfg: &Ling32Config) -> Result<MlpWeights> {
+    fn load_mlp(
+        &mut self,
+        l: usize,
+        cfg: &Ling32Config,
+        tier_meta: Option<(usize, u64, u64, u64)>,
+    ) -> Result<MlpWeights> {
         if !cfg.is_moe_layer(l) {
             let gu = self.load_swiglu_pair(
                 &format!("model.layers.{l}.mlp.gate_proj"),
@@ -1063,7 +1279,7 @@ impl<'a> Loader<'a> {
         } else {
             let router_w = self.load_bf16_1d_slice(&format!("model.layers.{l}.mlp.gate.weight"), 0, cfg.num_experts, cfg.hidden_size)?;
             let expert_bias = self.load_f32_1d_slice(&format!("model.layers.{l}.mlp.gate.expert_bias"), 0, cfg.num_experts)?;
-            let routed = self.load_routed_experts(l, cfg)?;
+            let routed = self.load_routed_experts(l, cfg, tier_meta)?;
             let shared = if self.rank.c1 > self.rank.c0 {
                 let gu = self.load_swiglu_pair(
                     &format!("model.layers.{l}.mlp.shared_experts.gate_proj"),
@@ -1096,10 +1312,6 @@ impl ModelWeights {
     pub fn load_rank(dir: &Path, dev: &Arc<CudaDevice>, rank: Rank) -> Result<(Ling32Config, Self)> {
         let pack = Ling32Pack::open(dir)?;
         let cfg = pack.cfg.clone();
-        if let Ok(Some(mw)) = super::stage::try_load(dev, dir, &cfg, &rank, pack.has_mtp()) {
-            crate::dsv41::tp::mem::trim(dev);
-            return Ok((cfg, mw));
-        }
         let presliced: HashSet<String> = if dir.join(SHARD_FILE).is_file() {
             let raw = std::fs::read(dir.join(SHARD_FILE)).context("read gb10_shard.json")?;
             let info: ShardInfo = serde_json::from_slice(&raw)?;
@@ -1107,6 +1319,64 @@ impl ModelWeights {
         } else {
             HashSet::new()
         };
+
+        // Pre-flight check for `moe_tier::BlobTierManager` on NVFP4 trunk MoE layers (MTP stays resident).
+        let tier_opts = crate::moe_tier::MoeTierOpts::from_cli()?;
+        let moe_layers: Vec<usize> = (0..cfg.num_hidden_layers).filter(|&l| cfg.is_moe_layer(l)).collect();
+        let mut tier_pos_of_layer: Vec<Option<usize>> = vec![None; cfg.num_hidden_layers];
+        let mut blob_reader: Option<Arc<Ling32Nv4BlobReader>> = None;
+        if cfg.pack_format == PackFormat::ModelOptMixed
+            && tier_opts.mode != crate::moe_tier::ExpertTierMode::Vram
+            && !moe_layers.is_empty()
+        {
+            let rdr = Arc::new(Ling32Nv4BlobReader::open(&pack, &cfg, &rank, &presliced, &moe_layers)?);
+            let slot_stride = crate::moe_tier::slab::align_up_usize(
+                rdr.slot_payload_bytes(),
+                crate::tier_io::DIRECT_ALIGN,
+            );
+            let max_layer_bytes = crate::moe_tier::slab::align_up_usize(
+                rdr.experts_per_layer() * slot_stride,
+                crate::tier_io::DIRECT_ALIGN,
+            );
+            let total_moe_bytes = (rdr.num_layers() as u64) * (max_layer_bytes as u64);
+            let total_pack_bytes: u64 = pack.st.t.values().map(|tr| tr.len).sum::<u64>() / (rank.world as u64).max(1);
+            let est_non_moe = total_pack_bytes.saturating_sub(total_moe_bytes);
+            let is_uma = crate::memwatch::is_integrated_uma();
+            let (free_vram, total_vram) = if is_uma {
+                let avail = crate::memwatch::mem_available_bytes().unwrap_or(64u64 << 30);
+                (avail, avail)
+            } else {
+                crate::memwatch::device_mem_info().unwrap_or((16u64 << 30, 16u64 << 30))
+            };
+            let free_host = crate::memwatch::mem_available_bytes().unwrap_or(free_vram);
+            let pre_inp = crate::moe_tier::TierBudgetInputs {
+                is_uma,
+                free_vram_bytes: free_vram,
+                total_vram_bytes: total_vram,
+                free_host_ram_bytes: free_host,
+                total_moe_bytes,
+                num_layers: rdr.num_layers(),
+                experts_per_layer: rdr.experts_per_layer(),
+                slot_stride_bytes: slot_stride,
+                max_layer_bytes,
+                vram_reserve_bytes: est_non_moe
+                    .saturating_add(crate::moe_tier::opts::default_vram_reserve_bytes(is_uma, total_vram)),
+                host_ram_reserve_bytes: crate::moe_tier::opts::default_host_ram_reserve_bytes(),
+            };
+            if crate::moe_tier::check_tier_fit(&tier_opts, &pre_inp)?.is_tiered() {
+                for (tp, &l) in moe_layers.iter().enumerate() {
+                    tier_pos_of_layer[l] = Some(tp);
+                }
+                blob_reader = Some(rdr);
+            }
+        }
+
+        if blob_reader.is_none() {
+            if let Ok(Some(mw)) = super::stage::try_load(dev, dir, &cfg, &rank, pack.has_mtp()) {
+                crate::dsv41::tp::mem::trim(dev);
+                return Ok((cfg, mw));
+            }
+        }
 
         let mut ld = Loader { pack: &pack, dev, rank, presliced, bytes: 0 };
         let embed = ld.load_bf16_1d_slice("model.word_embeddings.weight", 0, cfg.vocab_size, cfg.hidden_size)?;
@@ -1155,7 +1425,11 @@ impl ModelWeights {
             } else {
                 AttnWeights::Kda(ld.load_kda(l)?)
             };
-            let mlp = ld.load_mlp(l, &cfg)?;
+            let tier_meta = match (tier_pos_of_layer[l], blob_reader.as_ref()) {
+                (Some(tp), Some(rdr)) => Some((tp, rdr.slot_off_s13, rdr.slot_off_w2, rdr.slot_off_s2)),
+                _ => None,
+            };
+            let mlp = ld.load_mlp(l, &cfg, tier_meta)?;
             layers.push(LayerWeights { input_norm, post_attn_norm, attn, mlp });
         }
 
@@ -1187,7 +1461,7 @@ impl ModelWeights {
             let post_attn_norm = ld.load_bf16_1d_slice(&format!("model.layers.{l}.post_attention_layernorm.weight"), 0, cfg.hidden_size, 1)?;
             let final_norm = ld.load_bf16_1d_slice(&format!("model.layers.{l}.final_layernorm.weight"), 0, cfg.hidden_size, 1)?;
             let attn = ld.load_mla(l, &cfg)?;
-            let mlp = ld.load_mlp(l, &cfg)?;
+            let mlp = ld.load_mlp(l, &cfg, None)?;
             Some(MtpWeights { enorm, hnorm, eh_proj, eh_proj_mx8, input_norm, post_attn_norm, final_norm, attn, mlp })
         } else {
             None
@@ -1196,8 +1470,33 @@ impl ModelWeights {
         let device_bytes = ld.bytes;
         pack.st.evict_page_cache();
         crate::dsv41::tp::mem::trim(dev);
-        let mw = Self { embed, norm, lm_head, lm_head_mx8, lm_head_err, lm_head_nv4, layers, mtp, device_bytes };
-        let _ = super::stage::try_save(dev, dir, &cfg, &rank, &mw);
+        let blob_tier = if let Some(rdr) = blob_reader {
+            let mut eff_opts = tier_opts.clone();
+            if eff_opts.mode == crate::moe_tier::ExpertTierMode::Auto && eff_opts.vram_budget_bytes.is_none() {
+                eff_opts.mode = if crate::memwatch::is_integrated_uma() {
+                    crate::moe_tier::ExpertTierMode::Ssd
+                } else {
+                    crate::moe_tier::ExpertTierMode::Auto
+                };
+            }
+            let (mgr, init_offs) = crate::moe_tier::BlobTierManager::try_init(
+                dev, None, rdr, cfg.num_experts_per_tok, None, &eff_opts,
+            )?
+            .context("Ling-3.2 BlobTierManager expected tiered activation")?;
+            for (tp, &l) in moe_layers.iter().enumerate() {
+                if let MlpWeights::Moe { routed: RoutedExpertsWeight::Nv4 { ref mut exp_byte_offs, .. }, .. } = layers[l].mlp {
+                    *exp_byte_offs = Some(dev.htod_sync_copy(&init_offs[tp].gt_offs)?);
+                }
+            }
+            Some(mgr)
+        } else {
+            None
+        };
+        let is_tiered = blob_tier.is_some();
+        let mw = Self { embed, norm, lm_head, lm_head_mx8, lm_head_err, lm_head_nv4, layers, mtp, device_bytes, blob_tier };
+        if !is_tiered {
+            let _ = super::stage::try_save(dev, dir, &cfg, &rank, &mw);
+        }
         Ok((cfg, mw))
     }
 }

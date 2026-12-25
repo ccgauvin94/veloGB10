@@ -43,7 +43,19 @@ pub const IDX_SCORE_BLOCKS: u32 = 512;
 pub(super) fn b1(n: usize) -> LaunchConfig { LaunchConfig { grid_dim: (((n + 255) / 256) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 } }
 pub(super) fn b32(g: usize) -> LaunchConfig { LaunchConfig { grid_dim: (g as u32, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 } }
 /// Device address of a slice.
-pub fn dptr<T>(s: &CudaSlice<T>) -> u64 { *s.device_ptr() as u64 }
+/// Device pointer helper accepting both owned `CudaSlice<T>` and VMM-backed `KvBuf<T>`.
+pub trait NaiveDevAddr {
+    fn naive_dev_addr(&self) -> u64;
+}
+impl<T> NaiveDevAddr for CudaSlice<T> {
+    #[inline]
+    fn naive_dev_addr(&self) -> u64 { *self.device_ptr() as u64 }
+}
+impl<T> NaiveDevAddr for crate::kv_vmm::planes::KvBuf<T> {
+    #[inline]
+    fn naive_dev_addr(&self) -> u64 { *self.device_ptr() }
+}
+pub fn dptr<S: NaiveDevAddr>(s: &S) -> u64 { s.naive_dev_addr() }
 /// Synchronous device -> host copy of `n` elements at a device address (the caller synced the stream).
 pub fn dtoh<T: Default + Clone + cudarc::driver::DeviceRepr>(p: u64, n: usize) -> Result<Vec<T>> {
     let mut v = vec![T::default(); n];
@@ -55,7 +67,7 @@ pub fn dtoh<T: Default + Clone + cudarc::driver::DeviceRepr>(p: u64, n: usize) -
 /// `release` free a layer's scratch. Nothing in a step allocates device memory, so the step is
 /// graph-capturable and address-stable across replays (the same allocation sequence every time).
 pub struct Ws {
-    _slab: CudaSlice<u8>,
+    _slab: Arc<CudaSlice<u8>>,
     base: u64,
     cap: usize,
     off: usize,
@@ -64,11 +76,16 @@ pub struct Ws {
 
 impl Ws {
     pub fn new(dev: &Arc<CudaDevice>, bytes: usize) -> Result<Ws> {
-        let slab = dev.alloc_zeros::<u8>(bytes)?;
+        let slab = Arc::new(dev.alloc_zeros::<u8>(bytes)?);
         dev.synchronize()?; // the zeroing rides the default stream; the model's stream is non-blocking
         let base = *slab.device_ptr() as u64;
         Ok(Ws { _slab: slab, base, cap: bytes, off: 0, peak: 0 })
     }
+    /// Share the underlying device slab across sequential steps/graphs (`off = 0`).
+    pub fn fork_reset(&self) -> Ws {
+        Ws { _slab: self._slab.clone(), base: self.base, cap: self.cap, off: 0, peak: 0 }
+    }
+    pub fn cap(&self) -> usize { self.cap }
     pub fn reset(&mut self) { self.off = 0; }
     pub fn mark(&self) -> usize { self.off }
     pub fn release(&mut self, mark: usize) { self.off = mark; }

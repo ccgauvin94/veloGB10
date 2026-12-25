@@ -1073,3 +1073,46 @@
         c.commit_follow(&[]);
         assert_eq!(before, *c.counters());
     }
+
+    #[test]
+    fn parallel_load_prompt_matches_sequential_push_bit_for_bit() {
+        // 16,384 tokens (> 8192 parallel threshold) with repeated spans so "most recent wins" is exercised.
+        let mut prompt = Vec::with_capacity(16_384);
+        for i in 0..16_384u32 {
+            prompt.push((i % 251) + ((i / 1024) % 7) * 300);
+        }
+        // Inject a known repeated span twice (earlier at 1000, newer at 12000) to verify newest-wins.
+        let needle: Vec<u32> = (9000..9032).collect();
+        prompt[1000..1032].copy_from_slice(&needle);
+        prompt[12000..12032].copy_from_slice(&needle);
+        prompt[12032..12040].copy_from_slice(&[777, 778, 779, 780, 781, 782, 783, 784]);
+
+        let cfg = CopySpanCfg::new(16).with_start_w(4);
+        let mut par = CopySpan::new(&prompt, cfg);
+        let mut seq = CopySpan::new(&[], cfg);
+        seq.push_tokens(&prompt);
+        assert_eq!(par.index.len(), seq.index.len());
+        for (pm, sm) in par.index.iter().zip(seq.index.iter()) {
+            assert_eq!(pm, sm, "parallel index map diverged from sequential push_tokens");
+        }
+        assert_eq!(par.diag, seq.diag, "parallel diag map diverged from sequential push_tokens");
+
+        // Also test async spawn_new + proposal equivalence + push_prompt_tail state identity.
+        let mut bg = CopySpan::spawn_new(prompt.clone(), cfg).join();
+        par.commit(None, 0, &needle[..16]);
+        seq.commit(None, 0, &needle[..16]);
+        bg.commit(None, 0, &needle[..16]);
+        assert_eq!(par.propose(8), seq.propose(8));
+        assert_eq!(bg.propose(8), seq.propose(8));
+
+        let seam = 4242u32;
+        let mut with_seam = prompt.clone();
+        with_seam.push(seam);
+        let full = CopySpan::new(&with_seam, cfg);
+        let mut split = CopySpan::spawn_new(prompt, cfg).join();
+        split.push_prompt_tail(&[seam]);
+        assert_eq!(split.ctx(), full.ctx());
+        assert_eq!(split.index, full.index);
+        assert_eq!(split.diag, full.diag);
+        assert_eq!(split.counters(), full.counters());
+    }

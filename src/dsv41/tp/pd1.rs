@@ -502,6 +502,7 @@ impl TpModel<'_> {
                 BackendKind::Exl3 => dense_dec::weight_range(&w.0).ok(),
                 BackendKind::Native => crate::dsv41::weights::native::dense::weight_range(&w.0).ok(),
                 BackendKind::Plain => crate::dsv41::weights::plain::weight_range(&w.0).ok(),
+                BackendKind::Tfq5 => None,
             }
         };
         let fnr = |l: usize, c: C| -> Option<(u64, u64, u64, u64)> {

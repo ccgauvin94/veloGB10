@@ -179,79 +179,66 @@ impl KimiTfp5Reader {
         Ok(map)
     }
 
-    /// Read and 100% XXH64-verify one tensor's `(weights_u32, scales_u16, su_u16, sv_u16)`.
-    fn read_tensor_parts(&self, m: &Tfp5TensorMeta) -> Result<(Vec<u32>, Vec<u16>, Vec<u16>, Vec<u16>)> {
+    /// Read and 100% XXH64-verify one tensor directly into caller slices `(w_dst, sc_dst, su_dst, sv_dst)`
+    /// (zero intermediate `Vec<u8>` staging buffers or LE byte-swap copies on little-endian hosts).
+    fn read_tensor_parts_into(
+        &self,
+        m: &Tfp5TensorMeta,
+        w_dst: &mut [u32],
+        sc_dst: &mut [u16],
+        su_dst: &mut [u16],
+        sv_dst: &mut [u16],
+    ) -> Result<()> {
         let r = m.r as usize;
         let c = m.c as usize;
         let exp_words = (r / 128) * (c / 128) * 64 * 4 * (m.rate_x2 as usize);
         ensure!(
-            m.word_count as usize == exp_words,
-            "{}: {} word_count {} != expected {}",
+            m.word_count as usize == exp_words && w_dst.len() == exp_words,
+            "{}: {} word_count {} != expected {} (dst {})",
             self.path.display(),
             m.name_str(),
             m.word_count,
-            exp_words
+            exp_words,
+            w_dst.len()
         );
-
         let n_sc = (r / 128) * (c / 128);
-        let mut sc_bytes = vec![0u8; n_sc * 2];
-        pread_exact_chunked(
-            &self.file,
-            self.hdr.off_scales + (m.sc_off as u64) * 2,
-            &mut sc_bytes,
-            "tfp5 scales",
-        )?;
+        ensure!(sc_dst.len() == n_sc && su_dst.len() == c && sv_dst.len() == r);
 
-        let mut su_bytes = vec![0u8; c * 2];
-        pread_exact_chunked(
-            &self.file,
-            self.hdr.off_su_sv + (m.su_off as u64) * 2,
-            &mut su_bytes,
-            "tfp5 su",
-        )?;
+        crate::load_pf::pread_u16_into(&self.file, self.hdr.off_scales + (m.sc_off as u64) * 2, sc_dst, PREAD_CHUNK_BYTES)
+            .with_context(|| format!("pread tfp5 scales {}", m.name_str()))?;
+        crate::load_pf::pread_u16_into(&self.file, self.hdr.off_su_sv + (m.su_off as u64) * 2, su_dst, PREAD_CHUNK_BYTES)
+            .with_context(|| format!("pread tfp5 su {}", m.name_str()))?;
+        crate::load_pf::pread_u16_into(&self.file, self.hdr.off_su_sv + (m.sv_off as u64) * 2, sv_dst, PREAD_CHUNK_BYTES)
+            .with_context(|| format!("pread tfp5 sv {}", m.name_str()))?;
+        crate::load_pf::pread_u32_into(&self.file, self.hdr.off_weights + m.word_off * 4, w_dst, PREAD_CHUNK_BYTES)
+            .with_context(|| format!("pread tfp5 weights {}", m.name_str()))?;
 
-        let mut sv_bytes = vec![0u8; r * 2];
-        pread_exact_chunked(
-            &self.file,
-            self.hdr.off_su_sv + (m.sv_off as u64) * 2,
-            &mut sv_bytes,
-            "tfp5 sv",
-        )?;
-
-        let mut w_bytes = vec![0u8; exp_words * 4];
-        pread_exact_chunked(
-            &self.file,
-            self.hdr.off_weights + m.word_off * 4,
-            &mut w_bytes,
-            "tfp5 weights",
-        )?;
-
-        let got_hash = xxh64(&w_bytes, 0);
         let skip_tp_hash = (self.hdr.flags & TFP5_FLAG_TP_SLICED) != 0 && m.weight_xxh64 == 0;
-        ensure!(
-            skip_tp_hash || got_hash == m.weight_xxh64,
-            "{}: {} XXH64 mismatch: got {got_hash:#018x} != expected {:#018x}",
-            self.path.display(),
-            m.name_str(),
-            m.weight_xxh64
-        );
-
-        Ok((
-            bytes_to_u32_le(&w_bytes),
-            bytes_to_u16_le(&sc_bytes),
-            bytes_to_u16_le(&su_bytes),
-            bytes_to_u16_le(&sv_bytes),
-        ))
+        if !skip_tp_hash {
+            let got_hash = xxh64(bytemuck::cast_slice(w_dst), 0);
+            ensure!(
+                got_hash == m.weight_xxh64,
+                "{}: {} XXH64 mismatch: got {got_hash:#018x} != expected {:#018x}",
+                self.path.display(),
+                m.name_str(),
+                m.weight_xxh64
+            );
+        }
+        Ok(())
     }
 
     /// Read ONLY row-block slice `br in [ib0, ib1)` (`r_full -> i_loc`, `c = d_lat`) of `gate`/`up`
-    /// directly from a full `.tffp5` file with zero wasted disk I/O!
-    fn read_tensor_row_slice(
+    /// directly into caller slices with zero wasted disk I/O or staging copies.
+    fn read_tensor_row_slice_into(
         &self,
         m: &Tfp5TensorMeta,
         mi0: usize,
         mi1: usize,
-    ) -> Result<(Vec<u32>, Vec<u16>, Vec<u16>, Vec<u16>)> {
+        w_dst: &mut [u32],
+        sc_dst: &mut [u16],
+        su_dst: &mut [u16],
+        sv_dst: &mut [u16],
+    ) -> Result<()> {
         let r = m.r as usize;
         let c = m.c as usize;
         let i_loc = mi1 - mi0;
@@ -261,42 +248,39 @@ impl KimiTfp5Reader {
         let blk_words = 64 * 4 * (m.rate_x2 as usize);
         ensure!(mi1 <= r && mi0 % 128 == 0 && i_loc % 128 == 0, "bad row slice {mi0}..{mi1} vs r={r}");
         let sc_cnt = n_ib * nbc;
+        let w_cnt = n_ib * nbc * blk_words;
+        ensure!(w_dst.len() == w_cnt && sc_dst.len() == sc_cnt && su_dst.len() == c && sv_dst.len() == i_loc);
+
         let sc_start = (m.sc_off as u64) + (ib0 * nbc) as u64;
-        let mut sc_bytes = vec![0u8; sc_cnt * 2];
-        pread_exact_chunked(&self.file, self.hdr.off_scales + sc_start * 2, &mut sc_bytes, "tfp5 row-slice scales")?;
-
-        let mut su_bytes = vec![0u8; c * 2];
-        pread_exact_chunked(&self.file, self.hdr.off_su_sv + (m.su_off as u64) * 2, &mut su_bytes, "tfp5 row-slice su")?;
-
-        let mut sv_bytes = vec![0u8; i_loc * 2];
-        pread_exact_chunked(
+        crate::load_pf::pread_u16_into(&self.file, self.hdr.off_scales + sc_start * 2, sc_dst, PREAD_CHUNK_BYTES)
+            .with_context(|| "pread tfp5 row-slice scales")?;
+        crate::load_pf::pread_u16_into(&self.file, self.hdr.off_su_sv + (m.su_off as u64) * 2, su_dst, PREAD_CHUNK_BYTES)
+            .with_context(|| "pread tfp5 row-slice su")?;
+        crate::load_pf::pread_u16_into(
             &self.file,
             self.hdr.off_su_sv + ((m.sv_off as u64) + mi0 as u64) * 2,
-            &mut sv_bytes,
-            "tfp5 row-slice sv",
-        )?;
-
-        let w_cnt = n_ib * nbc * blk_words;
+            sv_dst,
+            PREAD_CHUNK_BYTES,
+        )
+        .with_context(|| "pread tfp5 row-slice sv")?;
         let w_start = m.word_off + (ib0 * nbc * blk_words) as u64;
-        let mut w_bytes = vec![0u8; w_cnt * 4];
-        pread_exact_chunked(&self.file, self.hdr.off_weights + w_start * 4, &mut w_bytes, "tfp5 row-slice weights")?;
-
-        Ok((
-            bytes_to_u32_le(&w_bytes),
-            bytes_to_u16_le(&sc_bytes),
-            bytes_to_u16_le(&su_bytes),
-            bytes_to_u16_le(&sv_bytes),
-        ))
+        crate::load_pf::pread_u32_into(&self.file, self.hdr.off_weights + w_start * 4, w_dst, PREAD_CHUNK_BYTES)
+            .with_context(|| "pread tfp5 row-slice weights")?;
+        Ok(())
     }
 
     /// Read ONLY col-block slice `bc in [ib0, ib1)` (`r = d_lat`, `c_full -> i_loc`) of `down` (`w2`)
-    /// directly from a full `.tffp5` file (`nbr` contiguous block runs).
-    fn read_tensor_col_slice(
+    /// directly into caller slices (`nbr` contiguous block runs).
+    fn read_tensor_col_slice_into(
         &self,
         m: &Tfp5TensorMeta,
         mi0: usize,
         mi1: usize,
-    ) -> Result<(Vec<u32>, Vec<u16>, Vec<u16>, Vec<u16>)> {
+        w_dst: &mut [u32],
+        sc_dst: &mut [u16],
+        su_dst: &mut [u16],
+        sv_dst: &mut [u16],
+    ) -> Result<()> {
         let r = m.r as usize;
         let c = m.c as usize;
         let i_loc = mi1 - mi0;
@@ -306,43 +290,39 @@ impl KimiTfp5Reader {
         let nbc = c / 128;
         let blk_words = 64 * 4 * (m.rate_x2 as usize);
         ensure!(mi1 <= c && mi0 % 128 == 0 && i_loc % 128 == 0, "bad col slice {mi0}..{mi1} vs c={c}");
+        let row_w = n_ib * blk_words;
+        ensure!(w_dst.len() == nbr * row_w && sc_dst.len() == nbr * n_ib && su_dst.len() == i_loc && sv_dst.len() == r);
 
-        let mut sc_out = vec![0u16; nbr * n_ib];
-        let mut sc_row_bytes = vec![0u8; n_ib * 2];
         for br in 0..nbr {
             let sc_start = (m.sc_off as u64) + (br * nbc + ib0) as u64;
-            pread_exact_chunked(&self.file, self.hdr.off_scales + sc_start * 2, &mut sc_row_bytes, "tfp5 col-slice scales")?;
-            for j in 0..n_ib {
-                sc_out[br * n_ib + j] = u16::from_le_bytes([sc_row_bytes[2 * j], sc_row_bytes[2 * j + 1]]);
-            }
+            crate::load_pf::pread_u16_into(
+                &self.file,
+                self.hdr.off_scales + sc_start * 2,
+                &mut sc_dst[br * n_ib..(br + 1) * n_ib],
+                PREAD_CHUNK_BYTES,
+            )
+            .with_context(|| "pread tfp5 col-slice scales")?;
         }
-
-        let mut su_bytes = vec![0u8; i_loc * 2];
-        pread_exact_chunked(
+        crate::load_pf::pread_u16_into(
             &self.file,
             self.hdr.off_su_sv + ((m.su_off as u64) + mi0 as u64) * 2,
-            &mut su_bytes,
-            "tfp5 col-slice su",
-        )?;
-
-        let mut sv_bytes = vec![0u8; r * 2];
-        pread_exact_chunked(&self.file, self.hdr.off_su_sv + (m.sv_off as u64) * 2, &mut sv_bytes, "tfp5 col-slice sv")?;
-
-        let row_w = n_ib * blk_words;
-        let mut w_out = Vec::with_capacity(nbr * row_w);
-        let mut w_row_bytes = vec![0u8; row_w * 4];
+            su_dst,
+            PREAD_CHUNK_BYTES,
+        )
+        .with_context(|| "pread tfp5 col-slice su")?;
+        crate::load_pf::pread_u16_into(&self.file, self.hdr.off_su_sv + (m.sv_off as u64) * 2, sv_dst, PREAD_CHUNK_BYTES)
+            .with_context(|| "pread tfp5 col-slice sv")?;
         for br in 0..nbr {
             let w_start = m.word_off + ((br * nbc + ib0) * blk_words) as u64;
-            pread_exact_chunked(&self.file, self.hdr.off_weights + w_start * 4, &mut w_row_bytes, "tfp5 col-slice weights")?;
-            w_out.extend(w_row_bytes.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+            crate::load_pf::pread_u32_into(
+                &self.file,
+                self.hdr.off_weights + w_start * 4,
+                &mut w_dst[br * row_w..(br + 1) * row_w],
+                PREAD_CHUNK_BYTES,
+            )
+            .with_context(|| "pread tfp5 col-slice weights")?;
         }
-
-        Ok((
-            w_out,
-            sc_out,
-            bytes_to_u16_le(&su_bytes),
-            bytes_to_u16_le(&sv_bytes),
-        ))
+        Ok(())
     }
 
     /// W1: Load TP-sharded TFQ5 experts (`e in 0..num_experts`, intermediate channels `[mi0, mi1)`).
@@ -369,11 +349,21 @@ impl KimiTfp5Reader {
         let mut w3_tot = 0usize;
         let mut w2_tot = 0usize;
         let mut presliced_flags = Vec::with_capacity(num_experts);
+        let mut w1_word_offs = Vec::with_capacity(num_experts);
+        let mut w1_rx2 = Vec::with_capacity(num_experts);
+        let mut w3_word_offs = Vec::with_capacity(num_experts);
+        let mut w3_rx2 = Vec::with_capacity(num_experts);
+        let mut w2_word_offs = Vec::with_capacity(num_experts);
+        let mut w2_rx2 = Vec::with_capacity(num_experts);
+        let mut meta_triples = Vec::with_capacity(num_experts);
 
         for e in 0..num_experts {
-            let m1 = &self.metas[*idx.get(&(e, 0)).ok_or_else(|| anyhow::anyhow!("{}: missing e{e:03}.gate", self.path.display()))?];
-            let m3 = &self.metas[*idx.get(&(e, 1)).ok_or_else(|| anyhow::anyhow!("{}: missing e{e:03}.up", self.path.display()))?];
-            let m2 = &self.metas[*idx.get(&(e, 2)).ok_or_else(|| anyhow::anyhow!("{}: missing e{e:03}.down", self.path.display()))?];
+            let i1 = *idx.get(&(e, 0)).ok_or_else(|| anyhow::anyhow!("{}: missing e{e:03}.gate", self.path.display()))?;
+            let i3 = *idx.get(&(e, 1)).ok_or_else(|| anyhow::anyhow!("{}: missing e{e:03}.up", self.path.display()))?;
+            let i2 = *idx.get(&(e, 2)).ok_or_else(|| anyhow::anyhow!("{}: missing e{e:03}.down", self.path.display()))?;
+            let m1 = &self.metas[i1];
+            let m3 = &self.metas[i3];
+            let m2 = &self.metas[i2];
             let is_pre = m1.r as usize == i_loc && m3.r as usize == i_loc && m2.c as usize == i_loc;
             let is_full = m1.r as usize == i_moe_full && m3.r as usize == i_moe_full && m2.c as usize == i_moe_full;
             ensure!(
@@ -382,73 +372,115 @@ impl KimiTfp5Reader {
                 self.path.display(), m1.r, m1.c, m3.r, m3.c, m2.r, m2.c
             );
             presliced_flags.push(is_pre);
+            meta_triples.push((i1, i3, i2));
+            w1_word_offs.push(w1_tot as u64);
+            w1_rx2.push(m1.rate_x2 as u8);
+            w3_word_offs.push(w3_tot as u64);
+            w3_rx2.push(m3.rate_x2 as u8);
+            w2_word_offs.push(w2_tot as u64);
+            w2_rx2.push(m2.rate_x2 as u8);
             w1_tot += n_ib * n_db * 64 * 4 * (m1.rate_x2 as usize);
             w3_tot += n_ib * n_db * 64 * 4 * (m3.rate_x2 as usize);
             w2_tot += n_db * n_ib * 64 * 4 * (m2.rate_x2 as usize);
         }
 
-        let mut w1_w = Vec::with_capacity(w1_tot);
-        let mut w1_word_offs = Vec::with_capacity(num_experts);
-        let mut w1_rx2 = Vec::with_capacity(num_experts);
-        let mut w1_scales = Vec::with_capacity(num_experts * n_sc);
-        let mut w1_su = Vec::with_capacity(num_experts * d_lat);
-        let mut w1_sv = Vec::with_capacity(num_experts * i_loc);
+        let mut w1_w = vec![0u32; w1_tot];
+        let mut w1_scales = vec![0u16; num_experts * n_sc];
+        let mut w1_su = vec![0u16; num_experts * d_lat];
+        let mut w1_sv = vec![0u16; num_experts * i_loc];
 
-        let mut w3_w = Vec::with_capacity(w3_tot);
-        let mut w3_word_offs = Vec::with_capacity(num_experts);
-        let mut w3_rx2 = Vec::with_capacity(num_experts);
-        let mut w3_scales = Vec::with_capacity(num_experts * n_sc);
-        let mut w3_su = Vec::with_capacity(num_experts * d_lat);
-        let mut w3_sv = Vec::with_capacity(num_experts * i_loc);
+        let mut w3_w = vec![0u32; w3_tot];
+        let mut w3_scales = vec![0u16; num_experts * n_sc];
+        let mut w3_su = vec![0u16; num_experts * d_lat];
+        let mut w3_sv = vec![0u16; num_experts * i_loc];
 
-        let mut w2_w = Vec::with_capacity(w2_tot);
-        let mut w2_word_offs = Vec::with_capacity(num_experts);
-        let mut w2_rx2 = Vec::with_capacity(num_experts);
-        let mut w2_scales = Vec::with_capacity(num_experts * n_sc);
-        let mut w2_su = Vec::with_capacity(num_experts * i_loc);
-        let mut w2_sv = Vec::with_capacity(num_experts * d_lat);
+        let mut w2_w = vec![0u32; w2_tot];
+        let mut w2_scales = vec![0u16; num_experts * n_sc];
+        let mut w2_su = vec![0u16; num_experts * i_loc];
+        let mut w2_sv = vec![0u16; num_experts * d_lat];
 
-        for e in 0..num_experts {
-            let is_pre = presliced_flags[e];
-            let m1 = &self.metas[idx[&(e, 0)]];
-            let (w, sc, su, sv) = if is_pre {
-                self.read_tensor_parts(m1)?
-            } else {
-                self.read_tensor_row_slice(m1, mi0, mi1)?
-            };
-            w1_word_offs.push(w1_w.len() as u64);
-            w1_rx2.push(m1.rate_x2 as u8);
-            w1_w.extend_from_slice(&w);
-            w1_scales.extend_from_slice(&sc);
-            w1_su.extend_from_slice(&su);
-            w1_sv.extend_from_slice(&sv);
-
-            let m3 = &self.metas[idx[&(e, 1)]];
-            let (w, sc, su, sv) = if is_pre {
-                self.read_tensor_parts(m3)?
-            } else {
-                self.read_tensor_row_slice(m3, mi0, mi1)?
-            };
-            w3_word_offs.push(w3_w.len() as u64);
-            w3_rx2.push(m3.rate_x2 as u8);
-            w3_w.extend_from_slice(&w);
-            w3_scales.extend_from_slice(&sc);
-            w3_su.extend_from_slice(&su);
-            w3_sv.extend_from_slice(&sv);
-
-            let m2 = &self.metas[idx[&(e, 2)]];
-            let (w, sc, su, sv) = if is_pre {
-                self.read_tensor_parts(m2)?
-            } else {
-                self.read_tensor_col_slice(m2, mi0, mi1)?
-            };
-            w2_word_offs.push(w2_w.len() as u64);
-            w2_rx2.push(m2.rate_x2 as u8);
-            w2_w.extend_from_slice(&w);
-            w2_scales.extend_from_slice(&sc);
-            w2_su.extend_from_slice(&su);
-            w2_sv.extend_from_slice(&sv);
-        }
+        let n_workers = crate::load_pf::tfq5_io_workers(num_experts);
+        let band = num_experts.div_ceil(n_workers);
+        std::thread::scope(|sc| -> Result<()> {
+            let mut w1_w_r = w1_w.as_mut_slice();
+            let mut w1_sc_r = w1_scales.as_mut_slice();
+            let mut w1_su_r = w1_su.as_mut_slice();
+            let mut w1_sv_r = w1_sv.as_mut_slice();
+            let mut w3_w_r = w3_w.as_mut_slice();
+            let mut w3_sc_r = w3_scales.as_mut_slice();
+            let mut w3_su_r = w3_su.as_mut_slice();
+            let mut w3_sv_r = w3_sv.as_mut_slice();
+            let mut w2_w_r = w2_w.as_mut_slice();
+            let mut w2_sc_r = w2_scales.as_mut_slice();
+            let mut w2_su_r = w2_su.as_mut_slice();
+            let mut w2_sv_r = w2_sv.as_mut_slice();
+            let mut handles = Vec::with_capacity(n_workers);
+            for b in 0..n_workers {
+                let lo = b * band;
+                let hi = (lo + band).min(num_experts);
+                if lo >= hi { break; }
+                let cnt = hi - lo;
+                let w1_n = (if hi < num_experts { w1_word_offs[hi] as usize } else { w1_tot }) - w1_word_offs[lo] as usize;
+                let w3_n = (if hi < num_experts { w3_word_offs[hi] as usize } else { w3_tot }) - w3_word_offs[lo] as usize;
+                let w2_n = (if hi < num_experts { w2_word_offs[hi] as usize } else { w2_tot }) - w2_word_offs[lo] as usize;
+                let (w1_wb, rest) = w1_w_r.split_at_mut(w1_n); w1_w_r = rest;
+                let (w1_scb, rest) = w1_sc_r.split_at_mut(cnt * n_sc); w1_sc_r = rest;
+                let (w1_sub, rest) = w1_su_r.split_at_mut(cnt * d_lat); w1_su_r = rest;
+                let (w1_svb, rest) = w1_sv_r.split_at_mut(cnt * i_loc); w1_sv_r = rest;
+                let (w3_wb, rest) = w3_w_r.split_at_mut(w3_n); w3_w_r = rest;
+                let (w3_scb, rest) = w3_sc_r.split_at_mut(cnt * n_sc); w3_sc_r = rest;
+                let (w3_sub, rest) = w3_su_r.split_at_mut(cnt * d_lat); w3_su_r = rest;
+                let (w3_svb, rest) = w3_sv_r.split_at_mut(cnt * i_loc); w3_sv_r = rest;
+                let (w2_wb, rest) = w2_w_r.split_at_mut(w2_n); w2_w_r = rest;
+                let (w2_scb, rest) = w2_sc_r.split_at_mut(cnt * n_sc); w2_sc_r = rest;
+                let (w2_sub, rest) = w2_su_r.split_at_mut(cnt * i_loc); w2_su_r = rest;
+                let (w2_svb, rest) = w2_sv_r.split_at_mut(cnt * d_lat); w2_sv_r = rest;
+                let pf = &presliced_flags;
+                let mt = &meta_triples;
+                let o1 = &w1_word_offs;
+                let o3 = &w3_word_offs;
+                let o2 = &w2_word_offs;
+                let base1 = o1[lo] as usize;
+                let base3 = o3[lo] as usize;
+                let base2 = o2[lo] as usize;
+                handles.push(sc.spawn(move || -> Result<()> {
+                    for e in lo..hi {
+                        let k = e - lo;
+                        let is_pre = pf[e];
+                        let (i1, i3, i2) = mt[e];
+                        let m1 = &self.metas[i1];
+                        let s1 = o1[e] as usize - base1;
+                        let e1_w = (if e + 1 < num_experts { o1[e + 1] as usize } else { w1_tot }) - base1;
+                        if is_pre {
+                            self.read_tensor_parts_into(m1, &mut w1_wb[s1..e1_w], &mut w1_scb[k * n_sc..(k + 1) * n_sc], &mut w1_sub[k * d_lat..(k + 1) * d_lat], &mut w1_svb[k * i_loc..(k + 1) * i_loc])?;
+                        } else {
+                            self.read_tensor_row_slice_into(m1, mi0, mi1, &mut w1_wb[s1..e1_w], &mut w1_scb[k * n_sc..(k + 1) * n_sc], &mut w1_sub[k * d_lat..(k + 1) * d_lat], &mut w1_svb[k * i_loc..(k + 1) * i_loc])?;
+                        }
+                        let m3 = &self.metas[i3];
+                        let s3 = o3[e] as usize - base3;
+                        let e3_w = (if e + 1 < num_experts { o3[e + 1] as usize } else { w3_tot }) - base3;
+                        if is_pre {
+                            self.read_tensor_parts_into(m3, &mut w3_wb[s3..e3_w], &mut w3_scb[k * n_sc..(k + 1) * n_sc], &mut w3_sub[k * d_lat..(k + 1) * d_lat], &mut w3_svb[k * i_loc..(k + 1) * i_loc])?;
+                        } else {
+                            self.read_tensor_row_slice_into(m3, mi0, mi1, &mut w3_wb[s3..e3_w], &mut w3_scb[k * n_sc..(k + 1) * n_sc], &mut w3_sub[k * d_lat..(k + 1) * d_lat], &mut w3_svb[k * i_loc..(k + 1) * i_loc])?;
+                        }
+                        let m2 = &self.metas[i2];
+                        let s2 = o2[e] as usize - base2;
+                        let e2_w = (if e + 1 < num_experts { o2[e + 1] as usize } else { w2_tot }) - base2;
+                        if is_pre {
+                            self.read_tensor_parts_into(m2, &mut w2_wb[s2..e2_w], &mut w2_scb[k * n_sc..(k + 1) * n_sc], &mut w2_sub[k * i_loc..(k + 1) * i_loc], &mut w2_svb[k * d_lat..(k + 1) * d_lat])?;
+                        } else {
+                            self.read_tensor_col_slice_into(m2, mi0, mi1, &mut w2_wb[s2..e2_w], &mut w2_scb[k * n_sc..(k + 1) * n_sc], &mut w2_sub[k * i_loc..(k + 1) * i_loc], &mut w2_svb[k * d_lat..(k + 1) * d_lat])?;
+                        }
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                h.join().map_err(|_| anyhow::anyhow!("kimi31 tfq5 load_tp_slice thread panicked"))??;
+            }
+            Ok(())
+        })?;
 
         advise_hugepage_slice(&w1_w);
         advise_hugepage_slice(&w3_w);
@@ -493,14 +525,25 @@ impl KimiTfp5Reader {
         let n_sc_w13 = (i_moe / 128) * (d_lat / 128);
         let n_sc_w2 = (d_lat / 128) * (i_moe / 128);
 
-        // Pre-compute exact total u32 words so each slab allocates ONCE with zero reallocation.
+        // Pre-compute exact total u32 words & per-expert offsets so each slab allocates ONCE and
+        // parallel workers read straight into disjoint slices with zero staging copies.
         let mut w1_tot = 0usize;
         let mut w3_tot = 0usize;
         let mut w2_tot = 0usize;
+        let mut w1_word_offs = Vec::with_capacity(n_local);
+        let mut w1_rx2 = Vec::with_capacity(n_local);
+        let mut w3_word_offs = Vec::with_capacity(n_local);
+        let mut w3_rx2 = Vec::with_capacity(n_local);
+        let mut w2_word_offs = Vec::with_capacity(n_local);
+        let mut w2_rx2 = Vec::with_capacity(n_local);
+        let mut meta_triples = Vec::with_capacity(n_local);
         for e in e0..e1 {
-            let m1 = &self.metas[*idx.get(&(e, 0)).ok_or_else(|| anyhow::anyhow!("{}: missing e{e:03}.gate", self.path.display()))?];
-            let m3 = &self.metas[*idx.get(&(e, 1)).ok_or_else(|| anyhow::anyhow!("{}: missing e{e:03}.up", self.path.display()))?];
-            let m2 = &self.metas[*idx.get(&(e, 2)).ok_or_else(|| anyhow::anyhow!("{}: missing e{e:03}.down", self.path.display()))?];
+            let i1 = *idx.get(&(e, 0)).ok_or_else(|| anyhow::anyhow!("{}: missing e{e:03}.gate", self.path.display()))?;
+            let i3 = *idx.get(&(e, 1)).ok_or_else(|| anyhow::anyhow!("{}: missing e{e:03}.up", self.path.display()))?;
+            let i2 = *idx.get(&(e, 2)).ok_or_else(|| anyhow::anyhow!("{}: missing e{e:03}.down", self.path.display()))?;
+            let m1 = &self.metas[i1];
+            let m3 = &self.metas[i3];
+            let m2 = &self.metas[i2];
             ensure!(
                 m1.r as usize == i_moe && m1.c as usize == d_lat,
                 "{}: e{e:03}.gate shape ({},{}) != ({i_moe},{d_lat})",
@@ -516,60 +559,101 @@ impl KimiTfp5Reader {
                 "{}: e{e:03}.down shape ({},{}) != ({d_lat},{i_moe})",
                 self.path.display(), m2.r, m2.c
             );
+            meta_triples.push((i1, i3, i2));
+            w1_word_offs.push(w1_tot as u64);
+            w1_rx2.push(m1.rate_x2 as u8);
+            w3_word_offs.push(w3_tot as u64);
+            w3_rx2.push(m3.rate_x2 as u8);
+            w2_word_offs.push(w2_tot as u64);
+            w2_rx2.push(m2.rate_x2 as u8);
             w1_tot += m1.word_count as usize;
             w3_tot += m3.word_count as usize;
             w2_tot += m2.word_count as usize;
         }
 
-        let mut w1_w = Vec::with_capacity(w1_tot);
-        let mut w1_word_offs = Vec::with_capacity(n_local);
-        let mut w1_rx2 = Vec::with_capacity(n_local);
-        let mut w1_scales = Vec::with_capacity(n_local * n_sc_w13);
-        let mut w1_su = Vec::with_capacity(n_local * d_lat);
-        let mut w1_sv = Vec::with_capacity(n_local * i_moe);
+        let mut w1_w = vec![0u32; w1_tot];
+        let mut w1_scales = vec![0u16; n_local * n_sc_w13];
+        let mut w1_su = vec![0u16; n_local * d_lat];
+        let mut w1_sv = vec![0u16; n_local * i_moe];
 
-        let mut w3_w = Vec::with_capacity(w3_tot);
-        let mut w3_word_offs = Vec::with_capacity(n_local);
-        let mut w3_rx2 = Vec::with_capacity(n_local);
-        let mut w3_scales = Vec::with_capacity(n_local * n_sc_w13);
-        let mut w3_su = Vec::with_capacity(n_local * d_lat);
-        let mut w3_sv = Vec::with_capacity(n_local * i_moe);
+        let mut w3_w = vec![0u32; w3_tot];
+        let mut w3_scales = vec![0u16; n_local * n_sc_w13];
+        let mut w3_su = vec![0u16; n_local * d_lat];
+        let mut w3_sv = vec![0u16; n_local * i_moe];
 
-        let mut w2_w = Vec::with_capacity(w2_tot);
-        let mut w2_word_offs = Vec::with_capacity(n_local);
-        let mut w2_rx2 = Vec::with_capacity(n_local);
-        let mut w2_scales = Vec::with_capacity(n_local * n_sc_w2);
-        let mut w2_su = Vec::with_capacity(n_local * i_moe);
-        let mut w2_sv = Vec::with_capacity(n_local * d_lat);
+        let mut w2_w = vec![0u32; w2_tot];
+        let mut w2_scales = vec![0u16; n_local * n_sc_w2];
+        let mut w2_su = vec![0u16; n_local * i_moe];
+        let mut w2_sv = vec![0u16; n_local * d_lat];
 
-        for e in e0..e1 {
-            let m1 = &self.metas[idx[&(e, 0)]];
-            let (w, sc, su, sv) = self.read_tensor_parts(m1)?;
-            w1_word_offs.push(w1_w.len() as u64);
-            w1_rx2.push(m1.rate_x2 as u8);
-            w1_w.extend_from_slice(&w);
-            w1_scales.extend_from_slice(&sc);
-            w1_su.extend_from_slice(&su);
-            w1_sv.extend_from_slice(&sv);
-
-            let m3 = &self.metas[idx[&(e, 1)]];
-            let (w, sc, su, sv) = self.read_tensor_parts(m3)?;
-            w3_word_offs.push(w3_w.len() as u64);
-            w3_rx2.push(m3.rate_x2 as u8);
-            w3_w.extend_from_slice(&w);
-            w3_scales.extend_from_slice(&sc);
-            w3_su.extend_from_slice(&su);
-            w3_sv.extend_from_slice(&sv);
-
-            let m2 = &self.metas[idx[&(e, 2)]];
-            let (w, sc, su, sv) = self.read_tensor_parts(m2)?;
-            w2_word_offs.push(w2_w.len() as u64);
-            w2_rx2.push(m2.rate_x2 as u8);
-            w2_w.extend_from_slice(&w);
-            w2_scales.extend_from_slice(&sc);
-            w2_su.extend_from_slice(&su);
-            w2_sv.extend_from_slice(&sv);
-        }
+        let n_workers = crate::load_pf::tfq5_io_workers(n_local);
+        let band = n_local.div_ceil(n_workers);
+        std::thread::scope(|sc| -> Result<()> {
+            let mut w1_w_r = w1_w.as_mut_slice();
+            let mut w1_sc_r = w1_scales.as_mut_slice();
+            let mut w1_su_r = w1_su.as_mut_slice();
+            let mut w1_sv_r = w1_sv.as_mut_slice();
+            let mut w3_w_r = w3_w.as_mut_slice();
+            let mut w3_sc_r = w3_scales.as_mut_slice();
+            let mut w3_su_r = w3_su.as_mut_slice();
+            let mut w3_sv_r = w3_sv.as_mut_slice();
+            let mut w2_w_r = w2_w.as_mut_slice();
+            let mut w2_sc_r = w2_scales.as_mut_slice();
+            let mut w2_su_r = w2_su.as_mut_slice();
+            let mut w2_sv_r = w2_sv.as_mut_slice();
+            let mut handles = Vec::with_capacity(n_workers);
+            for b in 0..n_workers {
+                let lo = b * band;
+                let hi = (lo + band).min(n_local);
+                if lo >= hi { break; }
+                let cnt = hi - lo;
+                let w1_n = (if hi < n_local { w1_word_offs[hi] as usize } else { w1_tot }) - w1_word_offs[lo] as usize;
+                let w3_n = (if hi < n_local { w3_word_offs[hi] as usize } else { w3_tot }) - w3_word_offs[lo] as usize;
+                let w2_n = (if hi < n_local { w2_word_offs[hi] as usize } else { w2_tot }) - w2_word_offs[lo] as usize;
+                let (w1_wb, rest) = w1_w_r.split_at_mut(w1_n); w1_w_r = rest;
+                let (w1_scb, rest) = w1_sc_r.split_at_mut(cnt * n_sc_w13); w1_sc_r = rest;
+                let (w1_sub, rest) = w1_su_r.split_at_mut(cnt * d_lat); w1_su_r = rest;
+                let (w1_svb, rest) = w1_sv_r.split_at_mut(cnt * i_moe); w1_sv_r = rest;
+                let (w3_wb, rest) = w3_w_r.split_at_mut(w3_n); w3_w_r = rest;
+                let (w3_scb, rest) = w3_sc_r.split_at_mut(cnt * n_sc_w13); w3_sc_r = rest;
+                let (w3_sub, rest) = w3_su_r.split_at_mut(cnt * d_lat); w3_su_r = rest;
+                let (w3_svb, rest) = w3_sv_r.split_at_mut(cnt * i_moe); w3_sv_r = rest;
+                let (w2_wb, rest) = w2_w_r.split_at_mut(w2_n); w2_w_r = rest;
+                let (w2_scb, rest) = w2_sc_r.split_at_mut(cnt * n_sc_w2); w2_sc_r = rest;
+                let (w2_sub, rest) = w2_su_r.split_at_mut(cnt * i_moe); w2_su_r = rest;
+                let (w2_svb, rest) = w2_sv_r.split_at_mut(cnt * d_lat); w2_sv_r = rest;
+                let mt = &meta_triples;
+                let o1 = &w1_word_offs;
+                let o3 = &w3_word_offs;
+                let o2 = &w2_word_offs;
+                let base1 = o1[lo] as usize;
+                let base3 = o3[lo] as usize;
+                let base2 = o2[lo] as usize;
+                handles.push(sc.spawn(move || -> Result<()> {
+                    for li in lo..hi {
+                        let k = li - lo;
+                        let (i1, i3, i2) = mt[li];
+                        let m1 = &self.metas[i1];
+                        let s1 = o1[li] as usize - base1;
+                        let e1_w = (if li + 1 < n_local { o1[li + 1] as usize } else { w1_tot }) - base1;
+                        self.read_tensor_parts_into(m1, &mut w1_wb[s1..e1_w], &mut w1_scb[k * n_sc_w13..(k + 1) * n_sc_w13], &mut w1_sub[k * d_lat..(k + 1) * d_lat], &mut w1_svb[k * i_moe..(k + 1) * i_moe])?;
+                        let m3 = &self.metas[i3];
+                        let s3 = o3[li] as usize - base3;
+                        let e3_w = (if li + 1 < n_local { o3[li + 1] as usize } else { w3_tot }) - base3;
+                        self.read_tensor_parts_into(m3, &mut w3_wb[s3..e3_w], &mut w3_scb[k * n_sc_w13..(k + 1) * n_sc_w13], &mut w3_sub[k * d_lat..(k + 1) * d_lat], &mut w3_svb[k * i_moe..(k + 1) * i_moe])?;
+                        let m2 = &self.metas[i2];
+                        let s2 = o2[li] as usize - base2;
+                        let e2_w = (if li + 1 < n_local { o2[li + 1] as usize } else { w2_tot }) - base2;
+                        self.read_tensor_parts_into(m2, &mut w2_wb[s2..e2_w], &mut w2_scb[k * n_sc_w2..(k + 1) * n_sc_w2], &mut w2_sub[k * i_moe..(k + 1) * i_moe], &mut w2_svb[k * d_lat..(k + 1) * d_lat])?;
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                h.join().map_err(|_| anyhow::anyhow!("kimi31 tfq5 load_ep_range thread panicked"))??;
+            }
+            Ok(())
+        })?;
 
         advise_hugepage_slice(&w1_w);
         advise_hugepage_slice(&w3_w);
@@ -790,14 +874,34 @@ fn tfq5_raw_cache() -> &'static Mutex<VecDeque<(PathBuf, RawCacheCell)>> {
 }
 
 fn shared_odirect_get(path: &Path) -> Result<Arc<AlignedBuf>> {
-    const MAX_CACHED_FILES: usize = 3; // <= 21 GiB during 7-peer fanout; cleared immediately after ship
+    const MIN_FANOUT_FILES: usize = 3; // >= 3 slots during parallel multi-peer fanout
+    let need_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let cell = {
         let mut guard = tfq5_raw_cache().lock().unwrap();
         if let Some((_, existing)) = guard.iter().find(|(p, _)| p == path) {
             Arc::clone(existing)
         } else {
-            while guard.len() >= MAX_CACHED_FILES {
-                guard.pop_front();
+            let retain = crate::cluster::ship_retain_cache_active();
+            if retain {
+                // Keep previously hashed `.tffp5` files hot in RAM for `head_ship` whenever
+                // `MemAvailable` remains comfortably above the 24 GiB UMA floor.
+                let mut avail = crate::memwatch::mem_available_bytes().unwrap_or(0);
+                let floor = crate::cluster::SHIP_RETAIN_FLOOR_BYTES.saturating_add(need_bytes);
+                while avail < floor && !guard.is_empty() {
+                    if let Some((ev_path, ev_cell)) = guard.pop_front() {
+                        let freed = ev_cell
+                            .get()
+                            .and_then(|r| r.as_ref().ok())
+                            .map(|b| b.len as u64)
+                            .or_else(|| std::fs::metadata(&ev_path).map(|m| m.len()).ok())
+                            .unwrap_or(0);
+                        avail = avail.saturating_add(freed);
+                    }
+                }
+            } else {
+                while guard.len() >= MIN_FANOUT_FILES {
+                    guard.pop_front();
+                }
             }
             let c: RawCacheCell = Arc::new(OnceLock::new());
             guard.push_back((path.to_path_buf(), Arc::clone(&c)));

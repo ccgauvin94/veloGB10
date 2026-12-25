@@ -38,7 +38,7 @@ impl FwdModel {
     /// (xtp::ep_local_experts; load-time shape asserts in xtp::EpShard::new) and the link is
     /// attached (payload set, proxy thread spawned) before the model is returned. Everything else
     /// (hc mixers, router, shared expert, attention/GDN, lm_head, PLE, the MTP head) is REPLICATED.
-    pub fn load_tp(pack_dir: &str, width: usize, max_pos: usize, tp: Option<xtp::TpAttach>) -> Result<Arc<FwdModel>> {
+    pub fn load_tp(pack_dir: &str, width: usize, mut max_pos: usize, tp: Option<xtp::TpAttach>) -> Result<Arc<FwdModel>> {
         // Public PR #21: every later packing of max_pos (the QSA geometry word, rdim_mp) relies on this.
         check_max_pos_packable(max_pos)?;
         // TUNE §4.6: the table is frozen before any knob is read (Load-scope knobs are read below);
@@ -98,7 +98,7 @@ impl FwdModel {
         // The PLE n-gram context's EOS (history fill at a slot start + the reset token): the trellis packs keep
         // the trunk's historical 248046; an FP4-Local pack follows the reference (config.eos_token_id).
         let ple_eos: i32 = if fxp.is_some() { cfg.eos_token_id as i32 } else { 248046 };
-        let dev = CudaDevice::new(0).context("CudaDevice::new(0)")?;
+        let dev = CudaDevice::new(crate::tp::cuda_device_ordinal()).context("CudaDevice::new(crate::tp::cuda_device_ordinal())")?;
         crate::exl3_bench::load_module_pub(&dev)?;
         if fxp.is_some() { fp4l_fwd::load_module(&dev)?; } // FP4L: gpu_fp4l + its KERNEL_BUILD_ID handshake
         // A5 WP20: log the MoE expert-path plan for this model + verify the pinned suh sequence
@@ -119,7 +119,7 @@ impl FwdModel {
             let ptx = cudarc::nvrtc::Ptx::from_src(crate::ptx_embed::GPU_BATCH);
             dev.load_ptx(ptx, "gpu_batch", &["qsa_key_write_b", "qsa_score_b", "qsa_block_keys_b", "qsa_score_prefill_b",
                                             "qsa_pool_update_b", "qsa_pool_range_b", "qsa_score_pooled_b",
-                                            "qsa_score_pooled_mr"])
+                                            "qsa_score_pooled_mr", "hidraft_record_qsa_pages_b"])
                 .context("load gpu_batch module (qsa subset)")?;
         }
 
@@ -468,6 +468,15 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
             Some(m) => Some(crate::kv_vmm::KvVmm::new(m, dev.ordinal(), crate::kv_vmm::pool_bytes_from_opts())?),
             None => None,
         };
+        // Tier 2C: under `--kv-pool lazy`, align virtual `max_pos` up to the slot-stride 2 MiB
+        // page-phase step (0 extra physical KV bytes; e.g. 262145 -> 327680 for q8) so every
+        // lane's K/V and QSA-key segments share the exact same 2 MiB page phase across slots,
+        // enabling zero-copy active-lane page-aliased forks instead of copy-only fallback.
+        if kvvmm.as_ref().is_some_and(|v| v.mode() == crate::kv_vmm::Mode::Lazy) {
+            let kv_rb = kv_rowbytes(kv_fmt, tc.head_dim);
+            let hdx_b = if cfg.has_indexer() { cfg.indexer_head_dim * 2 } else { 0 };
+            max_pos = lazy_vmm_aligned_max_pos(max_pos, kv_rb, hdx_b);
+        }
         let mut bytes_round = 0u64;
         // Post-gather O_DIRECT flat binary NVMe stage cache for routed MoE expert slabs (--stage-cache).
         let moe_stage_rd = std::cell::RefCell::new(if !dense_mlp {
@@ -2118,6 +2127,11 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
             Some(fp4l_fwd::FxCtx { plain: fx_plain, norms: fx_norms, hc_cap })
         } else { None };
 
+        let vmm_cow_buf = if kvvmm.as_ref().is_some_and(|v| v.mode() == crate::kv_vmm::Mode::Lazy) {
+            Some(dev.alloc_zeros::<u8>(crate::kv_vmm::PAGE)?)
+        } else {
+            None
+        };
         let model = Arc::new(FwdModel {
             tc,
             dev,
@@ -2138,9 +2152,12 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
             w4s_lptr,
             width,
             k_cache,
+            vmm_cow_buf,
             vmm: kvvmm.map(|mut v| { v.seal(); std::sync::Mutex::new(v) }),
             vmm_rows: (0..width).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
             vmm_pool_rows: (0..width).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
+            vmm_hw_rows: (0..width).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
+            vmm_hw_pool_rows: (0..width).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
             kv_fmt,
             max_pos,
             bytes_per_round: bytes_round,
@@ -2184,6 +2201,7 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
             df2_head_bf16: std::sync::Mutex::new(None),
             df2_embed_bf16: std::sync::Mutex::new(None),
             df2_q_head: std::sync::OnceLock::new(),
+            hidraft: std::sync::OnceLock::new(),
         });
         if crate::l2_pin::init_persisting_l2(&model.dev) > 0 {
             let hot_ptr = model.s_state.first().map(|s| *s.device_ptr()).unwrap_or_else(|| *model.embed.device_ptr());

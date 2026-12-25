@@ -95,6 +95,10 @@ enum Msg {
     /// cache path. Nodes therefore NEVER need a local draft copy (owner gap fix 2026-08-23).
     DraftManifest { model_id: String, artifacts: Vec<Artifact> },
     DraftReady { model_dir: String },
+    /// Single-host IPC shortcut: head and node share the local filesystem (loopback IPC transport),
+    /// so skip SHA-256 manifest hashing, blob streaming, and cache duplication — point the node
+    /// directly at the head's canonical `model_dir` (and optional `draft_dir`).
+    LocalModel { model_dir: String, #[serde(default)] draft_dir: String },
     Error { msg: String },
 }
 
@@ -168,7 +172,7 @@ on the drive of {} — short by ~{}", gb(need), gb(r.need), gb(SHIP_HEADROOM), g
 fn space_refusal(short: &[String], nodes: usize) -> String {
     format!("not enough drive space on {} of {nodes} TP node(s) for the model files this start would ship to them. Nothing \
 was shipped; the head stops here.\n  {}\nTo start: free that much space on each node listed (its TP model cache: run \
-`gb10_inference --cached-models-list` on the node, then `--cached-models-remove <ID>` for models you no longer use), or \
+`velo_inference --cached-models-list` on the node, then `--cached-models-remove <ID>` for models you no longer use), or \
 start the node with --tp-cache <a directory on a drive with room>.", short.len(), short.join("\n  "))
 }
 
@@ -501,9 +505,13 @@ pub fn generate_shard_hashes(model_dir: &Path, worlds: &[usize], out_path: Optio
             ShardFormat::Gemma4 => "tp".to_string(),
             ShardFormat::Inkling2 => crate::shard_plan::inkling2_deal(&canon_dir)?,
             ShardFormat::Ling32 => crate::ling32::tp::ship::DEFAULT_DEAL.to_string(),
+            ShardFormat::Glm53 => crate::glm53::tp::ship::DEFAULT_DEAL.to_string(),
+            ShardFormat::NemoChonk => crate::nemochonk::tp::ship::DEFAULT_DEAL.to_string(),
+            ShardFormat::Hy4 => crate::hy4::tp::ship::DEFAULT_DEAL.to_string(),
             ShardFormat::Ergo => crate::ergo::tp::ship::deal_from_opts(),
             ShardFormat::MiniCpm5 => crate::minicpm5::tp::ship::deal_from_opts(),
             ShardFormat::Flint => crate::flint::tp::ship::DEFAULT_DEAL.to_string(),
+            ShardFormat::MuseGlimmer => crate::muse_glimmer::tp::ship::DEFAULT_DEAL.to_string(),
             ShardFormat::Kimi31 => crate::kimi31::tp::ship::deal_for_dir(&canon_dir),
         };
         for rank in 0..world {
@@ -657,9 +665,13 @@ pub fn ship_plans_for(model_dir: &Path, world: u32, ranks: &[usize]) -> Result<V
                            ShardFormat::Gemma4 => "tp".to_string(),
                            ShardFormat::Inkling2 => crate::shard_plan::inkling2_deal(model_dir)?,
                            ShardFormat::Ling32 => crate::ling32::tp::ship::DEFAULT_DEAL.to_string(),
+                           ShardFormat::Glm53 => crate::glm53::tp::ship::DEFAULT_DEAL.to_string(),
+                           ShardFormat::NemoChonk => crate::nemochonk::tp::ship::DEFAULT_DEAL.to_string(),
+                           ShardFormat::Hy4 => crate::hy4::tp::ship::DEFAULT_DEAL.to_string(),
                            ShardFormat::Ergo => crate::ergo::tp::ship::deal_from_opts(),
                            ShardFormat::MiniCpm5 => crate::minicpm5::tp::ship::deal_from_opts(),
                            ShardFormat::Flint => crate::flint::tp::ship::DEFAULT_DEAL.to_string(),
+                           ShardFormat::MuseGlimmer => crate::muse_glimmer::tp::ship::DEFAULT_DEAL.to_string(),
                            ShardFormat::Kimi31 => crate::kimi31::tp::ship::deal_for_dir(model_dir) };
     let base = model_dir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "model".into());
     let mut plans = Vec::new();
@@ -836,9 +848,11 @@ pub fn ship_plans_for(model_dir: &Path, world: u32, ranks: &[usize]) -> Result<V
                             });
                         }
                     });
-                    crate::kimi31::tfq5::evict_tfq5_ship_cache_path(&src_path);
-                    if let Ok(f) = std::fs::File::open(&src_path) {
-                        evict_file_cache(&f, 0, 0);
+                    if !ship_retain_cache_active() {
+                        crate::kimi31::tfq5::evict_tfq5_ship_cache_path(&src_path);
+                        if let Ok(f) = std::fs::File::open(&src_path) {
+                            evict_file_cache(&f, 0, 0);
+                        }
                     }
                     let mut pairs = Vec::with_capacity(items.len());
                     for r in batch_out.into_inner().unwrap() {
@@ -856,7 +870,9 @@ pub fn ship_plans_for(model_dir: &Path, world: u32, ranks: &[usize]) -> Result<V
                     out.lock().unwrap().push(Ok(pairs));
                 }
                 SHIP_FANOUT_ACTIVE.fetch_sub(1, Ordering::Relaxed);
-                crate::kimi31::tfq5::clear_tfq5_ship_cache();
+                if gen_res.is_err() || !ship_retain_cache_active() {
+                    crate::kimi31::tfq5::clear_tfq5_ship_cache();
+                }
                 gen_res?;
             }
             prog.finish();
@@ -898,10 +914,24 @@ pub fn ship_plans_for(model_dir: &Path, world: u32, ranks: &[usize]) -> Result<V
 /// thrashing slow USB/HDD mounts (`evict_dir_page_cache` reclaims the cache once all peers finish).
 pub(super) static SHIP_FANOUT_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Active head-session retain counter: while `> 0`, `ship_plans` keeps hashed source pages and
+/// `tfq5_raw_cache` entries hot in RAM (above a 24 GiB UMA headroom floor) so `head_ship` sends
+/// straight from RAM instead of re-reading slow NAS/HDD storage a second time (incl. TP=2).
+pub(super) static SHIP_RETAIN_FOR_HEAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Safety floor left in `MemAvailable` while retaining hashed source buffers between `ship_plans` and `head_ship`.
+pub const SHIP_RETAIN_FLOOR_BYTES: u64 = 24u64 << 30;
+
 /// Returns true while multi-peer parallel shipping or multi-rank single-pass hashing is active,
 /// so source-file streaming generators keep the shared Linux page cache hot across sibling ranks.
 pub fn ship_fanout_active() -> bool {
     SHIP_FANOUT_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) > 0
+}
+
+/// Returns true when a head shipping session has armed hash->ship retention AND enough UMA headroom exists.
+pub fn ship_retain_cache_active() -> bool {
+    SHIP_RETAIN_FOR_HEAD.load(std::sync::atomic::Ordering::Relaxed) > 0
+        && crate::memwatch::mem_available_bytes().map_or(false, |a| a > SHIP_RETAIN_FLOOR_BYTES)
 }
 
 /// Send one artifact's bytes: from its B32 plan source when there is one, else the model dir's file.

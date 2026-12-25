@@ -18,10 +18,104 @@ fn t0() -> f64 {
     T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
 }
 
+pub fn parse_cgroup_v2_available(max_s: &str, cur_s: &str, stat_s: Option<&str>) -> Option<u64> {
+    let max_trim = max_s.trim();
+    if max_trim.is_empty() || max_trim == "max" {
+        return None;
+    }
+    let limit = max_trim.parse::<u64>().ok()?;
+    if limit == 0 || limit >= (1u64 << 60) {
+        return None;
+    }
+    let current = cur_s.trim().parse::<u64>().ok()?;
+    let mut inactive_file = 0u64;
+    let mut active_file = 0u64;
+    let mut slab_reclaimable = 0u64;
+    let mut file_dirty = 0u64;
+    let mut unevictable = 0u64;
+    if let Some(st) = stat_s {
+        for line in st.lines() {
+            let mut it = line.split_whitespace();
+            let (Some(k), Some(v)) = (it.next(), it.next()) else { continue };
+            let Ok(val) = v.parse::<u64>() else { continue };
+            match k {
+                "inactive_file" => inactive_file = val,
+                "active_file" => active_file = val,
+                "slab_reclaimable" => slab_reclaimable = val,
+                "file_dirty" => file_dirty = val,
+                "unevictable" => unevictable = val,
+                _ => {}
+            }
+        }
+    }
+    let reclaimable = (inactive_file + active_file / 2 + slab_reclaimable / 2)
+        .saturating_sub(file_dirty.saturating_add(unevictable));
+    let used_non_reclaimable = current.saturating_sub(reclaimable);
+    Some(limit.saturating_sub(used_non_reclaimable))
+}
+
+fn cgroup_mem_available_bytes() -> Option<u64> {
+    let try_v2_dir = |dir: &std::path::Path| -> Option<u64> {
+        let max_s = std::fs::read_to_string(dir.join("memory.max")).ok()?;
+        let cur_s = std::fs::read_to_string(dir.join("memory.current")).ok()?;
+        let stat_s = std::fs::read_to_string(dir.join("memory.stat")).ok();
+        parse_cgroup_v2_available(&max_s, &cur_s, stat_s.as_deref())
+    };
+    if let Some(av) = try_v2_dir(std::path::Path::new("/sys/fs/cgroup")) {
+        return Some(av);
+    }
+    if let Ok(cg) = std::fs::read_to_string("/proc/self/cgroup") {
+        for line in cg.lines() {
+            if let Some(sub) = line.strip_prefix("0::") {
+                let rel = sub.trim().trim_start_matches('/');
+                if !rel.is_empty() {
+                    let p = std::path::Path::new("/sys/fs/cgroup").join(rel);
+                    if let Some(av) = try_v2_dir(&p) {
+                        return Some(av);
+                    }
+                }
+            }
+        }
+    }
+    // cgroup v1 fallback
+    let limit = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    if limit == 0 || limit >= (1u64 << 60) {
+        return None;
+    }
+    let usage = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    let stat_s = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.stat").ok();
+    let mut inactive_file = 0u64;
+    if let Some(st) = stat_s.as_deref() {
+        for line in st.lines() {
+            let mut it = line.split_whitespace();
+            let (Some(k), Some(v)) = (it.next(), it.next()) else { continue };
+            if matches!(k, "total_inactive_file" | "inactive_file") {
+                if let Ok(val) = v.parse::<u64>() {
+                    inactive_file = inactive_file.max(val);
+                }
+            }
+        }
+    }
+    let used = usage.saturating_sub(inactive_file);
+    Some(limit.saturating_sub(used))
+}
+
 pub fn mem_available_bytes() -> Option<u64> {
     let s = std::fs::read_to_string("/proc/meminfo").ok()?;
     let l = s.lines().find(|l| l.starts_with("MemAvailable:"))?;
-    l.split_whitespace().nth(1)?.parse::<u64>().ok().map(|kb| kb * 1024)
+    let proc_avail = l.split_whitespace().nth(1)?.parse::<u64>().ok().map(|kb| kb * 1024)?;
+    match cgroup_mem_available_bytes() {
+        Some(cg_avail) => Some(proc_avail.min(cg_avail)),
+        None => Some(proc_avail),
+    }
 }
 
 pub fn min_available_gb() -> f64 {
@@ -64,6 +158,158 @@ pub fn trace_loop() {
     }).expect("memtrace thread");
 }
 
+/// Returns `true` when the active CUDA device shares physical memory with the host CPU
+/// (`CU_DEVICE_ATTRIBUTE_INTEGRATED == 1`, e.g. GB10 / DGX Spark UMA).
+/// Returns `false` on discrete GPUs (RTX PRO Blackwell, RTX 50-series).
+/// Falls back to `true` when no CUDA context is initialized (CPU-only tests / GB10 default).
+pub fn is_integrated_uma() -> bool {
+    static UMA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(&v) = UMA.get() {
+        return v;
+    }
+    unsafe {
+        use cudarc::driver::sys;
+        let mut dev: sys::CUdevice = 0;
+        if sys::cuCtxGetDevice(&mut dev) != sys::CUresult::CUDA_SUCCESS {
+            return true;
+        }
+        let mut integ: std::ffi::c_int = 1;
+        if sys::cuDeviceGetAttribute(
+            &mut integ,
+            sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_INTEGRATED,
+            dev,
+        ) != sys::CUresult::CUDA_SUCCESS
+        {
+            return true;
+        }
+        let is_uma = integ != 0;
+        let _ = UMA.set(is_uma);
+        is_uma
+    }
+}
+
+/// Live `(free_bytes, total_bytes)` of the active CUDA device via `cuMemGetInfo_v2`.
+static LAST_CUDA_CTX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Record the calling thread's current CUDA context (if any) so `device_mem_info()` can
+/// temporarily push it when queried from a freshly spawned thread.
+pub fn record_current_cuda_ctx() {
+    unsafe {
+        let mut cur: cudarc::driver::sys::CUcontext = std::ptr::null_mut();
+        if cudarc::driver::sys::cuCtxGetCurrent(&mut cur) == cudarc::driver::sys::CUresult::CUDA_SUCCESS
+            && !cur.is_null()
+        {
+            LAST_CUDA_CTX.store(cur as usize, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Query CUDA free/total device memory (`cuMemGetInfo_v2`). Works even from threads that have not
+/// bound a CUDA context yet if a prior thread recorded or queried one.
+pub fn device_mem_info() -> Option<(u64, u64)> {
+    unsafe {
+        use cudarc::driver::sys;
+        let mut cur: sys::CUcontext = std::ptr::null_mut();
+        let has_ctx = sys::cuCtxGetCurrent(&mut cur) == sys::CUresult::CUDA_SUCCESS && !cur.is_null();
+        let mut pushed = false;
+        if has_ctx {
+            LAST_CUDA_CTX.store(cur as usize, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            let saved = LAST_CUDA_CTX.load(std::sync::atomic::Ordering::Relaxed);
+            if saved != 0 {
+                pushed = sys::cuCtxPushCurrent_v2(saved as sys::CUcontext)
+                    == sys::CUresult::CUDA_SUCCESS;
+            }
+        }
+        let (mut free_b, mut total_b) = (0usize, 0usize);
+        let ok = sys::cuMemGetInfo_v2(&mut free_b, &mut total_b) == sys::CUresult::CUDA_SUCCESS
+            && total_b > 0;
+        if pushed {
+            let mut popped: sys::CUcontext = std::ptr::null_mut();
+            let _ = sys::cuCtxPopCurrent_v2(&mut popped);
+        }
+        if ok {
+            Some((free_b as u64, total_b as u64))
+        } else {
+            None
+        }
+    }
+}
+
+/// Available memory for GPU allocations:
+/// - On integrated UMA (GB10 / DGX Spark): Linux `/proc/meminfo` `MemAvailable`.
+/// - On discrete GPUs (RTX PRO Blackwell, RTX 50-series): device VRAM free bytes (`cuMemGetInfo_v2`).
+pub fn device_available_bytes() -> Option<u64> {
+    if is_integrated_uma() {
+        mem_available_bytes()
+    } else {
+        device_mem_info().map(|(free, _)| free)
+    }
+}
+
+/// Pure headroom scaling for discrete VRAM GPUs (keeps small 8–32 GiB cards usable while
+/// preserving full 12/8 GiB headroom on >= 96 GiB cards).
+pub fn headroom_bytes_for(is_uma: bool, total_vram_bytes: Option<u64>, is_tp_solo: bool) -> u64 {
+    let base = if is_tp_solo { 12u64 << 30 } else { 8u64 << 30 };
+    if is_uma {
+        return base;
+    }
+    match total_vram_bytes {
+        Some(total) if total > 0 => (total / 8).clamp(1u64 << 30, base),
+        _ => base,
+    }
+}
+
+/// Default headroom reserved above requested KV/state allocations during pre-flight boot checks.
+/// Keeps 12 GiB (solo) / 8 GiB (TP) on 128 GiB GB10 UMA, and scales down to `clamp(total/8, 1 GiB, base)`
+/// on discrete GPUs (e.g. RTX 5060 8 GiB -> 1 GiB, RTX PRO 4000 24 GiB -> 3 GiB, RTX 5090 32 GiB -> 4 GiB).
+pub fn default_boot_headroom_bytes(is_tp_solo: bool) -> u64 {
+    let is_uma = is_integrated_uma();
+    let total = if is_uma { None } else { device_mem_info().map(|(_, t)| t) };
+    headroom_bytes_for(is_uma, total, is_tp_solo)
+}
+
+/// Pure pre-flight UMA fit check against an explicit `avail_bytes` reading (for unit tests and `check_boot_kv_fit`).
+pub fn check_boot_kv_fit_with_avail(
+    family: &str,
+    lanes: usize,
+    max_seq_len: usize,
+    need_bytes: u64,
+    headroom_bytes: u64,
+    avail_bytes: Option<u64>,
+) -> anyhow::Result<()> {
+    let Some(avail) = avail_bytes else {
+        return Ok(());
+    };
+    let budget = avail.saturating_sub(headroom_bytes);
+    if need_bytes > budget {
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        anyhow::bail!(
+            "[{family}] KV/state memory does not fit UMA budget: requested {lanes} lane(s) × {max_seq_len} ctx \
+             requires {:.2} GiB, exceeding usable budget {:.2} GiB (MemAvailable {:.2} GiB minus {:.2} GiB headroom). \
+             Reduce --max-batch or --max-seq-len, select a tighter --kv-cache (bf12 / fp8 / nvfp4), \
+             or pass --kv-pool lazy --kv-pool-gb <N>.",
+            gib(need_bytes),
+            gib(budget),
+            gib(avail),
+            gib(headroom_bytes),
+        );
+    }
+    Ok(())
+}
+
+/// Pre-flight memory check against `MemAvailable` (UMA) or free VRAM (`cuMemGetInfo_v2`, discrete GPU)
+/// before bulk KV/state allocation.
+pub fn check_boot_kv_fit(
+    family: &str,
+    lanes: usize,
+    max_seq_len: usize,
+    need_bytes: u64,
+    headroom_bytes: u64,
+) -> anyhow::Result<()> {
+    check_boot_kv_fit_with_avail(family, lanes, max_seq_len, need_bytes, headroom_bytes, device_available_bytes())
+}
+
 /// Configured watchdog floor in bytes. Zero disables the watchdog.
 pub(crate) fn watchdog_floor_bytes() -> u64 {
     let floor_gb: f64 = crate::opts::var(crate::opt!("mem-watchdog-gb")).ok()
@@ -94,7 +340,10 @@ pub fn start() {
                         eprintln!("\n[memwatch] MemAvailable {:.1} GB < floor {:.1} GB — exiting NOW to keep the box alive \
                                    (--mem-watchdog-gb raises/lowers the floor, 0 disables).",
                                   avail as f64 / 1e9, floor_gb);
-                        crate::logq::flush_and_exit(std::time::Duration::from_millis(300), 3); // H7
+                        crate::logq::flush(std::time::Duration::from_millis(300));
+                        // Bypass C/CUDA atexit teardown (`std::process::exit`) so concurrent threads inside
+                        // `cuMemCreate`/driver calls do not observe CUDA_ERROR_DEINITIALIZED and double-panic.
+                        unsafe { libc::_exit(3); }
                     }
                 } else {
                     strikes = 0;
@@ -102,4 +351,61 @@ pub fn start() {
             }
         }).expect("memwatch thread");
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_boot_headroom_matches_solo_vs_tp() {
+        assert_eq!(headroom_bytes_for(true, None, true), 12u64 << 30);
+        assert_eq!(headroom_bytes_for(true, None, false), 8u64 << 30);
+        assert_eq!(headroom_bytes_for(false, Some(8 << 30), true), 1u64 << 30);
+        assert_eq!(headroom_bytes_for(false, Some(16 << 30), true), 2u64 << 30);
+        assert_eq!(headroom_bytes_for(false, Some(24 << 30), true), 3u64 << 30);
+        assert_eq!(headroom_bytes_for(false, Some(32 << 30), true), 4u64 << 30);
+        assert_eq!(headroom_bytes_for(false, Some(96 << 30), true), 12u64 << 30);
+        assert_eq!(headroom_bytes_for(false, Some(96 << 30), false), 8u64 << 30);
+    }
+
+    #[test]
+    fn check_boot_kv_fit_passes_within_budget_and_when_unavailable() {
+        assert!(check_boot_kv_fit_with_avail("ling32", 32, 65536, 40 << 30, 12 << 30, None).is_ok());
+        assert!(check_boot_kv_fit_with_avail("ling32", 32, 65536, 40 << 30, 12 << 30, Some(60 << 30)).is_ok());
+        assert!(check_boot_kv_fit_with_avail("ling32", 32, 65536, 48 << 30, 12 << 30, Some(60 << 30)).is_ok());
+    }
+
+    #[test]
+    fn check_boot_kv_fit_fails_with_actionable_message() {
+        let err = check_boot_kv_fit_with_avail("flint", 32, 262_144, 96 << 30, 12 << 30, Some(64 << 30))
+            .expect_err("oversize request must fail pre-flight UMA check");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("flint"), "{msg}");
+        assert!(msg.contains("32 lane(s) × 262144 ctx"), "{msg}");
+        assert!(msg.contains("96.00 GiB"), "{msg}");
+        assert!(msg.contains("52.00 GiB"), "{msg}");
+        assert!(msg.contains("--max-batch"), "{msg}");
+        assert!(msg.contains("--max-seq-len"), "{msg}");
+        assert!(msg.contains("--kv-cache"), "{msg}");
+        assert!(msg.contains("--kv-pool lazy --kv-pool-gb"), "{msg}");
+    }
+
+    #[test]
+    fn parse_cgroup_v2_accounts_for_reclaimable_file_cache() {
+        let stat = "\
+anon 1990864896
+file 15414603776
+file_dirty 1475567616
+inactive_file 15403339776
+active_file 11259904
+unevictable 0
+slab_reclaimable 22316128
+";
+        let av = parse_cgroup_v2_available("26843545600", "16245735424", Some(stat))
+            .expect("numeric limit must yield avail");
+        // 25 GiB limit - ~2.3 GiB non-reclaimable = ~22.8 GiB available.
+        assert!(av > (22u64 << 30) && av < (23u64 << 30), "got {av}");
+        assert!(parse_cgroup_v2_available("max\n", "1234", None).is_none());
+    }
 }

@@ -132,7 +132,7 @@ pub fn gpu_identity() -> (GpuFp, String) {
     unsafe {
         if sys::cuInit(0) != sys::CUresult::CUDA_SUCCESS { return (g, cuda); }
         let mut d: sys::CUdevice = 0;
-        if sys::cuDeviceGet(&mut d, 0) != sys::CUresult::CUDA_SUCCESS { return (g, cuda); }
+        if sys::cuDeviceGet(&mut d, crate::tp::ipc_cuda_device()) != sys::CUresult::CUDA_SUCCESS { return (g, cuda); }
         let mut buf = [0 as std::ffi::c_char; 256];
         if sys::cuDeviceGetName(buf.as_mut_ptr(), 255, d) == sys::CUresult::CUDA_SUCCESS {
             g.name = std::ffi::CStr::from_ptr(buf.as_ptr()).to_string_lossy().trim().to_string();

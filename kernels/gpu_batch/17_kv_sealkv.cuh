@@ -30,11 +30,38 @@ struct SealKvDesc {
     __nv_bfloat16*     v_sink;       // [kv_slots][nkv][128][hd]
     __nv_bfloat16*     k_tail;       // [kv_slots][nkv][2048][hd]
     __nv_bfloat16*     v_tail;       // [kv_slots][nkv][2048][hd]
-    uint8_t*           sealed_buf;   // [kv_slots][nkv][max_blocks][nsub] * BLK_BYTES
+    uint8_t*           sealed_buf;   // uniform: [kv_slots][nkv][max_blocks][nsub]*BLK_BYTES | mixed: [kv_slots][max_blocks][nkv][nsub]
     const int*         seal_end_dev; // [kv_slots]
     const uint16_t*    lut_f16;      // [1024] FP16 Gaussian quantile LUT
     unsigned long long max_blocks;
+    unsigned long long k4_sub_mask;  // Trans-KV (arXiv:2612.16389) static mixed K4/K2 subhead bitmask (bit kvh*nsub+sub: 1=K4, 0=K2)
 };
+
+__device__ __forceinline__ bool sealkv_sub_is_k4(
+    const SealKvDesc* __restrict__ sd, int kvh, int nsub, int sub
+) {
+    const int sub_id = kvh * nsub + sub;
+    return (sub_id < 64) && (((sd->k4_sub_mask >> sub_id) & 1ULL) != 0ULL);
+}
+
+// Single-cycle __popcll byte offset for Trans-KV static mixed K4 (1888 B) / K2 (1376 B) subhead layout.
+__device__ __forceinline__ uint8_t* sealkv_mixed_blk_ptr(
+    const SealKvDesc* __restrict__ sd,
+    int slot, int nkv, int kvh, int nsub, int sub, int blk_idx
+) {
+    const int n_subs = nkv * nsub;
+    const int sub_id = kvh * nsub + sub;
+    const unsigned long long mask = sd->k4_sub_mask;
+    const unsigned long long all_mask = (n_subs >= 64) ? ~0ULL : ((1ULL << n_subs) - 1ULL);
+    const unsigned long long pre_mask = (sub_id <= 0) ? 0ULL : ((sub_id >= 64) ? ~0ULL : ((1ULL << sub_id) - 1ULL));
+    const int n_k4_tot = __popcll(mask & all_mask);
+    const int n_k4_pre = __popcll(mask & pre_mask);
+    constexpr size_t DELTA = SEALKV_K4V2_BLK_BYTES - SEALKV_K2V2_BLK_BYTES; // 512 B
+    const size_t row_bytes = (size_t)n_subs * SEALKV_K2V2_BLK_BYTES + (size_t)n_k4_tot * DELTA;
+    const size_t sub_off   = (size_t)sub_id * SEALKV_K2V2_BLK_BYTES + (size_t)n_k4_pre * DELTA;
+    return sd->sealed_buf
+        + ((size_t)slot * (size_t)sd->max_blocks + (size_t)blk_idx) * row_bytes + sub_off;
+}
 
 __device__ __forceinline__ float sealkv_sign(int d) {
     uint32_t x = (uint32_t)d * 0x9E3779B9u ^ 0x5EA14B56u;
@@ -403,13 +430,12 @@ __device__ __forceinline__ uint64_t sealkv_viterbi_chain_warp(
     return packed;
 }
 
-template <int K_BITS>
+template <int K_BITS, bool IS_MIXED = false>
 __device__ __forceinline__ void sealkv_seal_blocks_body(
     const SealKvDesc* __restrict__ sd,
     int slot, int nkv, int hd, int first_blk, int num_new_blks
 ) {
-    constexpr size_t BLK_BYTES  = (K_BITS == 4) ? SEALKV_K4V2_BLK_BYTES : SEALKV_K2V2_BLK_BYTES;
-    constexpr size_t V_PACK_OFF = (K_BITS == 4) ? 1376u : 864u;
+    constexpr size_t UNIFORM_BLK_BYTES = (K_BITS == 4) ? SEALKV_K4V2_BLK_BYTES : SEALKV_K2V2_BLK_BYTES;
 
     __shared__ float    s_lut[1024];
     __shared__ float    s_cost0[2][1024];
@@ -436,6 +462,8 @@ __device__ __forceinline__ void sealkv_seal_blocks_body(
     const int blk_idx = first_blk + blk_rel;
     if ((unsigned long long)blk_idx >= sd->max_blocks) return;
     const int pos0 = SEALKV_SINK_CAP + blk_idx * SEALKV_BLK_TOKENS;
+    const bool is_k4 = IS_MIXED ? sealkv_sub_is_k4(sd, kvh, nsub, sub) : (K_BITS == 4);
+    const size_t v_pack_off = is_k4 ? 1376u : 864u;
 
     const uint16_t* lut_f16 = sd->lut_f16;
     for (int i = tid; i < 1024; i += 64) {
@@ -443,8 +471,10 @@ __device__ __forceinline__ void sealkv_seal_blocks_body(
     }
     __syncthreads();
 
-    uint8_t* blk_out = sd->sealed_buf
-        + ((((size_t)slot * nkv + kvh) * (size_t)sd->max_blocks + (size_t)blk_idx) * nsub + sub) * BLK_BYTES;
+    uint8_t* blk_out = IS_MIXED
+        ? sealkv_mixed_blk_ptr(sd, slot, nkv, kvh, nsub, sub, blk_idx)
+        : (sd->sealed_buf
+            + ((((size_t)slot * nkv + kvh) * (size_t)sd->max_blocks + (size_t)blk_idx) * nsub + sub) * UNIFORM_BLK_BYTES);
     const __nv_bfloat16* k_tail_h = sd->k_tail + ((size_t)slot * nkv + kvh) * SEALKV_TAIL_CAP * hd + d_base;
     const __nv_bfloat16* v_tail_h = sd->v_tail + ((size_t)slot * nkv + kvh) * SEALKV_TAIL_CAP * hd + d_base;
 
@@ -512,11 +542,18 @@ __device__ __forceinline__ void sealkv_seal_blocks_body(
                 s_target[warp][lane] = __fmul_rn(__fsub_rn(kv, s_mu_hat[d]), inv_a);
             }
             __syncwarp();
-            const uint64_t packed = sealkv_viterbi_chain_warp<K_BITS>(
-                s_lut, s_cost0[warp], s_cost1[warp], s_bp[warp], s_target[warp], lane
-            );
+            uint64_t packed;
+            if constexpr (IS_MIXED) {
+                packed = is_k4
+                    ? sealkv_viterbi_chain_warp<4>(s_lut, s_cost0[warp], s_cost1[warp], s_bp[warp], s_target[warp], lane)
+                    : sealkv_viterbi_chain_warp<2>(s_lut, s_cost0[warp], s_cost1[warp], s_bp[warp], s_target[warp], lane);
+            } else {
+                packed = sealkv_viterbi_chain_warp<K_BITS>(
+                    s_lut, s_cost0[warp], s_cost1[warp], s_bp[warp], s_target[warp], lane
+                );
+            }
             if (lane == 0) {
-                if constexpr (K_BITS == 4) {
+                if (is_k4) {
                     reinterpret_cast<uint64_t*>(blk_out + 352)[ch_idx] = packed;
                 } else {
                     reinterpret_cast<uint32_t*>(blk_out + 352)[ch_idx] = (uint32_t)packed;
@@ -591,7 +628,7 @@ __device__ __forceinline__ void sealkv_seal_blocks_body(
                 s_lut, s_cost0[warp], s_cost1[warp], s_bp[warp], s_target[warp], lane
             );
             if (lane == 0) {
-                reinterpret_cast<uint32_t*>(blk_out + V_PACK_OFF)[ch_idx] = (uint32_t)packed;
+                reinterpret_cast<uint32_t*>(blk_out + v_pack_off)[ch_idx] = (uint32_t)packed;
             }
             __syncwarp();
         }
@@ -601,13 +638,19 @@ __device__ __forceinline__ void sealkv_seal_blocks_body(
 extern "C" __global__ void __launch_bounds__(64) sealkv_seal_blocks_k4v2_b(
     const SealKvDesc* __restrict__ sd, int slot, int nkv, int hd, int first_blk, int num_new_blks
 ) {
-    sealkv_seal_blocks_body<4>(sd, slot, nkv, hd, first_blk, num_new_blks);
+    sealkv_seal_blocks_body<4, false>(sd, slot, nkv, hd, first_blk, num_new_blks);
 }
 
 extern "C" __global__ void __launch_bounds__(64) sealkv_seal_blocks_k2v2_b(
     const SealKvDesc* __restrict__ sd, int slot, int nkv, int hd, int first_blk, int num_new_blks
 ) {
-    sealkv_seal_blocks_body<2>(sd, slot, nkv, hd, first_blk, num_new_blks);
+    sealkv_seal_blocks_body<2, false>(sd, slot, nkv, hd, first_blk, num_new_blks);
+}
+
+extern "C" __global__ void __launch_bounds__(64) sealkv_seal_blocks_mixed_b(
+    const SealKvDesc* __restrict__ sd, int slot, int nkv, int hd, int first_blk, int num_new_blks
+) {
+    sealkv_seal_blocks_body<0, true>(sd, slot, nkv, hd, first_blk, num_new_blks);
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -616,7 +659,7 @@ extern "C" __global__ void __launch_bounds__(64) sealkv_seal_blocks_k2v2_b(
 //    `k_tail`/`v_tail` so subsequent sealing starts cleanly at `pos_start`.
 //    Grid: (rem * nkv * nsub, 1, 1), Block: (32, 1, 1).
 // ---------------------------------------------------------------------------------------------------
-template <int K_BITS>
+template <int K_BITS, bool IS_MIXED = false>
 __device__ __forceinline__ void sealkv_restore_tail_body(
     const SealKvDesc* __restrict__ sd, int slot, int nkv, int hd, int pos_start, int rem
 ) {
@@ -639,8 +682,10 @@ __device__ __forceinline__ void sealkv_restore_tail_body(
     const int d_in    = lane * 4;
     const int ch_idx  = (tk << 3) | c;
 
-    const uint8_t* blk_ptr = sd->sealed_buf
-        + ((((size_t)slot * nkv + kvh) * (size_t)sd->max_blocks + (size_t)blk_idx) * nsub + sub) * BLK_BYTES;
+    const uint8_t* blk_ptr = IS_MIXED
+        ? sealkv_mixed_blk_ptr(sd, slot, nkv, kvh, nsub, sub, blk_idx)
+        : (sd->sealed_buf
+            + ((((size_t)slot * nkv + kvh) * (size_t)sd->max_blocks + (size_t)blk_idx) * nsub + sub) * BLK_BYTES);
     const uint16_t* lut = sd->lut_f16;
     const float ak = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(blk_ptr) + tk)));
     const float av = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(blk_ptr + 32) + tk)));
@@ -681,13 +726,66 @@ __device__ __forceinline__ void sealkv_restore_tail_body(
 extern "C" __global__ void __launch_bounds__(32) sealkv_restore_tail_k4v2_b(
     const SealKvDesc* __restrict__ sd, int slot, int nkv, int hd, int pos_start, int rem
 ) {
-    sealkv_restore_tail_body<4>(sd, slot, nkv, hd, pos_start, rem);
+    sealkv_restore_tail_body<4, false>(sd, slot, nkv, hd, pos_start, rem);
 }
 
 extern "C" __global__ void __launch_bounds__(32) sealkv_restore_tail_k2v2_b(
     const SealKvDesc* __restrict__ sd, int slot, int nkv, int hd, int pos_start, int rem
 ) {
-    sealkv_restore_tail_body<2>(sd, slot, nkv, hd, pos_start, rem);
+    sealkv_restore_tail_body<2, false>(sd, slot, nkv, hd, pos_start, rem);
+}
+
+extern "C" __global__ void __launch_bounds__(32) sealkv_restore_tail_mixed_b(
+    const SealKvDesc* __restrict__ sd, int slot, int nkv, int hd, int pos_start, int rem
+) {
+    const int nsub = hd >> 7;
+    const int blk = blockIdx.x;
+    if (blk >= rem * nkv * nsub) return;
+    const int sub = blk % nsub;
+    const int kvh = (blk / nsub) % nkv;
+    if (sealkv_sub_is_k4(sd, kvh, nsub, sub)) {
+        sealkv_restore_tail_body<4, true>(sd, slot, nkv, hd, pos_start, rem);
+    } else {
+        sealkv_restore_tail_body<2, true>(sd, slot, nkv, hd, pos_start, rem);
+    }
+}
+
+// Shared per-lane sealed block decoder (works for both uniform K4/K2 and Trans-KV mixed K4/K2).
+template <int K_BITS, int DPL_T>
+__device__ __forceinline__ void sealkv_decode_sealed_lane(
+    const uint8_t* __restrict__ blk_ptr,
+    const uint16_t* __restrict__ s_lut,
+    int tk, int d_in_sub, int ch_idx, int j0,
+    float (&kdq)[DPL_T], float (&vdq)[DPL_T]
+) {
+    constexpr size_t V_PACK_OFF = (K_BITS == 4) ? 1376u : 864u;
+    const float ak = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(blk_ptr) + tk)));
+    const float av = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(blk_ptr + 32) + tk)));
+    const float s_muk = __ldg(reinterpret_cast<const float*>(blk_ptr + 64));
+    const float s_muv = __ldg(reinterpret_cast<const float*>(blk_ptr + 68));
+    const int8_t* muk_p = reinterpret_cast<const int8_t*>(blk_ptr + 96) + d_in_sub;
+    const int8_t* muv_p = reinterpret_cast<const int8_t*>(blk_ptr + 224) + d_in_sub;
+    uint64_t kw;
+    if constexpr (K_BITS == 4) {
+        kw = __ldg(reinterpret_cast<const uint64_t*>(blk_ptr + 352) + ch_idx);
+    } else {
+        kw = (uint64_t)__ldg(reinterpret_cast<const uint32_t*>(blk_ptr + 352) + ch_idx);
+    }
+    const uint32_t vw = __ldg(reinterpret_cast<const uint32_t*>(blk_ptr + V_PACK_OFF) + ch_idx);
+    uint32_t sk = sealkv_state_before<K_BITS>(kw, j0);
+    uint32_t sv = sealkv_state_before<2>((uint64_t)vw, j0);
+    #pragma unroll
+    for (int i = 0; i < DPL_T; ++i) {
+        const int j = j0 + i;
+        const uint32_t sym_k = (uint32_t)((kw >> (K_BITS * j)) & ((1u << K_BITS) - 1u));
+        sk = ((sk << K_BITS) | sym_k) & 0x3FFu;
+        kdq[i] = __fmaf_rn(ak, __half2float(__ushort_as_half(s_lut[sk])),
+                           __fmul_rn((float)__ldg(muk_p + i), s_muk));
+        const uint32_t sym_v = (vw >> (2 * j)) & 0x3u;
+        sv = ((sv << 2) | sym_v) & 0x3FFu;
+        vdq[i] = __fmaf_rn(av, __half2float(__ushort_as_half(s_lut[sv])),
+                           __fmul_rn((float)__ldg(muv_p + i), s_muv));
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -695,15 +793,14 @@ extern "C" __global__ void __launch_bounds__(32) sealkv_restore_tail_k2v2_b(
 //    mirror/scratch (`out_k`, `out_v`, head-stride = `out_stride`, starting at offset 0 of `out_k`).
 //    Grid: (ceil(len / 4) * nkv * nsub, 1, 1), Block: (128, 1, 1) (4 warps = 4 tokens/CTA, 2 KiB SMEM).
 // ---------------------------------------------------------------------------------------------------
-template <int K_BITS>
+template <int K_BITS, bool IS_MIXED = false>
 __device__ __forceinline__ void dequant_kv_sealkv_body(
     __nv_bfloat16* __restrict__ out_k,
     __nv_bfloat16* __restrict__ out_v,
     const SealKvDesc* __restrict__ sd,
     int slot, int nkv, int hd, int len, int pos_start, int out_stride, int seal_end
 ) {
-    constexpr size_t BLK_BYTES  = (K_BITS == 4) ? SEALKV_K4V2_BLK_BYTES : SEALKV_K2V2_BLK_BYTES;
-    constexpr size_t V_PACK_OFF = (K_BITS == 4) ? 1376u : 864u;
+    constexpr size_t BLK_BYTES = (K_BITS == 4) ? SEALKV_K4V2_BLK_BYTES : SEALKV_K2V2_BLK_BYTES;
     __shared__ uint16_t s_lut[1024];
 
     const int tid = threadIdx.x;
@@ -750,36 +847,19 @@ __device__ __forceinline__ void dequant_kv_sealkv_body(
         const int c       = lane >> 2;
         const int j0      = (lane & 3) * 4;
         const int ch_idx  = (tk << 3) | c;
-        const uint8_t* blk_ptr = sd->sealed_buf
-            + ((((size_t)slot * nkv + kvh) * (size_t)sd->max_blocks + (size_t)blk_idx) * nsub + sub) * BLK_BYTES;
-        const float ak = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(blk_ptr) + tk)));
-        const float av = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(blk_ptr + 32) + tk)));
-        const float s_muk = __ldg(reinterpret_cast<const float*>(blk_ptr + 64));
-        const float s_muv = __ldg(reinterpret_cast<const float*>(blk_ptr + 68));
-        const int8_t* muk_p = reinterpret_cast<const int8_t*>(blk_ptr + 96) + d_in;
-        const int8_t* muv_p = reinterpret_cast<const int8_t*>(blk_ptr + 224) + d_in;
-        uint64_t kw;
-        if constexpr (K_BITS == 4) {
-            kw = __ldg(reinterpret_cast<const uint64_t*>(blk_ptr + 352) + ch_idx);
-        } else {
-            kw = (uint64_t)__ldg(reinterpret_cast<const uint32_t*>(blk_ptr + 352) + ch_idx);
-        }
-        const uint32_t vw = __ldg(reinterpret_cast<const uint32_t*>(blk_ptr + V_PACK_OFF) + ch_idx);
-
-        uint32_t sk = sealkv_state_before<K_BITS>(kw, j0);
-        uint32_t sv = sealkv_state_before<2>((uint64_t)vw, j0);
+        const uint8_t* blk_ptr = IS_MIXED
+            ? sealkv_mixed_blk_ptr(sd, slot, nkv, kvh, nsub, sub, blk_idx)
+            : (sd->sealed_buf
+                + ((((size_t)slot * nkv + kvh) * (size_t)sd->max_blocks + (size_t)blk_idx) * nsub + sub) * BLK_BYTES);
         float kd[4], vd[4];
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int j = j0 + i;
-            const uint32_t sym_k = (uint32_t)((kw >> (K_BITS * j)) & ((1u << K_BITS) - 1u));
-            sk = ((sk << K_BITS) | sym_k) & 0x3FFu;
-            kd[i] = __fmaf_rn(ak, __half2float(__ushort_as_half(s_lut[sk])),
-                              __fmul_rn((float)__ldg(muk_p + i), s_muk));
-            const uint32_t sym_v = (vw >> (2 * j)) & 0x3u;
-            sv = ((sv << 2) | sym_v) & 0x3FFu;
-            vd[i] = __fmaf_rn(av, __half2float(__ushort_as_half(s_lut[sv])),
-                              __fmul_rn((float)__ldg(muv_p + i), s_muv));
+        if constexpr (IS_MIXED) {
+            if (sealkv_sub_is_k4(sd, kvh, nsub, sub)) {
+                sealkv_decode_sealed_lane<4, 4>(blk_ptr, s_lut, tk, d_in, ch_idx, j0, kd, vd);
+            } else {
+                sealkv_decode_sealed_lane<2, 4>(blk_ptr, s_lut, tk, d_in, ch_idx, j0, kd, vd);
+            }
+        } else {
+            sealkv_decode_sealed_lane<K_BITS, 4>(blk_ptr, s_lut, tk, d_in, ch_idx, j0, kd, vd);
         }
         k0 = kd[0]; k1 = kd[1]; k2 = kd[2]; k3 = kd[3];
         v0 = vd[0]; v1 = vd[1]; v2 = vd[2]; v3 = vd[3];
@@ -800,7 +880,7 @@ extern "C" __global__ void __launch_bounds__(128) dequant_kv_sealkv_k4v2_b(
     const SealKvDesc* __restrict__ sd,
     int slot, int nkv, int hd, int len, int pos_start, int out_stride, int seal_end
 ) {
-    dequant_kv_sealkv_body<4>(out_k, out_v, sd, slot, nkv, hd, len, pos_start, out_stride, seal_end);
+    dequant_kv_sealkv_body<4, false>(out_k, out_v, sd, slot, nkv, hd, len, pos_start, out_stride, seal_end);
 }
 
 extern "C" __global__ void __launch_bounds__(128) dequant_kv_sealkv_k2v2_b(
@@ -808,22 +888,29 @@ extern "C" __global__ void __launch_bounds__(128) dequant_kv_sealkv_k2v2_b(
     const SealKvDesc* __restrict__ sd,
     int slot, int nkv, int hd, int len, int pos_start, int out_stride, int seal_end
 ) {
-    dequant_kv_sealkv_body<2>(out_k, out_v, sd, slot, nkv, hd, len, pos_start, out_stride, seal_end);
+    dequant_kv_sealkv_body<2, false>(out_k, out_v, sd, slot, nkv, hd, len, pos_start, out_stride, seal_end);
+}
+
+extern "C" __global__ void __launch_bounds__(128) dequant_kv_sealkv_mixed_b(
+    __nv_bfloat16* __restrict__ out_k, __nv_bfloat16* __restrict__ out_v,
+    const SealKvDesc* __restrict__ sd,
+    int slot, int nkv, int hd, int len, int pos_start, int out_stride, int seal_end
+) {
+    dequant_kv_sealkv_body<0, true>(out_k, out_v, sd, slot, nkv, hd, len, pos_start, out_stride, seal_end);
 }
 
 // ---------------------------------------------------------------------------------------------------
 // 8. Shared in-warp token decoder for attention readers (hd in {128, 256, 512}, DPL_T in {4, 8, 16}).
 //    Decodes all DPL_T rotated K and V dims owned by `lane` for token `t` across sink/sealed/tail.
 // ---------------------------------------------------------------------------------------------------
-template <int K_BITS, int DPL_T>
+template <int K_BITS, int DPL_T, bool IS_MIXED = false>
 __device__ __forceinline__ void sealkv_load_kv_lane(
     const SealKvDesc* __restrict__ sd,
     const uint16_t* __restrict__ s_lut,
     int slot, int nkv, int kvh, int hd, int seal_end, int t, int lane,
     float (&kdq)[DPL_T], float (&vdq)[DPL_T]
 ) {
-    constexpr size_t BLK_BYTES  = (K_BITS == 4) ? SEALKV_K4V2_BLK_BYTES : SEALKV_K2V2_BLK_BYTES;
-    constexpr size_t V_PACK_OFF = (K_BITS == 4) ? 1376u : 864u;
+    constexpr size_t BLK_BYTES = (K_BITS == 4) ? SEALKV_K4V2_BLK_BYTES : SEALKV_K2V2_BLK_BYTES;
     const int d_global = lane * DPL_T;
     if (t < SEALKV_SINK_CAP) {
         const size_t off = (((size_t)slot * nkv + kvh) * SEALKV_SINK_CAP + (size_t)t) * hd + d_global;
@@ -846,35 +933,18 @@ __device__ __forceinline__ void sealkv_load_kv_lane(
         const int c        = d_in_sub >> 4;
         const int j0       = d_in_sub & 15;
         const int ch_idx   = (tk << 3) | c;
-        const uint8_t* blk_ptr = sd->sealed_buf
-            + ((((size_t)slot * nkv + kvh) * (size_t)sd->max_blocks + (size_t)blk_idx) * nsub + sub) * BLK_BYTES;
-        const float ak = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(blk_ptr) + tk)));
-        const float av = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(blk_ptr + 32) + tk)));
-        const float s_muk = __ldg(reinterpret_cast<const float*>(blk_ptr + 64));
-        const float s_muv = __ldg(reinterpret_cast<const float*>(blk_ptr + 68));
-        const int8_t* muk_p = reinterpret_cast<const int8_t*>(blk_ptr + 96) + d_in_sub;
-        const int8_t* muv_p = reinterpret_cast<const int8_t*>(blk_ptr + 224) + d_in_sub;
-        uint64_t kw;
-        if constexpr (K_BITS == 4) {
-            kw = __ldg(reinterpret_cast<const uint64_t*>(blk_ptr + 352) + ch_idx);
+        const uint8_t* blk_ptr = IS_MIXED
+            ? sealkv_mixed_blk_ptr(sd, slot, nkv, kvh, nsub, sub, blk_idx)
+            : (sd->sealed_buf
+                + ((((size_t)slot * nkv + kvh) * (size_t)sd->max_blocks + (size_t)blk_idx) * nsub + sub) * BLK_BYTES);
+        if constexpr (IS_MIXED) {
+            if (sealkv_sub_is_k4(sd, kvh, nsub, sub)) {
+                sealkv_decode_sealed_lane<4, DPL_T>(blk_ptr, s_lut, tk, d_in_sub, ch_idx, j0, kdq, vdq);
+            } else {
+                sealkv_decode_sealed_lane<2, DPL_T>(blk_ptr, s_lut, tk, d_in_sub, ch_idx, j0, kdq, vdq);
+            }
         } else {
-            kw = (uint64_t)__ldg(reinterpret_cast<const uint32_t*>(blk_ptr + 352) + ch_idx);
-        }
-        const uint32_t vw = __ldg(reinterpret_cast<const uint32_t*>(blk_ptr + V_PACK_OFF) + ch_idx);
-
-        uint32_t sk = sealkv_state_before<K_BITS>(kw, j0);
-        uint32_t sv = sealkv_state_before<2>((uint64_t)vw, j0);
-        #pragma unroll
-        for (int i = 0; i < DPL_T; ++i) {
-            const int j = j0 + i;
-            const uint32_t sym_k = (uint32_t)((kw >> (K_BITS * j)) & ((1u << K_BITS) - 1u));
-            sk = ((sk << K_BITS) | sym_k) & 0x3FFu;
-            kdq[i] = __fmaf_rn(ak, __half2float(__ushort_as_half(s_lut[sk])),
-                               __fmul_rn((float)__ldg(muk_p + i), s_muk));
-            const uint32_t sym_v = (vw >> (2 * j)) & 0x3u;
-            sv = ((sv << 2) | sym_v) & 0x3FFu;
-            vdq[i] = __fmaf_rn(av, __half2float(__ushort_as_half(s_lut[sv])),
-                               __fmul_rn((float)__ldg(muv_p + i), s_muv));
+            sealkv_decode_sealed_lane<K_BITS, DPL_T>(blk_ptr, s_lut, tk, d_in_sub, ch_idx, j0, kdq, vdq);
         }
     }
 }
@@ -885,7 +955,7 @@ __device__ __forceinline__ void sealkv_load_kv_lane(
 //    splits and applies inverse RHT-128 ONCE per (b, qh)!
 //    Dynamic SMEM: `(NW * hd + 2 * NW) * 4 + 2048` bytes (`sacc | sm | sl | s_lut[1024]`).
 // ---------------------------------------------------------------------------------------------------
-template <int K_BITS, int DPL_T, bool IS_SEL>
+template <int K_BITS, int DPL_T, bool IS_SEL, bool IS_MIXED = false>
 __device__ __forceinline__ void gqa_splitk_sealkv_impl(
     float* __restrict__ out_m, float* __restrict__ out_l, float* __restrict__ out_acc,
     const float* __restrict__ q_rot, const SealKvDesc* __restrict__ sd,
@@ -901,7 +971,7 @@ __device__ __forceinline__ void gqa_splitk_sealkv_impl(
     const float scale = 1.0f / sqrtf((float)hd);
     const int gqa_ratio = nh / nkv;
     const int ns_grid = (int)((bs_packed >> 20) & 0x3F);
-    const int B       = (int)((bs_packed >> 26) & 0x3F);
+    const int B       = (int)((bs_packed >> 52) & 0xFF);
 
     const int blk = blockIdx.x;
     const int qh  = blk / (ns_grid * B);
@@ -959,7 +1029,7 @@ __device__ __forceinline__ void gqa_splitk_sealkv_impl(
             t = (!path || dd < 0) ? r : pos_start + (int)path[b * MAX_VERIFY + dd];
         }
         float kdq[DPL_T], vdq[DPL_T];
-        sealkv_load_kv_lane<K_BITS, DPL_T>(sd, s_lut, slot, nkv, kvh, hd, seal_end, t, lane, kdq, vdq);
+        sealkv_load_kv_lane<K_BITS, DPL_T, IS_MIXED>(sd, s_lut, slot, nkv, kvh, hd, seal_end, t, lane, kdq, vdq);
 
         float s = 0.0f;
         #pragma unroll
@@ -998,7 +1068,7 @@ __device__ __forceinline__ void gqa_splitk_sealkv_impl(
 
 // GQA-packed twin: one block per (b, kvh, split) decodes each SealKV token ONCE for all gqa_ratio
 // query heads (8x less decode + bandwidth on Qwen4-35B-A3B!). Exact per-head arithmetic & order.
-template <int K_BITS, int DPL_T, bool IS_SEL>
+template <int K_BITS, int DPL_T, bool IS_SEL, bool IS_MIXED = false>
 __device__ __forceinline__ void gqa_splitk_sealkv_gq_impl(
     float* __restrict__ out_m, float* __restrict__ out_l, float* __restrict__ out_acc,
     const float* __restrict__ q_rot, const SealKvDesc* __restrict__ sd,
@@ -1014,7 +1084,7 @@ __device__ __forceinline__ void gqa_splitk_sealkv_gq_impl(
     const float scale = 1.0f / sqrtf((float)hd);
     const int gqa_ratio = nh / nkv;
     const int ns_grid = (int)((bs_packed >> 20) & 0x3F);
-    const int B       = (int)((bs_packed >> 26) & 0x3F);
+    const int B       = (int)((bs_packed >> 52) & 0xFF);
 
     const int blk   = blockIdx.x;
     const int kvh   = blk / (ns_grid * B);
@@ -1083,7 +1153,7 @@ __device__ __forceinline__ void gqa_splitk_sealkv_gq_impl(
             t = (!path || dd < 0) ? r : pos_start + (int)path[b * MAX_VERIFY + dd];
         }
         float kdq[DPL_T], vdq[DPL_T];
-        sealkv_load_kv_lane<K_BITS, DPL_T>(sd, s_lut, slot, nkv, kvh, hd, seal_end, t, lane, kdq, vdq);
+        sealkv_load_kv_lane<K_BITS, DPL_T, IS_MIXED>(sd, s_lut, slot, nkv, kvh, hd, seal_end, t, lane, kdq, vdq);
 
         #pragma unroll
         for (int g = 0; g < SK_GQA_MAX; ++g) {
@@ -1221,6 +1291,52 @@ extern "C" __global__ void gqa_attn_sel_splitk_sealkv_k2v2_gq(
     else if (hd == 256) gqa_splitk_sealkv_gq_impl<2, 8, true>(out_m, out_l, out_acc, q_rot, sd, pos_sel, bs_packed, nh_packed, slot_ids, nullptr, nullptr, sel, sel_max);
 }
 
+extern "C" __global__ void gqa_attn_splitk_sealkv_mixed(
+    float* out_m, float* out_l, float* out_acc,
+    const float* q_rot, const SealKvDesc* sd,
+    const int* pos, long long bs_packed, int nh_packed, const int* slot_ids,
+    const unsigned char* path, const int* col_pos_start
+) {
+    const int hd = (nh_packed >> 10) & 0x3FF;
+    if (hd == 128)      gqa_splitk_sealkv_impl<0, 4, false, true>(out_m, out_l, out_acc, q_rot, sd, pos, bs_packed, nh_packed, slot_ids, path, col_pos_start, nullptr, 0);
+    else if (hd == 256) gqa_splitk_sealkv_impl<0, 8, false, true>(out_m, out_l, out_acc, q_rot, sd, pos, bs_packed, nh_packed, slot_ids, path, col_pos_start, nullptr, 0);
+    else if (hd == 512) gqa_splitk_sealkv_impl<0, 16, false, true>(out_m, out_l, out_acc, q_rot, sd, pos, bs_packed, nh_packed, slot_ids, path, col_pos_start, nullptr, 0);
+}
+
+extern "C" __global__ void gqa_attn_splitk_sealkv_mixed_gq(
+    float* out_m, float* out_l, float* out_acc,
+    const float* q_rot, const SealKvDesc* sd,
+    const int* pos, long long bs_packed, int nh_packed, const int* slot_ids,
+    const unsigned char* path, const int* col_pos_start
+) {
+    const int hd = (nh_packed >> 10) & 0x3FF;
+    if (hd == 128)      gqa_splitk_sealkv_gq_impl<0, 4, false, true>(out_m, out_l, out_acc, q_rot, sd, pos, bs_packed, nh_packed, slot_ids, path, col_pos_start, nullptr, 0);
+    else if (hd == 256) gqa_splitk_sealkv_gq_impl<0, 8, false, true>(out_m, out_l, out_acc, q_rot, sd, pos, bs_packed, nh_packed, slot_ids, path, col_pos_start, nullptr, 0);
+}
+
+extern "C" __global__ void gqa_attn_sel_splitk_sealkv_mixed(
+    float* out_m, float* out_l, float* out_acc,
+    const float* q_rot, const SealKvDesc* sd,
+    const int* pos_sel, long long bs_packed, int nh_packed, const int* slot_ids,
+    const int* sel, int sel_max
+) {
+    const int hd = (nh_packed >> 10) & 0x3FF;
+    if (hd == 128)      gqa_splitk_sealkv_impl<0, 4, true, true>(out_m, out_l, out_acc, q_rot, sd, pos_sel, bs_packed, nh_packed, slot_ids, nullptr, nullptr, sel, sel_max);
+    else if (hd == 256) gqa_splitk_sealkv_impl<0, 8, true, true>(out_m, out_l, out_acc, q_rot, sd, pos_sel, bs_packed, nh_packed, slot_ids, nullptr, nullptr, sel, sel_max);
+    else if (hd == 512) gqa_splitk_sealkv_impl<0, 16, true, true>(out_m, out_l, out_acc, q_rot, sd, pos_sel, bs_packed, nh_packed, slot_ids, nullptr, nullptr, sel, sel_max);
+}
+
+extern "C" __global__ void gqa_attn_sel_splitk_sealkv_mixed_gq(
+    float* out_m, float* out_l, float* out_acc,
+    const float* q_rot, const SealKvDesc* sd,
+    const int* pos_sel, long long bs_packed, int nh_packed, const int* slot_ids,
+    const int* sel, int sel_max
+) {
+    const int hd = (nh_packed >> 10) & 0x3FF;
+    if (hd == 128)      gqa_splitk_sealkv_gq_impl<0, 4, true, true>(out_m, out_l, out_acc, q_rot, sd, pos_sel, bs_packed, nh_packed, slot_ids, nullptr, nullptr, sel, sel_max);
+    else if (hd == 256) gqa_splitk_sealkv_gq_impl<0, 8, true, true>(out_m, out_l, out_acc, q_rot, sd, pos_sel, bs_packed, nh_packed, slot_ids, nullptr, nullptr, sel, sel_max);
+}
+
 // ---------------------------------------------------------------------------------------------------
 // 10. gqa_attn_reduce_sealkv_b: Split-K merge + inverse RHT-128 per 128-dim sub-block (0 SMEM!).
 //     Grid: (batch * nh, 1, 1), Block: (32 * nsub, 1, 1).
@@ -1273,7 +1389,7 @@ extern "C" __global__ void gqa_attn_reduce_sealkv_b(
 //     O(L^2) full-cache BF16 dequant all the way to 1M context!
 //     Grid: (N * nkv, 1, 1), Block: (128, 1, 1), 38.5 KiB static smem, 0 .local spills.
 // ---------------------------------------------------------------------------------------------------
-template <int K_BITS>
+template <int K_BITS, bool IS_MIXED = false>
 __device__ __forceinline__ void gqa_attn_sel_prefill_tc_sealkv_impl(
     __nv_bfloat16* __restrict__ out, const __nv_bfloat16* __restrict__ q,
     const SealKvDesc* __restrict__ sd, int slot, int nh_packed, float scale,
@@ -1281,8 +1397,7 @@ __device__ __forceinline__ void gqa_attn_sel_prefill_tc_sealkv_impl(
     int seal_end
 ) {
     constexpr int HD = 256, TE = QSA_TC_TE;
-    constexpr size_t BLK_BYTES  = (K_BITS == 4) ? SEALKV_K4V2_BLK_BYTES : SEALKV_K2V2_BLK_BYTES;
-    constexpr size_t V_PACK_OFF = (K_BITS == 4) ? 1376u : 864u;
+    constexpr size_t BLK_BYTES = (K_BITS == 4) ? SEALKV_K4V2_BLK_BYTES : SEALKV_K2V2_BLK_BYTES;
     __shared__ __align__(16) __nv_bfloat16 Ks[TE * HD];
     __shared__ __align__(16) __nv_bfloat16 Vs[TE * HD];
     __shared__ __align__(16) __nv_bfloat16 Ps[16 * QSA_TC_PLD];
@@ -1378,34 +1493,18 @@ __device__ __forceinline__ void gqa_attn_sel_prefill_tc_sealkv_impl(
                 const int blk_idx = (tt - SEALKV_SINK_CAP) >> 4;
                 const int tk      = (tt - SEALKV_SINK_CAP) & 15;
                 const int ch_idx  = (tk << 3) | c_ch;
-                const uint8_t* blk_ptr = sd->sealed_buf + ((sealed_base + (size_t)blk_idx) * 2 + sub) * BLK_BYTES;
-                const float ak = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(blk_ptr) + tk)));
-                const float av = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(blk_ptr + 32) + tk)));
-                const float s_muk = __ldg(reinterpret_cast<const float*>(blk_ptr + 64));
-                const float s_muv = __ldg(reinterpret_cast<const float*>(blk_ptr + 68));
-                const int8_t* muk_p = reinterpret_cast<const int8_t*>(blk_ptr + 96) + d_in;
-                const int8_t* muv_p = reinterpret_cast<const int8_t*>(blk_ptr + 224) + d_in;
-                uint64_t kw;
-                if constexpr (K_BITS == 4) {
-                    kw = __ldg(reinterpret_cast<const uint64_t*>(blk_ptr + 352) + ch_idx);
-                } else {
-                    kw = (uint64_t)__ldg(reinterpret_cast<const uint32_t*>(blk_ptr + 352) + ch_idx);
-                }
-                const uint32_t vw = __ldg(reinterpret_cast<const uint32_t*>(blk_ptr + V_PACK_OFF) + ch_idx);
-                uint32_t sk = sealkv_state_before<K_BITS>(kw, j0);
-                uint32_t sv = sealkv_state_before<2>((uint64_t)vw, j0);
+                const uint8_t* blk_ptr = IS_MIXED
+                    ? sealkv_mixed_blk_ptr(sd, slot, nkv, kvh, 2, sub, blk_idx)
+                    : (sd->sealed_buf + ((sealed_base + (size_t)blk_idx) * 2 + sub) * BLK_BYTES);
                 float kf[4], vf[4];
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const int j = j0 + i;
-                    const uint32_t sym_k = (uint32_t)((kw >> (K_BITS * j)) & ((1u << K_BITS) - 1u));
-                    sk = ((sk << K_BITS) | sym_k) & 0x3FFu;
-                    kf[i] = __fmaf_rn(ak, __half2float(__ushort_as_half(s_lut[sk])),
-                                      __fmul_rn((float)__ldg(muk_p + i), s_muk));
-                    const uint32_t sym_v = (vw >> (2 * j)) & 0x3u;
-                    sv = ((sv << 2) | sym_v) & 0x3FFu;
-                    vf[i] = __fmaf_rn(av, __half2float(__ushort_as_half(s_lut[sv])),
-                                      __fmul_rn((float)__ldg(muv_p + i), s_muv));
+                if constexpr (IS_MIXED) {
+                    if (sealkv_sub_is_k4(sd, kvh, 2, sub)) {
+                        sealkv_decode_sealed_lane<4, 4>(blk_ptr, s_lut, tk, d_in, ch_idx, j0, kf, vf);
+                    } else {
+                        sealkv_decode_sealed_lane<2, 4>(blk_ptr, s_lut, tk, d_in, ch_idx, j0, kf, vf);
+                    }
+                } else {
+                    sealkv_decode_sealed_lane<K_BITS, 4>(blk_ptr, s_lut, tk, d_in, ch_idx, j0, kf, vf);
                 }
                 *kd = make_uint2(fa_cvt2(kf[0], kf[1]), fa_cvt2(kf[2], kf[3]));
                 *vd = make_uint2(fa_cvt2(vf[0], vf[1]), fa_cvt2(vf[2], vf[3]));
@@ -1535,7 +1634,7 @@ extern "C" __global__ void __launch_bounds__(128) gqa_attn_sel_prefill_tc_sealkv
     int N, const int* __restrict__ sel, const int* __restrict__ pos_sel, int sel_max,
     int seal_end
 ) {
-    gqa_attn_sel_prefill_tc_sealkv_impl<4>(out, q, sd, slot, nh_packed, scale, N, sel, pos_sel, sel_max, seal_end);
+    gqa_attn_sel_prefill_tc_sealkv_impl<4, false>(out, q, sd, slot, nh_packed, scale, N, sel, pos_sel, sel_max, seal_end);
 }
 
 extern "C" __global__ void __launch_bounds__(128) gqa_attn_sel_prefill_tc_sealkv_k2v2(
@@ -1544,5 +1643,14 @@ extern "C" __global__ void __launch_bounds__(128) gqa_attn_sel_prefill_tc_sealkv
     int N, const int* __restrict__ sel, const int* __restrict__ pos_sel, int sel_max,
     int seal_end
 ) {
-    gqa_attn_sel_prefill_tc_sealkv_impl<2>(out, q, sd, slot, nh_packed, scale, N, sel, pos_sel, sel_max, seal_end);
+    gqa_attn_sel_prefill_tc_sealkv_impl<2, false>(out, q, sd, slot, nh_packed, scale, N, sel, pos_sel, sel_max, seal_end);
+}
+
+extern "C" __global__ void __launch_bounds__(128) gqa_attn_sel_prefill_tc_sealkv_mixed(
+    __nv_bfloat16* __restrict__ out, const __nv_bfloat16* __restrict__ q,
+    const SealKvDesc* __restrict__ sd, int slot, int nh_packed, float scale,
+    int N, const int* __restrict__ sel, const int* __restrict__ pos_sel, int sel_max,
+    int seal_end
+) {
+    gqa_attn_sel_prefill_tc_sealkv_impl<0, true>(out, q, sd, slot, nh_packed, scale, N, sel, pos_sel, sel_max, seal_end);
 }

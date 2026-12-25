@@ -123,6 +123,14 @@ pub struct ErgoScratch {
     pub vp_top_all: CudaSlice<f32>,
     // Multi-rank AllGather buffer for rare lossless full-vocab fallback ([vocab_size] F32 when world > 1, else 1)
     pub logits_gather: CudaSlice<f32>,
+    // Per-row sampling parameters for heterogeneous multi-lane T >= 0 batches ([MAX_DECODE_ROWS] F32).
+    pub row_inv_temp: CudaSlice<f32>,
+    pub row_rep: CudaSlice<f32>,
+    pub row_freq: CudaSlice<f32>,
+    pub row_pres: CudaSlice<f32>,
+    // Token-level JSON Schema FSM bitset buffers ([MAX_DECODE_ROWS * nw] u32, [MAX_DECODE_ROWS] i32)
+    pub schema_words: CudaSlice<u32>,
+    pub schema_flags: CudaSlice<i32>,
     // Cross-CTA Split-K dense partial buffer (`1.0 MiB` fixed address -> 100% CUDA-Graph safe!)
     pub dense_sk_f32: CudaSlice<f32>,
     // Dedicated decode side-stream scratch for concurrent `shared` expert overlap (`1.33 MiB` total):
@@ -130,6 +138,10 @@ pub struct ErgoScratch {
     pub shared_mx_q: CudaSlice<u8>,
     pub shared_mx_s: CudaSlice<u8>,
     pub shared_sk_f32: CudaSlice<f32>,
+    /// Optional UMA-HiDraft middle global NoPE-layer K page-mean scorer (allocated before graph capture).
+    pub hidraft: Option<crate::hidraft::HidraftTrunkScorer>,
+    /// Number of decode/verify rows scored into `hidraft.stage_scores` during the last decode step.
+    pub hidraft_scored_rows: std::sync::atomic::AtomicUsize,
 }
 
 /// Deterministic cross-rank merge of vocab-parallel `[max_v, bitcast(best_gid), lse, 0]` records.
@@ -173,11 +185,18 @@ pub fn merge_vp_records(parts: &[[f32; 4]]) -> [f32; 4] {
     [best_v, f32::from_bits(best_id), merged_lse, 0.0]
 }
 
-/// Merge per-rank `ergo_vp_top_s_extract_batch` payloads into exact global `ErgoVpTopRow` summaries.
-pub fn merge_vp_top_rows(flat: &[f32], world: usize, rows: usize, inv_temp: f32) -> Vec<ErgoVpTopRow> {
-    let it = if inv_temp > 0.0 { inv_temp as f64 } else { 1.0 };
+/// Merge per-rank `ergo_vp_top_s_extract_batch` payloads into exact global `ErgoVpTopRow` summaries
+/// with per-row `inv_temps` (uniform callers pass `&vec![inv_temp; rows]`).
+pub fn merge_vp_top_rows_per_row(
+    flat: &[f32],
+    world: usize,
+    rows: usize,
+    inv_temps: &[f32],
+) -> Vec<ErgoVpTopRow> {
     let mut out = Vec::with_capacity(rows);
     for row in 0..rows {
+        let raw_it = inv_temps.get(row).copied().unwrap_or(1.0);
+        let it = if raw_it > 0.0 { raw_it as f64 } else { 1.0 };
         let mut max_g = f32::NEG_INFINITY;
         let mut best_id = u32::MAX;
         let mut cut_g = f32::NEG_INFINITY;
@@ -221,6 +240,12 @@ pub fn merge_vp_top_rows(flat: &[f32], world: usize, rows: usize, inv_temp: f32)
         });
     }
     out
+}
+
+/// Merge per-rank `ergo_vp_top_s_extract_batch` payloads into exact global `ErgoVpTopRow` summaries.
+pub fn merge_vp_top_rows(flat: &[f32], world: usize, rows: usize, inv_temp: f32) -> Vec<ErgoVpTopRow> {
+    let its = vec![inv_temp; rows];
+    merge_vp_top_rows_per_row(flat, world, rows, &its)
 }
 
 impl ErgoScratch {
@@ -289,11 +314,21 @@ impl ErgoScratch {
             vp_top_local: dev.alloc_zeros::<f32>(MAX_DECODE_ROWS * VP_TOP_STRIDE)?,
             vp_top_all: dev.alloc_zeros::<f32>(rk.world.max(1) * MAX_DECODE_ROWS * VP_TOP_STRIDE)?,
             logits_gather: dev.alloc_zeros::<f32>(if rk.world > 1 { cfg.vocab_size } else { 1 })?,
+            row_inv_temp: dev.alloc_zeros::<f32>(MAX_DECODE_ROWS)?,
+            row_rep: dev.alloc_zeros::<f32>(MAX_DECODE_ROWS)?,
+            row_freq: dev.alloc_zeros::<f32>(MAX_DECODE_ROWS)?,
+            row_pres: dev.alloc_zeros::<f32>(MAX_DECODE_ROWS)?,
+            schema_words: dev.alloc_zeros::<u32>(
+                MAX_DECODE_ROWS * crate::json_schema::vocab_words(cfg.vocab_size),
+            )?,
+            schema_flags: dev.alloc_zeros::<i32>(MAX_DECODE_ROWS)?,
             dense_sk_f32: dev.alloc_zeros::<f32>(DENSE_SK_SCRATCH_FLOATS)?,
             shared_mid_bf16: dev.alloc_zeros::<u16>(MAX_DECODE_ROWS * rk.shared_cn.max(32))?,
             shared_mx_q: dev.alloc_zeros::<u8>(MAX_DECODE_ROWS * max_k)?,
             shared_mx_s: dev.alloc_zeros::<u8>(MAX_DECODE_ROWS * lds_k)?,
             shared_sk_f32: dev.alloc_zeros::<f32>(DENSE_SK_SCRATCH_FLOATS)?,
+            hidraft: None,
+            hidraft_scored_rows: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -316,6 +351,7 @@ pub struct ErgoGpuEngine {
     pub opts: ErgoOptions,
     pub graphs: ErgoGraphCache,
     pub tap_layers: Vec<usize>,
+    pending_schema_mask: Option<(usize, usize)>,
 }
 
 impl ErgoGpuEngine {
@@ -326,19 +362,31 @@ impl ErgoGpuEngine {
         opts: ErgoOptions,
         tap_layers: Vec<usize>,
     ) -> Result<Self> {
+        Self::new_with_vmm(dev, model, xport, opts, tap_layers, false)
+    }
+
+    pub fn new_with_vmm(
+        dev: &Arc<CudaDevice>,
+        model: ErgoModelDev,
+        xport: ErgoXport,
+        opts: ErgoOptions,
+        tap_layers: Vec<usize>,
+        allow_vmm: bool,
+    ) -> Result<Self> {
         ensure!(
             model.cfg.head_dim == 128,
             "ErgoGpuEngine Blackwell attention kernels require head_dim == 128 (got {})",
             model.cfg.head_dim
         );
         let k = ErgoKernels::global(dev)?;
-        let kv = ErgoKvPool::alloc(
+        let kv = ErgoKvPool::alloc_vmm(
             dev,
             &model.cfg,
             &model.rank,
             opts.kv_dtype,
             opts.max_lanes,
             opts.max_seq_len,
+            allow_vmm,
         )?;
         let max_prefill_rows = if model.cfg.hidden_size <= 1024 {
             MAX_PREFILL_CHUNK
@@ -365,7 +413,87 @@ impl ErgoGpuEngine {
             opts,
             graphs: ErgoGraphCache::new(GRAPH_CAP),
             tap_layers,
+            pending_schema_mask: None,
         })
+    }
+
+    /// Initialize UMA-HiDraft middle global NoPE-layer page-mean scorer once at startup before graph capture.
+    pub fn ensure_hidraft(&mut self) -> Result<()> {
+        if self.scratch.hidraft.is_some() {
+            return Ok(());
+        }
+        let gl_layers: Vec<usize> = self
+            .model
+            .layers
+            .iter()
+            .filter(|l| l.is_global)
+            .map(|l| l.layer_idx)
+            .collect();
+        if gl_layers.is_empty() {
+            return Ok(());
+        }
+        let mid_layer = gl_layers[gl_layers.len() / 2];
+        self.scratch.hidraft = Some(crate::hidraft::HidraftTrunkScorer::new_dense(
+            &self.k.dev,
+            mid_layer,
+            self.opts.max_lanes.max(1),
+            self.model.rank.q_nh,
+            self.model.rank.kv_nh,
+            self.model.cfg.head_dim,
+            self.opts.max_seq_len,
+            MAX_DECODE_ROWS,
+        )?);
+        Ok(())
+    }
+
+    /// Stage per-row JSON Schema FSM bitsets on GPU for the immediately following decode step.
+    pub fn stage_schema_mask(&mut self, row_masks: &[Option<Vec<u32>>]) -> Result<()> {
+        if row_masks.is_empty() || !row_masks.iter().any(|m| m.is_some()) {
+            self.pending_schema_mask = None;
+            return Ok(());
+        }
+        let rows = row_masks.len().min(MAX_DECODE_ROWS);
+        let nw = crate::json_schema::vocab_words(self.model.cfg.vocab_size);
+        let mut words = vec![0u32; rows * nw];
+        let mut flags = vec![0i32; rows];
+        for (r, m) in row_masks.iter().take(rows).enumerate() {
+            if let Some(bits) = m {
+                let take = bits.len().min(nw);
+                words[r * nw..r * nw + take].copy_from_slice(&bits[..take]);
+                flags[r] = 1;
+            }
+        }
+        self.k.htod_async(&words, dp(&self.scratch.schema_words))?;
+        self.k.htod_async(&flags, dp(&self.scratch.schema_flags))?;
+        self.pending_schema_mask = Some((rows, nw));
+        Ok(())
+    }
+
+    fn apply_pending_schema_mask(&mut self, rows: usize) -> Result<()> {
+        let Some((staged_rows, nw)) = self.pending_schema_mask.take() else {
+            return Ok(());
+        };
+        let eff_rows = rows.min(staged_rows);
+        if eff_rows == 0 {
+            return Ok(());
+        }
+        let rk = &self.model.rank;
+        self.k.launch(
+            "ergo_apply_schema_mask",
+            (rk.vn.div_ceil(256) as u32, eff_rows as u32, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(dp(&self.scratch.logits_vp))
+                .v(dp(&self.scratch.schema_words))
+                .v(dp(&self.scratch.schema_flags))
+                .v(eff_rows as i32)
+                .v(rk.vn as i32)
+                .v(rk.v0 as i32)
+                .v(rk.vn as i32)
+                .v(nw as i32),
+        )?;
+        Ok(())
     }
 
     /// Clear GPU token-history counts for `lane_id` (both local shard & Rank-0 full table).
@@ -547,6 +675,10 @@ impl ErgoGpuEngine {
             )?;
         }
 
+        self.scratch.hidraft_scored_rows.store(
+            if self.scratch.hidraft.is_some() { rows } else { 0 },
+            std::sync::atomic::Ordering::Relaxed,
+        );
         if capture_taps && self.opts.dspark_overlap {
             self.k.signal_tap_ready()?;
         }
@@ -609,6 +741,7 @@ impl ErgoGpuEngine {
                     (1i32, k_sm, k_en, k_eb, v_sm, v_en, v_eb)
                 }
                 LayerKvPtrs::Fp8 { k_q, k_s, v_q, v_s } => (2i32, k_q, k_s, 0u64, v_q, v_s, 0u64),
+                LayerKvPtrs::Nvfp4 { k, v } => (4i32, k, 0u64, 0u64, v, 0u64, 0u64),
                 LayerKvPtrs::SealKv { k_sink, v_sink, k_tail, v_tail, .. } => {
                     (3i32, k_sink, k_tail, 0u64, v_sink, v_tail, 0u64)
                 }
@@ -680,6 +813,7 @@ impl ErgoGpuEngine {
     ) -> Result<Vec<[f32; 4]>> {
         let rows = tokens.len();
         self.run_decode_graph(tokens, positions, lanes, tree, capture_taps, inv_temp)?;
+        self.apply_pending_schema_mask(rows)?;
         let rk = &self.model.rank;
         self.k.launch(
             "ergo_vp_argmax_row",
@@ -754,6 +888,30 @@ impl ErgoGpuEngine {
             capture_taps,
             inv_temp,
             penalties,
+            None,
+        )
+    }
+
+    /// Execute one heterogeneous multi-lane decode step where each row has its own `inv_temp` and
+    /// `ErgoDecodePenalties` (covering mixed greedy `T=0` and sampled `T>0` requests concurrently).
+    pub fn forward_decode_vp_top_s_rows(
+        &mut self,
+        tokens: &[i32],
+        positions: &[i32],
+        lanes: &[i32],
+        capture_taps: bool,
+        inv_temps: &[f32],
+        penalties: &[ErgoDecodePenalties],
+    ) -> Result<Vec<ErgoVpTopRow>> {
+        self.forward_decode_vp_top_s_maybe_tree(
+            tokens,
+            positions,
+            lanes,
+            None,
+            capture_taps,
+            0.0,
+            ErgoDecodePenalties::default(),
+            Some((inv_temps, penalties)),
         )
     }
 
@@ -779,6 +937,7 @@ impl ErgoGpuEngine {
             capture_taps,
             inv_temp,
             penalties,
+            None,
         )
     }
 
@@ -792,13 +951,45 @@ impl ErgoGpuEngine {
         capture_taps: bool,
         inv_temp: f32,
         penalties: ErgoDecodePenalties,
+        per_row: Option<(&[f32], &[ErgoDecodePenalties])>,
     ) -> Result<Vec<ErgoVpTopRow>> {
         let rows = tokens.len();
         let tree_mask_ptr = if tree.is_some() { dp(&self.scratch.tree_mask) } else { 0u64 };
         self.run_decode_graph(tokens, positions, lanes, tree, capture_taps, 0.0)?;
+        self.apply_pending_schema_mask(rows)?;
+
+        let mut _per_row_hold: Option<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> = None;
+        let (any_pen, row_it_ptr, row_rep_ptr, row_freq_ptr, row_pres_ptr) =
+            if let Some((its, pens)) = per_row {
+                ensure!(
+                    its.len() == rows && pens.len() == rows,
+                    "forward_decode_vp_top_s_rows: per-row len mismatch (rows={rows}, its={}, pens={})",
+                    its.len(),
+                    pens.len()
+                );
+                let h_it: Vec<f32> = its.iter().map(|&v| if v > 0.0 { v } else { 1.0 }).collect();
+                let h_rep: Vec<f32> = pens.iter().map(|p| p.rep).collect();
+                let h_freq: Vec<f32> = pens.iter().map(|p| p.freq).collect();
+                let h_pres: Vec<f32> = pens.iter().map(|p| p.pres).collect();
+                self.k.htod_async(&h_it, dp(&self.scratch.row_inv_temp))?;
+                self.k.htod_async(&h_rep, dp(&self.scratch.row_rep))?;
+                self.k.htod_async(&h_freq, dp(&self.scratch.row_freq))?;
+                self.k.htod_async(&h_pres, dp(&self.scratch.row_pres))?;
+                let active = pens.iter().any(|p| p.is_active());
+                _per_row_hold = Some((h_it, h_rep, h_freq, h_pres));
+                (
+                    active,
+                    dp(&self.scratch.row_inv_temp),
+                    dp(&self.scratch.row_rep),
+                    dp(&self.scratch.row_freq),
+                    dp(&self.scratch.row_pres),
+                )
+            } else {
+                (penalties.is_active(), 0u64, 0u64, 0u64, 0u64)
+            };
 
         let rk = &self.model.rank;
-        let (lh_ptr, rtok_ptr, rlane_ptr) = if penalties.is_active() {
+        let (lh_ptr, rtok_ptr, rlane_ptr) = if any_pen {
             (
                 dp(&self.scratch.lane_hist),
                 dp(&self.scratch.tok_ids),
@@ -829,7 +1020,11 @@ impl ErgoGpuEngine {
                 .v(penalties.rep)
                 .v(penalties.freq)
                 .v(penalties.pres)
-                .v(tree_mask_ptr),
+                .v(tree_mask_ptr)
+                .v(row_it_ptr)
+                .v(row_rep_ptr)
+                .v(row_freq_ptr)
+                .v(row_pres_ptr),
         )?;
 
         let row_floats = rows * VP_TOP_STRIDE;
@@ -848,14 +1043,22 @@ impl ErgoGpuEngine {
             self.xport.all_gather_bytes(&self.k.dev, st, dp(&self.scratch.vp_top_all), &spans)?;
             if self.xport.rank == 0 {
                 let flat = self.k.dtoh_sync::<f32>(dp(&self.scratch.vp_top_all), self.xport.world * row_floats)?;
-                Ok(merge_vp_top_rows(&flat, self.xport.world, rows, inv_temp))
+                Ok(if let Some((its, _)) = per_row {
+                    merge_vp_top_rows_per_row(&flat, self.xport.world, rows, its)
+                } else {
+                    merge_vp_top_rows(&flat, self.xport.world, rows, inv_temp)
+                })
             } else {
                 self.k.sync()?;
                 Ok(Vec::new())
             }
         } else {
             let flat = self.k.dtoh_sync::<f32>(dp(&self.scratch.vp_top_local), row_floats)?;
-            Ok(merge_vp_top_rows(&flat, 1, rows, inv_temp))
+            Ok(if let Some((its, _)) = per_row {
+                merge_vp_top_rows_per_row(&flat, 1, rows, its)
+            } else {
+                merge_vp_top_rows(&flat, 1, rows, inv_temp)
+            })
         }
     }
 
@@ -932,7 +1135,10 @@ impl ErgoGpuEngine {
                 &self.tap_layers,
                 capture_taps,
                 chunk,
+                lane_id,
+                start_pos + off,
             )?;
+            self.scratch.hidraft_scored_rows.store(0, std::sync::atomic::Ordering::Relaxed);
             if self.kv.dtype.is_sealkv() {
                 self.kv.sync_seal_for_len(self.k, lane_id, start_pos + off + chunk)?;
             }
@@ -1370,6 +1576,64 @@ fn record_decode_step(
     };
 
     for (l, layer) in model.layers.iter().enumerate() {
+        // Zero-retrain pre-attention lookahead prefetch for tiered Ergo TFQ5 MoE (0-ULP, CUDA-Graph safe).
+        if let (
+            ErgoFfnDev::Moe {
+                gate_t,
+                router_bias,
+                experts: ErgoMoeWeightsDev::Tfq5 { tier_layer: Some(tier_pos), .. },
+                ..
+            },
+            Some(ref mgr),
+        ) = (&layer.ffn, &model.moe_tier)
+        {
+            if mgr.lookahead_enabled() {
+                let e_cnt = cfg.num_experts;
+                let top_k = cfg.num_experts_per_tok;
+                k.launch(
+                    "ergo_router_proj_f32",
+                    (e_cnt.div_ceil(8) as u32, rows.div_ceil(8) as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(dp(&s.x_norm_bf16))
+                        .v(dp(gate_t))
+                        .v(dp(&s.router_logits))
+                        .v(rows as i32)
+                        .v(e_cnt as i32)
+                        .v(h as i32),
+                )?;
+                k.launch(
+                    "ergo_router_sigmoid_topk",
+                    (rows as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(dp(&s.router_logits))
+                        .v(dp(router_bias))
+                        .v(dp(&s.route_ids))
+                        .v(dp(&s.route_w))
+                        .v(rows as i32)
+                        .v(e_cnt as i32)
+                        .v(top_k as i32)
+                        .v(cfg.moe_routed_scaling_factor)
+                        .v(opts.tail_skip_ratio),
+                )?;
+                k.launch(
+                    "ergo_tfq5_tier_prefetch",
+                    (1, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(mgr.doorbell_dev_ptr())
+                        .v(dp(&s.route_ids))
+                        .v((rows * top_k) as i32)
+                        .v(*tier_pos as u32)
+                        .v(rk.e_first as i32)
+                        .v(rk.n_local_experts as u32),
+                )?;
+            }
+        }
         record_attention_decode(k, model, layer, &kv.layers[l], s, xport, rows, n_splits, gqa_tc_r2, use_tree)?;
 
         // Fused post_attention_norm + ErgoResidual + pre-FFN norm (+ fused block-32 act_quant ONLY for MXFP4 MoE!)
@@ -1433,6 +1697,10 @@ fn record_decode_step(
                 let e_cnt = cfg.num_experts;
                 let top_k = cfg.num_experts_per_tok;
                 let n_routes = rows * top_k;
+                ensure!(
+                    n_routes <= 256,
+                    "ergo decode rows*top_k ({n_routes}) > 256 scratch/dispatch bound"
+                );
 
                 // OOB-4: Fork `shared_up` + `shared_down` onto `k.side_stream` inside the CUDA Graph
                 // so shared expert runs concurrently with `router_proj` + `topk_and_plan` + `MoE`!
@@ -1586,7 +1854,33 @@ fn record_decode_step(
                         up_rate_x2,
                         down_rate_x2,
                         moe_ns,
+                        tier_layer,
+                        up_word_offs,
+                        down_word_offs,
                     } => {
+                        let (up_ptr, dn_ptr, up_offs_ptr, dn_offs_ptr) =
+                            if let (Some(tier_pos), Some(ref mgr)) = (*tier_layer, &model.moe_tier) {
+                                let u_off = dp(up_word_offs.as_ref().expect("tiered ergo up_word_offs"));
+                                let d_off = dp(down_word_offs.as_ref().expect("tiered ergo down_word_offs"));
+                                k.launch(
+                                    "ergo_tfq5_tier_doorbell",
+                                    (1, 1, 1),
+                                    (256, 1, 1),
+                                    0,
+                                    KArgs::new()
+                                        .v(mgr.doorbell_dev_ptr())
+                                        .v(dp(&s.mx_plan_g))
+                                        .v(u_off)
+                                        .v(d_off)
+                                        .v(tier_pos as u32)
+                                        .v(rk.n_local_experts as u32),
+                                )?;
+                                mgr.drain_if_eager(k.stream.get())?;
+                                let base = mgr.l1_base_ptr();
+                                (base, base, u_off, d_off)
+                            } else {
+                                (dp(up_w), dp(down_w), 0u64, 0u64)
+                            };
                         let tables = model
                             .tfq5_tables
                             .as_ref()
@@ -1625,7 +1919,7 @@ fn record_decode_step(
                         if use_up_sk2 {
                             let part_ptr = x_scale_ptr + (x_scale_floats * 4) as u64;
                             let up_sk2_args = ErgoTfq5UpArgs {
-                                up_w: dp(up_w),
+                                up_w: up_ptr,
                                 up_scales: dp(up_scales),
                                 up_sv: dp(up_sv),
                                 down_su: dp(down_su),
@@ -1636,6 +1930,7 @@ fn record_decode_step(
                                 act_rot: part_ptr,
                                 act_scale: dp(&s.moe_hs),
                                 up_w_stride: *up_w_stride,
+                                up_word_offs: up_offs_ptr,
                                 top_k: top_k as i32,
                                 hidden: h as i32,
                                 moe_ns: *moe_ns as i32,
@@ -1661,7 +1956,7 @@ fn record_decode_step(
                             // `ergo_tfq5_up_g1` (79 regs, 3 CTAs/SM, double-buffered sm.buf.a + prep_up_x)
                             // beats `up_g2` (126 regs, 2 CTAs/SM) by 18-24% on n_dist >= 8 straggler ranks!
                             let up_args = ErgoTfq5UpArgs {
-                                up_w: dp(up_w),
+                                up_w: up_ptr,
                                 up_scales: dp(up_scales),
                                 up_sv: dp(up_sv),
                                 down_su: dp(down_su),
@@ -1672,6 +1967,7 @@ fn record_decode_step(
                                 act_rot: dp(&s.moe_hq),
                                 act_scale: dp(&s.moe_hs),
                                 up_w_stride: *up_w_stride,
+                                up_word_offs: up_offs_ptr,
                                 top_k: top_k as i32,
                                 hidden: h as i32,
                                 moe_ns: *moe_ns as i32,
@@ -1688,7 +1984,7 @@ fn record_decode_step(
 
                         // `ergo_tfq5_down_g1` (80 regs, 3 CTAs/SM) beats `down_g2` by up to 12% on stragglers!
                         let dn_args = ErgoTfq5DownArgs {
-                            down_w: dp(down_w),
+                            down_w: dn_ptr,
                             down_scales: dp(down_scales),
                             down_sv: dp(down_sv),
                             lut_fp16: dp(&tables.lut_fp16),
@@ -1697,6 +1993,7 @@ fn record_decode_step(
                             plan: dp(&s.mx_plan_g),
                             route_out: dp(&s.route_out_f32),
                             dn_w_stride: *dn_w_stride,
+                            dn_word_offs: dn_offs_ptr,
                             top_k: top_k as i32,
                             hidden: h as i32,
                             moe_ns: *moe_ns as i32,
@@ -1718,34 +2015,71 @@ fn record_decode_step(
                 }
 
                 // Fused active-route-only per-expert output RMSNorm + BF16 round + weighted combine!
-                k.launch(
-                    "ergo_expert_norm_combine_fused",
-                    (rows as u32, 1, 1),
-                    (256, 1, 1),
-                    0,
-                    KArgs::new()
-                        .v(dp(&s.route_out_f32))
-                        .v(dp(expert_norm))
-                        .v(norm_ids)
-                        .v(dp(&s.route_w))
-                        .v(dp(&s.branch_f32))
-                        .v(rows as i32)
-                        .v(top_k as i32)
-                        .v(h as i32)
-                        .v(norm_e0)
-                        .v(norm_nloc)
-                        .v(eps),
-                )?;
-
-                // Rejoin `k.side_stream` (`shared_up` + `shared_down`) BEFORE collective AllReduce!
-                k.join_side_on(st)?;
-
-                // Lever 3A-1: In `Ep` mode, fuse `[branch_f32 ; shared_f32]` into ONE single 1-RTT AllReduce!
-                if xport.world > 1 {
-                    if rk.layout == ErgoMoeLayout::Ep {
+                // Decoupled PDL (`arXiv:2612.16928` §3.3): in `Ep` mode when `[branch_f32 ; shared_f32]`
+                // fits 1-RTT Velo-Fabric (`2 * rows * h`), join `side_stream` first so `shared_f32`
+                // (`rows .. 2*rows`) is already resident and immediately released on entry of
+                // `ergo_expert_norm_combine_fused_dpdl` -> Rail-1 stages & ships `shared_f32` while
+                // MoE norm+combine computes `branch_f32` (`0 .. rows`)!
+                let ep_dpdl_rdy = if xport.world > 1 && rk.layout == ErgoMoeLayout::Ep {
+                    xport.dpdl_rdy_for_f32(2 * rows * h, 2 * rows)
+                } else {
+                    None
+                };
+                if let Some(dpdl_rdy) = ep_dpdl_rdy {
+                    k.join_side_on(st)?;
+                    k.launch(
+                        "ergo_expert_norm_combine_fused_dpdl",
+                        (rows as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        KArgs::new()
+                            .v(dp(&s.route_out_f32))
+                            .v(dp(expert_norm))
+                            .v(norm_ids)
+                            .v(dp(&s.route_w))
+                            .v(dp(&s.branch_f32))
+                            .v(dpdl_rdy)
+                            .v(rows as i32)
+                            .v(top_k as i32)
+                            .v(h as i32)
+                            .v(norm_e0)
+                            .v(norm_nloc)
+                            .v(eps)
+                            .v(1i32),
+                    )?;
+                    if !xport.all_reduce_f32_dpdl(&k.dev, st, dp(&s.branch_f32), 2 * rows * h, 2 * rows)? {
                         xport.all_reduce(&k.dev, st, dp(&s.branch_f32), 2 * rows * h)?;
-                    } else {
-                        xport.all_reduce(&k.dev, st, shared_ptr, rows * h)?;
+                    }
+                } else {
+                    k.launch(
+                        "ergo_expert_norm_combine_fused",
+                        (rows as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        KArgs::new()
+                            .v(dp(&s.route_out_f32))
+                            .v(dp(expert_norm))
+                            .v(norm_ids)
+                            .v(dp(&s.route_w))
+                            .v(dp(&s.branch_f32))
+                            .v(rows as i32)
+                            .v(top_k as i32)
+                            .v(h as i32)
+                            .v(norm_e0)
+                            .v(norm_nloc)
+                            .v(eps),
+                    )?;
+
+                    // Rejoin `k.side_stream` (`shared_up` + `shared_down`) BEFORE collective AllReduce!
+                    k.join_side_on(st)?;
+
+                    // Lever 3A-1: In `Ep` mode, fuse `[branch_f32 ; shared_f32]` into ONE single 1-RTT AllReduce!
+                    if xport.world > 1 {
+                        if rk.layout == ErgoMoeLayout::Ep {
+                            xport.all_reduce(&k.dev, st, dp(&s.branch_f32), 2 * rows * h)?;
+                        } else {
+                            xport.all_reduce(&k.dev, st, shared_ptr, rows * h)?;
+                        }
                     }
                 }
                 ffn_shared_ptr = shared_ptr;
@@ -2091,6 +2425,87 @@ fn record_attention_decode(
                 )?;
             }
         }
+        LayerKvPtrs::Nvfp4 { k: kk, v: kvp } => {
+            k.launch(
+                "ergo_qk_norm_rope_kv_nvfp4",
+                qkv_grid,
+                (64, 1, 1),
+                0,
+                KArgs::new()
+                    .v(dp(&s.qkv_f32))
+                    .v(dp(&layer.q_norm))
+                    .v(dp(&layer.k_norm))
+                    .v(dp(&model.inv_freq))
+                    .v(dp(&s.row_pos))
+                    .v(dp(&s.row_lane))
+                    .v(dp(&s.q_f32))
+                    .v(kk)
+                    .v(kvp)
+                    .v(rows as i32)
+                    .v(rk.q_nh as i32)
+                    .v(rk.kv_nh as i32)
+                    .v(cap)
+                    .v(sw)
+                    .v(apply_rope)
+                    .v(cfg.rms_norm_eps)
+                    .v(lane_stride)
+                    .v(kv_pos_ptr),
+            )?;
+            if use_gqa8_tc {
+                let tc_grid = (rk.kv_nh as u32, rows.div_ceil(rows_per_cta) as u32, n_splits as u32);
+                let out_ptr = if n_splits == 1 { did_direct_out = true; dp(&s.attn_out_bf16) } else { 0u64 };
+                k.launch(
+                    "ergo_attn_gqa8_tc_nvfp4",
+                    tc_grid,
+                    (128, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(dp(&s.q_f32))
+                        .v(kk).v(0u64).v(0u64)
+                        .v(kvp).v(0u64).v(0u64)
+                        .v(dp(&s.row_pos))
+                        .v(dp(&s.row_lane))
+                        .v(dp(&s.attn_part_o))
+                        .v(dp(&s.attn_part_lse))
+                        .v(out_ptr)
+                        .v(rows as i32)
+                        .v(rk.q_nh as i32)
+                        .v(rk.kv_nh as i32)
+                        .v(cap)
+                        .v(sw)
+                        .v(n_splits as i32)
+                        .v(rows_per_cta as i32)
+                        .v(scale)
+                        .v(lane_stride)
+                        .v(tmask_ptr),
+                )?;
+            } else {
+                let dec_grid = (rk.q_nh as u32, rows as u32, n_splits as u32);
+                k.launch(
+                    "ergo_attn_dec_nvfp4",
+                    dec_grid,
+                    (32, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(dp(&s.q_f32))
+                        .v(kk)
+                        .v(kvp)
+                        .v(dp(&s.row_pos))
+                        .v(dp(&s.row_lane))
+                        .v(dp(&model.q_to_kvh))
+                        .v(dp(&s.attn_part_o))
+                        .v(dp(&s.attn_part_lse))
+                        .v(rows as i32)
+                        .v(rk.q_nh as i32)
+                        .v(rk.kv_nh as i32)
+                        .v(cap)
+                        .v(sw)
+                        .v(n_splits as i32)
+                        .v(scale)
+                        .v(lane_stride),
+                )?;
+            }
+        }
         LayerKvPtrs::SealKv {
             is_k2v2,
             k_sink,
@@ -2175,6 +2590,27 @@ fn record_attention_decode(
         }
     }
 
+    if let Some(ref hd_tr) = s.hidraft {
+        if layer.layer_idx == hd_tr.mid_layer && layer.is_global {
+            let k_ptr = dp(&s.qkv_f32) + ((rk.q_nh * 128) * 4) as u64;
+            let k_pitch = rk.qkv_dim();
+            hd_tr.update_k_mean(
+                &k.dev, st, rows, k_ptr, k_pitch,
+                crate::hidraft::HidraftDtype::F32, dp(&layer.k_norm),
+                crate::hidraft::HidraftNormDtype::F32, 0, 0, false,
+                cfg.rms_norm_eps, 0.0, dp(&s.row_pos), dp(&s.row_lane),
+            )?;
+            hd_tr.score_from_mean(
+                &k.dev, st, rows, dp(&s.q_f32), rk.q_dim(),
+                crate::hidraft::HidraftDtype::F32, dp(&s.row_pos), dp(&s.row_lane),
+                dp(&model.q_to_kvh), scale,
+            )?;
+            if xport.world > 1 {
+                xport.all_reduce(&k.dev, st, hd_tr.stage_ptr(), hd_tr.stage_elems(rows))?;
+            }
+        }
+    }
+
     if !did_direct_out {
         let combine_kname = if matches!(ptrs, LayerKvPtrs::SealKv { .. }) {
             "ergo_attn_combine_sealkv"
@@ -2214,6 +2650,8 @@ fn record_prefill_chunk(
     tap_layers: &[usize],
     capture_taps: bool,
     rows: usize,
+    pf_lane: usize,
+    pf_pos0: usize,
 ) -> Result<()> {
     let cfg = &model.cfg;
     let rk = &model.rank;
@@ -2304,6 +2742,16 @@ fn record_prefill_chunk(
         let (ptrs, lane_stride) = lkv.ptrs_and_stride();
 
         launch_dense_on(k, st, &layer.wqkv, dp(&s.x_norm_bf16), dp(&s.qkv_f32), rk.qkv_dim(), rows, true, dp(&s.x_mx_q), dp(&s.x_mx_s), dp(&s.dense_sk_f32))?;
+        if let Some(ref hd_tr) = s.hidraft {
+            if l == hd_tr.mid_layer && layer.is_global {
+                let k_ptr = dp(&s.qkv_f32) + ((rk.q_nh * 128) * 4) as u64;
+                hd_tr.prefill_k_mean(
+                    &k.dev, st, pf_lane, pf_pos0, rows, k_ptr, rk.qkv_dim(),
+                    crate::hidraft::HidraftDtype::F32, dp(&layer.k_norm),
+                    crate::hidraft::HidraftNormDtype::F32, 0, 0, false, eps, 0.0,
+                )?;
+            }
+        }
         let attn_step = if !layer.is_global && sw > 0 { (sw as usize).max(1) } else { rows.max(1) };
         let mut a_off = 0usize;
         while a_off < rows {
@@ -2394,6 +2842,32 @@ fn record_prefill_chunk(
                             KArgs::new()
                                 .v(q_sub).v(k_q).v(k_s).v(v_q).v(v_s)
                                 .v(pos_sub).v(lane_sub).v(dp(&model.q_to_kvh)).v(out_sub)
+                                .v(a_sub as i32).v(rk.q_nh as i32).v(rk.kv_nh as i32).v(cap).v(sw).v(scale).v(lane_stride),
+                        )?;
+                    }
+                }
+                LayerKvPtrs::Nvfp4 { k: kk, v: kvv } => {
+                    k.launch(
+                        "ergo_qk_norm_rope_kv_nvfp4", qkv_grid, (64, 1, 1), 0,
+                        KArgs::new()
+                            .v(qkv_sub).v(dp(&layer.q_norm)).v(dp(&layer.k_norm)).v(dp(&model.inv_freq))
+                            .v(pos_sub).v(lane_sub).v(q_sub).v(kk).v(kvv)
+                            .v(a_sub as i32).v(rk.q_nh as i32).v(rk.kv_nh as i32).v(cap).v(sw).v(apply_rope).v(eps).v(lane_stride).v(0u64),
+                    )?;
+                    if use_fa2_tc {
+                        k.launch(
+                            "ergo_attn_fa2_tc_nvfp4", fa2_grid, (128, 1, 1), 0,
+                            KArgs::new()
+                                .v(q_sub).v(kk).v(0u64).v(0u64).v(kvv).v(0u64).v(0u64)
+                                .v(pos_sub).v(lane_sub).v(out_sub)
+                                .v(a_sub as i32).v(rk.q_nh as i32).v(rk.kv_nh as i32).v(cap).v(sw).v(scale).v(lane_stride),
+                        )?;
+                    } else {
+                        k.launch(
+                            "ergo_attn_prefill_nvfp4", pf_grid, (32, 1, 1), 0,
+                            KArgs::new()
+                                .v(q_sub).v(kk).v(kvv).v(pos_sub).v(lane_sub)
+                                .v(dp(&model.q_to_kvh)).v(out_sub)
                                 .v(a_sub as i32).v(rk.q_nh as i32).v(rk.kv_nh as i32).v(cap).v(sw).v(scale).v(lane_stride),
                         )?;
                     }
@@ -2683,7 +3157,24 @@ fn record_prefill_chunk(
                             up_rate_x2,
                             down_rate_x2,
                             moe_ns,
+                            tier_layer,
+                            ..
                         } => {
+                            let prefill_grant = match (*tier_layer, &model.moe_tier) {
+                                (Some(tier_pos), Some(ref mgr)) => {
+                                    Some((mgr, mgr.acquire_prefill_layer(tier_pos, st)?))
+                                }
+                                _ => None,
+                            };
+                            let (up_ptr, dn_ptr, up_offs_ptr, dn_offs_ptr) = match &prefill_grant {
+                                Some((_, g)) => (
+                                    g.weights_base_ptr,
+                                    g.weights_base_ptr,
+                                    g.up_word_offs_ptr,
+                                    g.dn_word_offs_ptr,
+                                ),
+                                None => (dp(up_w), dp(down_w), 0u64, 0u64),
+                            };
                             let tables = model
                                 .tfq5_tables
                                 .as_ref()
@@ -2691,7 +3182,7 @@ fn record_prefill_chunk(
                             let use_fp8 = opts.tfq5_prefill == ErgoTfq5Prefill::Fp8;
                             let lut_ptr = if use_fp8 { dp(&tables.lut_e4m3) } else { dp(&tables.lut_fp16) };
                             let up_args = ErgoTfq5WideArgs {
-                                w: dp(up_w),
+                                w: up_ptr,
                                 scales: dp(up_scales),
                                 su: dp(up_su),
                                 sv: dp(up_sv),
@@ -2707,6 +3198,7 @@ fn record_prefill_chunk(
                                 out: dp(&s.moe_hq),
                                 out_scale: dp(&s.moe_hs),
                                 w_stride: *up_w_stride,
+                                word_offs: up_offs_ptr,
                                 top_k: top_k as i32,
                                 n_out: *moe_ns as i32,
                                 k_in: h as i32,
@@ -2721,7 +3213,7 @@ fn record_prefill_chunk(
                             )?;
 
                             let dn_args = ErgoTfq5WideArgs {
-                                w: dp(down_w),
+                                w: dn_ptr,
                                 scales: dp(down_scales),
                                 su: 0u64,
                                 sv: dp(down_sv),
@@ -2737,6 +3229,7 @@ fn record_prefill_chunk(
                                 out: dp(&s.route_out_f32),
                                 out_scale: 0u64,
                                 w_stride: *dn_w_stride,
+                                word_offs: dn_offs_ptr,
                                 top_k: top_k as i32,
                                 n_out: h as i32,
                                 k_in: *moe_ns as i32,
@@ -2749,6 +3242,9 @@ fn record_prefill_chunk(
                                 0,
                                 KArgs::new().v(dn_args),
                             )?;
+                            if let Some((mgr, g)) = prefill_grant {
+                                mgr.release_prefill_layer(g.vram_buf_slot, st)?;
+                            }
                         }
                     }
 

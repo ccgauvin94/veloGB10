@@ -202,6 +202,12 @@ pub enum RoutedExpertsWeight {
         e1: usize,
         ni: usize,
         k: usize,
+        /// When `Some(tl)`, routed expert weights live in `ModelWeights.moe_tier` (`L1/L2/L3`),
+        /// `gt_w`/`up_w`/`dn_w` are 1-word dummies, and `*_word_offs` are patched by the doorbell.
+        tier_layer: Option<usize>,
+        gt_word_offs: Option<CudaSlice<u64>>,
+        up_word_offs: Option<CudaSlice<u64>>,
+        dn_word_offs: Option<CudaSlice<u64>>,
     },
 }
 
@@ -287,6 +293,7 @@ pub struct ModelWeights {
     pub q_to_kvh: CudaSlice<i32>,
     pub uses_f16_act: bool,
     pub device_bytes: u64,
+    pub moe_tier: Option<Arc<crate::moe_tier::MoeTierManager>>,
 }
 
 fn upload_nv4_linear(
@@ -566,6 +573,10 @@ fn load_routed_experts(
             e1,
             ni,
             k,
+            tier_layer: None,
+            gt_word_offs: None,
+            up_word_offs: None,
+            dn_word_offs: None,
         });
     }
 
@@ -834,12 +845,17 @@ impl ModelWeights {
         }
 
         let t0 = std::time::Instant::now();
+        let tier_opts = crate::moe_tier::MoeTierOpts::from_cli()?;
+        let defer_tfq5 = cfg.pack_format == PackFormat::AsymTfq5
+            && tier_opts.mode != crate::moe_tier::ExpertTierMode::Vram
+            && (rank.world == 1 || tier_opts.ep_enabled());
         let tfq5_lut = if cfg.pack_format == PackFormat::AsymTfq5 {
             let pw = crate::flint::tfq5::PwV5Tables::load(dir)?;
             Some(Arc::new(dev.htod_sync_copy(&pw.lut_fp16)?))
         } else {
             None
         };
+        let mut deferred_tfq5: Vec<(usize, std::path::PathBuf)> = Vec::new();
 
         let emb_u16 = pack.read_bf16_u16("model.embed_tokens.weight")?;
         let norm_u16 = pack.read_bf16_u16("model.norm.weight")?;
@@ -998,11 +1014,114 @@ impl ModelWeights {
                         upload_bf_linear(dev, &bd, n_dn, k_dn, stock_mode)?,
                     )
                 };
-                let routed = load_routed_experts(dev, &pack, l, rank, stock_mode, tfq5_lut.as_ref())?;
+                let routed = if defer_tfq5 {
+                    let lut = tfq5_lut.as_ref().ok_or_else(|| anyhow::anyhow!("missing PWV5 LUT for AsymTfq5"))?;
+                    deferred_tfq5.push((l, crate::flint::tfq5::tfq5_layer_path(&pack.dir, l)));
+                    RoutedExpertsWeight::Tfq5 {
+                        lut_fp16: Arc::clone(lut),
+                        gt_w: dev.alloc_zeros::<u32>(1)?,
+                        up_w: dev.alloc_zeros::<u32>(1)?,
+                        dn_w: dev.alloc_zeros::<u32>(1)?,
+                        gt_sc: dev.alloc_zeros::<u16>(1)?,
+                        up_sc: dev.alloc_zeros::<u16>(1)?,
+                        dn_sc: dev.alloc_zeros::<u16>(1)?,
+                        gt_su: dev.alloc_zeros::<u16>(1)?,
+                        gt_sv: dev.alloc_zeros::<u16>(1)?,
+                        up_su: dev.alloc_zeros::<u16>(1)?,
+                        up_sv: dev.alloc_zeros::<u16>(1)?,
+                        dn_su: dev.alloc_zeros::<u16>(1)?,
+                        dn_sv: dev.alloc_zeros::<u16>(1)?,
+                        gt_w_stride: 0,
+                        up_w_stride: 0,
+                        dn_w_stride: 0,
+                        gt_rx2: 5,
+                        up_rx2: 6,
+                        dn_rx2: 7,
+                        e0: rank.e0,
+                        e1: rank.e1,
+                        ni: cfg.moe_intermediate_size,
+                        k: cfg.hidden_size,
+                        tier_layer: None,
+                        gt_word_offs: None,
+                        up_word_offs: None,
+                        dn_word_offs: None,
+                    }
+                } else {
+                    load_routed_experts(dev, &pack, l, rank, stock_mode, tfq5_lut.as_ref())?
+                };
                 MlpWeights::Moe { router_w, expert_bias, shared_gu, shared_down, routed }
             };
 
             layers.push(LayerWeights { input_norm, post_attn_norm, attn, mlp });
+        }
+
+        let mut moe_tier: Option<Arc<crate::moe_tier::MoeTierManager>> = None;
+        if defer_tfq5 && !deferred_tfq5.is_empty() {
+            crate::uma_mem::trim(dev);
+            let ep_range = if rank.world > 1 {
+                Some((rank.e0, rank.e1))
+            } else {
+                None
+            };
+            if let Some((mgr, metas)) = crate::moe_tier::MoeTierManager::try_init_tfp5_ep_range(
+                dev,
+                None,
+                &deferred_tfq5,
+                cfg.hidden_size,
+                cfg.moe_intermediate_size,
+                cfg.num_experts_per_tok,
+                None,
+                ep_range,
+                &tier_opts,
+            )? {
+                let lut = tfq5_lut.as_ref().expect("PWV5 LUT loaded");
+                for meta in metas {
+                    let lw = &mut layers[meta.layer_idx];
+                    if let MlpWeights::Moe { routed, .. } = &mut lw.mlp {
+                        let gt_rx2 = meta.gt_rx2.first().copied().unwrap_or(5) as i32;
+                        let up_rx2 = meta.up_rx2.first().copied().unwrap_or(6) as i32;
+                        let dn_rx2 = meta.dn_rx2.first().copied().unwrap_or(7) as i32;
+                        *routed = RoutedExpertsWeight::Tfq5 {
+                            lut_fp16: Arc::clone(lut),
+                            gt_w: dev.alloc_zeros::<u32>(1)?,
+                            up_w: dev.alloc_zeros::<u32>(1)?,
+                            dn_w: dev.alloc_zeros::<u32>(1)?,
+                            gt_sc: dev.htod_sync_copy(&meta.gt_sc)?,
+                            up_sc: dev.htod_sync_copy(&meta.up_sc)?,
+                            dn_sc: dev.htod_sync_copy(&meta.dn_sc)?,
+                            gt_su: dev.htod_sync_copy(&meta.gt_su)?,
+                            gt_sv: dev.htod_sync_copy(&meta.gt_sv)?,
+                            up_su: dev.htod_sync_copy(&meta.up_su)?,
+                            up_sv: dev.htod_sync_copy(&meta.up_sv)?,
+                            dn_su: dev.htod_sync_copy(&meta.dn_su)?,
+                            dn_sv: dev.htod_sync_copy(&meta.dn_sv)?,
+                            gt_w_stride: 0,
+                            up_w_stride: 0,
+                            dn_w_stride: 0,
+                            gt_rx2,
+                            up_rx2,
+                            dn_rx2,
+                            e0: rank.e0,
+                            e1: rank.e1,
+                            ni: meta.moe_ni,
+                            k: meta.hidden,
+                            tier_layer: Some(meta.tier_pos),
+                            gt_word_offs: Some(dev.htod_sync_copy(&meta.gt_word_offs)?),
+                            up_word_offs: Some(dev.htod_sync_copy(&meta.up_word_offs)?),
+                            dn_word_offs: Some(dev.htod_sync_copy(&meta.dn_word_offs)?),
+                        };
+                    }
+                }
+                moe_tier = Some(mgr);
+            } else {
+                // Model fits in resident VRAM: load deferred TFQ5 layers normally (0% overhead).
+                for (l, _) in &deferred_tfq5 {
+                    let loaded = load_routed_experts(dev, &pack, *l, rank, stock_mode, tfq5_lut.as_ref())?;
+                    if let MlpWeights::Moe { routed, .. } = &mut layers[*l].mlp {
+                        *routed = loaded;
+                    }
+                }
+            }
         }
 
         let inv_freq = dev.htod_sync_copy(&cfg.inv_freq_64())?;
@@ -1038,6 +1157,7 @@ impl ModelWeights {
             q_to_kvh,
             uses_f16_act: false,
             device_bytes,
+            moe_tier,
         };
 
         if nl == cfg.num_hidden_layers {

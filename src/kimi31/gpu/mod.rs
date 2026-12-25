@@ -30,6 +30,7 @@ pub const FNS: &[&str] = &[
     "k31_apply_penalties_sparse",
     "k31_apply_schema_mask",
     "k31_pack_topk_ar",
+    "k31_log_softmax_stats_bf16",
     // 10_exl3_mcg_mul1
     "k31_exl3_prep_h128",
     "k31_exl3_prep_h128_qkvgf",
@@ -99,9 +100,13 @@ pub const FNS: &[&str] = &[
     "k31_tfq5_moe_w2_narrow_fp8_q1417_sb",
     "k31_tfq5_moe_w2_wide_fp8_q1417_sb",
     "k31_q1417_to_bf16_zero",
+    "k31_q1417_to_bf16_zero_dpdl",
     "k31_tfq5_moe_w2_narrow_fp8_f16x2_sb",
     "k31_tfq5_moe_w2_wide_fp8_f16x2_sb",
     "k31_f16_to_bf16_zero",
+    "k31_f16_to_bf16_zero_dpdl",
+    "k31_tfq5_tier_doorbell",
+    "k31_tfq5_tier_prefetch",
     // 20_attnres
     "k31_attnres_mix_norm",
     // 30_kda
@@ -274,6 +279,13 @@ impl<T> DevAddr for vmm::WeightBuf<T> {
     #[inline]
     fn dev_addr(&self) -> u64 {
         self.device_ptr_u64()
+    }
+}
+
+impl<T> DevAddr for crate::kv_vmm::planes::KvBuf<T> {
+    #[inline]
+    fn dev_addr(&self) -> u64 {
+        *self.device_ptr()
     }
 }
 

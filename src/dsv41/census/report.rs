@@ -73,6 +73,9 @@ pub fn rank_bytes(c: &Census, p: Posture) -> Vec<RankBytes> {
             let (n, bucket) = entry_share(c, e, w, r, &lay);
             match bucket { "replicated" => b.replicated += n, "split" => b.split += n, "experts" => b.experts += n, _ => b.engram_tables += n }
         }
+        for t in c.tfq5_layers.values() {
+            b.experts += t.rank_device_bytes(w, r);
+        }
         b
     }).collect()
 }
@@ -97,8 +100,9 @@ pub fn section(c: &Census, title: &str) -> String {
     let _ = writeln!(s, "- files: {}; tensors: **{}**; modules: {}; bytes: **{}** ({} GB)", c.files.len(), c.entries.len(), c.modules.len(), total, gb(total));
     match c.index_total {
         Some(t) => {
-            let _ = writeln!(s, "- index: {} keys, total_size {} -> census {} keys / {} bytes: **{}**", c.index_keys, t, c.entries.len(), total,
-                             if c.index_keys == c.entries.len() && t == total && c.problems.is_empty() { "EQUAL" } else { "NOT EQUAL" });
+            let st_bytes = c.safetensors_bytes();
+            let _ = writeln!(s, "- index: {} keys, total_size {} -> census {} keys / {} bytes: **{}**", c.index_keys, t, c.entries.len(), st_bytes,
+                             if c.index_keys == c.entries.len() && t == st_bytes && c.problems.is_empty() { "EQUAL" } else { "NOT EQUAL" });
         }
         None => { let _ = writeln!(s, "- index: none (single-file pack)"); }
     }

@@ -64,6 +64,8 @@ pub struct Df2Lane {
     vc: Vec<CudaSlice<u16>>,
     ks: Option<Vec<CudaSlice<f32>>>,
     vs: Option<Vec<CudaSlice<f32>>>,
+    /// Optional UMA-HiDraft pre-RoPE FP8 archive (active when `max_ctx > DF2_RING = 2048`).
+    pub hidraft: std::sync::Mutex<Option<crate::hidraft::HidraftRingArchive>>,
 }
 
 pub struct Df2Snap {
@@ -193,6 +195,10 @@ impl Df2Dev {
     pub fn tap_row_bytes(&self) -> usize { self.geom.tap_concat_dim() * 2 }
 
     pub fn new_lane(&self, dev: &Arc<CudaDevice>) -> Result<Df2Lane> {
+        self.new_lane_with_ctx(dev, 0, 0)
+    }
+
+    pub fn new_lane_with_ctx(&self, dev: &Arc<CudaDevice>, lane_idx: usize, max_ctx: usize) -> Result<Df2Lane> {
         let nl = self.layers.len();
         let kvw = self.geom.num_kv_heads * 128;
         let u16_len = if self.kv_fp8 { DF2_RING * kvw / 2 } else { DF2_RING * kvw };
@@ -208,7 +214,46 @@ impl Df2Dev {
                 b.push(dev.alloc_zeros::<f32>(DF2_RING * self.geom.num_kv_heads)?);
             }
         }
-        Ok(Df2Lane { kv_fp8: self.kv_fp8, kc, vc, ks, vs })
+        let sw = self.geom.sliding_window.min(DF2_RING);
+        let bpt = nl * self.geom.num_kv_heads * (128 * 2 + 4);
+        let cap = crate::hidraft::archive_cap_for_slot(max_ctx, lane_idx, bpt);
+        let hidraft = if cap > 0 {
+            crate::hidraft::HidraftRingArchive::new(
+                dev, 1, nl, self.geom.num_kv_heads, 128, cap, sw, crate::hidraft::window_plan(sw),
+            )?
+        } else {
+            None
+        };
+        Ok(Df2Lane { kv_fp8: self.kv_fp8, kc, vc, ks, vs, hidraft: std::sync::Mutex::new(hidraft) })
+    }
+
+    pub fn commit_hidraft_rows(
+        &self,
+        g: &GpuModel,
+        ws: &super::super::model::Work,
+        lane: &Df2Lane,
+        r0: usize,
+        rows: usize,
+    ) -> Result<()> {
+        let scored = ws.hidraft_scored_rows.load(std::sync::atomic::Ordering::Relaxed);
+        if scored == 0 || rows == 0 {
+            return Ok(());
+        }
+        if let Some(ref trk) = ws.hidraft {
+            let mut guard = lane.hidraft.lock().unwrap();
+            if let Some(ref mut hd) = *guard {
+                let mut pairs = Vec::with_capacity(rows);
+                for j in 0..rows {
+                    if r0 + j < scored {
+                        pairs.push(((r0 + j) as i32, 0usize));
+                    }
+                }
+                if !pairs.is_empty() {
+                    hd.commit_scores(&g.dev, g.k.stream.get(), trk.stage_ptr(), trk.page_stride, &pairs)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn new_snap(&self, dev: &Arc<CudaDevice>, lane: &Df2Lane) -> Result<Df2Snap> {
@@ -225,6 +270,11 @@ impl Df2Dev {
     }
 
     pub fn snap_copy(&self, lane: &Df2Lane, s: &Df2Snap, to_snap: bool) -> Result<()> {
+        if !to_snap {
+            if let Some(ref mut hd) = *lane.hidraft.lock().unwrap() {
+                hd.mark_incomplete(0);
+            }
+        }
         let one = |a: u64, b: u64, bytes: usize| if to_snap { d2d(b, a, bytes) } else { d2d(a, b, bytes) };
         for l in 0..self.layers.len() {
             one(dp(&lane.kc[l]), dp(&s.kv[l].0), lane.kc[l].len() * 2)?;
@@ -285,6 +335,17 @@ impl Df2Dev {
         for (l, ly) in self.layers.iter().enumerate() {
             k.proj8(&ly.k_ctx, dp(&w.ctx_b), dp(&w.ctx_b), dp(&w.ctx_b), 1 << 30, 1 << 30, dp(&w.yk), ly.k_ctx.n_pad, rows, 0)?;
             k.proj8(&ly.v_ctx, dp(&w.ctx_b), dp(&w.ctx_b), dp(&w.ctx_b), 1 << 30, 1 << 30, dp(&w.yv), ly.v_ctx.n_pad, rows, 0)?;
+            {
+                let guard = lane.hidraft.lock().unwrap();
+                if let Some(ref hd) = *guard {
+                    hd.archive_layer_kv(
+                        &k.dev, k.stream.get(), l, rows, dp(&w.yk), dp(&w.yv),
+                        ly.k_ctx.n_pad, ly.v_ctx.n_pad, crate::hidraft::HidraftDtype::F32,
+                        dp(&ly.k_norm), crate::hidraft::HidraftNormDtype::F32,
+                        0, 0, p0, 0, eps,
+                    )?;
+                }
+            }
             let (ks_p, vs_p) = match (&lane.ks, &lane.vs) { (Some(a), Some(b)) => (dp(&a[l]), dp(&b[l])), _ => (0, 0) };
             k.launch("ink_df2_ctx_kv", (rows as u32, nkv as u32, 1), (32, 1, 1), 0,
                      KArgs::new().v(dp(&w.yk)).v(ly.k_ctx.n_pad as i32).v(dp(&w.yv)).v(ly.v_ctx.n_pad as i32)
@@ -304,6 +365,23 @@ impl Df2Dev {
         let eps = self.geom.rms_eps;
         let theta = self.geom.rope_theta;
         let add_norm_fn = if d == 2304 { "ink6_add_norm" } else { "ink6_add_norm_g" };
+        let eff_p = {
+            let mut guard = lane.hidraft.lock().unwrap();
+            if let Some(ref mut hd) = *guard {
+                let rk: Vec<u64> = lane.kc.iter().map(dp).collect();
+                let rv: Vec<u64> = lane.vc.iter().map(dp).collect();
+                let ks_v: Option<Vec<u64>> = lane.ks.as_ref().map(|v| v.iter().map(dp).collect());
+                let vs_v: Option<Vec<u64>> = lane.vs.as_ref().map(|v| v.iter().map(dp).collect());
+                let out_dt = if lane.kv_fp8 { crate::hidraft::HidraftRingOut::Fp8F32 } else { crate::hidraft::HidraftRingOut::Bf16 };
+                hd.repack_or_restore_lane(
+                    dev, k.stream.get(), 0, p, &rk, &rv,
+                    ks_v.as_deref(), vs_v.as_deref(),
+                    DF2_RING, 0, theta, out_dt, false,
+                )?.unwrap_or(p)
+            } else {
+                p
+            }
+        };
         let mut tk = vec![self.mask_id as i32; b];
         tk[0] = anchor as i32;
         k.sync()?;
@@ -326,16 +404,16 @@ impl Df2Dev {
             k.launch("ink_df2_qk_rope", (b as u32, 1, 1), (256, 1, 1), 0,
                      KArgs::new().v(dp(&w.y)).v(ly.qkv.n_pad as i32).v(nh as i32).v(nkv as i32)
                          .v(dp(&ly.q_norm)).v(dp(&ly.k_norm)).v(dp(&w.qf)).v(dp(&w.bk)).v(dp(&w.bv))
-                         .v(p as i32).v(eps).v(theta))?;
-            let lo = p.saturating_sub(self.geom.sliding_window.min(DF2_RING));
-            let ntot = p - lo + b;
+                         .v(eff_p as i32).v(eps).v(theta))?;
+            let lo = eff_p.saturating_sub(self.geom.sliding_window.min(DF2_RING));
+            let ntot = eff_p - lo + b;
             let per = (ntot.div_ceil(SMAX).max(128)).div_ceil(32) * 32;
             let s = ntot.div_ceil(per);
             let (ks_p, vs_p) = match (&lane.ks, &lane.vs) { (Some(a), Some(c)) => (dp(&a[li]), dp(&c[li])), _ => (0, 0) };
             k.launch("ink_df2_attn_ring", (nh_groups, s as u32, 1), (256, 1, 1), 0,
                      KArgs::new().v(dp(&w.qf)).v(dp(&lane.kc[li])).v(dp(&lane.vc[li])).v(ks_p).v(vs_p)
                          .v((DF2_RING - 1) as u32).v(dp(&w.bk)).v(dp(&w.bv)).v(nh as i32).v(nkv as i32)
-                         .v(b as i32).v(lo as i32).v(p as i32).v(per as i32)
+                         .v(b as i32).v(lo as i32).v(eff_p as i32).v(per as i32)
                          .v(dp(&w.pm)).v(dp(&w.pl)).v(dp(&w.pacc)))?;
             k.launch("ink_df2_attn_comb", (nh as u32, b as u32, 1), (128, 1, 1), 0,
                      KArgs::new().v(dp(&w.pm)).v(dp(&w.pl)).v(dp(&w.pacc)).v(nh as i32).v(b as i32).v(s as i32).v(dp(&w.att)))?;

@@ -63,7 +63,7 @@ pub fn set_shard_balance_from_args(args: &[String]) -> Result<ShardBalance> {
 }
 
 #[inline]
-fn moe_has_rem(world: usize, rem: usize, r: usize, bal: ShardBalance, heavy_mask: u8) -> bool {
+pub fn moe_has_rem(world: usize, rem: usize, r: usize, bal: ShardBalance, heavy_mask: u8) -> bool {
     if rem == 0 { return false; }
     if heavy_mask != 0 && (heavy_mask.count_ones() as usize) == rem && (heavy_mask as usize) < (1usize << world) {
         return (heavy_mask & (1u8 << r)) != 0;
@@ -75,7 +75,7 @@ fn moe_has_rem(world: usize, rem: usize, r: usize, bal: ShardBalance, heavy_mask
 }
 
 #[inline]
-fn kv_has_rem(world: usize, rem_kv: usize, r: usize, bal: ShardBalance) -> bool {
+pub fn kv_has_rem(world: usize, rem_kv: usize, r: usize, bal: ShardBalance) -> bool {
     if rem_kv == 0 { return false; }
     match bal {
         // Rank 0 head stays light; KV remainders take ranks 1..1+rem_kv (disjoint from MoE remainders at world - rem_moe..world).

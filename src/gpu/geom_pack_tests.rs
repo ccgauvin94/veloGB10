@@ -5,7 +5,7 @@
     use super::*;
 
     fn unpack_nh(w: i32) -> (i32, i32, i32) { (w >> 20, (w >> 10) & 0x3FF, w & 0x3FF) }
-    fn unpack_bs(w: u64) -> (u64, u64, u64, u64) { (w & 0xFFFFF, (w >> 20) & 0x3F, (w >> 26) & 0x3F, (w >> 32) & 0xFFFFF) }
+    fn unpack_bs(w: u64) -> (u64, u64, u64, u64) { (w & 0xFFFFF, (w >> 20) & 0x3F, (w >> 52) & 0xFF, (w >> 32) & 0xFFFFF) }
     fn unpack_stride_nkv(w: u32) -> (u32, u32) { (w & 0xFFFFF, w >> 20) }
     fn unpack_geom(w: u64) -> (u64, u64, u64) { (w & 0xFFFFF, (w >> 20) & 0xFFFFF, (w >> 40) & 0xFFFFF) }
 
@@ -14,8 +14,8 @@
     fn fields_round_trip_at_their_widest_values() {
         assert_eq!(unpack_nh(pack_nh(2047, 1023, 1023)), (2047, 1023, 1023));
         assert_eq!(unpack_nh(pack_nh(32, 256, 4)), (32, 256, 4));
-        assert_eq!(unpack_bs(pack_bs(1_048_575, 63, 63, 1_048_575)), (1_048_575, 63, 63, 1_048_575));
-        assert_eq!(unpack_bs(pack_bs(1_048_574, 32, 8, 10_240)), (1_048_574, 32, 8, 10_240));
+        assert_eq!(unpack_bs(pack_bs(1_048_575, 63, 255, 1_048_575)), (1_048_575, 63, 255, 1_048_575));
+        assert_eq!(unpack_bs(pack_bs(1_048_574, 32, 64, 10_240)), (1_048_574, 32, 64, 10_240));
         assert_eq!(unpack_stride_nkv(pack_stride_nkv(4095, 1_048_575)), (1_048_575, 4095));
         assert_eq!(unpack_stride_nkv(pack_stride_nkv(4, 1_048_574)), (1_048_574, 4));
         assert_eq!(unpack_geom(pack_qsa_geom(1_048_575, 1_048_575, 1_048_575)), (1_048_575, 1_048_575, 1_048_575));
@@ -27,7 +27,7 @@
     #[test]
     fn the_unchecked_expression_spills_into_the_neighbour() {
         let (stride, ns_grid, batch, q_pitch) = (1usize << 20, 2usize, 1usize, 0usize);
-        let old = ((q_pitch as u64) << 32) | ((batch as u64) << 26) | ((ns_grid as u64) << 20) | (stride as u64);
+        let old = ((batch as u64) << 52) | ((q_pitch as u64) << 32) | ((ns_grid as u64) << 20) | (stride as u64);
         assert_eq!(unpack_bs(old), (0, 3, 1, 0), "stride 2^20 reads back as stride 0 with ns_grid 2 -> 3");
         let old_geom = ((1u64 << 20)) | (640u64 << 20) | (262_144u64 << 40);
         assert_eq!(unpack_geom(old_geom), (0, 641, 262_144), "max_pos 2^20 reads back as 0 with qk_dim 640 -> 641");
@@ -43,7 +43,7 @@
 
     #[test]
     #[should_panic(expected = "bs_packed field overflow")]
-    fn bs_packed_refuses_an_oversized_batch() { pack_bs(4096, 1, 64, 1); }
+    fn bs_packed_refuses_an_oversized_batch() { pack_bs(4096, 1, 256, 1); }
 
     #[test]
     #[should_panic(expected = "stride_nkv field overflow")]

@@ -67,6 +67,8 @@ pub struct Prepared {
     pub catalogue: Option<Catalogue>,
     pub parse: ParseOptions,
     pub wants_logprobs: bool,
+    pub logprobs: Option<u8>,
+    pub return_tokens_as_token_ids: bool,
     pub schema: Option<Arc<crate::json_schema::SchemaMask>>,
     pub schema_enforced: bool,
     pub unenforced_format: bool,
@@ -117,18 +119,41 @@ fn uint(v: Option<&Json>, what: &str) -> Result<Option<u64>, ApiError> {
     }
 }
 
-/// Non-negative integer or `-1` = unlimited (`max_tokens`, `max_completion_tokens`, `thinking_token_budget`).
-fn uint_or_minus_one(v: Option<&Json>, what: &str) -> Result<Option<u64>, ApiError> {
+/// Non-negative integer or `-1` = unlimited (`max_tokens`, `max_completion_tokens`, `thinking_token_budget`),
+/// preserving the distinction between omitted/null (`Unset`) and explicit `-1` (`Unlimited`).
+fn budget_choice_json(
+    v: Option<&Json>,
+    what: &str,
+    allow_zero: bool,
+) -> Result<crate::request_opts::BudgetChoice, ApiError> {
+    use crate::request_opts::BudgetChoice;
     match num(v, what)? {
-        None => Ok(None),
-        Some(x) if x == -1.0 => Ok(None),
-        Some(x) if x >= 0.0 && x.fract() == 0.0 && x < 1.8e19 => Ok(Some(x as u64)),
+        None => Ok(BudgetChoice::Unset),
+        Some(x) if x == -1.0 => Ok(BudgetChoice::Unlimited),
+        Some(x) if x >= 0.0 && x.fract() == 0.0 && x < 1.8e19 => {
+            let u = x as usize;
+            if u == 0 && !allow_zero {
+                return Err(ApiError::bad(format!("'{what}' must be at least 1 (or -1 for unlimited)")));
+            }
+            Ok(BudgetChoice::Cap(u))
+        }
         Some(_) => Err(ApiError::bad(format!("'{what}' must be a non-negative integer or -1"))),
     }
 }
 
+fn validate_n_json(v: Option<&Json>) -> Result<(), ApiError> {
+    match v {
+        None | Some(Json::Null) => Ok(()),
+        Some(Json::Num(s)) if s.trim().parse::<u64>().ok() == Some(1) => Ok(()),
+        Some(Json::Num(s)) => Err(ApiError::bad(format!(
+            "'n' = {s} is not supported (only n = 1 is supported by this server)"
+        ))),
+        Some(_) => Err(ApiError::bad("'n' must be the integer 1")),
+    }
+}
+
 fn min_tokens_opt(v: Option<&Json>) -> Result<usize, ApiError> {
-    Ok(uint_or_minus_one(v, "min_tokens")?.map_or(0, |n| n as usize))
+    Ok(budget_choice_json(v, "min_tokens", true)?.resolve(None).unwrap_or(0))
 }
 
 fn bool_opt(v: Option<&Json>, what: &str) -> Result<bool, ApiError> {
@@ -159,21 +184,27 @@ fn stop_list(v: Option<&Json>) -> Result<Vec<String>, ApiError> {
     }
 }
 
-/// The request-level thinking switch: a boolean, `"on"`/`"off"`, or DeepSeek's API form `{"type": "enabled" | "disabled"}`.
-fn thinking_switch(v: Option<&Json>) -> Result<Option<bool>, ApiError> {
+/// The request-level thinking switch: a boolean, `"on"`/`"off"`/`"none"`, or DeepSeek's API form `{"type": "enabled" | "disabled", "budget_tokens": N}`.
+fn thinking_switch(v: Option<&Json>) -> Result<(Option<bool>, crate::request_opts::BudgetChoice), ApiError> {
+    use crate::request_opts::BudgetChoice;
     match v {
-        None | Some(Json::Null) => Ok(None),
-        Some(Json::Bool(b)) => Ok(Some(*b)),
+        None | Some(Json::Null) => Ok((None, BudgetChoice::Unset)),
+        Some(Json::Bool(b)) => Ok((Some(*b), BudgetChoice::Unset)),
         Some(Json::Str(s)) => match s.trim().to_ascii_lowercase().as_str() {
-            "on" | "true" | "enabled" | "1" => Ok(Some(true)),
-            "off" | "false" | "disabled" | "0" => Ok(Some(false)),
+            "on" | "true" | "enabled" | "1" => Ok((Some(true), BudgetChoice::Unset)),
+            "off" | "false" | "disabled" | "0" | "none" => Ok((Some(false), BudgetChoice::Unset)),
             _ => Err(ApiError::bad("'thinking' must be a boolean or {\"type\": \"enabled\" | \"disabled\"}")),
         },
-        Some(o @ Json::Object(_)) => match jx::get(o, "type").and_then(|t| t.as_str()) {
-            Some("enabled") => Ok(Some(true)),
-            Some("disabled") => Ok(Some(false)),
-            _ => Err(ApiError::bad("'thinking.type' must be \"enabled\" or \"disabled\"")),
-        },
+        Some(o @ Json::Object(_)) => {
+            let bc = budget_choice_json(jx::get(o, "budget_tokens"), "thinking.budget_tokens", true)?;
+            let sw = match jx::get(o, "type").and_then(|t| t.as_str()).map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+                Some("enabled" | "on" | "true") => Some(true),
+                Some("disabled" | "off" | "none" | "false") => Some(false),
+                None if !matches!(bc, BudgetChoice::Unset) => Some(true),
+                _ => return Err(ApiError::bad("'thinking.type' must be \"enabled\" or \"disabled\"")),
+            };
+            Ok((sw, bc))
+        }
         Some(_) => Err(ApiError::bad("'thinking' must be a boolean or {\"type\": \"enabled\" | \"disabled\"}")),
     }
 }
@@ -227,7 +258,13 @@ fn normalize_content_parts(parts: &mut [Json]) -> Result<(), ApiError> {
                     normalize_content_parts(inner)?;
                 }
             }
-            _ => {}
+            Some(bad) => {
+                return Err(ApiError::bad(format!(
+                    "content part type '{bad}' is not supported (text and images only)"
+                ))
+                .code("unsupported_content_part"));
+            }
+            None => {}
         }
     }
     Ok(())
@@ -344,6 +381,7 @@ pub fn prepare(body: &str, st: &ServeSettings, tok: &QwenTokenizer) -> Result<Pr
     let req = parse_json(body).map_err(|e| ApiError::bad(format!("the request body is not valid JSON (byte {}: {})", e.0, e.1)))?;
     if !matches!(req, Json::Object(_)) { return Err(ApiError::bad("the request body must be a JSON object")); }
     let g = |k: &str| jx::get(&req, k);
+    validate_n_json(g("n"))?;
     let mut messages: Vec<Json> = match g("messages") {
         Some(Json::Array(a)) if !a.is_empty() => a.clone(),
         _ => return Err(ApiError::bad("'messages' must be a non-empty list")),
@@ -351,10 +389,38 @@ pub fn prepare(body: &str, st: &ServeSettings, tok: &QwenTokenizer) -> Result<Pr
     normalize_http_messages(&mut messages)?;
     // ---- thinking, effort ----
     let kw = g("chat_template_kwargs").filter(|v| !v.is_null());
-    let req_thinking = thinking_switch(g("thinking").filter(|v| !v.is_null()).or_else(|| g("enable_thinking")))?;
+    let reasoning_obj = g("reasoning").filter(|v| !v.is_null());
+    let (nest_effort, nest_think, nest_budget): (Option<Json>, Option<bool>, crate::request_opts::BudgetChoice) = match reasoning_obj {
+        None => (None, None, crate::request_opts::BudgetChoice::Unset),
+        Some(Json::Bool(b)) => (if !b { Some(Json::Str("none".into())) } else { None }, Some(*b), crate::request_opts::BudgetChoice::Unset),
+        Some(v @ (Json::Num(_) | Json::Str(_))) => (Some(v.clone()), None, crate::request_opts::BudgetChoice::Unset),
+        Some(o @ Json::Object(_)) => {
+            let ne = jx::get(o, "effort").filter(|v| !v.is_null()).cloned();
+            let nt = match jx::get(o, "enabled").filter(|v| !v.is_null()) {
+                None => None,
+                Some(Json::Bool(b)) => Some(*b),
+                Some(_) => return Err(ApiError::bad("'reasoning.enabled' must be a boolean")),
+            };
+            let nb = budget_choice_json(jx::get(o, "max_tokens"), "reasoning.max_tokens", true)?
+                .or_else_choice(budget_choice_json(jx::get(o, "budget_tokens"), "reasoning.budget_tokens", true)?);
+            (ne, nt, nb)
+        }
+        Some(_) => return Err(ApiError::bad("'reasoning' must be an object, string, number, or boolean")),
+    };
+    let (think_sw, think_obj_budget) = thinking_switch(g("thinking").filter(|v| !v.is_null()).or_else(|| g("enable_thinking")))?;
+    let req_thinking = think_sw.or(nest_think);
+    let top_effort = g("reasoning_effort")
+        .filter(|v| !v.is_null())
+        .or_else(|| g("thinking_effort").filter(|v| !v.is_null()));
+    let eff_ref = top_effort.or(nest_effort.as_ref());
     let resolved = resolve_thinking(&ThinkingRequest {
-        chat_template_kwargs: kw, reasoning_effort: g("reasoning_effort"), thinking: req_thinking,
-        server_effort: st.server_effort.as_ref(), server_thinking: st.server_thinking,
+        chat_template_kwargs: kw,
+        reasoning_effort: eff_ref,
+        thinking: req_thinking,
+        drop_thinking: g("drop_thinking").filter(|v| !v.is_null()),
+        preserve_thinking: g("preserve_thinking").filter(|v| !v.is_null()),
+        server_effort: st.server_effort.as_ref(),
+        server_thinking: st.server_thinking,
     }).map_err(|e| ApiError::bad(e.to_string()))?;
     let thinking_on = resolved.mode == ThinkingMode::Thinking;
     // ---- tools ----
@@ -367,8 +433,29 @@ pub fn prepare(body: &str, st: &ServeSettings, tok: &QwenTokenizer) -> Result<Pr
         messages.insert(0, jx::obj(vec![("role", jx::s("system")), ("content", jx::s(""))]));
     }
     if let Some(t) = &prepared.prompt_tools { attach_tools(&mut messages, t).map_err(|e| ApiError::bad(e.to_string()))?; }
-    // ---- response_format ----
-    let rf_raw = g("response_format");
+    let tc_action = match &choice {
+        ToolChoice::Auto => crate::request_opts::ToolChoiceAction::Auto,
+        ToolChoice::None => crate::request_opts::ToolChoiceAction::None,
+        ToolChoice::Required => crate::request_opts::ToolChoiceAction::Required,
+        ToolChoice::Named(n) => crate::request_opts::ToolChoiceAction::Named(n.clone()),
+    };
+    if let Some(line) = tc_action.force_line(prepared.prompt_tools.is_some(), st.keep_tools_when_none) {
+        if let Some(last) = messages.last_mut() {
+            let new_c = match jx::get(last, "content") {
+                Some(Json::Str(s)) if !s.is_empty() => format!("{s}\n\n{line}"),
+                _ => line,
+            };
+            jx::set(last, "content", jx::s(&new_c));
+        }
+    }
+    // ---- response_format / guided_json ----
+    let guided_wrapped = g("guided_json").filter(|v| !v.is_null()).map(|gj| {
+        jx::obj(vec![
+            ("type", jx::s("json_schema")),
+            ("json_schema", jx::obj(vec![("name", jx::s("guided_json")), ("schema", gj.clone())])),
+        ])
+    });
+    let rf_raw = g("response_format").filter(|v| !v.is_null()).or(guided_wrapped.as_ref());
     let rf = response_format(rf_raw)?;
     let json_channel = rf.is_some();
     if let Some(rf) = &rf {
@@ -393,9 +480,12 @@ pub fn prepare(body: &str, st: &ServeSettings, tok: &QwenTokenizer) -> Result<Pr
     // ---- the prompt ----
     let mut opts = EncodeOptions::new(resolved.mode);
     opts.reasoning_effort = resolved.effort.clone();
+    opts.drop_thinking = resolved.drop_thinking;
     let enc = encode_messages(&messages, &opts).map_err(|e| ApiError::bad(e.to_string()))?;
-    let raw_ids = tok.encode(&enc.prompt, false).map_err(|e| ApiError::bad(format!("tokenizer: {e:#}")))?;
-    let (prompt_ids, vl_types, vl_images, image_spans) = if enc.images.is_empty() {
+    let raw_ids = tok
+        .encode_with_special_spans(&enc.prompt, &enc.special_spans)
+        .map_err(|e| ApiError::bad(format!("tokenizer: {e:#}")))?;
+    let (mut prompt_ids, vl_types, vl_images, image_spans) = if enc.images.is_empty() {
         (raw_ids, Vec::new(), Vec::new(), Vec::new())
     } else {
         let Some(vis) = st.vision.as_ref().filter(|_| st.vision_on) else {
@@ -404,6 +494,15 @@ pub fn prepare(body: &str, st: &ServeSettings, tok: &QwenTokenizer) -> Result<Pr
         let vlp = crate::dsv41::vision::preproc::prepare_vl_inputs(&raw_ids, &enc.images, st.image_token_id, vis, st.max_images)?;
         (vlp.prompt_ids, vlp.token_types, vlp.images, vlp.spans)
     };
+    let trunc = match g("truncate_prompt_tokens") {
+        None | Some(Json::Null) => None,
+        Some(v) => match uint(Some(v), "truncate_prompt_tokens")? {
+            Some(n @ 1..) => Some(n as usize),
+            _ => return Err(ApiError::bad("'truncate_prompt_tokens' must be an integer >= 1")),
+        },
+    };
+    crate::request_opts::apply_truncate_prompt_tokens(&mut prompt_ids, trunc, !image_spans.is_empty())
+        .map_err(ApiError::bad)?;
     if prompt_ids.is_empty() { return Err(ApiError::bad("the prompt is empty")); }
     if prompt_ids.len() + 1 > st.max_seq_len {
         return Err(ApiError::bad(format!("this model's context is {} tokens; the prompt has {} (no room to generate). Shorten the messages or start the server with a larger --max-seq-len",
@@ -411,10 +510,9 @@ pub fn prepare(body: &str, st: &ServeSettings, tok: &QwenTokenizer) -> Result<Pr
     }
     // ---- budget ----
     let room = st.max_seq_len - prompt_ids.len();
-    let asked = uint_or_minus_one(g("max_completion_tokens"), "max_completion_tokens")?
-        .or(uint_or_minus_one(g("max_tokens"), "max_tokens")?)
-        .map(|n| n as usize).or(st.default_max_tokens).unwrap_or(usize::MAX);
-    if asked == 0 { return Err(ApiError::bad("'max_tokens' must be at least 1")); }
+    let mct = budget_choice_json(g("max_completion_tokens"), "max_completion_tokens", false)?;
+    let mt = budget_choice_json(g("max_tokens"), "max_tokens", false)?;
+    let asked = mct.or_else_choice(mt).resolve(st.default_max_tokens).unwrap_or(usize::MAX);
     let max_new = asked.min(room);
     let min_tokens = min_tokens_opt(g("min_tokens"))?;
     let ignore_eos = bool_opt(g("ignore_eos"), "ignore_eos")?;
@@ -426,12 +524,43 @@ pub fn prepare(body: &str, st: &ServeSettings, tok: &QwenTokenizer) -> Result<Pr
         Some(o @ Json::Object(_)) => jx::get(o, "include_usage").and_then(|v| v.as_bool()).unwrap_or(st.include_usage_default),
         _ => st.include_usage_default,
     };
-    let think_budget = if thinking_on { thinking_token_budget(uint_or_minus_one(g("thinking_token_budget"), "thinking_token_budget")?, st.server_think_budget) } else { None };
+    let tb_choice = budget_choice_json(g("thinking_token_budget"), "thinking_token_budget", true)?
+        .or_else_choice(budget_choice_json(g("think_budget"), "think_budget", true)?)
+        .or_else_choice(nest_budget)
+        .or_else_choice(think_obj_budget);
+    let api_think_budget = if thinking_on {
+        match tb_choice {
+            crate::request_opts::BudgetChoice::Unlimited => None,
+            crate::request_opts::BudgetChoice::Cap(n) => thinking_token_budget(Some(n as u64), st.server_think_budget),
+            crate::request_opts::BudgetChoice::Unset => thinking_token_budget(None, st.server_think_budget),
+        }
+    } else {
+        None
+    };
+    let think_budget = crate::think_budget::resolve_request_budget_u64(
+        max_new,
+        api_think_budget,
+        thinking_on,
+    );
     let max_calls = match g("parallel_tool_calls") { Some(Json::Bool(false)) => Some(1), _ => None };
     let mut parse = ParseOptions::new(thinking_on);
     parse.max_calls = max_calls;
     parse.json_channel = json_channel;
-    let wants_logprobs = matches!(g("logprobs"), Some(Json::Bool(true))) || g("top_logprobs").map_or(false, |v| !v.is_null());
+    let mut lp_map = serde_json::Map::new();
+    if let Some(lv) = g("logprobs") {
+        if let Ok(sv) = serde_json::from_str::<serde_json::Value>(&crate::dsv41::chat::pyjson::to_json(lv)) {
+            lp_map.insert("logprobs".into(), sv);
+        }
+    }
+    if let Some(tv) = g("top_logprobs") {
+        if let Ok(sv) = serde_json::from_str::<serde_json::Value>(&crate::dsv41::chat::pyjson::to_json(tv)) {
+            lp_map.insert("top_logprobs".into(), sv);
+        }
+    }
+    let lp_req = crate::request_opts::parse_chat_logprobs(&serde_json::Value::Object(lp_map))
+        .map_err(ApiError::bad)?;
+    let wants_logprobs = lp_req.is_some();
+    let logprobs = crate::request_opts::gate_logprobs_with_scrub(lp_req);
     let effort_desc = resolved.effort.as_ref().map_or("default".to_string(), |e| crate::dsv41::chat::pyjson::to_json(e));
     // ---- opt-in hardening / tracing (the shared flags: --scrub-tool-secrets, --tool-trace) ----
     let scrub_msgs = (crate::tool_scrub::Mode::from_opt() != crate::tool_scrub::Mode::Off).then(|| scrub_messages(g("messages")));
@@ -447,7 +576,8 @@ pub fn prepare(body: &str, st: &ServeSettings, tok: &QwenTokenizer) -> Result<Pr
         model: g("model").and_then(|m| m.as_str()).unwrap_or(&st.model_name).to_string(),
         prompt_ids, prompt_text: enc.prompt, max_new, min_tokens, ignore_eos, sampling, seed, seeded,
         stop_strings: stop_list(g("stop"))?, stream, include_usage, thinking: thinking_on, think_budget,
-        tools_offered: prepared.catalogue.is_some(), catalogue: prepared.catalogue, parse, wants_logprobs,
+        tools_offered: prepared.catalogue.is_some(), catalogue: prepared.catalogue, parse, wants_logprobs, logprobs,
+        return_tokens_as_token_ids: false,
         schema_enforced: req_schema.enforced(),
         unenforced_format: req_schema.is_unenforced(),
         schema: req_schema.mask,
@@ -469,12 +599,26 @@ fn read_sampling(req: &Json, st: &ServeSettings, prompt_ids: &[u32]) -> Result<(
     if !(0.0..=1.0).contains(&min_p) {
         return Err(ApiError::bad("'min_p' must be in [0, 1]"));
     }
-    let top_k = match num(g("top_k"), "top_k")? { None => d.top_k, Some(x) if x <= 0.0 => 0, Some(x) => x as usize };
+    let top_k = match num(g("top_k"), "top_k")? {
+        None => d.top_k,
+        Some(x) if x == -1.0 || x == 0.0 => 0,
+        Some(x) if x > 0.0 && x.fract() == 0.0 && x < 1.8e19 => x as usize,
+        Some(_) => return Err(ApiError::bad("'top_k' must be an integer (>= 0 or -1 to disable)")),
+    };
+    let presence_penalty = num(g("presence_penalty"), "presence_penalty")?.map_or(d.presence_penalty, |x| x as f32);
+    let frequency_penalty = num(g("frequency_penalty"), "frequency_penalty")?.map_or(d.frequency_penalty, |x| x as f32);
+    let repetition_penalty = num(g("repetition_penalty"), "repetition_penalty")?.map_or(d.repetition_penalty, |x| x as f32);
+    if !(repetition_penalty > 0.0) {
+        return Err(ApiError::bad("'repetition_penalty' must be > 0"));
+    }
+    if !(-2.0..=2.0).contains(&presence_penalty) || !(-2.0..=2.0).contains(&frequency_penalty) {
+        return Err(ApiError::bad("'presence_penalty' and 'frequency_penalty' must be in [-2, 2]"));
+    }
     let sampling = Sampling {
         temperature, top_p, top_k, min_p,
-        presence_penalty: num(g("presence_penalty"), "presence_penalty")?.map_or(d.presence_penalty, |x| x as f32),
-        frequency_penalty: num(g("frequency_penalty"), "frequency_penalty")?.map_or(d.frequency_penalty, |x| x as f32),
-        repetition_penalty: num(g("repetition_penalty"), "repetition_penalty")?.map_or(d.repetition_penalty, |x| x as f32),
+        presence_penalty,
+        frequency_penalty,
+        repetition_penalty,
     };
     let (seed, seeded) = match seed_uint(g("seed"))? {
         Some(s) => (s, true),
@@ -490,7 +634,8 @@ pub fn prepare_completion(body: &str, st: &ServeSettings, tok: &QwenTokenizer) -
     let req = parse_json(body).map_err(|e| ApiError::bad(format!("the request body is not valid JSON (byte {}: {})", e.0, e.1)))?;
     if !matches!(req, Json::Object(_)) { return Err(ApiError::bad("the request body must be a JSON object")); }
     let g = |k: &str| jx::get(&req, k);
-    let (prompt_ids, text) = match g("prompt") {
+    validate_n_json(g("n"))?;
+    let (mut prompt_ids, mut text) = match g("prompt") {
         Some(Json::Str(s)) => (tokenize_text(tok, s)?, Some(s.clone())),
         Some(Json::Array(a)) if a.len() == 1 && matches!(a[0], Json::Str(_)) => {
             let s = a[0].as_str().unwrap_or_default().to_string();
@@ -506,6 +651,18 @@ pub fn prepare_completion(body: &str, st: &ServeSettings, tok: &QwenTokenizer) -
         }
         _ => return Err(ApiError::bad("'prompt' must be a string or a list of token ids")),
     };
+    let trunc = match g("truncate_prompt_tokens") {
+        None | Some(Json::Null) => None,
+        Some(v) => match uint(Some(v), "truncate_prompt_tokens")? {
+            Some(n @ 1..) => Some(n as usize),
+            _ => return Err(ApiError::bad("'truncate_prompt_tokens' must be an integer >= 1")),
+        },
+    };
+    if crate::request_opts::apply_truncate_prompt_tokens(&mut prompt_ids, trunc, false)
+        .map_err(ApiError::bad)? > 0
+    {
+        text = None;
+    }
     if prompt_ids.is_empty() { return Err(ApiError::bad("the prompt is empty")); }
     if prompt_ids.len() + 1 > st.max_seq_len {
         return Err(ApiError::bad(format!("this model's context is {} tokens; the prompt has {} (no room to generate). Shorten the prompt or start the server with a larger --max-seq-len",
@@ -524,13 +681,32 @@ pub fn prepare_completion(body: &str, st: &ServeSettings, tok: &QwenTokenizer) -
         _ => st.include_usage_default,
     };
     let echo_text = if matches!(g("echo"), Some(Json::Bool(true))) { Some(text.unwrap_or_else(|| tok.decode(&prompt_ids, false).unwrap_or_default())) } else { None };
-    let wants_logprobs = match g("logprobs") { Some(Json::Bool(true)) => true, Some(v @ Json::Num(_)) => uint(Some(v), "logprobs")?.map_or(false, |n| n > 0), _ => false };
+    let mut lp_map = serde_json::Map::new();
+    if let Some(lv) = g("logprobs") {
+        if let Ok(sv) = serde_json::from_str::<serde_json::Value>(&crate::dsv41::chat::pyjson::to_json(lv)) {
+            lp_map.insert("logprobs".into(), sv);
+        }
+    }
+    if let Some(rv) = g("return_tokens_as_token_ids") {
+        if let Ok(sv) = serde_json::from_str::<serde_json::Value>(&crate::dsv41::chat::pyjson::to_json(rv)) {
+            lp_map.insert("return_tokens_as_token_ids".into(), sv);
+        }
+    }
+    let lp_val = serde_json::Value::Object(lp_map);
+    let lp_req = crate::request_opts::parse_completion_logprobs(&lp_val)
+        .map_err(ApiError::bad)?;
+    let return_tokens_as_token_ids = crate::request_opts::parse_return_tokens_as_token_ids(&lp_val)
+        .map_err(ApiError::bad)?;
+    let wants_logprobs = lp_req.is_some();
+    let logprobs = crate::request_opts::gate_logprobs_with_scrub(lp_req);
     // no catalogue, no thinking: the parser reads the bytes as plain text (a literal DSML block stays visible, never a call)
     Ok(Prepared {
         model: g("model").and_then(|m| m.as_str()).unwrap_or(&st.model_name).to_string(),
         prompt_ids, prompt_text: String::new(), max_new, min_tokens, ignore_eos, sampling, seed, seeded,
-        stop_strings: stop_list(g("stop"))?, stream, include_usage, thinking: false, think_budget: None,
-        tools_offered: false, catalogue: None, parse: ParseOptions::new(false), wants_logprobs,
+        stop_strings: stop_list(g("stop"))?, stream, include_usage, thinking: false,
+        think_budget: crate::think_budget::resolve_request_budget_u64(max_new, None, true),
+        tools_offered: false, catalogue: None, parse: ParseOptions::new(false), wants_logprobs, logprobs,
+        return_tokens_as_token_ids,
         schema: None, schema_enforced: false,
         unenforced_format: false, effort_desc: "default".into(), scrub_msgs: None, trace: None, text_shape: true, echo_text,
         vl_types: Vec::new(), vl_images: Vec::new(), image_spans: Vec::new(),

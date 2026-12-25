@@ -1,6 +1,9 @@
 # Inkling-2-Small (`VeloQ1 2.00 bpw`) — step-by-step setup
 
-This guide walks through bringing up **Inkling-2-Small** using the **`VeloQ1 2.00 bpw`** hybrid pack ([`doth4580/Inkling-2-Small-VeloQ1-2.00bpw`](https://huggingface.co/doth4580/Inkling-2-Small-VeloQ1-2.00bpw), **`154 GiB`**) on **VeloEngine** over **Velo-Fabric** (dual-rail 200GbE RoCEv2 Ethernet, no NCCL, no MPI) across **TP=2, TP=3, TP=4, TP=6, and TP=8**.
+This guide walks through bringing up **Inkling-2-Small** using the **`VeloQ1 2.00 bpw`** hybrid pack ([`doth4580/Inkling-2-Small-VeloQ1-2.00bpw`](https://huggingface.co/doth4580/Inkling-2-Small-VeloQ1-2.00bpw), **`154 GiB`**) on **VeloEngine** (`velo_inference v0.9.0`) across:
+- **Multi-node GB10 Velo-Fabric (`TP=2, TP=3, TP=4, TP=6, TP=8`)** — dual-rail 200GbE RoCEv2 Ethernet, no NCCL, no MPI;
+- **Discrete RTX Blackwell PCIe (`x86_64-sm120f` PREVIEW: `TP=2` on `2× 96 GB RTX PRO 6000` @ `182–252 tok/s` Code / `432 tok/s` `c=3`)**; AND
+- **Solo `TP=1` Tiered MoE Streaming (`--expert-tier auto`)** — runs the full `154 GiB` frontier model on **a single `32 GB` RTX 5090 + Host DDR5** (`15.5 tok/s` Code w/ bundled FP8 `DSpark`, `1,097 tok/s` 4K Tideway prefill, `0.00 GB` NVMe decode reads!) or **a single `128 GB` GB10** (`32` concurrent lanes, `0` swap).
 
 - **Model pack:** **[`doth4580/Inkling-2-Small-VeloQ1-2.00bpw`](https://huggingface.co/doth4580/Inkling-2-Small-VeloQ1-2.00bpw)** — `154 GiB` (`137.39 GiB` variable-rate `TFP5 v5` routed MoE experts at `1.9988 bpw` + `13.97 GB` exact Gold BF16/F32 attention, AttnRes, SConv, router, embed, LM head & 23L vision tower + verbatim `3.2 GB` 5L/8-tap `mtp.safetensors`). Fits on as few as **2× GB10 (`TP=2`)** at `256K` context (unlocking `DP4×TP2` on an 8-box cluster) and scales cleanly to **8× GB10 (`TP=8`)** with full `FP16` KV cache and `70–81 GiB` free RAM per box.
 - **Architecture:** Unlooped **48 layers**, hidden `4608`, `48` Q heads / `8` KV heads (`GQA-6`, `head_dim 128`), `384` routed experts top-8 (`moe_inter 2304`, `SiTU-GLU(4.0, 25.0)`), vocab `201,024`, bundled **5-layer / 8-tap MTP** speculative drafter (`mtp.safetensors`), 23-layer BF16 vision tower (`hidden 1024`, `4096 → 4608` merger).
@@ -67,6 +70,31 @@ Nodes require **no model path and no other flags**. Replace the example RFC 5737
 ---
 
 ## 3. Bring up the server on the head
+
+### Solo `TP=1` & Discrete RTX Blackwell `TP=2` (`v0.9.0` Tiered MoE Streaming & BAR1 P2P)
+
+```bash
+# A. 2x 96 GB RTX PRO 6000 (TP=2, BAR1 P2P 7.5 us: 182-252 tok/s Code, 432 tok/s c=3, 244.6K prefill verified!)
+./velo_inference --node --cuda-device 1 --port 29501 --discovery-port 29481 >/tmp/velo_node1.log 2>&1 &
+sleep 2
+./velo_inference --server --head --cuda-device 0 --host 0.0.0.0 --port 9000 \
+  --tp 2 --nodes 127.0.0.1:29501 \
+  --model-dir ./Inkling-2-Small-VeloQ1-2.00bpw \
+  --kv-cache nvfp4 --kv-pool lazy --kv-pool-gb 12 \
+  --max-batch 32 --max-seq-len 262144 --max-tokens 65536 --mtp auto --prefix-cache on
+
+# B. Solo 1x 32 GB RTX 5090 + 192-256 GB Host DDR5 (`154 GiB` = 4.8x VRAM! 15.5 tok/s Code w/ DSpark, 0.00 GB NVMe decode!)
+./velo_inference --server --cuda-device 0 --host 0.0.0.0 --port 9000 \
+  --model-dir ./Inkling-2-Small-VeloQ1-2.00bpw \
+  --expert-tier auto --kv-cache nvfp4 --kv-pool lazy --kv-pool-gb 2 \
+  --max-batch 2 --max-seq-len 65536 --max-tokens 32768 --mtp on
+
+# C. Solo 1x 128 GB GB10 (`--expert-tier auto`, 32 concurrent lanes, 0 swap)
+./velo_inference --server --host 0.0.0.0 --port 9000 \
+  --model-dir ./Inkling-2-Small-VeloQ1-2.00bpw \
+  --expert-tier auto --kv-cache fp8 --kv-pool lazy --kv-pool-gb 12 \
+  --max-batch 32 --max-seq-len 65536 --max-tokens 32768 --mtp auto --thermal-guard off
+```
 
 ### TP=8 (7 nodes + head — peak speed, full FP16 KV & 320K–1M context)
 
@@ -207,4 +235,4 @@ Measured live on NVIDIA GB10 nodes over dual-rail 200GbE ConnectX-7 RoCEv2 (`Vel
 
 - **Base Model:** Thinking Machines Lab ([`thinkingmachines/Inkling-2-Small`](https://huggingface.co/thinkingmachines/Inkling-2-Small)).
 - **VeloQ1 2.00 bpw Pack:** [`doth4580/Inkling-2-Small-VeloQ1-2.00bpw`](https://huggingface.co/doth4580/Inkling-2-Small-VeloQ1-2.00bpw) (`velo_quant` RTAQ + CMPQ + JointQ Asym-TFQ5 + Gold BF16 spine/vision + bundled 5L/8-tap MTP).
-- **Companion Guides:** [INKLING_2_MINI_SETUP.md](INKLING_2_MINI_SETUP.md) (26.4B looped MoE + `DotH-DWarp-v1`), [BEST_WAYS_TO_RUN.md](BEST_WAYS_TO_RUN.md), [VELO_FABRIC.md](VELO_FABRIC.md).
+- **Companion Guides:** [INKLING_2_MINI_SETUP.md](INKLING_2_MINI_SETUP.md) (26.4B looped MoE + `DotH-DWarp-v1`), [BEST_WAYS_TO_RUN.md](BEST_WAYS_TO_RUN.md), [VELO_FABRIC.md](../../VELO_FABRIC.md).

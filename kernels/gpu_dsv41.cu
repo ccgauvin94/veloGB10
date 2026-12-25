@@ -53,6 +53,9 @@
 #if __has_include("gpu_dsv41/30_mxfp4_moe.cuh")
 #include "gpu_dsv41/30_mxfp4_moe.cuh"
 #endif
+#if __has_include("gpu_dsv41/35_tfq5_moe.cuh")
+#include "gpu_dsv41/35_tfq5_moe.cuh"
+#endif
 #if __has_include("gpu_dsv41/40_kv.cuh")
 #include "gpu_dsv41/40_kv.cuh"
 #endif

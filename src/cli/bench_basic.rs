@@ -46,6 +46,13 @@ pub(super) fn bench_accept_report(depth: usize, s: &[gb10_inference::gpu::Accept
 
 pub(crate) fn run_bench_prefill(args: &[String]) {
     let dir = parse_arg(args, "--model-dir").expect("--bench-prefill requires --model-dir");
+    if gb10_inference::muse_glimmer::serve::is_muse_pack(dir) {
+        if let Err(e) = gb10_inference::muse_glimmer::probe::bench_prefill(args) {
+            eprintln!("MUSE_BENCH_PREFILL_FAIL: {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let seq_len: usize = parse_arg(args, "--seq-len").and_then(|s| s.parse().ok()).unwrap_or(4096);
     let reps: usize = parse_arg(args, "--reps").and_then(|s| s.parse().ok()).unwrap_or(5);
     let (gpu, _) = load_model_gpu(dir, None, 1);
@@ -53,7 +60,7 @@ pub(crate) fn run_bench_prefill(args: &[String]) {
     let prompt: Vec<u32> = (0..seq_len).map(|i| ((i * 2654435761usize) % 30000 + 5) as u32).collect();
     let max_seq_len = (seq_len + 128).next_power_of_two();
     let mut pool = gb10_inference::gpu::Pool::new(gpu.dev().clone());
-    let mut state = gpu.new_batch_state(1, 1, max_seq_len);
+    let mut state = gpu.new_batch_state(1, 1, max_seq_len).expect("alloc batch state");
     let kv_stride = max_seq_len;
     // warmup
     let (_, hw0, _) = gpu.prefill_batch_ex(&mut pool, &prompt, &mut state, 0, kv_stride, 0, true, None);
@@ -78,7 +85,7 @@ pub(crate) fn run_probe_ppsplit(args: &[String]) {
     let max_seq_len = (seq_len + 128).next_power_of_two();
     let mut pool = gb10_inference::gpu::Pool::new(gpu.dev().clone());
     let state_slots = 2usize;
-    let mut state = gpu.new_batch_state(state_slots, state_slots, max_seq_len);
+    let mut state = gpu.new_batch_state(state_slots, state_slots, max_seq_len).expect("alloc batch state");
     let kv_stride = max_seq_len;
     let ok = gpu.probe_ppsplit(&mut pool, &mut state, &prompt, kv_stride, split, state_slots);
     std::process::exit(if ok { 0 } else { 1 });
@@ -255,7 +262,7 @@ pub(crate) fn run_bench_batch(args: &[String]) {
         gb10_inference::gpu::GpuModel::new(&host).expect("gpu init")
     };
     let mut pool = gb10_inference::gpu::Pool::new(gpu.dev().clone());
-    let mut state = gpu.new_batch_state(m, m, max_seq_len);
+    let mut state = gpu.new_batch_state(m, m, max_seq_len).expect("alloc batch state");
 
     let start = std::time::Instant::now();
     let (tokens, agg) = gpu.bench_batch(&mut pool, &mut state, &prompt, m, max_new, max_seq_len);
@@ -291,7 +298,7 @@ pub(crate) fn run_bench_tree(args: &[String]) {
     let mut pool = gb10_inference::gpu::Pool::new(gpu.dev().clone());
     // 1 KV lane + (2 + MAX_VERIFY) GDN state slots: slot 0 the lane, 1 the MTP snapshot, 2.. the
     // per-column tree checkpoints the parent reload reads.
-    let mut state = gpu.new_batch_state(1, 2 + gb10_inference::gpu::MAX_VERIFY, max_seq_len);
+    let mut state = gpu.new_batch_state(1, 2 + gb10_inference::gpu::MAX_VERIFY, max_seq_len).expect("alloc batch state");
     gpu.dev().synchronize().unwrap();
 
     println!("Twin-chain planted-tree byte gate: prompt={} tokens", prompt.len());
@@ -365,7 +372,7 @@ pub(crate) fn run_bench_lanes(args: &[String]) {
     let (gpu, _) = load_model_gpu(dir, None, 1);
     let mut pool = gb10_inference::gpu::Pool::new(gpu.dev().clone());
     // Slots: 0,1 the two lanes; 2,3 their post-prefill GDN snapshots. 2 KV slots.
-    let mut state = gpu.new_batch_state(2, 4, max_seq_len);
+    let mut state = gpu.new_batch_state(2, 4, max_seq_len).expect("alloc batch state");
     gpu.dev().synchronize().unwrap();
 
     // Split the prompt into two equal halves -> two lanes with DIFFERENT committed state, EQUAL length.
@@ -411,7 +418,7 @@ pub(crate) fn run_bench_lanes(args: &[String]) {
                 (0..pack).map(|i| prompt[i * per..(i + 1) * per].to_vec()).collect();
             let refs: Vec<&[u32]> = lanes.iter().map(|v| v.as_slice()).collect();
             // p lanes + p GDN snapshot slots.
-            let mut state = gpu.new_batch_state(pack, 2 * pack, max_seq_len);
+            let mut state = gpu.new_batch_state(pack, 2 * pack, max_seq_len).expect("alloc batch state");
             gpu.dev().synchronize().unwrap();
             let (cols, mism) = gpu.bench_lanes_pack(&mut pool, &mut state, &refs, max_seq_len, cap);
             pack_mism += mism;
@@ -444,7 +451,7 @@ pub(crate) fn run_bench_accept(args: &[String]) {
     let prompt = tokenizer.encode(prompt_text, true).expect("encode");
     let (gpu, _) = load_model_gpu(dir, None, 1);
     let mut pool = gb10_inference::gpu::Pool::new(gpu.dev().clone());
-    let mut state = gpu.new_batch_state(1, 2 + depth, max_seq_len);
+    let mut state = gpu.new_batch_state(1, 2 + depth, max_seq_len).expect("alloc batch state");
     gpu.dev().synchronize().unwrap();
 
     let (s, generated) = match gpu.bench_accept(&mut pool, &mut state, &prompt, max_seq_len, depth, max_new, ngram) {
@@ -696,7 +703,7 @@ pub(crate) fn run_bench_tau(args: &[String]) {
             prompt.truncate(ctx);
             let mut best_tau = 0.0f32; let mut a5 = 0.0f32; let mut m5 = 0.0f32; let mut s5 = 0.0f32;
             for _r in 0..reps {
-                let mut state = gpu.new_batch_state(n_slots, n_slots, max_seq_len);
+                let mut state = gpu.new_batch_state(n_slots, n_slots, max_seq_len).expect("alloc batch state");
                 // COUNTED tau (assert-the-signal rule): bench_mtp_steps returns the loop's verify-forward
                 // count; tau = emitted tokens / verify forwards. Never a closed-form approximation.
                 let (mt, _st, mtok, stok, acc, n_steps, _acc_k, _dr_k) =

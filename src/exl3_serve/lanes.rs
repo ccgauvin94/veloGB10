@@ -122,8 +122,12 @@ pub(super) fn think_emit(tb: Option<&mut crate::think_budget::ThinkBudget>, slot
     }
     if tb.forced > ended_before {
         crate::metrics::think_budget_forced();
-        crate::dreprintln!("[exl3-serve] thinking budget slot={slot}: the reasoning reached {} tokens (budget {}); \
+        if tb.is_unlimited_anti_spin() {
+            crate::dreprintln!("[exl3-serve] anti-spin slot={slot}: closed reasoning at {} tokens", tb.forced_at.unwrap_or(0));
+        } else {
+            crate::dreprintln!("[exl3-serve] thinking budget slot={slot}: the reasoning reached {} tokens (budget {}); \
 the server emitted the end-of-thinking marker", tb.forced_at.unwrap_or(0), tb.budget());
+        }
     }
     out
 }

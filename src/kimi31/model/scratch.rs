@@ -173,15 +173,29 @@ pub struct Scratch {
 
 impl Scratch {
     pub fn alloc(dev: &Arc<CudaDevice>, cfg: &Kimi31Config, rank: &Rank, max_m: usize, max_seq_len: usize) -> Result<Self> {
+        Self::alloc_with_i_moe(dev, cfg, rank, max_m, max_seq_len, None)
+    }
+
+    pub fn alloc_with_i_moe(
+        dev: &Arc<CudaDevice>,
+        cfg: &Kimi31Config,
+        rank: &Rank,
+        max_m: usize,
+        max_seq_len: usize,
+        i_moe_override: Option<usize>,
+    ) -> Result<Self> {
         let h = cfg.hidden_size;
         let h_loc = rank.local_heads();
         let d_lat = cfg.routed_expert_hidden_size;
-        // W1: TP-sharded TFQ5 only materializes `moe_inter_local = 3072/W` intermediate channels (8x smaller scratch!).
-        let i_moe = if cfg.pack_format.is_tfq5() {
-            rank.moe_inter_local()
-        } else {
-            cfg.moe_intermediate_size
-        };
+        // W1: TP-sharded TFQ5 only materializes `moe_inter_local = 3072/W` intermediate channels (8x smaller scratch!),
+        // while EP-tiered TFQ5 materializes full `moe_intermediate_size` across local `[e0, e1)`.
+        let i_moe = i_moe_override.unwrap_or_else(|| {
+            if cfg.pack_format.is_tfq5() {
+                rank.moe_inter_local()
+            } else {
+                cfg.moe_intermediate_size
+            }
+        });
         let topk = cfg.num_experts_per_token;
         let mlp_max = rank.dense_local().max(rank.shared_local());
         let shared_loc = rank.shared_local();

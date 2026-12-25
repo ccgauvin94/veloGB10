@@ -807,7 +807,7 @@ mod tests {
                 prev_commit_m: 1,
                 hist_bump: vec![42],
             },
-            ErgoTpOp::PrefixSave { lane_id: 0, block_hash: 0xdead_beef, seq_len: 128 },
+            ErgoTpOp::PrefixSave { lane_id: 0, block_hash: 0xdead_beef, seq_len: 128, parent_hash: Some(0x1234_5678) },
             ErgoTpOp::PrefixRestore { lane_id: 0, block_hash: 0xdead_beef },
             ErgoTpOp::PrefixClear,
             ErgoTpOp::IdleNop,
@@ -1632,11 +1632,12 @@ mod tests {
         let rk = ErgoRank::new(0, 1, &cfg, ErgoMoeLayout::InnerTp).unwrap();
         let _ = crate::ergo::stage_cache::set_mode("off");
 
-        // 2. Test across all 3 KV dtypes (BF12, BF16, FP8) AND both TFQ5 wide prefill modes (FP16 & FP8)!
+        // 2. Test across all 4 KV dtypes (BF16, BF12, FP8, NVFP4) AND both TFQ5 wide prefill modes (FP16 & FP8)!
         for &(kv_dt, pf_mode) in &[
-            (ErgoKvDtype::Bf16, ErgoTfq5Prefill::Fp16),
-            (ErgoKvDtype::Bf12, ErgoTfq5Prefill::Fp8),
-            (ErgoKvDtype::Fp8,  ErgoTfq5Prefill::Fp8),
+            (ErgoKvDtype::Bf16,  ErgoTfq5Prefill::Fp16),
+            (ErgoKvDtype::Bf12,  ErgoTfq5Prefill::Fp8),
+            (ErgoKvDtype::Fp8,   ErgoTfq5Prefill::Fp8),
+            (ErgoKvDtype::Nvfp4, ErgoTfq5Prefill::Fp16),
         ] {
             let mut opts = ErgoOptions::default();
             opts.dense_dtype = ErgoDenseDtype::Bf16;
@@ -1664,10 +1665,12 @@ mod tests {
                 "[gpu-gate] kv={:?} pf={:?} root M=1 vs CPU FP32: max_abs={:.4} cos={:.6} top1={} top5={}/5",
                 kv_dt, pf_mode, e_r, cos_r, t1_r, t5_r
             );
-            if pf_mode == ErgoTfq5Prefill::Fp16 {
+            if kv_dt == ErgoKvDtype::Nvfp4 {
+                assert!(cos_r > 0.960, "TFQ5+KV_Nvfp4 root vs CPU FP32 failed: cos={cos_r}");
+            } else if pf_mode == ErgoTfq5Prefill::Fp16 {
                 assert!(cos_r > 0.9999 && t1_r && t5_r == 5, "TFQ5 FP16 root vs CPU FP32 failed: cos={cos_r} t1={t1_r}");
             } else if kv_dt == ErgoKvDtype::Fp8 {
-                assert!(cos_r > 0.980, "TFQ5 FP8+KV_FP8 root vs CPU FP32 failed: cos={cos_r}");
+                assert!(cos_r > 0.980, "TFQ5 FP8+KV_Fp8 root vs CPU FP32 failed: cos={cos_r}");
             } else {
                 assert!(cos_r > 0.997 && t5_r >= 4, "TFQ5 FP8 root vs CPU FP32 failed: cos={cos_r} t5={t5_r}");
             }
@@ -1714,15 +1717,19 @@ mod tests {
                 kv_dt, inv_e, inv_cos, cos_a1, t1_a1, cos_b1, t1_b1, cos_b2, t1_b2
             );
             assert!(inv_e < 1e-4 && inv_t1, "M=1 vs M=16 root invariance failed: {inv_e}");
-            if pf_mode == ErgoTfq5Prefill::Fp16 {
+            if kv_dt == ErgoKvDtype::Nvfp4 {
+                assert!(cos_a1 > 0.92, "Branch A row 1 Nvfp4 parity failed: cos={cos_a1}");
+                assert!(cos_b1 > 0.92, "Branch B row 9 Nvfp4 parity failed: cos={cos_b1}");
+                assert!(cos_b2 > 0.92, "Branch B row 10 Nvfp4 parity failed: cos={cos_b2}");
+            } else if pf_mode == ErgoTfq5Prefill::Fp16 {
                 assert!(cos_a1 > 0.9999 && t1_a1, "Branch A row 1 parity failed: cos={cos_a1}");
                 assert!(cos_b1 > 0.9999 && t1_b1, "Branch B row 9 parity failed: cos={cos_b1}");
                 assert!(cos_b2 > 0.9999 && t1_b2, "Branch B row 10 parity failed: cos={cos_b2}");
             } else {
                 let min_c = if kv_dt == ErgoKvDtype::Fp8 { 0.94 } else { 0.997 };
-                assert!(cos_a1 > min_c, "Branch A row 1 FP8 parity failed: cos={cos_a1}");
-                assert!(cos_b1 > min_c, "Branch B row 9 FP8 parity failed: cos={cos_b1}");
-                assert!(cos_b2 > min_c, "Branch B row 10 FP8 parity failed: cos={cos_b2}");
+                assert!(cos_a1 > min_c, "Branch A row 1 {kv_dt:?} parity failed: cos={cos_a1}");
+                assert!(cos_b1 > min_c, "Branch B row 9 {kv_dt:?} parity failed: cos={cos_b1}");
+                assert!(cos_b2 > min_c, "Branch B row 10 {kv_dt:?} parity failed: cos={cos_b2}");
             }
 
             // Test Branch-B KV relocation (`b_start=9`, `count=2`: relocates slots 12,13 -> 4,5)
@@ -1862,19 +1869,27 @@ mod tests {
                 assert!(tot_g <= opts.tree_budget, "greedy SpecTr exceeded tree_budget: {tot_g} > {}", opts.tree_budget);
             }
 
-            // 4. Verify wide prefill on 32 tokens matches CPU FP32 oracle!
+            // 4. Verify wide prefill on 32 tokens matches CPU FP32 oracle AND matches token-by-token decode!
             let long_p: Vec<u32> = (0..32u32).map(|i| 5 + (i * 17) % 200).collect();
             let (_, cpu_long) = cpu.forward_sequence(&long_p, &[]).unwrap();
             let long_i32: Vec<i32> = long_p[..31].iter().map(|&t| t as i32).collect();
             eng.forward_prefill_chunk(&long_i32, 0, 0).unwrap();
             let _ = eng.forward_decode(&[long_p[31] as i32], &[31], &[0], false, 0.0).unwrap();
             let gpu_long = eng.gather_full_logits_row(0).unwrap();
+            for (pos_i, &tok) in long_p.iter().enumerate() {
+                let _ = eng.forward_decode(&[tok as i32], &[pos_i as i32], &[1], false, 0.0).unwrap();
+            }
+            let gpu_seq = eng.gather_full_logits_row(0).unwrap();
+            let (pe, pcos, pt1, _) = crate::ergo::cli::logit_parity_stats(&gpu_seq, &gpu_long);
+            let (_, scos, st1, _) = crate::ergo::cli::logit_parity_stats(&cpu_long[31].logits, &gpu_seq);
             let (le, lcos, lt1, lt5) = crate::ergo::cli::logit_parity_stats(&cpu_long[31].logits, &gpu_long);
             eprintln!(
-                "[gpu-gate] kv={:?} pf={:?} 32-tok wide prefill vs CPU FP32: max_abs={:.4} cos={:.6} top1={} top5={}/5",
-                kv_dt, pf_mode, le, lcos, lt1, lt5
+                "[gpu-gate] kv={:?} pf={:?} 32-tok wide prefill vs CPU FP32: max_abs={:.4} cos={:.6} top1={} top5={}/5 | seq_vs_cpu: cos={:.6}(t1={}) | pf_vs_seq: max_abs={:.4} cos={:.6} top1={}",
+                kv_dt, pf_mode, le, lcos, lt1, lt5, scos, st1, pe, pcos, pt1
             );
-            if pf_mode == ErgoTfq5Prefill::Fp16 {
+            if kv_dt == ErgoKvDtype::Nvfp4 {
+                assert!(pcos > 0.999 && lcos > 0.85, "TFQ5 FP16+KV_Nvfp4 32-tok wide prefill failed: cos={lcos} pf_vs_seq={pcos}");
+            } else if pf_mode == ErgoTfq5Prefill::Fp16 {
                 assert!(lcos > 0.9999 && lt1, "TFQ5 FP16 32-tok wide prefill parity failed: cos={lcos} top1={lt1}");
             } else if kv_dt == ErgoKvDtype::Fp8 {
                 assert!(lcos > 0.95, "TFQ5 FP8+KV_FP8 32-tok wide prefill parity failed: cos={lcos}");
@@ -1927,7 +1942,7 @@ mod tests {
             let ErgoFfnDev::Moe { gate_t, router_bias, experts, expert_norm, .. } = &layer.ffn else { panic!() };
             let ErgoMoeWeightsDev::Tfq5 {
                 up_w, down_w, up_scales, down_scales, up_su, up_sv, down_su, down_sv,
-                up_w_stride, dn_w_stride, up_rate_x2, down_rate_x2, moe_ns,
+                up_w_stride, dn_w_stride, up_rate_x2, down_rate_x2, moe_ns, ..
             } = experts else { panic!() };
             let tables = model.tfq5_tables.as_ref().unwrap();
 
@@ -1973,14 +1988,14 @@ mod tests {
             let up_args = ErgoTfq5UpArgs {
                 up_w: dp(up_w), up_scales: dp(up_scales), up_sv: dp(up_sv), down_su: dp(down_su),
                 lut_fp16: dp(&tables.lut_fp16), x_rot: x_rot_ptr, x_scale: x_scale_ptr, plan: dp(&s.mx_plan_g),
-                act_rot: dp(&s.moe_hq), act_scale: dp(&s.moe_hs), up_w_stride: *up_w_stride,
+                act_rot: dp(&s.moe_hq), act_scale: dp(&s.moe_hs), up_w_stride: *up_w_stride, up_word_offs: 0,
                 top_k: top_k as i32, hidden: h as i32, moe_ns: *moe_ns as i32, rate_x2: *up_rate_x2 as i32,
             };
             k.launch("ergo_tfq5_up_g1", (max_dist, up_nbr as u32, 1), (256, 1, 1), 0, KArgs::new().v(up_args)).unwrap();
             let dn_args = ErgoTfq5DownArgs {
                 down_w: dp(down_w), down_scales: dp(down_scales), down_sv: dp(down_sv),
                 lut_fp16: dp(&tables.lut_fp16), act_rot: dp(&s.moe_hq), act_scale: dp(&s.moe_hs),
-                plan: dp(&s.mx_plan_g), route_out: dp(&s.route_out_f32), dn_w_stride: *dn_w_stride,
+                plan: dp(&s.mx_plan_g), route_out: dp(&s.route_out_f32), dn_w_stride: *dn_w_stride, dn_word_offs: 0,
                 top_k: top_k as i32, hidden: h as i32, moe_ns: *moe_ns as i32, rate_x2: *down_rate_x2 as i32,
             };
             k.launch("ergo_tfq5_down_g1", (max_dist, dn_nbr as u32, 1), (256, 1, 1), 0, KArgs::new().v(dn_args)).unwrap();
@@ -2322,13 +2337,13 @@ mod tests {
                 up_w: dp(&up_w), up_scales: dp(&up_sc), up_sv: dp(&up_sv),
                 down_su: dp(&dn_su), lut_fp16: dp(&lut), x_rot: dp(&x_rot), x_scale: dp(&route_out),
                 plan: dp(&plan_buf), act_rot: dp(&act_rot), act_scale: dp(&act_sc),
-                up_w_stride: up_stride as u64, top_k: 8, hidden: h as i32, moe_ns: moe_ns as i32,
+                up_w_stride: up_stride as u64, up_word_offs: 0, top_k: 8, hidden: h as i32, moe_ns: moe_ns as i32,
                 rate_x2: rate_x2 as i32,
             };
             let dn_args = ErgoTfq5DownArgs {
                 down_w: dp(&dn_w), down_scales: dp(&dn_sc), down_sv: dp(&dn_sv),
                 lut_fp16: dp(&lut), act_rot: dp(&act_rot), act_scale: dp(&act_sc),
-                plan: dp(&plan_buf), route_out: dp(&route_out), dn_w_stride: dn_stride as u64,
+                plan: dp(&plan_buf), route_out: dp(&route_out), dn_w_stride: dn_stride as u64, dn_word_offs: 0,
                 top_k: 8, hidden: h as i32, moe_ns: moe_ns as i32, rate_x2: rate_x2 as i32,
             };
             let t_prep = time_ms(k, 30, || {
@@ -2979,5 +2994,327 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&ddir);
+    }
+
+    #[test]
+    fn ergo_apply_schema_mask_and_all_masked_vp_extract_gpu() {
+        let Ok(dev) = cudarc::driver::CudaDevice::new(0) else { return; };
+        let k = crate::ergo::gpu::ErgoKernels::global(&dev).unwrap();
+        use cudarc::driver::DevicePtr;
+
+        let rows = 2usize;
+        let vn = 64usize;
+        let ld = 64usize;
+        let v0 = 32usize;
+        let nw = 4usize;
+
+        let logits_init: Vec<f32> = (0..rows * ld).map(|i| (i % 13) as f32 * 0.3 + 0.5).collect();
+        let d_logits = dev.htod_copy(logits_init.clone()).unwrap();
+        let mut words = vec![0u32; rows * nw];
+        words[0 * nw + (37 >> 5)] |= 1u32 << (37 & 31);
+        words[0 * nw + (42 >> 5)] |= 1u32 << (42 & 31);
+        words[1 * nw + (3 >> 5)] |= 1u32 << (3 & 31); // outside [32..96) -> all -inf
+        let flags = vec![1i32, 1i32];
+        let d_words = dev.htod_copy(words).unwrap();
+        let d_flags = dev.htod_copy(flags).unwrap();
+
+        let mut ka = crate::ergo::gpu::KArgs::new();
+        ka.v(*d_logits.device_ptr())
+            .v(*d_words.device_ptr())
+            .v(*d_flags.device_ptr())
+            .v(rows as i32).v(ld as i32).v(v0 as i32).v(vn as i32).v(nw as i32);
+        k.launch("ergo_apply_schema_mask", (1, rows as u32, 1), (256, 1, 1), 0, &mut ka).unwrap();
+
+        let k_loc = 8usize;
+        let stride = 6 + 2 * k_loc;
+        let d_out = dev.alloc_zeros::<f32>(rows * stride).unwrap();
+        let mut eka = crate::ergo::gpu::KArgs::new();
+        eka.v(*d_logits.device_ptr())
+            .v(*d_out.device_ptr())
+            .v(rows as i32).v(ld as i32).v(v0 as i32).v(vn as i32).v(1.0f32).v(k_loc as i32)
+            .v(0u64).v(0u64).v(0u64).v(0i32).v(1.0f32).v(0.0f32).v(0.0f32).v(0u64)
+            .v(0u64).v(0u64).v(0u64).v(0u64);
+        k.launch("ergo_vp_top_s_extract_batch", (rows as u32, 1, 1), (256, 1, 1), 0, &mut eka).unwrap();
+        k.sync().unwrap();
+
+        let got = dev.dtoh_sync_copy(&d_logits).unwrap();
+        for c in 0..vn {
+            let gid = v0 + c;
+            if gid == 37 || gid == 42 {
+                assert_eq!(got[c], logits_init[c], "allowed token {gid} mutated");
+            } else {
+                assert!(got[c].is_infinite() && got[c].is_sign_negative(), "row0 disallowed {gid} not -inf");
+            }
+            assert!(got[ld + c].is_infinite() && got[ld + c].is_sign_negative(), "row1 disallowed {gid} not -inf");
+        }
+        let pack = dev.dtoh_sync_copy(&d_out).unwrap();
+        assert_eq!(pack[5].to_bits(), 2, "row0 should extract exactly 2 allowed tokens");
+        assert!(pack[stride + 0].is_infinite() && pack[stride + 0].is_sign_negative(), "row1 max_v must be -inf");
+        assert_eq!(pack[stride + 5].to_bits(), 0, "row1 all-masked shard must extract 0 tokens (no OOB)");
+    }
+
+    #[test]
+    fn ergo_nvfp4_kv_write_tc_dec_and_prefill_parity() {
+        use cudarc::driver::{CudaDevice, DevicePtr};
+        use half::bf16;
+        let Ok(dev) = CudaDevice::new(0) else { return; };
+        let k = crate::ergo::gpu::ErgoKernels::global(&dev).unwrap();
+
+        // Also check CLI parsing bridge + estimate_bytes 3.556x ratio vs BF16.
+        let opts = crate::ergo::config::ErgoOptions::from_args(&[
+            "--kv-cache".to_string(),
+            "nvfp4".to_string(),
+        ]).unwrap();
+        assert_eq!(opts.kv_dtype, ErgoKvDtype::Nvfp4);
+        let cfg = ErgoConfig::full_1t();
+        let rk = ErgoRank::new(0, 8, &cfg, ErgoMoeLayout::InnerTp).unwrap();
+        let b_bf16 = ErgoKvPool::estimate_bytes(&cfg, &rk, ErgoKvDtype::Bf16, 1, 65_536);
+        let b_nv4 = ErgoKvPool::estimate_bytes(&cfg, &rk, ErgoKvDtype::Nvfp4, 1, 65_536);
+        let ratio = (b_bf16 as f64) / (b_nv4 as f64);
+        assert!((ratio - (256.0 / 72.0)).abs() < 1e-6, "expected 3.5556x NVFP4 KV ratio, got {ratio}");
+
+        let mut st = 0xE260_F444_CAFE_1234u64;
+        let mut rf = |s: f32| -> f32 {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((st >> 40) as f32) / ((1u32 << 24) as f32);
+            (u * 2.0 - 1.0) * s
+        };
+        let cos_sim = |a: &[f32], b: &[f32]| -> f64 {
+            let (mut d, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                d += (x as f64) * (y as f64);
+                na += (x as f64) * (x as f64);
+                nb += (y as f64) * (y as f64);
+            }
+            d / (na.sqrt() * nb.sqrt()).max(1e-12)
+        };
+
+        let (nq, nkv, hd, rows, kv_cap) = (16usize, 2usize, 128usize, 48usize, 64usize);
+        let total_h = nq + 2 * nkv;
+        let qkv: Vec<f32> = (0..rows * total_h * hd).map(|_| rf(0.8)).collect();
+        let q_norm: Vec<f32> = (0..hd).map(|i| 0.8 + 0.4 * ((i % 7) as f32 / 6.0)).collect();
+        let k_norm: Vec<f32> = (0..hd).map(|i| 0.8 + 0.4 * ((i % 5) as f32 / 4.0)).collect();
+        let inv_freq: Vec<f32> = (0..64).map(|i| 1_000_000.0f32.powf(-(2.0 * i as f32) / 128.0)).collect();
+        let row_pos: Vec<i32> = (0..rows as i32).collect();
+        let row_lane = vec![0i32; rows];
+        let q_to_kvh: Vec<i32> = (0..nq as i32).map(|h| h / 8).collect();
+        let scale = (hd as f32).powf(-0.5);
+
+        let d_qkv = dev.htod_copy(qkv).unwrap();
+        let d_qn = dev.htod_copy(q_norm).unwrap();
+        let d_kn = dev.htod_copy(k_norm).unwrap();
+        let d_inv = dev.htod_copy(inv_freq).unwrap();
+        let d_pos = dev.htod_copy(row_pos).unwrap();
+        let d_lane = dev.htod_copy(row_lane).unwrap();
+        let d_q2k = dev.htod_copy(q_to_kvh).unwrap();
+        let d_q = dev.alloc_zeros::<f32>(rows * nq * hd).unwrap();
+        let d_k_bf16 = dev.alloc_zeros::<u16>(kv_cap * nkv * hd).unwrap();
+        let d_v_bf16 = dev.alloc_zeros::<u16>(kv_cap * nkv * hd).unwrap();
+        let d_k_nv4 = dev.alloc_zeros::<u8>(kv_cap * nkv * 72).unwrap();
+        let d_v_nv4 = dev.alloc_zeros::<u8>(kv_cap * nkv * 72).unwrap();
+        let d_o_bf16 = dev.alloc_zeros::<u16>(rows * nq * hd).unwrap();
+        let d_o_fa2 = dev.alloc_zeros::<u16>(rows * nq * hd).unwrap();
+        let d_o_pf = dev.alloc_zeros::<u16>(rows * nq * hd).unwrap();
+        let d_o_gqa = dev.alloc_zeros::<u16>(rows * nq * hd).unwrap();
+        let d_o_dec = dev.alloc_zeros::<u16>(rows * nq * hd).unwrap();
+        let d_part_o = dev.alloc_zeros::<f32>(2 * rows * nq * hd).unwrap();
+        let d_part_lse = dev.alloc_zeros::<f32>(2 * rows * nq * 2).unwrap();
+
+        let qkv_grid = (total_h as u32, rows as u32, 1);
+        let fa2_grid = (nq as u32, rows.div_ceil(16) as u32, 1);
+
+        // Test BOTH global (lane_byte_stride=0, apply_rope=0, sw=0) and SWA slab (lane_byte_stride>0, apply_rope=1, sw=32)!
+        for &(apply_rope, sw, lane_stride) in &[(0i32, 0i32, 0u64), (1i32, 32i32, 0u64)] {
+            k.launch(
+                "ergo_qk_norm_rope_kv_bf16", qkv_grid, (64, 1, 1), 0,
+                crate::ergo::gpu::KArgs::new()
+                    .v(*d_qkv.device_ptr()).v(*d_qn.device_ptr()).v(*d_kn.device_ptr()).v(*d_inv.device_ptr())
+                    .v(*d_pos.device_ptr()).v(*d_lane.device_ptr()).v(*d_q.device_ptr())
+                    .v(*d_k_bf16.device_ptr()).v(*d_v_bf16.device_ptr())
+                    .v(rows as i32).v(nq as i32).v(nkv as i32).v(kv_cap as i32)
+                    .v(sw).v(apply_rope).v(1e-12f32).v(lane_stride).v(0u64),
+            ).unwrap();
+            k.launch(
+                "ergo_qk_norm_rope_kv_nvfp4", qkv_grid, (64, 1, 1), 0,
+                crate::ergo::gpu::KArgs::new()
+                    .v(*d_qkv.device_ptr()).v(*d_qn.device_ptr()).v(*d_kn.device_ptr()).v(*d_inv.device_ptr())
+                    .v(*d_pos.device_ptr()).v(*d_lane.device_ptr()).v(*d_q.device_ptr())
+                    .v(*d_k_nv4.device_ptr()).v(*d_v_nv4.device_ptr())
+                    .v(rows as i32).v(nq as i32).v(nkv as i32).v(kv_cap as i32)
+                    .v(sw).v(apply_rope).v(1e-12f32).v(lane_stride).v(0u64),
+            ).unwrap();
+            // BF16 FA2 reference
+            k.launch(
+                "ergo_attn_fa2_tc_bf16", fa2_grid, (128, 1, 1), 0,
+                crate::ergo::gpu::KArgs::new()
+                    .v(*d_q.device_ptr()).v(*d_k_bf16.device_ptr()).v(0u64).v(0u64)
+                    .v(*d_v_bf16.device_ptr()).v(0u64).v(0u64)
+                    .v(*d_pos.device_ptr()).v(*d_lane.device_ptr()).v(*d_o_bf16.device_ptr())
+                    .v(rows as i32).v(nq as i32).v(nkv as i32).v(kv_cap as i32).v(sw).v(scale).v(lane_stride),
+            ).unwrap();
+            // NVFP4 FA2 TC
+            k.launch(
+                "ergo_attn_fa2_tc_nvfp4", fa2_grid, (128, 1, 1), 0,
+                crate::ergo::gpu::KArgs::new()
+                    .v(*d_q.device_ptr()).v(*d_k_nv4.device_ptr()).v(0u64).v(0u64)
+                    .v(*d_v_nv4.device_ptr()).v(0u64).v(0u64)
+                    .v(*d_pos.device_ptr()).v(*d_lane.device_ptr()).v(*d_o_fa2.device_ptr())
+                    .v(rows as i32).v(nq as i32).v(nkv as i32).v(kv_cap as i32).v(sw).v(scale).v(lane_stride),
+            ).unwrap();
+            // NVFP4 scalar prefill
+            k.launch(
+                "ergo_attn_prefill_nvfp4", (nq as u32, rows as u32, 1), (32, 1, 1), 0,
+                crate::ergo::gpu::KArgs::new()
+                    .v(*d_q.device_ptr()).v(*d_k_nv4.device_ptr()).v(*d_v_nv4.device_ptr())
+                    .v(*d_pos.device_ptr()).v(*d_lane.device_ptr()).v(*d_q2k.device_ptr()).v(*d_o_pf.device_ptr())
+                    .v(rows as i32).v(nq as i32).v(nkv as i32).v(kv_cap as i32).v(sw).v(scale).v(lane_stride),
+            ).unwrap();
+            // NVFP4 GQA8 TC split-KV (n_splits=2) + combine
+            k.launch(
+                "ergo_attn_gqa8_tc_nvfp4", (nkv as u32, rows as u32, 2), (128, 1, 1), 0,
+                crate::ergo::gpu::KArgs::new()
+                    .v(*d_q.device_ptr()).v(*d_k_nv4.device_ptr()).v(0u64).v(0u64)
+                    .v(*d_v_nv4.device_ptr()).v(0u64).v(0u64)
+                    .v(*d_pos.device_ptr()).v(*d_lane.device_ptr())
+                    .v(*d_part_o.device_ptr()).v(*d_part_lse.device_ptr()).v(0u64)
+                    .v(rows as i32).v(nq as i32).v(nkv as i32).v(kv_cap as i32).v(sw)
+                    .v(2i32).v(1i32).v(scale).v(lane_stride).v(0u64),
+            ).unwrap();
+            k.launch(
+                "ergo_attn_combine", (nq as u32, rows as u32, 1), (32, 1, 1), 0,
+                crate::ergo::gpu::KArgs::new()
+                    .v(*d_part_o.device_ptr()).v(*d_part_lse.device_ptr()).v(*d_o_gqa.device_ptr())
+                    .v(rows as i32).v(nq as i32).v(2i32),
+            ).unwrap();
+            // NVFP4 scalar split-KV decode (n_splits=2) + combine
+            k.launch(
+                "ergo_attn_dec_nvfp4", (nq as u32, rows as u32, 2), (32, 1, 1), 0,
+                crate::ergo::gpu::KArgs::new()
+                    .v(*d_q.device_ptr()).v(*d_k_nv4.device_ptr()).v(*d_v_nv4.device_ptr())
+                    .v(*d_pos.device_ptr()).v(*d_lane.device_ptr()).v(*d_q2k.device_ptr())
+                    .v(*d_part_o.device_ptr()).v(*d_part_lse.device_ptr())
+                    .v(rows as i32).v(nq as i32).v(nkv as i32).v(kv_cap as i32).v(sw)
+                    .v(2i32).v(scale).v(lane_stride),
+            ).unwrap();
+            k.launch(
+                "ergo_attn_combine", (nq as u32, rows as u32, 1), (32, 1, 1), 0,
+                crate::ergo::gpu::KArgs::new()
+                    .v(*d_part_o.device_ptr()).v(*d_part_lse.device_ptr()).v(*d_o_dec.device_ptr())
+                    .v(rows as i32).v(nq as i32).v(2i32),
+            ).unwrap();
+            k.sync().unwrap();
+
+            let to_f = |b: &cudarc::driver::CudaSlice<u16>| -> Vec<f32> {
+                dev.dtoh_sync_copy(b).unwrap().into_iter().map(|u| bf16::from_bits(u).to_f32()).collect()
+            };
+            let (ob, ofa, opf, ogqa, odec) = (
+                to_f(&d_o_bf16), to_f(&d_o_fa2), to_f(&d_o_pf), to_f(&d_o_gqa), to_f(&d_o_dec),
+            );
+            let c_bf16 = cos_sim(&ob, &ofa);
+            let c_pf = cos_sim(&ofa, &opf);
+            let c_gqa = cos_sim(&ofa, &ogqa);
+            let c_dec = cos_sim(&ofa, &odec);
+            assert!(
+                c_bf16 > 0.985 && c_pf > 0.9999 && c_gqa > 0.9999 && c_dec > 0.9999,
+                "ergo NVFP4 KV parity failed (rope={apply_rope} sw={sw}): vs_bf16={c_bf16:.6} pf={c_pf:.6} gqa={c_gqa:.6} dec={c_dec:.6}"
+            );
+            eprintln!(
+                "ERGO_NVFP4_KV_OK rope={apply_rope} sw={sw} ratio={ratio:.3}x fa2_vs_bf16={c_bf16:.6} pf_vs_fa2={c_pf:.6} gqa_vs_fa2={c_gqa:.6} dec_vs_fa2={c_dec:.6}"
+            );
+        }
+
+        // Verify ergo_kv_copy_slots (kv_fmt=4) exact byte relocation (slots 10..13 -> 4..7)
+        let k_before = dev.dtoh_sync_copy(&d_k_nv4).unwrap();
+        let v_before = dev.dtoh_sync_copy(&d_v_nv4).unwrap();
+        k.launch(
+            "ergo_kv_copy_slots", (nkv as u32, 1, 1), (128, 1, 1), 0,
+            crate::ergo::gpu::KArgs::new()
+                .v(*d_k_nv4.device_ptr()).v(0u64).v(0u64)
+                .v(*d_v_nv4.device_ptr()).v(0u64).v(0u64)
+                .v(4i32).v(0i32).v(nkv as i32).v(kv_cap as i32).v(0i32)
+                .v(4i32).v(10i32).v(3i32).v(0u64),
+        ).unwrap();
+        k.sync().unwrap();
+        let k_after = dev.dtoh_sync_copy(&d_k_nv4).unwrap();
+        let v_after = dev.dtoh_sync_copy(&d_v_nv4).unwrap();
+        let slot_b = nkv * 72;
+        assert_eq!(&k_after[4 * slot_b..7 * slot_b], &k_before[10 * slot_b..13 * slot_b], "NVFP4 K slot relocate mismatch");
+        assert_eq!(&v_after[4 * slot_b..7 * slot_b], &v_before[10 * slot_b..13 * slot_b], "NVFP4 V slot relocate mismatch");
+    }
+
+    #[test]
+    fn ergo_expert_norm_combine_dpdl_bit_exact_parity() {
+        use cudarc::driver::{CudaDevice, DevicePtr};
+        let Ok(dev) = CudaDevice::new(0) else { return; };
+        let k = crate::ergo::gpu::ErgoKernels::global(&dev).unwrap();
+        let (rows, top_k, h, n_local, e_first) = (9usize, 4usize, 1024usize, 8usize, 4usize);
+        let mut s = 0xD9D1_7711_55AA_3301u64;
+        let mut rf = || -> f32 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((s >> 40) as f32) / ((1u32 << 24) as f32) - 0.5) * 2.0
+        };
+        let route_in: Vec<f32> = (0..rows * top_k * h).map(|_| rf()).collect();
+        let expert_scale: Vec<f32> = (0..n_local * h).map(|_| 0.8 + 0.4 * rf().abs()).collect();
+        let ids: Vec<i32> = (0..rows * top_k).map(|i| ((i * 3 + 1) % 16) as i32).collect();
+        let rw: Vec<f32> = (0..rows * top_k).map(|_| 0.1 + 0.3 * rf().abs()).collect();
+
+        let d_rin = dev.htod_copy(route_in).unwrap();
+        let d_esc = dev.htod_copy(expert_scale).unwrap();
+        let d_ids = dev.htod_copy(ids).unwrap();
+        let d_rw = dev.htod_copy(rw).unwrap();
+        let d_ref = dev.alloc_zeros::<f32>(rows * h).unwrap();
+        let d_dpdl = dev.alloc_zeros::<f32>(rows * h).unwrap();
+        let d_rdy = dev.alloc_zeros::<u32>(2 * rows).unwrap();
+
+        k.launch(
+            "ergo_expert_norm_combine_fused",
+            (rows as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            crate::ergo::gpu::KArgs::new()
+                .v(*d_rin.device_ptr())
+                .v(*d_esc.device_ptr())
+                .v(*d_ids.device_ptr())
+                .v(*d_rw.device_ptr())
+                .v(*d_ref.device_ptr())
+                .v(rows as i32)
+                .v(top_k as i32)
+                .v(h as i32)
+                .v(e_first as i32)
+                .v(n_local as i32)
+                .v(1e-6f32),
+        )
+        .unwrap();
+        k.launch(
+            "ergo_expert_norm_combine_fused_dpdl",
+            (rows as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            crate::ergo::gpu::KArgs::new()
+                .v(*d_rin.device_ptr())
+                .v(*d_esc.device_ptr())
+                .v(*d_ids.device_ptr())
+                .v(*d_rw.device_ptr())
+                .v(*d_dpdl.device_ptr())
+                .v(*d_rdy.device_ptr())
+                .v(rows as i32)
+                .v(top_k as i32)
+                .v(h as i32)
+                .v(e_first as i32)
+                .v(n_local as i32)
+                .v(1e-6f32)
+                .v(1i32),
+        )
+        .unwrap();
+        k.sync().unwrap();
+        let h_ref = dev.dtoh_sync_copy(&d_ref).unwrap();
+        let h_dpdl = dev.dtoh_sync_copy(&d_dpdl).unwrap();
+        let h_rdy = dev.dtoh_sync_copy(&d_rdy).unwrap();
+        assert_eq!(h_ref.len(), h_dpdl.len());
+        for (i, (&a, &b)) in h_ref.iter().zip(&h_dpdl).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "DPDL output mismatch at {i}: {a} vs {b}");
+        }
+        assert!(h_rdy.iter().all(|&f| f == 1u32), "expected all 2*rows DPDL ready flags == 1, got {h_rdy:?}");
+        eprintln!("ERGO_DPDL_OK rows={rows} h={h} 0-ULP bit-exact + all {} ready flags == 1", h_rdy.len());
     }
 }

@@ -103,7 +103,7 @@ pub fn apply_context_policy() {
         let r = sys::cuInit(0);
         if r != CUresult::CUDA_SUCCESS { Err(format!("cuInit {r:?}")) } else {
             let mut dev: sys::CUdevice = 0;
-            let r = sys::cuDeviceGet(&mut dev, 0);
+            let r = sys::cuDeviceGet(&mut dev, crate::tp::ipc_cuda_device());
             if r != CUresult::CUDA_SUCCESS { Err(format!("cuDeviceGet {r:?}")) } else {
                 let r = sys::cuDevicePrimaryCtxSetFlags_v2(dev, want);
                 let (mut flags, mut active) = (0u32, 0i32);
@@ -269,7 +269,7 @@ pub fn probe(args: &[String]) -> anyhow::Result<()> {
     let sizes: Vec<usize> = arg("--probe-gpu-wait-mib").unwrap_or_else(|| "1024,16".into())
         .split(',').map(|x| x.trim().parse::<usize>()).collect::<Result<_, _>>().context("--probe-gpu-wait-mib")?;
     let reps: usize = arg("--probe-gpu-wait-reps").map(|x| x.parse()).transpose().context("--probe-gpu-wait-reps")?.unwrap_or(200);
-    let dev = cudarc::driver::CudaDevice::new(0)?;
+    let dev = cudarc::driver::CudaDevice::new(crate::tp::cuda_device_ordinal())?;
     let max = *sizes.iter().max().unwrap_or(&16) << 20;
     let buf = dev.alloc_zeros::<u8>(max)?;
     use cudarc::driver::DevicePtr;

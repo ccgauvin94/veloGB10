@@ -26,8 +26,8 @@ impl GpuModel {
         // Two slots are used: 0 = the MTP chain, 1 = the sequential ground-truth lane (prefilled
         // and decoded in lockstep). A single slot made every slot-1 KV/state access out of bounds —
         // the landing's changed allocation pattern turned the silent-zero OOB reads into garbage.
-        let mut state = self.new_batch_state(2, 2, max_seq_len);
-        let mut bufs = self.new_decode_buffers(1);
+        let mut state = self.new_batch_state(2, 2, max_seq_len).expect("alloc batch state");
+        let mut bufs = self.new_decode_buffers(1).expect("alloc decode buffers");
 
         // ---- prefill, token by token (batch=1) ----
         let mut last = 0u32;
@@ -186,8 +186,8 @@ impl GpuModel {
         let mut pool = Pool::new(self.dev.clone());
         // 2 + BLOCK state slots: 0 = the lane; 2..=2+BLOCK-2 = the 8-column verify's per-column
         // GDN checkpoints (an N-column verify with a checkpoint at slot 2 touches 2..=2+N-2).
-        let mut state = self.new_batch_state(1, 2 + crate::dflash::MAX_BLOCK, max_seq_len);
-        let mut bufs = self.new_decode_buffers(1);
+        let mut state = self.new_batch_state(1, 2 + crate::dflash::MAX_BLOCK, max_seq_len).expect("alloc batch state");
+        let mut bufs = self.new_decode_buffers(1).expect("alloc decode buffers");
 
         // ---- rank 0: drafter + persistent KV + its pool + the ctx feature buffer ----
         let dflash_dir = crate::draft_dir_env().unwrap_or_default();
@@ -436,8 +436,8 @@ impl GpuModel {
         let plen = prompt.len();
         assert!(plen + max_new + crate::dflash::MAX_BLOCK <= max_seq_len, "prompt+gen > max_seq_len");
         let mut pool = Pool::new(self.dev.clone());
-        let mut state = self.new_batch_state(1, 2 + crate::dflash::MAX_BLOCK, max_seq_len);
-        let mut bufs = self.new_decode_buffers(1);
+        let mut state = self.new_batch_state(1, 2 + crate::dflash::MAX_BLOCK, max_seq_len).expect("alloc batch state");
+        let mut bufs = self.new_decode_buffers(1).expect("alloc decode buffers");
 
         let mut draf = DflashDrafter::load_from_dir(std::path::Path::new(dir), max_seq_len + 16)
             .expect("dflash drafter load (drafter dir)");
@@ -548,35 +548,91 @@ impl GpuModel {
 
     /// One v1 draft: append ctx columns `[row0, row0+ncols)` (sourced from the feature columns
     /// `[src_col0, src_col0+ncols)`), run the block forward, then run the TARGET's LM head over the
-    /// drafter's final hidden and argmax each column. Returns the block's rows 1.. (the drafts).
+    /// drafter's final hidden and argmax each column. Returns the block's rows `1..verify_blk` (the drafts).
     #[allow(clippy::too_many_arguments)]
     pub fn dflash_draft(&self, draf: &mut crate::dflash::DflashDrafter, dkv: &mut crate::dflash::DflashKv,
                           dpool: &mut Pool, feat: &cudarc::driver::CudaSlice<half::bf16>,
-                          nctx: usize, _h: usize, row0: usize, ncols: usize, src_col0: usize,
+                          nctx: usize, h: usize, row0: usize, ncols: usize, src_col0: usize,
                           block_toks: &[u32]) -> Vec<u32> {
+        self.dflash_draft_n(draf, dkv, dpool, feat, nctx, h, row0, ncols, src_col0, block_toks, block_toks.len())
+    }
+
+    /// Adaptive-width v1 draft: runs the drafter at its full trained block (`block_toks.len()`) so
+    /// non-causal mask attention stays distribution-exact, then evaluates the draft head on only
+    /// `verify_blk` columns (`2..=block_toks.len()`), using GPU-only event sync and the fast
+    /// FR-Spec / 131K NVFP4 shortlist draft head when `draf.is_nvfp4()` (verify always uses the
+    /// exact full target `lm_head` -> 100% lossless).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dflash_draft_n(&self, draf: &mut crate::dflash::DflashDrafter, dkv: &mut crate::dflash::DflashKv,
+                          dpool: &mut Pool, feat: &cudarc::driver::CudaSlice<half::bf16>,
+                          nctx: usize, h: usize, row0: usize, ncols: usize, src_col0: usize,
+                          block_toks: &[u32], verify_blk: usize) -> Vec<u32> {
         let blk = block_toks.len();
+        let n_head = verify_blk.clamp(2, blk);
         let v = self.cfg.vocab_size;
         let pos_start = row0 + ncols;
-        let src = feat.slice(src_col0 * nctx * _h..(src_col0 + ncols) * nctx * _h);
-        // The TARGET's embedding may be NVFP4-packed (the 35B's is), so the noise block must come
-        // from the engine's own embedding path — `W::bf16()` on a packed table is a loud panic by
-        // design (the legacy single-stream contract), not a path we may take here.
-        let noise = self.embed_batch(block_toks);
+        let src = feat.slice(src_col0 * nctx * h..(src_col0 + ncols) * nctx * h);
+        // Zero per-step cuMemAlloc/cuMemFree: gather target embeddings into a pooled buffer on
+        // `self.stream`, then order `draf.stream` via a GPU event (no host stall).
+        let toks_i32: Vec<i32> = block_toks.iter().map(|&t| t as i32).collect();
+        unsafe {
+            cudarc::driver::result::memcpy_htod_async(
+                *self.sc_tok.device_ptr() as cudarc::driver::sys::CUdeviceptr,
+                &toks_i32[..],
+                self.stream.stream,
+            ).expect("htod dflash block toks");
+        }
+        let noise = dpool.get_bf16(h * blk);
+        self.embed_gather(d(&noise), *self.sc_tok.device_ptr() as u64, h, blk);
+        draf.stream_wait_on(self.stream.stream);
         draf.forward_step(dpool, dkv, &src, ncols, row0, block_toks, pos_start,
                           None::<&cudarc::driver::CudaSlice<half::bf16>>, Some(&noise))
             .expect("dflash forward_step");
-        drop(noise);
-        let logits = self.logits_batch(dpool, &draf.last_hidden, blk);   // [v, blk] bf16
-        let ids = self.dev.alloc_zeros::<i32>(blk).unwrap();
-        // `argmax_b` indexes the BATCH by `blockIdx.x` (kernels/gpu_batch.cu:3261) — one block per
-        // column. A grid of (1,1,1) writes only column 0 and leaves the rest at their buffer
-        // contents, which presented as "every draft is token 0".
-        blaunch!(self, "argmax_b", (blk as u32,1,1), (1024,1,1), (1024*8),
-            (*ids.device_ptr() as u64, d(&logits), v as i32, blk as i32));
+        draf.record_done_for(self.stream.stream);
+        dpool.release_bf16(noise, h * blk);
+
+        let ids_ptr = *draf.argmax_ids.device_ptr() as u64;
+        if draf.is_nvfp4() {
+            if let Some(dh) = &self.draft_head {
+                let dv = self.draft_ids.len();
+                let mut logits = dpool.get_bf16(dv * n_head);
+                self.gemm_act(dh, &draf.last_hidden, &mut logits, h, dv, n_head);
+                blaunch!(self, "argmax_b", (n_head as u32, 1, 1), (1024, 1, 1), 1024 * 8,
+                    (ids_ptr, d(&logits), dv as i32, n_head as i32));
+                self.sync_stream();
+                let host = self.dev.dtoh_sync_copy(&draf.argmax_ids).unwrap();
+                dpool.release_bf16(logits, dv * n_head);
+                return host[1..n_head].iter().map(|&r| self.draft_ids[r as usize]).collect();
+            }
+            let shortlist = self.df2_shortlist_rows();
+            if shortlist > 0 && !self.lm_head_sharded && !self.df2_head_hadamard16() {
+                if let Some(qh @ W::Nvfp4 { m: qm, .. }) = self.df2_q_head_borrow() {
+                    if *qm == shortlist {
+                        let tail = 512usize.min(shortlist);
+                        let split = shortlist - tail;
+                        let shift = v - shortlist;
+                        let mut logits = dpool.get_bf16(shortlist * n_head);
+                        self.gemm_act(qh, &draf.last_hidden, &mut logits, h, shortlist, n_head);
+                        blaunch!(self, "argmax_b", (n_head as u32, 1, 1), (1024, 1, 1), 1024 * 8,
+                            (ids_ptr, d(&logits), shortlist as i32, n_head as i32));
+                        self.sync_stream();
+                        let host = self.dev.dtoh_sync_copy(&draf.argmax_ids).unwrap();
+                        dpool.release_bf16(logits, shortlist * n_head);
+                        return host[1..n_head].iter().map(|&r| {
+                            let r = r as usize;
+                            if r < split { r as u32 } else { (r + shift) as u32 }
+                        }).collect();
+                    }
+                }
+            }
+        }
+        let logits = self.logits_batch(dpool, &draf.last_hidden, n_head);   // [v, n_head] bf16
+        blaunch!(self, "argmax_b", (n_head as u32, 1, 1), (1024, 1, 1), 1024 * 8,
+            (ids_ptr, d(&logits), v as i32, n_head as i32));
         self.sync_stream();
-        let host = self.dev.dtoh_sync_copy(&ids).unwrap();
-        dpool.release_bf16(logits, v * blk);
-        host[1..].iter().map(|&t| t as u32).collect()
+        let host = self.dev.dtoh_sync_copy(&draf.argmax_ids).unwrap();
+        dpool.release_bf16(logits, v * n_head);
+        host[1..n_head].iter().map(|&t| t as u32).collect()
     }
 
     /// P14: absolute position of the next wide tap capture (see `DflashTapSink`).

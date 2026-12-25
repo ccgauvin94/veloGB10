@@ -14,7 +14,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub const DEFAULT_LANES: usize = 4;
-pub const MAX_LANES: usize = 16;
+pub const MAX_LANES: usize = 32;
 pub const DEFAULT_CTX: usize = 262_144;
 
 pub fn is_ling32_pack(dir: &str) -> bool {
@@ -58,12 +58,8 @@ pub fn parse_loop_detect(args: &[String]) -> Result<Option<(usize, usize)>> {
 }
 
 pub fn default_sampling(dir: &Path) -> (f32, f32, usize) {
-    let v: Option<serde_json::Value> = std::fs::read_to_string(dir.join("generation_config.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok());
-    let g = |k: &str| v.as_ref().and_then(|v| v.get(k)).and_then(|x| x.as_f64());
     // Official Ling-3.2-air defaults: temperature=1.0, top_p=0.95, top_k=20
-    (g("temperature").unwrap_or(1.0) as f32, g("top_p").unwrap_or(0.95) as f32, g("top_k").unwrap_or(20.0) as usize)
+    crate::request_opts::load_gen_sampling_defaults(dir, 1.0, 0.95, 20)
 }
 
 pub struct Setup {
@@ -99,7 +95,7 @@ pub fn setup(args: &[String], model_dir: &str) -> Result<Setup> {
     if max_seq_len != asked_ctx {
         notices.push(format!("--max-seq-len {asked_ctx}: trained window is {window}; serving {max_seq_len}"));
     }
-    let tp_asked: usize = arg("--tp").and_then(|s| s.parse().ok()).unwrap_or(1);
+    let tp_asked: usize = crate::parse_tp_world(args).unwrap_or(1);
     let tp = match tp_asked { 0 | 1 => 1, 2 => 2, 3 => 3, 4 | 5 => 4, 6 | 7 => 6, _ => 8 };
     if tp != tp_asked.max(1) {
         notices.push(format!("--tp {tp_asked}: Ling-3.2 supports TP=1/2/3/4/6/8; serving TP={tp}"));
@@ -176,6 +172,7 @@ pub fn setup(args: &[String], model_dir: &str) -> Result<Setup> {
             .filter(|&n: &usize| n > 0)
             .unwrap_or(super::vision::preproc::DEFAULT_MAX_TOKENS),
         loop_detect,
+        reasoning_defaults: crate::reasoning_opts::ServerReasoningDefaults::from_args(args),
     };
     Ok(Setup {
         settings,
@@ -228,7 +225,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
             su.copy_span_on, su.suffix_drafter_on, su.history_drafts_on,
         )?
     } else {
-        let dev = cudarc::driver::CudaDevice::new(0).context("CUDA device 0")?;
+        let dev = cudarc::driver::CudaDevice::new(crate::tp::cuda_device_ordinal()).context("CUDA device 0")?;
         let mut model = super::model::GpuModel::load_rank(dir, &dev, None)?;
         model.kv_mode = su.kv_mode;
         model.kv_parallel = su.kv_parallel;
@@ -271,8 +268,8 @@ pub fn serve_with(args: &[String], model_dir: &str, forward: Arc<dyn Forward>) -
     let otel_sink = crate::otel::sink_from_args(args, &model, Some(tp.max(1) as u32))?;
     let app = Arc::new(http::App { settings: su.settings, tok, forward, created, otel: otel_sink.clone() });
     crate::thermal::start();
-    let _ = crate::cpu_affinity::apply_for_serve(args, &[5, 18, 19], "ling32")?;
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().context("tokio runtime")?;
+    let _ = crate::cpu_affinity::apply_for_serve(args, &[5], "ling32")?;
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().context("tokio runtime")?;
     rt.block_on(async move {
         if let Some(sink) = otel_sink {
             tokio::spawn(crate::otel::run_sender(sink));
@@ -313,5 +310,10 @@ mod tests {
         assert!(parse_loop_detect(&s(&["--loop-detect", "bogus"])).is_err());
         assert!(parse_loop_detect(&s(&["--loop-window", "1"])).is_err());
         assert!(parse_loop_detect(&s(&["--loop-min-reps", "1"])).is_err());
+    }
+
+    #[test]
+    fn max_lanes_is_32() {
+        assert_eq!(MAX_LANES, 32);
     }
 }

@@ -29,7 +29,7 @@ pub(crate) fn run_bench_verify(args: &[String]) {
     };
     let mut pool = gb10_inference::gpu::Pool::new(gpu.dev().clone());
     // batch=2: slot 0 = sequential ground truth, slot 1 = verify_forward.
-    let mut state = gpu.new_batch_state(2, 2, max_seq_len);
+    let mut state = gpu.new_batch_state(2, 2, max_seq_len).expect("alloc batch state");
     // kv_stride MUST match the state's allocation stride (max_seq_len), not cfg.max_position_embeddings.
     let kv_stride = max_seq_len;
 
@@ -61,7 +61,7 @@ pub(crate) fn run_bench_verify(args: &[String]) {
         let (gpu_tw, _) = load_model_gpu(&model_path, None, 1);
         let mut pool_tw = gb10_inference::gpu::Pool::new(gpu_tw.dev().clone());
         let maxw = *widths.iter().max().unwrap();
-        let mut state_tw = gpu_tw.new_batch_state(2, 2 + maxw, max_seq_len_tw);
+        let mut state_tw = gpu_tw.new_batch_state(2, 2 + maxw, max_seq_len_tw).expect("alloc batch state");
         println!("verify-width cost curve: widths={widths:?} reps={reps} plen={} seq={max_seq_len_tw}",
                  prompt_tw.len());
         let rows = gpu_tw.time_verify_widths(&mut pool_tw, &mut state_tw, &prompt_tw,
@@ -164,7 +164,7 @@ pub(crate) fn run_profile_mtp(args: &[String]) {
     };
     if !gpu.mtp_present() { println!("No MTP head."); std::process::exit(1); }
     let mut pool = gb10_inference::gpu::Pool::new(gpu.dev().clone());
-    let mut state = gpu.new_batch_state(2 + gb10_inference::gpu::PROFILE_MAX_N, 2 + gb10_inference::gpu::PROFILE_MAX_N, max_seq_len);
+    let mut state = gpu.new_batch_state(2 + gb10_inference::gpu::PROFILE_MAX_N, 2 + gb10_inference::gpu::PROFILE_MAX_N, max_seq_len).expect("alloc batch state");
 
     let rows = gpu.profile_mtp(&mut pool, &mut state, &prompt, max_seq_len, iters);
     let base = rows.iter().find(|r| r.0.starts_with("decode step")).map(|r| r.1).unwrap_or(1.0);
@@ -227,7 +227,7 @@ pub(crate) fn run_bench_mtp_sample(args: &[String]) {
         std::process::exit(1);
     }
     let mut pool = gb10_inference::gpu::Pool::new(gpu.dev().clone());
-    let mut state = gpu.new_batch_state(3, 3, max_seq_len);
+    let mut state = gpu.new_batch_state(3, 3, max_seq_len).expect("alloc batch state");
 
     println!("Stochastic-MTP distribution gate: prompt={} tokens, trials={}, top_k={}, top_p={}",
              prompt.len(), trials, top_k, top_p);
@@ -348,7 +348,7 @@ pub(crate) fn run_bench_mtp(args: &[String]) {
     let mut pool = gb10_inference::gpu::Pool::new(gpu.dev().clone());
     // slot 0 = MTP lane, slot 1 = sequential ground truth, slots 2.. = one GDN checkpoint per verify
     // column we might roll back to (nacc ranges 0..depth-2, so depth-1 of them).
-    let mut state = gpu.new_batch_state(2 + depth.saturating_sub(1).max(1), 2 + depth.saturating_sub(1).max(1), max_seq_len);
+    let mut state = gpu.new_batch_state(2 + depth.saturating_sub(1).max(1), 2 + depth.saturating_sub(1).max(1), max_seq_len).expect("alloc batch state");
 
     let (mtp_tokens, seq_tokens, mtp_tok_s, seq_tok_s, accept_rate) =
         gpu.bench_mtp(&mut pool, &mut state, &prompt, max_seq_len, depth, max_new);
@@ -432,7 +432,7 @@ fn run_bench_mtp_file(args: &[String]) {
         let max_new = e.max_new.unwrap_or(max_new_default);
         let kv_stride = (ptoks.len() + max_new + depth + 8).max(512);
         let n_slots = 2 + depth.saturating_sub(1).max(1);
-        let mut state = gpu.new_batch_state(n_slots, n_slots, kv_stride);
+        let mut state = gpu.new_batch_state(n_slots, n_slots, kv_stride).expect("alloc batch state");
         let (mt, st, mtok, stok, acc, n_steps, acc_k, dr_k) =
             gpu.bench_mtp_steps(&mut pool, &mut state, &ptoks, kv_stride, depth, max_new);
         let lossless = mt == st;

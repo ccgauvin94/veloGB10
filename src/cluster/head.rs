@@ -222,6 +222,78 @@ pub(super) fn head_ship(node: &NodeInfo, node_rank: i32, offer: Offer, model_dir
     }
 }
 
+/// Single-host IPC fast sync: Hello -> LocalModel(model_dir, draft_dir) -> Ready -> Config.
+/// Skips SHA-256 manifest hashing, blob streaming, and local cache duplication when every node
+/// is on loopback using IPC transport (all ranks share the exact same local filesystem).
+fn head_sync_local(
+    node: &NodeInfo,
+    node_rank: i32,
+    model_dir: &Path,
+    draft_dir: Option<&Path>,
+    topology: &[String],
+    cfg: &crate::tp::TpConfig,
+) -> Result<TcpStream> {
+    let mut s = TcpStream::connect_timeout(&node.addr, Duration::from_secs(10))
+        .with_context(|| format!("connect {}", node.addr))?;
+    s.set_nodelay(true).ok();
+    harden_or_warn(&s, "head");
+    head_hello(&mut s, node, &binary_version())?;
+    let canon_model = std::fs::canonicalize(model_dir).unwrap_or_else(|_| model_dir.to_path_buf());
+    let canon_draft = draft_dir.map(|d| std::fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()));
+    send_msg(&mut s, &Msg::LocalModel {
+        model_dir: canon_model.to_string_lossy().to_string(),
+        draft_dir: canon_draft.as_ref().map(|d| d.to_string_lossy().to_string()).unwrap_or_default(),
+    })?;
+    match recv_msg(&mut s)? {
+        Msg::Ready { .. } => {}
+        Msg::Error { msg } => bail!("node error: {msg}"),
+        _ => bail!("expected Ready"),
+    }
+    let mut node_cfg = cfg.clone();
+    node_cfg.node_rank = node_rank;
+    node_cfg.ship_shards = false;
+    if node_cfg.exl3 {
+        node_cfg.exl3_pack_dir = canon_model.to_string_lossy().to_string();
+    }
+    node_cfg.topology = topology.to_vec();
+    node_cfg.opts = crate::opts::snapshot();
+    send_msg(&mut s, &Msg::Config(node_cfg))?;
+    Ok(s)
+}
+
+fn can_use_local_ipc_shortcut(explicit_loopback: bool, ipc_mode: bool, cfg: &crate::tp::TpConfig) -> bool {
+    explicit_loopback
+        && ipc_mode
+        && !cfg.sync_only
+        && !cfg.exl3_mode.starts_with("dsv41-")
+        && !cfg.exl3_mode.starts_with("naive-")
+}
+
+fn df2_draft_dir_wanted(cfg: &crate::tp::TpConfig) -> bool {
+    let src_parsed = crate::batch::SpecSource::from_cli(&cfg.spec_source)
+        .unwrap_or(crate::batch::SpecSource::Mtp);
+    cfg.mode_serve
+        && (crate::batch::is_df2_src(src_parsed)
+            || matches!(src_parsed, crate::batch::SpecSource::Dspark)
+            || matches!(src_parsed, crate::batch::SpecSource::Dwarp)
+            || matches!(src_parsed, crate::batch::SpecSource::DFlash))
+        && !cfg.df2_draft_dir.is_empty()
+}
+
+fn is_ship_family_draft(cfg: &crate::tp::TpConfig) -> bool {
+    cfg.exl3_mode.starts_with("naive-serve:")
+        || cfg.exl3_mode.starts_with("gemma4-serve:")
+        || cfg.exl3_mode.starts_with("glm53-serve:")
+        || cfg.exl3_mode.starts_with("hy4-serve:")
+        || cfg.exl3_mode.starts_with("nemochonk-serve:")
+        || cfg.exl3_mode.starts_with("inkling2-serve:")
+        || cfg.exl3_mode.starts_with("ergo-serve:")
+        || cfg.exl3_mode.starts_with("minicpm5-serve:")
+        || cfg.exl3_mode.starts_with("flint-serve:")
+        || cfg.exl3_mode.starts_with("muse-serve:")
+        || cfg.exl3_mode.starts_with("kimi31-serve:")
+}
+
 /// Run as the head: discover nodes (or use explicit addrs), assign ranks 1..N-1 deterministically,
 /// then sync the model to each node's OWN shard. Sets the process-global topology before returning
 /// (so `bring_up_head` can resolve its N-way partners).
@@ -236,14 +308,74 @@ pub fn run_head(model_dir: &Path, explicit: Option<Vec<SocketAddr>>, discover_wa
 /// rank i + 1) — the EXL3 TP serve runs its Step / HeadFlag / Ready / Shutdown control plane over
 /// them. TPSHIP (2026-11-07): an EXL3 pack ships through the blob cache like every other model — per-rank shards
 /// when the shard plan covers it (Qwen3.8-Flash-Next, B32), otherwise the whole pack replicated to every node.
+struct ShipRetainGuard<'a> {
+    model_dir: &'a Path,
+}
+
+impl<'a> ShipRetainGuard<'a> {
+    fn new(model_dir: &'a Path) -> Self {
+        SHIP_RETAIN_FOR_HEAD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self { model_dir }
+    }
+}
+
+impl Drop for ShipRetainGuard<'_> {
+    fn drop(&mut self) {
+        if SHIP_RETAIN_FOR_HEAD.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+            crate::kimi31::tfq5::clear_tfq5_ship_cache();
+            evict_dir_page_cache(self.model_dir);
+        }
+    }
+}
+
 pub fn run_head_retain(model_dir: &Path, explicit: Option<Vec<SocketAddr>>, discover_wait: Duration,
                        cfg: &crate::tp::TpConfig)
     -> Result<(Vec<NodeInfo>, Vec<TcpStream>)>
 {
     let world = cfg.world.max(1);
+    let _retain_guard = ShipRetainGuard::new(model_dir);
     // 2026-11-07: refuse a pack the engine cannot serve BEFORE shipping it (a ModelOpt pack whose formats the FP4-Local
     // reader does not serve used to ship ~98 GB to every node before a node refused it at open).
     if crate::fp4l::pack::is_fp4l_dir(model_dir) { crate::fp4l::pack::preflight(model_dir)?; }
+
+    let explicit_loopback = explicit.as_ref().map(|a| !a.is_empty() && a.iter().all(|x| x.ip().is_loopback())).unwrap_or(false);
+    let ipc_mode = explicit_loopback || crate::tp::is_ipc_transport();
+    if ipc_mode {
+        crate::tp::configure_transport_for_peers(
+            explicit.as_ref().map(|a| a.iter().map(|x| x.ip()).collect::<Vec<_>>()).as_deref(),
+            None,
+        );
+    }
+    if can_use_local_ipc_shortcut(explicit_loopback, ipc_mode, cfg) {
+        let mut nodes: Vec<NodeInfo> = explicit.unwrap_or_default().into_iter()
+            .map(|a| NodeInfo { hostname: a.ip().to_string(), addr: a }).collect();
+        let need = (world - 1) as usize;
+        if nodes.len() != need {
+            bail!("--tp {world} needs exactly {need} node(s), got {} — start exactly {need} --node (or pass exactly {need} --nodes <ip:port>)",
+                  nodes.len());
+        }
+        assign_ranks(&mut nodes, &[]);
+        let topology = build_topology(&nodes, &[], world)?;
+        crate::tp::set_topology(topology.clone());
+        let ship_family_draft = is_ship_family_draft(cfg);
+        let local_draft: Option<&Path> = if (ship_family_draft && !cfg.df2_draft_dir.is_empty())
+            || (!ship_family_draft && df2_draft_dir_wanted(cfg))
+        {
+            Some(Path::new(&cfg.df2_draft_dir))
+        } else {
+            None
+        };
+        eprintln!("[head] single-host IPC shortcut: {} node(s) reading directly from {}{} (0 bytes hashed/copied)",
+                  nodes.len(), model_dir.display(),
+                  local_draft.map(|d| format!(" + drafter {}", d.display())).unwrap_or_default());
+        let mut streams = Vec::with_capacity(nodes.len());
+        for (i, node) in nodes.iter().enumerate() {
+            streams.push(head_sync_local(node, (i + 1) as i32, model_dir, local_draft, &topology, cfg)?);
+        }
+        drop(_retain_guard);
+        return Ok((nodes, streams));
+    }
+
     crate::deprintln!("[head] {} — building manifest for {} (world {world}) ...", hostname(), model_dir.display());
     // TPSHIP (2026-11-07): the TP-A (EXL3, D-T0-6) legacy path shipped NOTHING — every node loaded its OWN local
     // pack copy at the head's path, unchecked; with the models on .11 only (owner 2026-10-26) a node without that
@@ -262,8 +394,12 @@ pub fn run_head_retain(model_dir: &Path, explicit: Option<Vec<SocketAddr>>, disc
               if ships.is_some() { " (B32: per-rank shards through the blob cache)" }
               else if cfg.exl3 { " (EXL3: the whole pack, replicated to every node through the blob cache)" } else { "" });
 
-    let _ = crate::tp::rdma_devs();   // resolve + print the RDMA rails before shipping anything
-    let ifaces = roce_interfaces();
+    let ifaces = if ipc_mode {
+        Vec::new()
+    } else {
+        let _ = crate::tp::rdma_devs();   // resolve + print the RDMA rails before shipping anything
+        roce_interfaces()
+    };
     let mut nodes: Vec<NodeInfo> = match explicit {
         Some(addrs) => addrs.into_iter()
             .map(|a| NodeInfo { hostname: a.ip().to_string(), addr: a }).collect(),
@@ -292,10 +428,14 @@ pub fn run_head_retain(model_dir: &Path, explicit: Option<Vec<SocketAddr>>, disc
     // speculation is on (`naive::serve::head_draft_dir`). Every other session that comes here ships no drafter.
     let ship_family_draft = cfg.exl3_mode.starts_with("naive-serve:")
         || cfg.exl3_mode.starts_with("gemma4-serve:")
+        || cfg.exl3_mode.starts_with("glm53-serve:")
+        || cfg.exl3_mode.starts_with("hy4-serve:")
+        || cfg.exl3_mode.starts_with("nemochonk-serve:")
         || cfg.exl3_mode.starts_with("inkling2-serve:")
         || cfg.exl3_mode.starts_with("ergo-serve:")
         || cfg.exl3_mode.starts_with("minicpm5-serve:")
         || cfg.exl3_mode.starts_with("flint-serve:")
+        || cfg.exl3_mode.starts_with("muse-serve:")
         || cfg.exl3_mode.starts_with("kimi31-serve:");
     let draft: Option<(String, Vec<Artifact>)> = if ship_family_draft && !cfg.df2_draft_dir.is_empty() {
         match draft_manifest(Path::new(&cfg.df2_draft_dir)) {
@@ -320,7 +460,9 @@ pub fn run_head_retain(model_dir: &Path, explicit: Option<Vec<SocketAddr>>, disc
     }
     space_check(&nodes, &mut offers)?;
     // Velo-Fabric: ship to all world-1 nodes in parallel (1 scoped thread per node, each with its own bulk RDMA QP).
-    if nodes.len() > 1 { SHIP_FANOUT_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+    // Arm SHIP_FANOUT_ACTIVE for TP>=2 (`!nodes.is_empty()`) so TP=2 also uses `shared_odirect_get()` and hits
+    // RAM-cached `.tffp5` buffers from `ship_plans` instead of re-reading NAS/HDD storage a second time!
+    if !nodes.is_empty() { SHIP_FANOUT_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
     let ship_res: Result<Vec<TcpStream>> = std::thread::scope(|scope| -> Result<Vec<TcpStream>> {
         let handles: Vec<_> = nodes.iter().zip(offers).enumerate().map(|(i, (node, offer))| {
             let rank = (i + 1) as i32;
@@ -338,7 +480,8 @@ pub fn run_head_retain(model_dir: &Path, explicit: Option<Vec<SocketAddr>>, disc
         }
         Ok(out)
     });
-    if nodes.len() > 1 { SHIP_FANOUT_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed); }
+    if !nodes.is_empty() { SHIP_FANOUT_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed); }
+    drop(_retain_guard);
     crate::kimi31::tfq5::clear_tfq5_ship_cache();
     evict_dir_page_cache(model_dir);
     let streams = ship_res?;
@@ -409,6 +552,43 @@ pub fn run_head_session(model_dir: &Path, explicit: Option<Vec<SocketAddr>>, dis
     -> Result<(Vec<NodeInfo>, Vec<TcpStream>)>
 {
     let world = cfg.world.max(1);
+    let _retain_guard = ShipRetainGuard::new(model_dir);
+
+    let explicit_loopback = explicit.as_ref().map(|a| !a.is_empty() && a.iter().all(|x| x.ip().is_loopback())).unwrap_or(false);
+    let ipc_mode = explicit_loopback || crate::tp::is_ipc_transport();
+    if ipc_mode {
+        crate::tp::configure_transport_for_peers(
+            explicit.as_ref().map(|a| a.iter().map(|x| x.ip()).collect::<Vec<_>>()).as_deref(),
+            None,
+        );
+    }
+    if can_use_local_ipc_shortcut(explicit_loopback, ipc_mode, cfg) {
+        let mut nodes: Vec<NodeInfo> = explicit.unwrap_or_default().into_iter()
+            .map(|a| NodeInfo { hostname: a.ip().to_string(), addr: a }).collect();
+        let need = (world - 1) as usize;
+        if nodes.len() != need {
+            bail!("--tp {world} serving needs exactly {need} node(s), got {} — start exactly {need} --node (or pass exactly {need} --nodes <ip:port>)",
+                  nodes.len());
+        }
+        assign_ranks(&mut nodes, &[]);
+        let topology = build_topology(&nodes, &[], world)?;
+        crate::tp::set_topology(topology.clone());
+        let local_draft: Option<&Path> = if df2_draft_dir_wanted(cfg) {
+            Some(Path::new(&cfg.df2_draft_dir))
+        } else {
+            None
+        };
+        eprintln!("[head] single-host IPC shortcut: {} node(s) reading directly from {}{} (0 bytes hashed/copied)",
+                  nodes.len(), model_dir.display(),
+                  local_draft.map(|d| format!(" + drafter {}", d.display())).unwrap_or_default());
+        let mut streams = Vec::with_capacity(nodes.len());
+        for (i, node) in nodes.iter().enumerate() {
+            streams.push(head_sync_local(node, (i + 1) as i32, model_dir, local_draft, &topology, cfg)?);
+        }
+        drop(_retain_guard);
+        return Ok((nodes, streams));
+    }
+
     crate::deprintln!("[head] {} — building manifest for {} (world {world}) ...", hostname(), model_dir.display());
     // B32: per-rank shard dirs instead of the whole-model replica — always, when the shard plan covers the model
     let ships = if crate::shard_plan::applies(model_dir, world as usize).is_some() { Some(ship_plans(model_dir, world)?) } else { None };
@@ -420,7 +600,12 @@ pub fn run_head_session(model_dir: &Path, explicit: Option<Vec<SocketAddr>>, dis
     crate::deprintln!("[head] manifest '{model_id}': {} artifacts, {:.2} GB{}", total_artifacts(&per_rank), total as f64/1e9,
               if ships.is_some() { " (B32: per-rank shards through the blob cache)" } else { "" });
 
-    let ifaces = roce_interfaces();
+    let ifaces = if ipc_mode {
+        Vec::new()
+    } else {
+        let _ = crate::tp::rdma_devs();
+        roce_interfaces()
+    };
     let mut nodes: Vec<NodeInfo> = match explicit {
         Some(addrs) => addrs.into_iter()
             .map(|a| NodeInfo { hostname: a.ip().to_string(), addr: a }).collect(),
@@ -462,7 +647,7 @@ pub fn run_head_session(model_dir: &Path, explicit: Option<Vec<SocketAddr>>, dis
     }
     space_check(&nodes, &mut offers)?;
     // Velo-Fabric: ship to all world-1 nodes in parallel (rank-ordered return).
-    if nodes.len() > 1 { SHIP_FANOUT_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+    if !nodes.is_empty() { SHIP_FANOUT_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
     let ship_res: Result<Vec<TcpStream>> = std::thread::scope(|scope| -> Result<Vec<TcpStream>> {
         let handles: Vec<_> = nodes.iter().zip(offers).enumerate().map(|(i, (node, offer))| {
             let rank = (i + 1) as i32;
@@ -480,7 +665,8 @@ pub fn run_head_session(model_dir: &Path, explicit: Option<Vec<SocketAddr>>, dis
         }
         Ok(out)
     });
-    if nodes.len() > 1 { SHIP_FANOUT_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed); }
+    if !nodes.is_empty() { SHIP_FANOUT_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed); }
+    drop(_retain_guard);
     crate::kimi31::tfq5::clear_tfq5_ship_cache();
     let streams = ship_res?;
     anyhow::ensure!(streams.len() == need,
@@ -508,7 +694,11 @@ pub fn sync_one_rank(model_dir: &Path, node_addr: SocketAddr, rank: i32, ship: &
     let by_hash: HashMap<&str, &Artifact> = ship.artifacts.iter().map(|a| (a.hash.as_str(), a)).collect();
     let (n, bytes) = (offer.missing.len(), offer.missing.iter().filter_map(|h| by_hash.get(h.as_str())).map(|a| a.size).sum::<u64>());
     let total: u64 = ship.artifacts.iter().map(|a| a.size).sum();
-    let _s = head_ship(&node, rank, offer, model_dir, &ship.artifacts, &[], cfg, None, Some(&ship.srcs))?;
+    SHIP_FANOUT_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ship_res = head_ship(&node, rank, offer, model_dir, &ship.artifacts, &[], cfg, None, Some(&ship.srcs));
+    SHIP_FANOUT_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    crate::kimi31::tfq5::clear_tfq5_ship_cache();
+    let _s = ship_res?;
     Ok((n, bytes, total))
 }
 

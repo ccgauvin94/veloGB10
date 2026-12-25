@@ -31,6 +31,7 @@ pub struct MiniCpm5GraphKey {
     pub tree_mode: bool,
     pub vp_top_s: bool,
     pub num_lanes: usize,
+    pub hd_stride: usize, // bounded UMA-HiDraft active-page stride (0 = skipped, else 256..=4096)
 }
 
 struct GraphEntry {

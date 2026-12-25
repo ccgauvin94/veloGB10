@@ -20,7 +20,7 @@ pub const PLAN_VERSION: u32 = 1;
 pub const SHARD_FILE: &str = "gb10_shard.json";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ShardFormat { Exl3, Nvfp4, Naive, Fp4l, Dsv41, Gemma4, Inkling2, Ling32, Ergo, MiniCpm5, Flint, Kimi31 }
+pub enum ShardFormat { Exl3, Nvfp4, Naive, Fp4l, Dsv41, Gemma4, Inkling2, Ling32, Ergo, MiniCpm5, Flint, Kimi31, Glm53, NemoChonk, Hy4, MuseGlimmer }
 
 impl ShardFormat {
     pub fn name(self) -> &'static str {
@@ -33,10 +33,14 @@ impl ShardFormat {
             ShardFormat::Gemma4 => "gemma4",
             ShardFormat::Inkling2 => "inkling2",
             ShardFormat::Ling32 => "ling32",
+            ShardFormat::Glm53 => "glm53",
             ShardFormat::Ergo => "ergo",
             ShardFormat::MiniCpm5 => "minicpm5",
             ShardFormat::Flint => "flint",
+            ShardFormat::MuseGlimmer => "muse_glimmer",
             ShardFormat::Kimi31 => "kimi31",
+            ShardFormat::NemoChonk => "nemochonk",
+            ShardFormat::Hy4 => "hy4",
         }
     }
 }
@@ -333,9 +337,10 @@ pub fn hash_segments_single_pass<F: Fn(u64)>(segs: &[&[Piece]], on_bytes: F) -> 
                 }
             }
             if group.len() > 1 || lead_row_len > MAX_UNION_SPAN {
+                let evict = !crate::cluster::ship_retain_cache_active();
                 if cur.as_ref().map_or(true, |(cp, _)| cp != &lead_p.src) {
                     if let Some((_, prev_f)) = cur.take() {
-                        crate::cluster::evict_file_cache(&prev_f, 0, 0);
+                        if evict { crate::cluster::evict_file_cache(&prev_f, 0, 0); }
                     }
                     cur = Some((lead_p.src.clone(), std::fs::File::open(&lead_p.src)
                         .with_context(|| format!("open {}", lead_p.src.display()))?));
@@ -353,7 +358,7 @@ pub fn hash_segments_single_pass<F: Fn(u64)>(segs: &[&[Piece]], on_bytes: F) -> 
                     on_bytes((take as u64) * (group.len() as u64));
                     left -= take as u64;
                 }
-                if lead_row_len >= (4 << 20) {
+                if evict && lead_row_len >= (4 << 20) {
                     crate::cluster::evict_file_cache(f, lead_p.off as i64, lead_row_len as i64);
                 }
                 for &s in &group { idx[s] += 1; }
@@ -381,9 +386,10 @@ pub fn hash_segments_single_pass<F: Fn(u64)>(segs: &[&[Piece]], on_bytes: F) -> 
                     }
                 }
             }
+            let evict = !crate::cluster::ship_retain_cache_active();
             if cur.as_ref().map_or(true, |(cp, _)| cp != &lead_p.src) {
                 if let Some((_, prev_f)) = cur.take() {
-                    crate::cluster::evict_file_cache(&prev_f, 0, 0);
+                    if evict { crate::cluster::evict_file_cache(&prev_f, 0, 0); }
                 }
                 cur = Some((lead_p.src.clone(), std::fs::File::open(&lead_p.src)
                     .with_context(|| format!("open {}", lead_p.src.display()))?));
@@ -400,7 +406,7 @@ pub fn hash_segments_single_pass<F: Fn(u64)>(segs: &[&[Piece]], on_bytes: F) -> 
                 let off = min_off + r0 * lead_p.stride;
                 f.seek(SeekFrom::Start(off))?;
                 f.read_exact(big).with_context(|| format!("read strided batch @{off} of {}", lead_p.src.display()))?;
-                crate::cluster::evict_file_cache(f, off as i64, span as i64);
+                if evict { crate::cluster::evict_file_cache(f, off as i64, span as i64); }
                 for &s in &group {
                     let p = &segs[s][idx[s]];
                     let rl = (p.len / lead_rows) as usize;
@@ -447,7 +453,9 @@ pub fn hash_segments_single_pass<F: Fn(u64)>(segs: &[&[Piece]], on_bytes: F) -> 
 
         if cur.as_ref().map_or(true, |(cp, _)| cp != &lead_p.src) {
             if let Some((_, prev_f)) = cur.take() {
-                crate::cluster::evict_file_cache(&prev_f, 0, 0);
+                if !crate::cluster::ship_retain_cache_active() {
+                    crate::cluster::evict_file_cache(&prev_f, 0, 0);
+                }
             }
             cur = Some((lead_p.src.clone(), std::fs::File::open(&lead_p.src)
                 .with_context(|| format!("open {}", lead_p.src.display()))?));
@@ -503,7 +511,9 @@ pub fn hash_segments_single_pass<F: Fn(u64)>(segs: &[&[Piece]], on_bytes: F) -> 
     }
 
     if let Some((_, prev_f)) = cur.take() {
-        crate::cluster::evict_file_cache(&prev_f, 0, 0);
+        if !crate::cluster::ship_retain_cache_active() {
+            crate::cluster::evict_file_cache(&prev_f, 0, 0);
+        }
     }
     Ok(hashers.into_iter().map(|h| h.finalize_hex()).collect())
 }
@@ -539,10 +549,18 @@ pub fn detect_format(dir: &Path) -> Option<ShardFormat> {
     if crate::ergo::config::is_ergo_dir(dir) { return Some(ShardFormat::Ergo); }
     // Gemma 4 EXL3/NVFP4/BF16 packs: check BEFORE is_exl3_dir (which would claim an EXL3 Gemma 4 pack for Qwen)
     if crate::gemma4::config::Gemma4Config::is_gemma4_dir(dir) { return Some(ShardFormat::Gemma4); }
+    // GLM-5.3 (`glm_moe_dsa`) & GLM-5.3-Flash (`glm5_next`) EXL3/BF16 packs: check BEFORE is_exl3_dir!
+    if crate::glm53::config::Glm53Config::is_glm53_dir(dir) { return Some(ShardFormat::Glm53); }
+    // HY4: tencent/Hy4-flash (`hy_v4_flash`, VeloQ1 TFP5 + CHALICE-NVFP4 + Engram + 5L DFly2 + 27L ViT)
+    if crate::hy4::config::is_hy4_dir(dir) { return Some(ShardFormat::Hy4); }
+    // NEMOCHONK: Mistral 5 (`NemoChonk-Nano-95B` & `NemoChonk-Flash-422B`, OCP MXFP4 or VeloQ1 TFP5)
+    if crate::nemochonk::config::is_nemochonk_dir(dir) { return Some(ShardFormat::NemoChonk); }
     // LING32: inclusionAI/Ling-3.2-air (ModelOpt MXFP8+NVFP4 or Stock FP8-b128)
     if crate::ling32::config::Ling32Config::is_ling32_dir(dir) { return Some(ShardFormat::Ling32); }
     // FLINT: RecursiveSI/flint-v1.1 & flint-v1.1-nvfp4
     if crate::flint::config::FlintConfig::is_flint_dir(dir) { return Some(ShardFormat::Flint); }
+    // MUSE_GLIMMER: Meta Muse-Glimmer-1.5-30B (NVFP4 & Stock BF16)
+    if crate::muse_glimmer::config::MuseGlimmerConfig::is_muse_glimmer_dir(dir) { return Some(ShardFormat::MuseGlimmer); }
     // KIMI31: moonshotai/Kimi-K3.1-Pro (checked BEFORE is_exl3_dir so EXL3 Kimi-K3.1 packs route to kimi31::tp::ship)
     if crate::kimi31::config::Kimi31Config::is_kimi31_dir(dir) { return Some(ShardFormat::Kimi31); }
     // DSV4.1 (leg LS): a DeepSeek-V4.1 pack (native or EXL3) has its own plan; checked BEFORE the EXL3 test, which would claim an EXL3 V4.1 pack
@@ -557,7 +575,9 @@ pub fn detect_format(dir: &Path) -> Option<ShardFormat> {
     let raw = std::fs::read_to_string(dir.join("config.json")).ok()?;
     let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
     let mt = v.get("text_config").and_then(|t| t.get("model_type")).or_else(|| v.get("model_type"))?.as_str()?;
-    if (mt.starts_with("qwen4_exp") || mt.starts_with("qwen4_moe")) && dir.join("model.safetensors.index.json").is_file() { Some(ShardFormat::Nvfp4) } else { None }
+    let is_qwen4 = mt.starts_with("qwen4_exp") || mt.starts_with("qwen4_moe");
+    let is_qwen36_tfq5 = mt == "qwen3_5_moe" && crate::tfq5::is_asym_tfq5_dir(dir);
+    if (is_qwen4 || is_qwen36_tfq5) && dir.join("model.safetensors.index.json").is_file() { Some(ShardFormat::Nvfp4) } else { None }
 }
 
 /// B32: the format whose per-rank shards the head ALWAYS ships for this model at `world` (owner 2026-10-02: no
@@ -569,7 +589,11 @@ pub fn applies(dir: &Path, world: usize) -> Option<ShardFormat> {
     if fmt == ShardFormat::Ergo { return crate::ergo::tp::ship::applies(dir, world).then_some(fmt); }
     if fmt == ShardFormat::Gemma4 { return crate::gemma4::tp::ship::applies(dir, world).then_some(fmt); }
     if fmt == ShardFormat::Ling32 { return crate::ling32::tp::ship::applies(dir, world).then_some(fmt); }
+    if fmt == ShardFormat::Glm53 { return crate::glm53::tp::ship::applies(dir, world).then_some(fmt); }
+    if fmt == ShardFormat::Hy4 { return crate::hy4::tp::ship::applies(dir, world).then_some(fmt); }
+    if fmt == ShardFormat::NemoChonk { return crate::nemochonk::tp::ship::applies(dir, world).then_some(fmt); }
     if fmt == ShardFormat::Flint { return crate::flint::tp::ship::applies(dir, world).then_some(fmt); }
+    if fmt == ShardFormat::MuseGlimmer { return crate::muse_glimmer::tp::ship::applies(dir, world).then_some(fmt); }
     if fmt == ShardFormat::Kimi31 { return crate::kimi31::tp::ship::applies(dir, world).then_some(fmt); }
     if fmt == ShardFormat::Dsv41 { return crate::dsv41::load::ship::applies(dir, world).then_some(fmt); }
     if fmt == ShardFormat::Inkling2 {
@@ -600,7 +624,9 @@ pub fn applies(dir: &Path, world: usize) -> Option<ShardFormat> {
     let raw = std::fs::read_to_string(dir.join("config.json")).ok()?;
     let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
     let mt = v.get("text_config").and_then(|t| t.get("model_type")).or_else(|| v.get("model_type"))?.as_str()?;
-    if !(mt.starts_with("qwen4_exp") || mt.starts_with("qwen4_moe")) { return None; }
+    let is_qwen4 = mt.starts_with("qwen4_exp") || mt.starts_with("qwen4_moe");
+    let is_qwen36_tfq5 = mt == "qwen3_5_moe" && crate::tfq5::is_asym_tfq5_dir(dir);
+    if !(is_qwen4 || is_qwen36_tfq5) { return None; }
     let cfg = crate::qwen::Config::from_config_json(&dir.join("config.json").to_string_lossy()).ok()?;
     (world >= 2 && cfg.num_experts >= world).then_some(fmt)
 }
@@ -697,6 +723,9 @@ pub fn shard_plan(dir: &Path, fmt: ShardFormat, world: usize, rank: usize, deal:
         ShardFormat::Gemma4 => crate::gemma4::tp::ship::plan_rank(dir, world, rank),
         ShardFormat::Inkling2 => plan_inkling2(dir, world, rank, deal),
         ShardFormat::Ling32 => crate::ling32::tp::ship::plan_rank(dir, world, rank, deal),
+        ShardFormat::Glm53 => crate::glm53::tp::ship::plan_rank(dir, world, rank),
+        ShardFormat::Hy4 => crate::hy4::tp::ship::plan_rank(dir, world, rank),
+        ShardFormat::NemoChonk => crate::nemochonk::tp::ship::plan_rank(dir, world, rank),
         ShardFormat::Ergo => {
             let (layout, ep_mirror) = crate::ergo::tp::ship::parse_deal(deal);
             crate::ergo::tp::ship::plan_with_mirror(dir, world, rank, layout, ep_mirror)
@@ -706,6 +735,7 @@ pub fn shard_plan(dir: &Path, fmt: ShardFormat, world: usize, rank: usize, deal:
             crate::minicpm5::tp::ship::plan(dir, world, rank, layout)
         }
         ShardFormat::Flint => crate::flint::tp::ship::plan_rank(dir, world, rank, deal),
+        ShardFormat::MuseGlimmer => crate::muse_glimmer::tp::ship::plan_rank(dir, world, rank, deal),
         ShardFormat::Kimi31 => crate::kimi31::tp::ship::plan_rank(dir, world, rank, deal),
     }
 }
@@ -1408,7 +1438,11 @@ pub fn is_visual(name: &str) -> bool { name.contains(".visual.") || name.starts_
 pub fn probe(dir: &Path, worlds: &[usize], deals: &[String], tmp: &Path) -> Result<()> {
     let fmt = detect_format(dir).context("probe-shard-plan: not an EXL3 pack nor a qwen4_exp NVFP4 model")?;
     if fmt == ShardFormat::Ling32 { bail!("probe-shard-plan covers the Flash-Next plans; a Ling-3.2 pack is checked with --probe-ling32-shard-plan"); }
+    if fmt == ShardFormat::Glm53 { bail!("probe-shard-plan covers the Flash-Next plans; a GLM-5.3 pack is checked with --probe-glm53-shard-plan"); }
+    if fmt == ShardFormat::Hy4 { bail!("probe-shard-plan covers the Flash-Next plans; a Hy4-flash pack is checked with --probe-hy4-shard-plan"); }
+    if fmt == ShardFormat::NemoChonk { bail!("probe-shard-plan covers the Flash-Next plans; NemoChonk packs use nemochonk::tp::ship"); }
     if fmt == ShardFormat::Flint { bail!("probe-shard-plan covers the Flash-Next plans; a Flint pack is checked with --probe-flint-shard-plan"); }
+    if fmt == ShardFormat::MuseGlimmer { bail!("probe-shard-plan covers the Flash-Next plans; a Muse-Glimmer pack is checked with --probe-muse-shard-plan"); }
     if fmt == ShardFormat::Kimi31 { bail!("probe-shard-plan covers the Flash-Next plans; a Kimi-K3.1 pack is checked with --probe-kimi31-shard-plan"); }
     if fmt == ShardFormat::Dsv41 { bail!("probe-shard-plan covers the Flash-Next plans; a DeepSeek-V4.1 pack is checked with --dsv41-shard-plan"); }
     if fmt == ShardFormat::Inkling2 {
@@ -1497,7 +1531,7 @@ pub fn probe(dir: &Path, worlds: &[usize], deals: &[String], tmp: &Path) -> Resu
                             (0..world).collect()
                         }
                     }
-                    ShardFormat::Dsv41 | ShardFormat::Gemma4 | ShardFormat::Inkling2 | ShardFormat::Ling32 | ShardFormat::Ergo | ShardFormat::MiniCpm5 | ShardFormat::Flint | ShardFormat::Kimi31 => (0..world).collect(), // bands: every rank holds its own slice
+                    ShardFormat::Dsv41 | ShardFormat::Gemma4 | ShardFormat::Inkling2 | ShardFormat::Ling32 | ShardFormat::Ergo | ShardFormat::MiniCpm5 | ShardFormat::Flint | ShardFormat::Kimi31 | ShardFormat::Glm53 | ShardFormat::NemoChonk | ShardFormat::Hy4 | ShardFormat::MuseGlimmer => (0..world).collect(), // bands: every rank holds its own slice
                     ShardFormat::Naive => match crate::naive::shipplan::expert_of(n) {
                         // expert TP: every rank holds a slice of every expert
                         Some((_, e)) if deal != crate::naive::shipplan::DEAL_TP => vec![e % world],
@@ -1526,7 +1560,7 @@ pub fn probe(dir: &Path, worlds: &[usize], deals: &[String], tmp: &Path) -> Resu
                     }
                 }
                 match fmt {
-                    ShardFormat::Dsv41 | ShardFormat::Gemma4 | ShardFormat::Inkling2 | ShardFormat::Ling32 | ShardFormat::Ergo | ShardFormat::MiniCpm5 | ShardFormat::Flint | ShardFormat::Kimi31 => {}
+                    ShardFormat::Dsv41 | ShardFormat::Gemma4 | ShardFormat::Inkling2 | ShardFormat::Ling32 | ShardFormat::Ergo | ShardFormat::MiniCpm5 | ShardFormat::Flint | ShardFormat::Kimi31 | ShardFormat::Glm53 | ShardFormat::NemoChonk | ShardFormat::Hy4 | ShardFormat::MuseGlimmer => {}
                     ShardFormat::Fp4l => {
                         // FP4L: the sparse shard dir opens as an FP4-Local pack holding exactly this rank's experts
                         let pk = crate::fp4l::pack::Fp4lPack::open(&d)?;
@@ -2002,5 +2036,30 @@ mod tests {
         for other in ["Qwen3.6-35B-A3B-exl3-3.5bpw", "Qwen3.8-27B-exl3-3.05bpw", "3.8-27b-nvfp4-full-all"] {
             if m(other).is_dir() { assert_eq!(applies(&m(other), 2), None, "{other} must keep its own path"); }
         }
+    }
+
+    #[test]
+    fn qwen36_veloq1_tfq5_enables_nvfp4_2d_shard_plan() {
+        let dir = std::env::temp_dir().join(format!("gb10_q36_tfq5_sp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"text_config":{"model_type":"qwen3_5_moe","num_hidden_layers":40,"hidden_size":2048,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"vocab_size":248320}}"#,
+        ).unwrap();
+        std::fs::write(dir.join("model.safetensors.index.json"), r#"{"weight_map":{}}"#).unwrap();
+
+        // Plain non-TFQ5 qwen3_5_moe keeps its existing path (None)
+        assert_eq!(detect_format(&dir), None);
+        assert_eq!(applies(&dir, 2), None);
+
+        // Once TFQ5 VeloQ1 files exist, 2D (EP x Inner-TP) shard shipping engages!
+        std::fs::write(dir.join("pw_v5_tables.bin"), &[0u8; 16]).unwrap();
+        std::fs::write(dir.join("moe_L00.tffp5"), &[0u8; 16]).unwrap();
+        assert_eq!(detect_format(&dir), Some(ShardFormat::Nvfp4));
+        assert_eq!(applies(&dir, 2), Some(ShardFormat::Nvfp4));
+        assert_eq!(applies(&dir, 4), Some(ShardFormat::Nvfp4));
+        assert_eq!(applies(&dir, 8), Some(ShardFormat::Nvfp4));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

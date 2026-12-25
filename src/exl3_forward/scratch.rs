@@ -65,6 +65,15 @@ impl Scratch {
     #[allow(clippy::too_many_arguments)]
     pub fn new_vrows(dev: &Arc<CudaDevice>, cfg: &crate::qwen::Config, w: usize, rdim: usize, max_pos: usize,
                      vrows: usize) -> Result<Self> {
+        Self::new_vrows_slots(dev, cfg, w, rdim, max_pos, vrows, w)
+    }
+
+    /// `new_vrows` with per-slot buffers (`taps_keep`, `pen_hist`) sized for `slot_cap` lanes while
+    /// keeping per-row compute buffers sized for `w` (`<= 16` decode rows via `chunks(16)` micro-batching).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_vrows_slots(dev: &Arc<CudaDevice>, cfg: &crate::qwen::Config, w: usize, rdim: usize, max_pos: usize,
+                           vrows: usize, slot_cap: usize) -> Result<Self> {
+        let slot_cap = slot_cap.max(w);
         anyhow::ensure!(vrows == MTP_MAX_K + 1 || (vrows == COPY_VROWS && w >= COPY_VROWS),
                         "scratch: verify rows {vrows} (width {w}) — {} or {COPY_VROWS} on a width >= {COPY_VROWS} scratch", MTP_MAX_K + 1);
         let h = cfg.hidden_size;
@@ -184,7 +193,7 @@ impl Scratch {
             // (--a-taps=shared keeps the old size: the old seam read this buffer's uninitialized
             // contents for round 1, so the A/B arm keeps the old allocation sequence.)
             taps_keep: dev.alloc_zeros::<f32>(
-                if a_flags().taps_shared { w * hc * h } else { w * vrows * hc * h })?,
+                if a_flags().taps_shared { w * hc * h } else { slot_cap * vrows * hc * h })?,
             // Verify shadows: one slot's GDN/conv state per layer + the PLE ring
             // (~112 MB at this model's 36 GDN layers; the live states stay
             // untouched until the device-keyed commit replays rows 0..a).
@@ -236,7 +245,7 @@ impl Scratch {
             vmask_live: false,
             vspec: None,
             lp_live: false,
-            pen_hist: dev.htod_sync_copy(&vec![0i32; w.max(1) * PEN_RING])?,
+            pen_hist: dev.htod_sync_copy(&vec![0i32; slot_cap.max(1) * PEN_RING])?,
             pen_draft_i: None,
             dconf: dev.htod_sync_copy(&vec![0f32; vrows])?, // WIDEVERIFY1: >= the verify width (wp05_stage_fits)
             qsa_grid_nblk: 0,

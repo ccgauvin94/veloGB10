@@ -115,7 +115,7 @@ extern "C" __global__ void tp_gate_copy_signal_mb(tp_dev_ctx* c, const void* src
         if (prev == gridDim.x - 1) {
             __threadfence_system();                     // acquire side of the last-block pattern
             *arrive = 0u;                               // next launch is stream-ordered behind us
-            c->epoch = e;                               // advances even on abort, like K1 (I9 no-op)
+            tp_ctx_set_epoch(c, e);                     // advances even on abort, like K1 (I9 no-op)
             if (c->world > 2 && c->qp_mask)             // tree epoch: just partner(e)'s QP (as K1)
                 c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = 1u << tp_partner_of(c, e);
             if (!tp_ld_relaxed(tp_flag(c, TP_F_ABORT))) {
@@ -680,6 +680,252 @@ __device__ __forceinline__ void gdn_token_c(
     __syncthreads();
 }
 
+/// State-only delta-rule step (Wave 7 replay commit): bit-identical S_sh update to `gdn_token_c`,
+/// skipping the q-norm and S^T q output dot product (2x less ALU, 0-ULP identical S_sh!).
+template <int C>
+__device__ __forceinline__ void gdn_token_state_only_c(
+    float* S_sh, int kd, int bb0,
+    const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
+    int key_head, float beta, float gt,
+    float* Srow, float* kv_mem, float* vbuf, float* delta, float* krow)
+{
+    constexpr int SP = C + 1;
+    const int a = threadIdx.x;
+
+    float kv = b2f(k_in[key_head * kd + a]);
+    Srow[a] = kv * kv; __syncthreads();
+    for (int s2 = kd / 2; s2 > 0; s2 >>= 1) { if (a < s2) Srow[a] += Srow[a + s2]; __syncthreads(); }
+    float kn = rsqrtf(Srow[0] + 1e-6f); __syncthreads();
+    kv *= kn;
+    krow[a] = kv; __syncthreads();
+
+    #pragma unroll
+    for (int c = 0; c < C; c++) S_sh[a * SP + c] *= gt;
+    __syncthreads();
+
+    if (a < C) {
+        float km = 0.0f;
+        for (int aa = 0; aa < kd; aa++) km += S_sh[aa * SP + a] * krow[aa];   // ASCENDING — fixed
+        kv_mem[a] = km;
+        vbuf[a]   = b2f(v_in[bb0 + a]);
+    }
+    __syncthreads();
+    if (a < C) delta[a] = (vbuf[a] - kv_mem[a]) * beta;
+    __syncthreads();
+
+    const float kk = krow[a];
+    #pragma unroll
+    for (int c = 0; c < C; c++) S_sh[a * SP + c] += kk * delta[c];
+    __syncthreads();
+}
+
+/// Register-resident 16-lane subwarp SIMT Reduce-Scatter GDN (kd == 128, C == 32):
+/// 128 threads = 8 subwarps (`sw = tid >> 4` in 0..7, `l16 = tid & 15` in 0..15).
+/// Each subwarp owns 4 contiguous V-columns (`bb0 + sw*4 .. +3`) across ALL 128 K-rows
+/// (`k = l16 + r*16` for `r = 0..7`), keeping 32 FP32 registers/thread (`s_reg[r*4 + j]`).
+///   - Coalesced 128-bit `float4` global load/store (8 LDG.128 / 8 STG.128; adjacent subwarp halves
+///     `sw=2w` & `sw=2w+1` within every warp form exact 32-byte L1/L2 sectors -> 100% utilization!).
+///   - Pure in-warp 16-lane `__shfl_xor_sync` (`off = 8,4,2,1`) eliminates `part_k`/`part_q` SMEM
+///     and cuts `__syncthreads()` per token from 4 -> 2 (-50% barriers, 1,056 B SMEM vs 2,080 B!).
+///   - 0-ULP bit-identical across delta_step_b == delta_step_prefill == delta_step_prefill_ro ==
+///     delta_step_commit_forest_b == delta_step_tree_dfs_ro!
+__device__ __forceinline__ void gdn_tile_load_reg128(
+    float (&s_reg)[32], const float* __restrict__ S, int vd, int bb0)
+{
+    const int sw  = threadIdx.x >> 4;
+    const int l16 = threadIdx.x & 15;
+    const float* base = S + (long long)l16 * vd + bb0 + sw * 4;
+    const long long step = (long long)16 * vd;
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const float4 v4 = *reinterpret_cast<const float4*>(base + (long long)r * step);
+        s_reg[r * 4 + 0] = v4.x;
+        s_reg[r * 4 + 1] = v4.y;
+        s_reg[r * 4 + 2] = v4.z;
+        s_reg[r * 4 + 3] = v4.w;
+    }
+}
+
+__device__ __forceinline__ void gdn_tile_store_reg128(
+    float* __restrict__ S, const float (&s_reg)[32], int vd, int bb0)
+{
+    const int sw  = threadIdx.x >> 4;
+    const int l16 = threadIdx.x & 15;
+    float* base = S + (long long)l16 * vd + bb0 + sw * 4;
+    const long long step = (long long)16 * vd;
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        float4 v4;
+        v4.x = s_reg[r * 4 + 0];
+        v4.y = s_reg[r * 4 + 1];
+        v4.z = s_reg[r * 4 + 2];
+        v4.w = s_reg[r * 4 + 3];
+        *reinterpret_cast<float4*>(base + (long long)r * step) = v4;
+    }
+}
+
+template <bool WRITE_OUT, bool MUTATE_S>
+__device__ __forceinline__ void gdn_token_reg128_core(
+    float (&s_reg)[32], int bb0,
+    const __nv_bfloat16* __restrict__ q_in,
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    __nv_bfloat16* __restrict__ coreb,
+    int key_head, float beta, float gt, float* sh)
+{
+    // sh layout (264 floats = 1,056 B): wsum_q[4] | wsum_k[4] | qrow[128] | krow[128]
+    float* wsum_q = sh;
+    float* wsum_k = sh + 4;
+    float* qrow   = sh + 8;
+    float* krow   = sh + 136;
+
+    const int a   = threadIdx.x;
+    const int w   = a >> 5;
+    const int c   = a & 31;
+    const int sw  = a >> 4;
+    const int l16 = a & 15;
+
+    const float kv = b2f(k_in[key_head * 128 + a]);
+    float ks = kv * kv;
+    float qv = 0.0f, qs = 0.0f;
+    if constexpr (WRITE_OUT) {
+        qv = b2f(q_in[key_head * 128 + a]);
+        qs = qv * qv;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        ks += __shfl_down_sync(0xffffffffu, ks, off);
+        if constexpr (WRITE_OUT) qs += __shfl_down_sync(0xffffffffu, qs, off);
+    }
+    if (c == 0) {
+        wsum_k[w] = ks;
+        if constexpr (WRITE_OUT) wsum_q[w] = qs;
+    }
+    __syncthreads(); // #1: wait for wsum + ensure prior token finished reading qrow/krow
+
+    const float ktot = (wsum_k[0] + wsum_k[1]) + (wsum_k[2] + wsum_k[3]);
+    krow[a] = kv * rsqrtf(ktot + 1e-6f);
+    if constexpr (WRITE_OUT) {
+        const float qtot = (wsum_q[0] + wsum_q[1]) + (wsum_q[2] + wsum_q[3]);
+        qrow[a] = qv * rsqrtf(qtot + 1e-6f) * 0.08838834764831845f; // 1 / sqrt(128)
+    }
+    __syncthreads(); // #2: qrow/krow visible; ZERO further barriers for the rest of the token!
+
+    float kr[8];
+    float km0 = 0.0f, km1 = 0.0f, km2 = 0.0f, km3 = 0.0f;
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const float kk = krow[l16 + r * 16];
+        kr[r] = kk;
+        const float s0 = s_reg[r * 4 + 0] * gt;
+        const float s1 = s_reg[r * 4 + 1] * gt;
+        const float s2 = s_reg[r * 4 + 2] * gt;
+        const float s3 = s_reg[r * 4 + 3] * gt;
+        if constexpr (MUTATE_S) {
+            s_reg[r * 4 + 0] = s0;
+            s_reg[r * 4 + 1] = s1;
+            s_reg[r * 4 + 2] = s2;
+            s_reg[r * 4 + 3] = s3;
+        }
+        km0 = __fmaf_rn(s0, kk, km0);
+        km1 = __fmaf_rn(s1, kk, km1);
+        km2 = __fmaf_rn(s2, kk, km2);
+        km3 = __fmaf_rn(s3, kk, km3);
+    }
+    // Pure 16-lane subwarp SIMT butterfly reduction (off = 8, 4, 2, 1 never crosses half-warp)
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        km0 += __shfl_xor_sync(0xffffffffu, km0, off);
+        km1 += __shfl_xor_sync(0xffffffffu, km1, off);
+        km2 += __shfl_xor_sync(0xffffffffu, km2, off);
+        km3 += __shfl_xor_sync(0xffffffffu, km3, off);
+    }
+
+    const int v_off = bb0 + sw * 4;
+    const float d0 = (b2f(v_in[v_off + 0]) - km0) * beta;
+    const float d1 = (b2f(v_in[v_off + 1]) - km1) * beta;
+    const float d2 = (b2f(v_in[v_off + 2]) - km2) * beta;
+    const float d3 = (b2f(v_in[v_off + 3]) - km3) * beta;
+
+    if constexpr (WRITE_OUT) {
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const float kk = kr[r];
+            const float qq = qrow[l16 + r * 16];
+            float s0, s1, s2, s3;
+            if constexpr (MUTATE_S) {
+                s0 = __fmaf_rn(kk, d0, s_reg[r * 4 + 0]); s_reg[r * 4 + 0] = s0;
+                s1 = __fmaf_rn(kk, d1, s_reg[r * 4 + 1]); s_reg[r * 4 + 1] = s1;
+                s2 = __fmaf_rn(kk, d2, s_reg[r * 4 + 2]); s_reg[r * 4 + 2] = s2;
+                s3 = __fmaf_rn(kk, d3, s_reg[r * 4 + 3]); s_reg[r * 4 + 3] = s3;
+            } else {
+                s0 = __fmaf_rn(kk, d0, s_reg[r * 4 + 0] * gt);
+                s1 = __fmaf_rn(kk, d1, s_reg[r * 4 + 1] * gt);
+                s2 = __fmaf_rn(kk, d2, s_reg[r * 4 + 2] * gt);
+                s3 = __fmaf_rn(kk, d3, s_reg[r * 4 + 3] * gt);
+            }
+            o0 = __fmaf_rn(s0, qq, o0);
+            o1 = __fmaf_rn(s1, qq, o1);
+            o2 = __fmaf_rn(s2, qq, o2);
+            o3 = __fmaf_rn(s3, qq, o3);
+        }
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            o0 += __shfl_xor_sync(0xffffffffu, o0, off);
+            o1 += __shfl_xor_sync(0xffffffffu, o1, off);
+            o2 += __shfl_xor_sync(0xffffffffu, o2, off);
+            o3 += __shfl_xor_sync(0xffffffffu, o3, off);
+        }
+        if (l16 == 0) {
+            coreb[v_off + 0] = f2b(o0);
+            coreb[v_off + 1] = f2b(o1);
+            coreb[v_off + 2] = f2b(o2);
+            coreb[v_off + 3] = f2b(o3);
+        }
+    } else {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const float kk = kr[r];
+            s_reg[r * 4 + 0] = __fmaf_rn(kk, d0, s_reg[r * 4 + 0]);
+            s_reg[r * 4 + 1] = __fmaf_rn(kk, d1, s_reg[r * 4 + 1]);
+            s_reg[r * 4 + 2] = __fmaf_rn(kk, d2, s_reg[r * 4 + 2]);
+            s_reg[r * 4 + 3] = __fmaf_rn(kk, d3, s_reg[r * 4 + 3]);
+        }
+    }
+}
+
+__device__ __forceinline__ void gdn_token_reg128(
+    float (&s_reg)[32], int bb0,
+    const __nv_bfloat16* __restrict__ q_in,
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    __nv_bfloat16* __restrict__ coreb,
+    int key_head, float beta, float gt, float* sh)
+{
+    gdn_token_reg128_core<true, true>(s_reg, bb0, q_in, k_in, v_in, coreb, key_head, beta, gt, sh);
+}
+
+__device__ __forceinline__ void gdn_token_leaf_reg128(
+    float (&s_reg)[32], int bb0,
+    const __nv_bfloat16* __restrict__ q_in,
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    __nv_bfloat16* __restrict__ coreb,
+    int key_head, float beta, float gt, float* sh)
+{
+    gdn_token_reg128_core<true, false>(s_reg, bb0, q_in, k_in, v_in, coreb, key_head, beta, gt, sh);
+}
+
+__device__ __forceinline__ void gdn_token_state_only_reg128(
+    float (&s_reg)[32], int bb0,
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    int key_head, float beta, float gt, float* sh)
+{
+    gdn_token_reg128_core<false, true>(s_reg, bb0, nullptr, k_in, v_in, nullptr, key_head, beta, gt, sh);
+}
+
 __device__ __forceinline__ void gdn_token(
     float* S_sh, int kd, int bb0,
     const __nv_bfloat16* q_in, const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
@@ -766,6 +1012,16 @@ extern "C" __global__ void delta_step_b(__nv_bfloat16* core, const __nv_bfloat16
     sp = (sp > 20.0f) ? sp : __logf(1.0f + __expf(sp));
     float gt = __expf(-__expf(a_log[head]) * sp);
 
+    if (kd == 128) {
+        float s_reg[32];
+        gdn_tile_load_reg128(s_reg, S, vd, bb0);
+        gdn_token_reg128(s_reg, bb0, col, col + key_dim, col + 2 * key_dim + head * vd,
+                         core + (long long)b * (nh * vd) + (long long)head * vd,
+                         key_head, beta, gt, sh);
+        gdn_tile_store_reg128(S, s_reg, vd, bb0);
+        return;
+    }
+
     gdn_tile_load(S_sh, S, kd, vd, bb0);
     gdn_token(S_sh, kd, bb0, col, col + key_dim, col + 2 * key_dim + head * vd,
               core + (long long)b * (nh * vd) + (long long)head * vd,
@@ -784,10 +1040,13 @@ extern "C" __global__ void delta_step_b(__nv_bfloat16* core, const __nv_bfloat16
 // byte-identical to the pre-tree scan. Visited in DFS order, so the resident S_sh is usually already the
 // parent's state; only a genuine branch (parent[t] != t-1) reloads it from that parent's checkpoint.
 // nullptr => plain chain (the main prefill). kd,vd packed into one arg to fit the 12-arg launch cap.
-template <int C>
+#define GDN_J_CAP 24
+#define GDN_J_MAX_SLOTS 32
+
+template <int C, bool READ_ONLY = false>
 __device__ __forceinline__ void delta_step_prefill_impl(__nv_bfloat16* core, const __nv_bfloat16* qkv,
     float* state, const __nv_bfloat16* b_in, const __nv_bfloat16* a_in,
-    int qkv_ba_stride, int kd_vd, const float* a_log, const float* dt_bias, int N_nkh, float* mid_s,
+    int qkv_ba_stride, int kd_vd, const float* a_log, const float* dt_bias, int N_nkh, void* aux_ptr,
     const int* parent) {
     constexpr int SP = C + 1;
     const int kd = kd_vd & 0xFFFF;
@@ -804,6 +1063,13 @@ __device__ __forceinline__ void delta_step_prefill_impl(__nv_bfloat16* core, con
     const int key_dim = n_k_heads * kd;
     const int bb0 = chunk * C;
 
+    float* mid_s = READ_ONLY ? nullptr : reinterpret_cast<float*>(aux_ptr);
+    const unsigned long long* j_desc = READ_ONLY ? reinterpret_cast<const unsigned long long*>(aux_ptr) : nullptr;
+    float* bg_out = (READ_ONLY && j_desc) ? reinterpret_cast<float*>(j_desc[0]) : nullptr;
+    const __nv_bfloat16* j_qkv = (READ_ONLY && j_desc) ? reinterpret_cast<const __nv_bfloat16*>(j_desc[1]) : nullptr;
+    const float* j_bg = (READ_ONLY && j_desc) ? reinterpret_cast<const float*>(j_desc[2]) : nullptr;
+    const int* j_lens = (READ_ONLY && j_desc) ? reinterpret_cast<const int*>(j_desc[3]) : nullptr;
+
     extern __shared__ float sh[];
     float* S_sh   = sh;
     float* Srow   = S_sh + kd * SP;
@@ -816,13 +1082,100 @@ __device__ __forceinline__ void delta_step_prefill_impl(__nv_bfloat16* core, con
     const long long head_off = (long long)head * kd * vd;
     const long long slot_stride = (long long)nh * kd * vd;
 
-    for (int t = 0; t < N; t++) {
+    int t_start, t_end;
+    if ((int)gridDim.y == N && N > 1 && parent != nullptr) {
+        // Ragged-forest CUDA-graph-safe lane parallelism: one block-y per column; non-root
+        // columns exit immediately while every lane root scans ONLY its own `[t_start, t_end)`.
+        const int t0 = (int)blockIdx.y;
+        const int p0 = (int)(short)((unsigned)parent[t0] & 0xFFFFu);
+        if (p0 != -1) return;
+        t_start = t0;
+        t_end = t0 + 1;
+        while (t_end < N && (int)(short)((unsigned)parent[t_end] & 0xFFFFu) != -1) t_end++;
+    } else {
+        const int lane_len = N / (int)gridDim.y;
+        t_start = (int)blockIdx.y * lane_len;
+        t_end   = t_start + lane_len;
+    }
+
+    if constexpr (C == 32) {
+        if (kd == 128) {
+            float s_reg[32];
+            for (int t = t_start; t < t_end; t++) {
+                const int slot_t = parent ? (int)((unsigned)parent[t] >> 16) : 0;
+                const int p_t    = parent ? (int)(short)((unsigned)parent[t] & 0xFFFF) : (t - 1);
+                if (p_t == -1) {
+                    gdn_tile_load_reg128(s_reg, state + (long long)slot_t * slot_stride + head_off, vd, bb0);
+                    if (READ_ONLY && j_lens && slot_t >= 0 && slot_t < GDN_J_MAX_SLOTS) {
+                        const int jl = j_lens[slot_t];
+                        for (int jj = 0; jj < jl; ++jj) {
+                            const long long j_pos = (long long)slot_t * GDN_J_CAP + jj;
+                            const __nv_bfloat16* jcol = j_qkv + j_pos * qkv_stride;
+                            const long long jbg_i = (j_pos * nh + head) * 2LL;
+                            gdn_token_state_only_reg128(
+                                s_reg, bb0, jcol + key_dim, jcol + 2 * key_dim + head * vd,
+                                key_head, j_bg[jbg_i], j_bg[jbg_i + 1], sh);
+                        }
+                    }
+                } else if (!READ_ONLY && p_t != t - 1) {
+                    gdn_tile_load_reg128(s_reg, mid_s + (long long)p_t * slot_stride + head_off, vd, bb0);
+                }
+                const __nv_bfloat16* col = qkv + (long long)t * qkv_stride;
+
+                float beta = 1.0f / (1.0f + __expf(-b2f(b_in[(long long)t * ba_stride + head])));
+                float sp = b2f(a_in[(long long)t * ba_stride + head]) + dt_bias[head];
+                sp = (sp > 20.0f) ? sp : __logf(1.0f + __expf(sp));
+                float gt = __expf(-__expf(a_log[head]) * sp);
+
+                if (READ_ONLY) {
+                    if (chunk == 0 && threadIdx.x == 0 && bg_out) {
+                        long long bg_i = ((long long)t * nh + head) * 2LL;
+                        bg_out[bg_i]     = beta;
+                        bg_out[bg_i + 1] = gt;
+                    }
+                }
+
+                gdn_token_reg128(s_reg, bb0, col, col + key_dim, col + 2 * key_dim + head * vd,
+                                 core + (long long)t * (nh * vd) + (long long)head * vd,
+                                 key_head, beta, gt, sh);
+
+                if (!READ_ONLY) {
+                    bool last_of_lane = (t == t_end - 1);
+                    if (!last_of_lane && parent) {
+                        const int next_p = (int)(short)((unsigned)parent[t + 1] & 0xFFFF);
+                        last_of_lane = (next_p == -1);
+                    }
+                    if (!last_of_lane && mid_s) {
+                        gdn_tile_store_reg128(mid_s + (long long)t * slot_stride + head_off, s_reg, vd, bb0);
+                    }
+                    if (last_of_lane) {
+                        gdn_tile_store_reg128(state + (long long)slot_t * slot_stride + head_off, s_reg, vd, bb0);
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    for (int t = t_start; t < t_end; t++) {
         const int slot_t = parent ? (int)((unsigned)parent[t] >> 16) : 0;
         const int p_t    = parent ? (int)(short)((unsigned)parent[t] & 0xFFFF) : (t - 1);
         if (p_t == -1) {
-            if (t != 0) __syncthreads();
+            if (t != t_start) __syncthreads();
             gdn_tile_load_c<C>(S_sh, state + (long long)slot_t * slot_stride + head_off, kd, vd, bb0);
-        } else if (p_t != t - 1) {
+            if (READ_ONLY && j_lens && slot_t >= 0 && slot_t < GDN_J_MAX_SLOTS) {
+                const int jl = j_lens[slot_t];
+                for (int jj = 0; jj < jl; ++jj) {
+                    const long long j_pos = (long long)slot_t * GDN_J_CAP + jj;
+                    const __nv_bfloat16* jcol = j_qkv + j_pos * qkv_stride;
+                    const long long jbg_i = (j_pos * nh + head) * 2LL;
+                    const float jbeta = j_bg[jbg_i];
+                    const float jgt   = j_bg[jbg_i + 1];
+                    gdn_token_state_only_c<C>(S_sh, kd, bb0, jcol + key_dim, jcol + 2 * key_dim + head * vd,
+                                              key_head, jbeta, jgt, Srow, kv_mem, vbuf, delta, krow);
+                }
+            }
+        } else if (!READ_ONLY && p_t != t - 1) {
             __syncthreads();
             gdn_tile_load_c<C>(S_sh, mid_s + (long long)p_t * slot_stride + head_off, kd, vd, bb0);
         }
@@ -833,22 +1186,33 @@ __device__ __forceinline__ void delta_step_prefill_impl(__nv_bfloat16* core, con
         sp = (sp > 20.0f) ? sp : __logf(1.0f + __expf(sp));
         float gt = __expf(-__expf(a_log[head]) * sp);
 
+        if (READ_ONLY) {
+            // Stash (beta, gt) into `bg_out[t][head][2]` for deferred journal append / flush commit.
+            if (chunk == 0 && threadIdx.x == 0 && bg_out) {
+                long long bg_i = ((long long)t * nh + head) * 2LL;
+                bg_out[bg_i]     = beta;
+                bg_out[bg_i + 1] = gt;
+            }
+        }
+
         gdn_token_c<C>(S_sh, kd, bb0, col, col + key_dim, col + 2 * key_dim + head * vd,
                        core + (long long)t * (nh * vd) + (long long)head * vd,
                        key_head, beta, gt, Srow, kv_mem, vbuf, delta, qrow, krow);
 
-        if (t < N - 1 && mid_s) {
-            float* mid_S = mid_s + (long long)t * slot_stride + head_off;
-            gdn_tile_store_c<C>(mid_S, S_sh, kd, vd, bb0);
-            __syncthreads();
-        }
-        bool last_of_lane = (t == N - 1);
-        if (!last_of_lane && parent) {
-            const int next_p = (int)(short)((unsigned)parent[t + 1] & 0xFFFF);
-            last_of_lane = (next_p == -1);
-        }
-        if (last_of_lane) {
-            gdn_tile_store_c<C>(state + (long long)slot_t * slot_stride + head_off, S_sh, kd, vd, bb0);
+        if (!READ_ONLY) {
+            bool last_of_lane = (t == t_end - 1);
+            if (!last_of_lane && parent) {
+                const int next_p = (int)(short)((unsigned)parent[t + 1] & 0xFFFF);
+                last_of_lane = (next_p == -1);
+            }
+            if (!last_of_lane && mid_s) {
+                float* mid_S = mid_s + (long long)t * slot_stride + head_off;
+                gdn_tile_store_c<C>(mid_S, S_sh, kd, vd, bb0);
+                __syncthreads();
+            }
+            if (last_of_lane) {
+                gdn_tile_store_c<C>(state + (long long)slot_t * slot_stride + head_off, S_sh, kd, vd, bb0);
+            }
         }
     }
 }
@@ -857,21 +1221,791 @@ extern "C" __global__ void delta_step_prefill(__nv_bfloat16* core, const __nv_bf
     float* state, const __nv_bfloat16* b_in, const __nv_bfloat16* a_in,
     int qkv_ba_stride, int kd_vd, const float* a_log, const float* dt_bias, int N_nkh, float* mid_s,
     const int* parent) {
-    delta_step_prefill_impl<GDN_C>(core, qkv, state, b_in, a_in, qkv_ba_stride, kd_vd, a_log, dt_bias, N_nkh, mid_s, parent);
+    delta_step_prefill_impl<GDN_C, false>(core, qkv, state, b_in, a_in, qkv_ba_stride, kd_vd, a_log, dt_bias, N_nkh, mid_s, parent);
+}
+
+// Wave 7 + Wave 9B (ST-ATTN-068): Read-only GDN verify with Multi-Round Deferred Rank-1 Journal.
+// Dedicated kd==128 register-resident kernel (0 SASS spills, 2,080 B SMEM, 4-warp parallel dot).
+// `j_desc` = device u64[4] { bg_out_ptr, j_qkv_layer_ptr, j_bg_layer_ptr, j_lens_ptr } (CUDA-graph safe!).
+extern "C" __global__ void delta_step_prefill_ro(__nv_bfloat16* core, const __nv_bfloat16* qkv,
+    float* state, const __nv_bfloat16* b_in, const __nv_bfloat16* a_in,
+    int qkv_ba_stride, int kd_vd, const float* a_log, const float* dt_bias, int N_nkh,
+    const unsigned long long* j_desc, const int* parent)
+{
+    constexpr int C = GDN_C;
+    const int kd = 128;
+    const int vd = kd_vd >> 16;
+    const int qkv_stride = (unsigned)qkv_ba_stride >> 15;
+    const int ba_stride = qkv_ba_stride & 0x7FFF;
+    const int N = N_nkh & 0xFFFFFF;
+    const int n_k_heads = (N_nkh >> 24) & 0xFF;
+    const int nchunk = vd / C;
+    const int chunk = blockIdx.x % nchunk;
+    const int head  = blockIdx.x / nchunk;
+    const int nh = (int)(gridDim.x / nchunk);
+    const int key_head = head * n_k_heads / nh;
+    const int key_dim = n_k_heads * kd;
+    const int bb0 = chunk * C;
+
+    float* bg_out = j_desc ? reinterpret_cast<float*>(j_desc[0]) : nullptr;
+    const __nv_bfloat16* j_qkv = j_desc ? reinterpret_cast<const __nv_bfloat16*>(j_desc[1]) : nullptr;
+    const float* j_bg = j_desc ? reinterpret_cast<const float*>(j_desc[2]) : nullptr;
+    const int* j_lens = j_desc ? reinterpret_cast<const int*>(j_desc[3]) : nullptr;
+
+    extern __shared__ float sh[];
+    const long long head_off = (long long)head * kd * vd;
+    const long long slot_stride = (long long)nh * kd * vd;
+
+    int t_start, t_end;
+    if ((int)gridDim.y == N && N > 1 && parent != nullptr) {
+        // Ragged-forest CUDA-graph-safe lane parallelism: one block-y per column; non-root
+        // columns exit immediately while every lane root scans ONLY its own `[t_start, t_end)`.
+        const int t0 = (int)blockIdx.y;
+        const int p0 = (int)(short)((unsigned)parent[t0] & 0xFFFFu);
+        if (p0 != -1) return;
+        t_start = t0;
+        t_end = t0 + 1;
+        while (t_end < N && (int)(short)((unsigned)parent[t_end] & 0xFFFFu) != -1) t_end++;
+    } else {
+        const int lane_len = N / (int)gridDim.y;
+        t_start = (int)blockIdx.y * lane_len;
+        t_end   = t_start + lane_len;
+    }
+
+    float s_reg[32];
+    for (int t = t_start; t < t_end; t++) {
+        const int slot_t = parent ? (int)((unsigned)parent[t] >> 16) : 0;
+        const int p_t    = parent ? (int)(short)((unsigned)parent[t] & 0xFFFF) : (t - 1);
+        if (p_t == -1) {
+            gdn_tile_load_reg128(s_reg, state + (long long)slot_t * slot_stride + head_off, vd, bb0);
+            if (j_lens && slot_t >= 0 && slot_t < GDN_J_MAX_SLOTS) {
+                const int jl = j_lens[slot_t];
+                for (int jj = 0; jj < jl; ++jj) {
+                    const long long j_pos = (long long)slot_t * GDN_J_CAP + jj;
+                    const __nv_bfloat16* jcol = j_qkv + j_pos * qkv_stride;
+                    const long long jbg_i = (j_pos * nh + head) * 2LL;
+                    gdn_token_state_only_reg128(
+                        s_reg, bb0, jcol + key_dim, jcol + 2 * key_dim + head * vd,
+                        key_head, j_bg[jbg_i], j_bg[jbg_i + 1], sh);
+                }
+            }
+        }
+        const __nv_bfloat16* col = qkv + (long long)t * qkv_stride;
+
+        float beta = 1.0f / (1.0f + __expf(-b2f(b_in[(long long)t * ba_stride + head])));
+        float sp = b2f(a_in[(long long)t * ba_stride + head]) + dt_bias[head];
+        sp = (sp > 20.0f) ? sp : __logf(1.0f + __expf(sp));
+        float gt = __expf(-__expf(a_log[head]) * sp);
+
+        if (chunk == 0 && threadIdx.x == 0 && bg_out) {
+            long long bg_i = ((long long)t * nh + head) * 2LL;
+            bg_out[bg_i]     = beta;
+            bg_out[bg_i + 1] = gt;
+        }
+
+        gdn_token_reg128(s_reg, bb0, col, col + key_dim, col + 2 * key_dim + head * vd,
+                         core + (long long)t * (nh * vd) + (long long)head * vd,
+                         key_head, beta, gt, sh);
+    }
+}
+
+// Wave 11: Batched multi-lane GDN conv_state restore (replaces N serial gdn_rollback_b launches
+// on partial-accept forest steps with ONE single launch across all rejected lanes x n_gdn layers!).
+// grid = (n_gdn, n_pairs, 1), block = (256, 1, 1). `pairs` = int[n_pairs * 2] = {src, dst}.
+extern "C" __global__ __launch_bounds__(256) void gdn_conv_restore_batch_b(
+    const unsigned long long* __restrict__ ptr_table,
+    const int* __restrict__ pairs,
+    int n_gdn, unsigned long long conv_bytes)
+{
+    const int g = (int)blockIdx.x;
+    const int p = (int)blockIdx.y;
+    if (g >= n_gdn) return;
+    const int src = pairs[p * 2 + 0];
+    const int dst = pairs[p * 2 + 1];
+    if (src == dst) return;
+    const uint4* s4 = reinterpret_cast<const uint4*>(ptr_table[g] + (unsigned long long)src * conv_bytes);
+    uint4* d4 = reinterpret_cast<uint4*>(ptr_table[g] + (unsigned long long)dst * conv_bytes);
+    const unsigned long long n4 = conv_bytes >> 4;
+    for (unsigned long long i = threadIdx.x; i < n4; i += 256) {
+        d4[i] = s4[i];
+    }
+}
+
+// Wave 9 (ST-ATTN-068): Multi-layer deferred GDN journal append — copies ONLY accepted `(qkv, beta, gt)`
+// rows (~16 KB/tok/layer vs 4 MB/slot/layer of S read+write!) into per-slot journal slabs.
+// grid = (num_lanes, n_gdn, 1), block = (256, 1, 1). Zero S reads/writes (~70 us at c=16)!
+extern "C" __global__ __launch_bounds__(256) void gdn_journal_append_b(
+    __nv_bfloat16* __restrict__ j_qkv_slab,
+    float* __restrict__ j_bg_slab,
+    const __nv_bfloat16* __restrict__ qkv_slab,
+    const float* __restrict__ bg_slab,
+    const int* __restrict__ append_meta,
+    int qkv_stride, int qkv_layer_stride, int bg_layer_stride,
+    int j_qkv_layer_stride, int j_bg_layer_stride, int nh)
+{
+    const int lane = (int)blockIdx.x;
+    const int g    = (int)blockIdx.y;
+    const int tid  = (int)threadIdx.x;
+
+    const int slot_id = append_meta[lane * 4 + 0];
+    const int j_old   = append_meta[lane * 4 + 1];
+    const int t_start = append_meta[lane * 4 + 2];
+    const int count   = append_meta[lane * 4 + 3];
+    if (count <= 0) return;
+
+    const __nv_bfloat16* src_qkv = qkv_slab + (long long)g * qkv_layer_stride + (long long)t_start * qkv_stride;
+    __nv_bfloat16* dst_qkv = j_qkv_slab + (long long)g * j_qkv_layer_stride
+        + ((long long)slot_id * GDN_J_CAP + j_old) * qkv_stride;
+    const int total_qkv = count * qkv_stride;
+    if ((qkv_stride & 7) == 0) {
+        const uint4* s4 = reinterpret_cast<const uint4*>(src_qkv);
+        uint4* d4 = reinterpret_cast<uint4*>(dst_qkv);
+        const int n4 = total_qkv >> 3;
+        for (int i = tid; i < n4; i += 256) d4[i] = s4[i];
+    } else {
+        for (int i = tid; i < total_qkv; i += 256) dst_qkv[i] = src_qkv[i];
+    }
+
+    const int bg_row = nh * 2;
+    const float* src_bg = bg_slab + (long long)g * bg_layer_stride + (long long)t_start * bg_row;
+    float* dst_bg = j_bg_slab + (long long)g * j_bg_layer_stride
+        + ((long long)slot_id * GDN_J_CAP + j_old) * bg_row;
+    const int total_bg = count * bg_row;
+    for (int i = tid; i < total_bg; i += 256) dst_bg[i] = src_bg[i];
+}
+
+// Wave 7 + Wave 9B (ST-ATTN-068): Fused multi-layer GDN flush+commit — single unified loop
+// over `0..j_old + new_cnt` with register-resident 4-warp GDN (`0` SASS spills, `2,080 B` SMEM!).
+// grid = (nh * nchunk, num_lanes, n_gdn), block = (128, 1, 1).
+extern "C" __global__ void delta_step_commit_forest_b(
+    const unsigned long long* __restrict__ s_ptrs,
+    const __nv_bfloat16* __restrict__ qkv_slab,
+    const float* __restrict__ bg_slab,
+    const __nv_bfloat16* __restrict__ j_qkv_slab,
+    const float* __restrict__ j_bg_slab,
+    const int* __restrict__ commit_meta,
+    int qkv_stride, int qkv_layer_stride, int bg_layer_stride,
+    int j_qkv_layer_stride, int j_bg_layer_stride,
+    int kd_vd_nkh)
+{
+    constexpr int C = GDN_C;
+    const int kd        = 128;
+    const int vd        = (kd_vd_nkh >> 12) & 0xFFF;
+    const int n_k_heads = (kd_vd_nkh >> 24) & 0xFF;
+    const int nchunk = vd / C;
+    const int chunk = blockIdx.x % nchunk;
+    const int head  = blockIdx.x / nchunk;
+    const int nh = (int)(gridDim.x / nchunk);
+    const int lane = (int)blockIdx.y;
+    const int g    = (int)blockIdx.z;
+
+    const int slot_id     = commit_meta[lane * 5 + 0];
+    const int j_old       = commit_meta[lane * 5 + 1];
+    const int t_start     = commit_meta[lane * 5 + 2];
+    const int new_cnt     = commit_meta[lane * 5 + 3];
+    const int ckpt_packed = commit_meta[lane * 5 + 4];
+    const int total_steps = j_old + new_cnt;
+    if (total_steps <= 0) return;
+
+    const int key_head = head * n_k_heads / nh;
+    const int key_dim = n_k_heads * kd;
+    const int bb0 = chunk * C;
+
+    extern __shared__ float sh[];
+    const long long head_off = (long long)head * kd * vd;
+    const long long slot_stride = (long long)nh * kd * vd;
+    float* s_base = (float*)s_ptrs[g];
+    float* S_dst  = s_base + (long long)slot_id * slot_stride + head_off;
+
+    const __nv_bfloat16* jq_layer  = j_qkv_slab + (long long)g * j_qkv_layer_stride + (long long)slot_id * GDN_J_CAP * qkv_stride;
+    const float*         jbg_layer = j_bg_slab  + (long long)g * j_bg_layer_stride  + (long long)slot_id * GDN_J_CAP * nh * 2LL;
+    const __nv_bfloat16* qkv_layer = qkv_slab   + (long long)g * qkv_layer_stride;
+    const float*         bg_layer  = bg_slab    + (long long)g * bg_layer_stride;
+    const int ckpt_step = (ckpt_packed >= 0) ? ((new_cnt > 0 ? j_old : 0) + (ckpt_packed >> 16)) : -1;
+    const int ckpt_slot = (ckpt_packed >= 0) ? (ckpt_packed & 0xFFFF) : 0;
+
+    float s_reg[32];
+    gdn_tile_load_reg128(s_reg, S_dst, vd, bb0);
+
+    for (int step = 0; step < total_steps; ++step) {
+        const __nv_bfloat16* col;
+        float beta, gt;
+        if (step < j_old) {
+            col = jq_layer + (long long)step * qkv_stride;
+            const long long bi = ((long long)step * nh + head) * 2LL;
+            beta = jbg_layer[bi];
+            gt   = jbg_layer[bi + 1];
+        } else {
+            const int t = t_start + (step - j_old);
+            col = qkv_layer + (long long)t * qkv_stride;
+            const long long bi = ((long long)t * nh + head) * 2LL;
+            beta = bg_layer[bi];
+            gt   = bg_layer[bi + 1];
+        }
+        gdn_token_state_only_reg128(
+            s_reg, bb0, col + key_dim, col + 2 * key_dim + head * vd,
+            key_head, beta, gt, sh);
+        if (step == ckpt_step) {
+            gdn_tile_store_reg128(s_base + (long long)ckpt_slot * slot_stride + head_off, s_reg, vd, bb0);
+        }
+    }
+    gdn_tile_store_reg128(S_dst, s_reg, vd, bb0);
+}
+
+// =================================================================================================
+// Light-First DFS + 16-lane SIMT Reduce-Scatter GDN Tree Verify (ZERO global `mid_s` DRAM traffic!)
+// =================================================================================================
+// Eliminates O(M) 60 MiB/tok `mid_s` checkpoint writes on Qwen4/Qwen3.8 branching tree verify
+// (2-branch Pivot-Tree `tree2` and arbitrary branching trees up to M <= 32, both T == 0 and T > 0!).
+// Uses `nslots` on-chip SMEM checkpoint slots (16 KiB/slot, conflict-free stride `r*128 + tid`):
+//   - nslots = 1 (18 KiB SMEM): 0-recomp for ALL 2-branch Pivot-Trees (any M <= 32)
+//   - nslots = 2 (34 KiB SMEM): 0-recomp for ALL arbitrary trees M <= 13
+//   - nslots = 3 (50 KiB SMEM): 0-recomp for ALL arbitrary trees M <= 29 (+ exact RECOMP for 30..32)
+// Calls the exact same `gdn_token_reg128` / `gdn_token_leaf_reg128` / `gdn_token_state_only_reg128`
+// primitives -> 0-ULP bit-identical to sequential `delta_step_b` on every node of every tree!
+#define GDN_DFS_MAX_M      32u
+#define GDN_DFS_ROOT       32u
+#define GDN_DFS_MAX_SLOTS  3u
+#define GDN_DFS_MAX_OPS    128u
+#define GDN_DFS_OP_ROOT    0u
+#define GDN_DFS_OP_SAVE    1u
+#define GDN_DFS_OP_RESTORE 2u
+#define GDN_DFS_OP_STEP    3u
+#define GDN_DFS_OP_EMIT    4u
+#define GDN_DFS_OP_LEAF    5u
+#define GDN_DFS_SLOT_NONE   255u
+#define GDN_DFS_SLOT_ROOT   254u
+#define GDN_DFS_SLOT_RECOMP 253u
+
+struct GdnDfsMeta {
+    float    beta[GDN_DFS_MAX_M];       // 128 B
+    float    gt[GDN_DFS_MAX_M];         // 128 B
+    int32_t  par[GDN_DFS_MAX_M];        // 128 B
+    uint32_t kids[GDN_DFS_MAX_M + 1u];  // 132 B
+    uint32_t rem[GDN_DFS_MAX_M + 1u];   // 132 B
+    uint32_t n_ops;                     //   4 B
+    uint8_t  size[GDN_DFS_MAX_M + 1u];  //  33 B
+    uint8_t  node[GDN_DFS_MAX_M + 1u];  //  33 B
+    uint8_t  slot[GDN_DFS_MAX_M + 1u];  //  33 B
+    uint8_t  dirty[GDN_DFS_MAX_M + 1u]; //  33 B
+    uint8_t  path[GDN_DFS_MAX_M + 1u];  //  33 B
+    uint8_t  ops[GDN_DFS_MAX_OPS];      // 128 B (total = 945 B, fits in sh[264..512) = 992 B!)
+};
+
+__device__ __forceinline__ void gdn_dfs_push_op(GdnDfsMeta* m, uint32_t& n, uint32_t kind, uint32_t x) {
+    if (n < GDN_DFS_MAX_OPS) m->ops[n] = (uint8_t)((kind << 5u) | (x & 31u));
+    n++;
+}
+
+__device__ __forceinline__ uint32_t gdn_dfs_pick(uint32_t rem, const GdnDfsMeta* m) {
+    uint32_t best = 0u, best_key = 0xFFFFFFFFu;
+    for (uint32_t mask = rem; mask; mask &= mask - 1u) {
+        const uint32_t c = (uint32_t)__ffs((int)mask) - 1u;
+        const uint32_t key = m->kids[c] ? (uint32_t)m->size[c] : 0u;
+        if (key < best_key) { best_key = key; best = c; }
+    }
+    return best;
+}
+
+__device__ __forceinline__ void gdn_dfs_restore_ops(GdnDfsMeta* m, uint32_t& n, uint32_t u, uint8_t slot) {
+    if (slot == GDN_DFS_SLOT_ROOT)  { gdn_dfs_push_op(m, n, GDN_DFS_OP_ROOT, 0u); return; }
+    if (slot < GDN_DFS_MAX_SLOTS)   { gdn_dfs_push_op(m, n, GDN_DFS_OP_RESTORE, slot); return; }
+    uint32_t len = 0u;
+    for (int32_t c = (int32_t)u; c >= 0; c = m->par[c]) m->path[len++] = (uint8_t)c;
+    gdn_dfs_push_op(m, n, GDN_DFS_OP_ROOT, 0u);
+    while (len) gdn_dfs_push_op(m, n, GDN_DFS_OP_STEP, m->path[--len]);
+}
+
+__device__ __forceinline__ void gdn_dfs_build_schedule(GdnDfsMeta* m, uint32_t M, uint32_t nslots) {
+    for (uint32_t u = 0u; u <= GDN_DFS_ROOT; ++u) { m->kids[u] = 0u; m->size[u] = 1u; }
+    for (uint32_t r = 0u; r < M; ++r) {
+        const int32_t p = m->par[r];
+        m->kids[p < 0 ? GDN_DFS_ROOT : (uint32_t)p] |= (1u << r);
+    }
+    for (uint32_t r = M; r-- > 0u;) {
+        const int32_t p = m->par[r];
+        m->size[p < 0 ? GDN_DFS_ROOT : (uint32_t)p] =
+            (uint8_t)(m->size[p < 0 ? GDN_DFS_ROOT : (uint32_t)p] + m->size[r]);
+    }
+    uint32_t n = 0u, sp = 1u;
+    const uint32_t cap_slots = (nslots < GDN_DFS_MAX_SLOTS) ? nslots : GDN_DFS_MAX_SLOTS;
+    uint32_t free_slots = (cap_slots > 0u) ? ((1u << cap_slots) - 1u) : 0u;
+    m->node[0]  = (uint8_t)GDN_DFS_ROOT;
+    m->rem[0]   = m->kids[GDN_DFS_ROOT];
+    m->slot[0]  = GDN_DFS_SLOT_NONE;
+    m->dirty[0] = 0u;
+    while (sp) {
+        const uint32_t f = sp - 1u, u = m->node[f];
+        if (!m->rem[f]) { sp--; continue; }
+        const uint32_t c = gdn_dfs_pick(m->rem[f], m);
+        m->rem[f] &= ~(1u << c);
+        const bool last = (m->rem[f] == 0u);
+        const bool leaf = (m->kids[c] == 0u);
+        if (m->dirty[f]) {
+            gdn_dfs_restore_ops(m, n, u, m->slot[f]);
+            m->dirty[f] = 0u;
+            if (last && m->slot[f] < GDN_DFS_MAX_SLOTS) {
+                free_slots |= (1u << m->slot[f]);
+                m->slot[f] = GDN_DFS_SLOT_NONE;
+            }
+        }
+        if (leaf && !last) {
+            gdn_dfs_push_op(m, n, GDN_DFS_OP_LEAF, c);
+            continue;
+        }
+        if (!last) {
+            if (m->slot[f] == GDN_DFS_SLOT_NONE) {
+                if (u == GDN_DFS_ROOT) {
+                    m->slot[f] = GDN_DFS_SLOT_ROOT;
+                } else if (free_slots) {
+                    const uint32_t s = (uint32_t)__ffs((int)free_slots) - 1u;
+                    free_slots &= ~(1u << s);
+                    m->slot[f] = (uint8_t)s;
+                    gdn_dfs_push_op(m, n, GDN_DFS_OP_SAVE, s);
+                } else {
+                    m->slot[f] = GDN_DFS_SLOT_RECOMP;
+                }
+            }
+            m->dirty[f] = 1u;
+        }
+        gdn_dfs_push_op(m, n, GDN_DFS_OP_EMIT, c);
+        if (!leaf) {
+            m->node[sp]  = (uint8_t)c;
+            m->rem[sp]   = m->kids[c];
+            m->slot[sp]  = GDN_DFS_SLOT_NONE;
+            m->dirty[sp] = 0u;
+            sp++;
+        }
+    }
+    m->n_ops = (n < GDN_DFS_MAX_OPS) ? n : GDN_DFS_MAX_OPS;
+}
+
+// Read-only Light-First DFS GDN tree verify (`M <= 32`, `kd == 128`, `C == 32`).
+// `N_nkh` = (N & 0xFFFF) | ((nslots & 0xFF) << 16) | ((n_k_heads & 0xFF) << 24).
+// Dynamic SMEM = 2048 + nslots * 16384 B (`nslots` in 1..3).
+// grid = (nh * (vd / 32), 1, 1), block = (128, 1, 1).
+extern "C" __global__ __launch_bounds__(128) void delta_step_tree_dfs_ro(
+    __nv_bfloat16* __restrict__ core,
+    const __nv_bfloat16* __restrict__ qkv,
+    float* __restrict__ state,
+    const __nv_bfloat16* __restrict__ b_in,
+    const __nv_bfloat16* __restrict__ a_in,
+    int qkv_ba_stride, int kd_vd,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    int N_nkh,
+    const unsigned long long* __restrict__ j_desc,
+    const int* __restrict__ parent)
+{
+    constexpr int C = GDN_C;
+    const int kd = 128;
+    const int vd = (unsigned)kd_vd >> 16;
+    const int qkv_stride = (unsigned)qkv_ba_stride >> 15;
+    const int ba_stride  = qkv_ba_stride & 0x7FFF;
+    const uint32_t N         = (uint32_t)(N_nkh & 0xFFFF);
+    const uint32_t nslots    = (uint32_t)((N_nkh >> 16) & 0xFF);
+    const int      n_k_heads = (N_nkh >> 24) & 0xFF;
+    if (N == 0u || N > GDN_DFS_MAX_M) return;
+
+    const int nchunk   = vd / C;
+    const int chunk    = (int)blockIdx.x % nchunk;
+    const int head     = (int)blockIdx.x / nchunk;
+    const int nh       = (int)(gridDim.x / nchunk);
+    const int key_head = head * n_k_heads / nh;
+    const int key_dim  = n_k_heads * kd;
+    const int bb0      = chunk * C;
+    const int tid      = (int)threadIdx.x;
+
+    float* bg_out              = j_desc ? reinterpret_cast<float*>(j_desc[0]) : nullptr;
+    const __nv_bfloat16* j_qkv = j_desc ? reinterpret_cast<const __nv_bfloat16*>(j_desc[1]) : nullptr;
+    const float* j_bg          = j_desc ? reinterpret_cast<const float*>(j_desc[2]) : nullptr;
+    const int* j_lens          = j_desc ? reinterpret_cast<const int*>(j_desc[3]) : nullptr;
+
+    extern __shared__ float sh[];
+    float* sh_tok    = sh;                                      // [264] = 1,056 B
+    GdnDfsMeta* meta = reinterpret_cast<GdnDfsMeta*>(sh + 264); // 945 B (< 992 B)
+    float* s_slots   = sh + 512;                                // offset 2,048 B: [nslots][4096]
+
+    // 1. Pre-compute (beta, gt) for all M tree nodes in parallel + stash into `bg_out`
+    if ((uint32_t)tid < N) {
+        const float beta = 1.0f / (1.0f + __expf(-b2f(b_in[(long long)tid * ba_stride + head])));
+        float sp = b2f(a_in[(long long)tid * ba_stride + head]) + dt_bias[head];
+        sp = (sp > 20.0f) ? sp : __logf(1.0f + __expf(sp));
+        const float gt = __expf(-__expf(a_log[head]) * sp);
+        meta->beta[tid] = beta;
+        meta->gt[tid]   = gt;
+        meta->par[tid]  = parent ? (int32_t)(short)((unsigned)parent[tid] & 0xFFFFu) : (tid - 1);
+        if (chunk == 0 && bg_out) {
+            const long long bg_i = ((long long)tid * nh + head) * 2LL;
+            bg_out[bg_i]     = beta;
+            bg_out[bg_i + 1] = gt;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        gdn_dfs_build_schedule(meta, N, nslots);
+    }
+    __syncthreads();
+
+    const int slot_0 = parent ? (int)((unsigned)parent[0] >> 16) : 0;
+    const long long head_off    = (long long)head * kd * vd;
+    const long long slot_stride = (long long)nh * kd * vd;
+    const float* S_root = state + (long long)slot_0 * slot_stride + head_off;
+
+    float s_reg[32];
+    auto load_root_with_journal = [&]() {
+        gdn_tile_load_reg128(s_reg, S_root, vd, bb0);
+        if (j_lens && slot_0 >= 0 && slot_0 < GDN_J_MAX_SLOTS) {
+            const int jl = j_lens[slot_0];
+            for (int jj = 0; jj < jl; ++jj) {
+                const long long j_pos = (long long)slot_0 * GDN_J_CAP + jj;
+                const __nv_bfloat16* jcol = j_qkv + j_pos * qkv_stride;
+                const long long jbg_i = (j_pos * nh + head) * 2LL;
+                gdn_token_state_only_reg128(
+                    s_reg, bb0, jcol + key_dim, jcol + 2 * key_dim + head * vd,
+                    key_head, j_bg[jbg_i], j_bg[jbg_i + 1], sh_tok);
+            }
+        }
+    };
+    load_root_with_journal();
+
+    const uint32_t n_ops = meta->n_ops;
+    for (uint32_t op_i = 0u; op_i < n_ops; ++op_i) {
+        const uint32_t code = (uint32_t)meta->ops[op_i];
+        const uint32_t kind = code >> 5u;
+        const uint32_t x    = code & 31u;
+        if (kind == GDN_DFS_OP_ROOT) {
+            load_root_with_journal();
+        } else if (kind == GDN_DFS_OP_SAVE) {
+            // Bank-conflict-free & barrier-free: thread `tid` owns column `tid` exclusively!
+            float* sp = s_slots + (size_t)x * 4096u + (size_t)tid;
+            #pragma unroll
+            for (int r = 0; r < 32; ++r) sp[r * 128] = s_reg[r];
+        } else if (kind == GDN_DFS_OP_RESTORE) {
+            const float* sp = s_slots + (size_t)x * 4096u + (size_t)tid;
+            #pragma unroll
+            for (int r = 0; r < 32; ++r) s_reg[r] = sp[r * 128];
+        } else {
+            const __nv_bfloat16* col = qkv + (long long)x * qkv_stride;
+            const float beta = meta->beta[x];
+            const float gt   = meta->gt[x];
+            if (kind == GDN_DFS_OP_STEP) {
+                gdn_token_state_only_reg128(
+                    s_reg, bb0, col + key_dim, col + 2 * key_dim + head * vd,
+                    key_head, beta, gt, sh_tok);
+            } else if (kind == GDN_DFS_OP_LEAF) {
+                gdn_token_leaf_reg128(
+                    s_reg, bb0, col, col + key_dim, col + 2 * key_dim + head * vd,
+                    core + (long long)x * (nh * vd) + (long long)head * vd,
+                    key_head, beta, gt, sh_tok);
+            } else {
+                gdn_token_reg128(
+                    s_reg, bb0, col, col + key_dim, col + 2 * key_dim + head * vd,
+                    core + (long long)x * (nh * vd) + (long long)head * vd,
+                    key_head, beta, gt, sh_tok);
+            }
+        }
+    }
+}
+
+// Path-indexed deferred GDN journal append for branching trees:
+// Copies non-contiguous accepted columns `path_cols[0..count-1]` from `(qkv_slab, bg_slab)`
+// into `(j_qkv_slab, j_bg_slab)` at `[slot_id, j_old .. j_old + count)` across all GDN layers.
+// grid = (count, n_gdn, 1), block = (256, 1, 1). Zero S reads/writes!
+extern "C" __global__ __launch_bounds__(256) void gdn_journal_append_path_b(
+    __nv_bfloat16* __restrict__ j_qkv_slab,
+    float* __restrict__ j_bg_slab,
+    const __nv_bfloat16* __restrict__ qkv_slab,
+    const float* __restrict__ bg_slab,
+    const int* __restrict__ path_cols,
+    int slot_jold_packed, int count_nh_packed,
+    int qkv_stride, int qkv_layer_stride, int bg_layer_stride,
+    int j_qkv_layer_stride, int j_bg_layer_stride)
+{
+    const int k   = (int)blockIdx.x;
+    const int g   = (int)blockIdx.y;
+    const int tid = (int)threadIdx.x;
+
+    const int slot_id = slot_jold_packed & 0xFFFF;
+    const int j_old   = (int)((unsigned)slot_jold_packed >> 16);
+    const int count   = count_nh_packed & 0xFFFF;
+    const int nh      = (int)((unsigned)count_nh_packed >> 16);
+    if (k >= count) return;
+
+    const int col = path_cols[k];
+    const __nv_bfloat16* src_qkv = qkv_slab + (long long)g * qkv_layer_stride + (long long)col * qkv_stride;
+    __nv_bfloat16* dst_qkv = j_qkv_slab + (long long)g * j_qkv_layer_stride
+        + ((long long)slot_id * GDN_J_CAP + j_old + k) * qkv_stride;
+    if ((qkv_stride & 7) == 0) {
+        const uint4* s4 = reinterpret_cast<const uint4*>(src_qkv);
+        uint4* d4 = reinterpret_cast<uint4*>(dst_qkv);
+        const int n4 = qkv_stride >> 3;
+        for (int i = tid; i < n4; i += 256) d4[i] = s4[i];
+    } else {
+        for (int i = tid; i < qkv_stride; i += 256) dst_qkv[i] = src_qkv[i];
+    }
+
+    const int bg_row = nh * 2;
+    const float* src_bg = bg_slab + (long long)g * bg_layer_stride + (long long)col * bg_row;
+    float* dst_bg = j_bg_slab + (long long)g * j_bg_layer_stride
+        + ((long long)slot_id * GDN_J_CAP + j_old + k) * bg_row;
+    for (int i = tid; i < bg_row; i += 256) dst_bg[i] = src_bg[i];
 }
 
 extern "C" __global__ void delta_step_prefill_c16(__nv_bfloat16* core, const __nv_bfloat16* qkv,
     float* state, const __nv_bfloat16* b_in, const __nv_bfloat16* a_in,
     int qkv_ba_stride, int kd_vd, const float* a_log, const float* dt_bias, int N_nkh, float* mid_s,
     const int* parent) {
-    delta_step_prefill_impl<16>(core, qkv, state, b_in, a_in, qkv_ba_stride, kd_vd, a_log, dt_bias, N_nkh, mid_s, parent);
+    delta_step_prefill_impl<16, false>(core, qkv, state, b_in, a_in, qkv_ba_stride, kd_vd, a_log, dt_bias, N_nkh, mid_s, parent);
 }
 
 extern "C" __global__ void delta_step_prefill_c8(__nv_bfloat16* core, const __nv_bfloat16* qkv,
     float* state, const __nv_bfloat16* b_in, const __nv_bfloat16* a_in,
     int qkv_ba_stride, int kd_vd, const float* a_log, const float* dt_bias, int N_nkh, float* mid_s,
     const int* parent) {
-    delta_step_prefill_impl<8>(core, qkv, state, b_in, a_in, qkv_ba_stride, kd_vd, a_log, dt_bias, N_nkh, mid_s, parent);
+    delta_step_prefill_impl<8, false>(core, qkv, state, b_in, a_in, qkv_ba_stride, kd_vd, a_log, dt_bias, N_nkh, mid_s, parent);
+}
+
+// ===========================================================================
+// B-Tier #18: Flash-GDN2 (arXiv:2612.14177) Pure-SIMT LDG.256/STG.256 + TILED_T=16
+// Mid-T (17..255) GDN Prefill Kernel (`delta_step_prefill_simt16_b`)
+// ===========================================================================
+// Replaces per-token 2-barrier `delta_step_prefill` for mid-length prefill / suffix /
+// Copy-Span chunks (`17 <= N <= 255`, `kd == 128`, `vd % 32 == 0`, `mid_s == nullptr`):
+//   1. Native Blackwell `LDG.256`/`STG.256` (`ld/st.global.v8.f32`, 32-byte aligned) loads
+//      and stores all 4 K-rows x 8 V-cols (`s_reg[4][8]`) in 4 instructions (0 .local spills).
+//   2. `TILED_T = 16` outer loop cooperatively stages 16 tokens of `(Q, K, V, beta, gt)` with
+//      4-warp `uint2` coalesced loads + warp-only L2 norm -> 16x fewer `__syncthreads()`.
+//   3. Inner pure-SIMT loop runs 16 tokens back-to-back from SMEM with zero global loads,
+//      zero CTA barriers, and coalesced `uint4` (`STG.128`) bf16 output stores.
+//   Grid: (nh * (vd / 32), 1, 1), Block: (128, 1, 1), Static SMEM: 18,560 B (5 CTAs/SM).
+__device__ __forceinline__ void gdn_ldg256_f32(float (&dst)[8], const float* __restrict__ ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    asm volatile(
+        "ld.global.v8.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+        : "=f"(dst[0]), "=f"(dst[1]), "=f"(dst[2]), "=f"(dst[3]),
+          "=f"(dst[4]), "=f"(dst[5]), "=f"(dst[6]), "=f"(dst[7])
+        : "l"(ptr)
+    );
+#else
+    const float4 a = *reinterpret_cast<const float4*>(ptr);
+    const float4 b = *reinterpret_cast<const float4*>(ptr + 4);
+    dst[0] = a.x; dst[1] = a.y; dst[2] = a.z; dst[3] = a.w;
+    dst[4] = b.x; dst[5] = b.y; dst[6] = b.z; dst[7] = b.w;
+#endif
+}
+
+__device__ __forceinline__ void gdn_stg256_f32(float* __restrict__ ptr, const float (&src)[8]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    asm volatile(
+        "st.global.v8.f32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};"
+        :: "l"(ptr),
+           "f"(src[0]), "f"(src[1]), "f"(src[2]), "f"(src[3]),
+           "f"(src[4]), "f"(src[5]), "f"(src[6]), "f"(src[7])
+        : "memory"
+    );
+#else
+    *reinterpret_cast<float4*>(ptr)     = make_float4(src[0], src[1], src[2], src[3]);
+    *reinterpret_cast<float4*>(ptr + 4) = make_float4(src[4], src[5], src[6], src[7]);
+#endif
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4) delta_step_prefill_simt16_b(
+    __nv_bfloat16* __restrict__ core,
+    const __nv_bfloat16* __restrict__ qkv,
+    float* __restrict__ state,
+    const __nv_bfloat16* __restrict__ b_in,
+    const __nv_bfloat16* __restrict__ a_in,
+    int qkv_ba_stride,
+    int kd_vd,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    int N_nkh
+) {
+    constexpr int TILED_T = 16;
+    constexpr int KD = 128;
+    const int vd = kd_vd >> 16;
+    const int qkv_stride = (unsigned)qkv_ba_stride >> 15;
+    const int ba_stride  = qkv_ba_stride & 0x7FFF;
+    const int N          = N_nkh & 0xFFFFFF;
+    const int n_k_heads  = (N_nkh >> 24) & 0xFF;
+    const int nchunk     = vd >> 5;
+    const int chunk      = blockIdx.x % nchunk;
+    const int head       = blockIdx.x / nchunk;
+    const int nh         = (int)(gridDim.x / nchunk);
+    const int key_head   = head * n_k_heads / nh;
+    const int key_dim    = n_k_heads * KD;
+    const int bb0        = chunk * 32;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int sw   = tid >> 4; // 8 subwarps x 4 V-columns = 32 V-columns
+    const int l16  = tid & 15; // 16 lanes/subwarp x 8 K-rows = 128 K-dims
+
+    // 16,384 B dual-purpose buffer: [128][32] LDG.256/STG.256 state staging at entry/exit,
+    // aliased as Q_sh[16][128] + K_sh[16][128] during the TILED_T=16 scan!
+    __shared__ __align__(32) float stage_qk[4096];
+    __shared__ __align__(16) float V_sh[TILED_T][32];
+    __shared__ float beta_sh[TILED_T];
+    __shared__ float gt_sh[TILED_T];
+    float (*Q_sh)[KD] = reinterpret_cast<float (*)[KD]>(stage_qk);
+    float (*K_sh)[KD] = reinterpret_cast<float (*)[KD]>(stage_qk + TILED_T * KD);
+
+    const float neg_a = -__expf(__ldg(a_log + head));
+    const float dtb   = __ldg(dt_bias + head);
+    constexpr float INV_SQRT128 = 0.08838834764831845f;
+
+    float* S_head = state + (long long)head * KD * vd + bb0;
+    const long long row32_step = (long long)32 * vd;
+
+    // ---- Entry: 4 native Blackwell LDG.256 (ld.global.v8.f32) -> SMEM -> s_reg[8][4] ----
+    float s_reg[8][4];
+    {
+        const float* S_base = S_head + (long long)lane * vd + warp * 8;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            float tmp8[8];
+            gdn_ldg256_f32(tmp8, S_base + (long long)r * row32_step);
+            float* dst = stage_qk + (lane + r * 32) * 32 + warp * 8;
+            *reinterpret_cast<float4*>(dst + 0) = make_float4(tmp8[0], tmp8[1], tmp8[2], tmp8[3]);
+            *reinterpret_cast<float4*>(dst + 4) = make_float4(tmp8[4], tmp8[5], tmp8[6], tmp8[7]);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const float4 v4 = *reinterpret_cast<const float4*>(stage_qk + (l16 + r * 16) * 32 + sw * 4);
+            s_reg[r][0] = v4.x; s_reg[r][1] = v4.y; s_reg[r][2] = v4.z; s_reg[r][3] = v4.w;
+        }
+        __syncthreads();
+    }
+
+    for (int t0 = 0; t0 < N; t0 += TILED_T) {
+        const int m = min(TILED_T, N - t0);
+
+        // ---- Phase 0: 4-warp coalesced stage of m <= 16 tokens (zero barriers inside norm!) ----
+        for (int tt = warp; tt < m; tt += 4) {
+            const int g_t = t0 + tt;
+            const __nv_bfloat16* col = qkv + (long long)g_t * qkv_stride;
+            const uint2 q_u2 = *reinterpret_cast<const uint2*>(col + key_head * KD + lane * 4);
+            const uint2 k_u2 = *reinterpret_cast<const uint2*>(col + key_dim + key_head * KD + lane * 4);
+            const float2 qa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q_u2.x));
+            const float2 qb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q_u2.y));
+            const float2 ka = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&k_u2.x));
+            const float2 kb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&k_u2.y));
+
+            float sq = qa.x * qa.x + qa.y * qa.y + qb.x * qb.x + qb.y * qb.y;
+            float sk = ka.x * ka.x + ka.y * ka.y + kb.x * kb.x + kb.y * kb.y;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
+                sk += __shfl_xor_sync(0xFFFFFFFFu, sk, off);
+            }
+            const float qn = rsqrtf(sq + 1e-6f) * INV_SQRT128;
+            const float kn = rsqrtf(sk + 1e-6f);
+            *reinterpret_cast<float4*>(&Q_sh[tt][lane * 4]) =
+                make_float4(qa.x * qn, qa.y * qn, qb.x * qn, qb.y * qn);
+            *reinterpret_cast<float4*>(&K_sh[tt][lane * 4]) =
+                make_float4(ka.x * kn, ka.y * kn, kb.x * kn, kb.y * kn);
+            V_sh[tt][lane] = b2f(col[2 * key_dim + head * vd + bb0 + lane]);
+            if (lane == 0) {
+                beta_sh[tt] = 1.0f / (1.0f + __expf(-b2f(b_in[(long long)g_t * ba_stride + head])));
+                float sp = b2f(a_in[(long long)g_t * ba_stride + head]) + dtb;
+                sp = (sp > 20.0f) ? sp : __logf(1.0f + __expf(sp));
+                gt_sh[tt] = __expf(neg_a * sp);
+            }
+        }
+        __syncthreads();
+
+        // ---- Phase 1: Pure-SIMT 16-lane subwarp scan (0 global loads/stores, 0 barriers, 32 SHFL/tok!) ----
+        for (int tt = 0; tt < m; ++tt) {
+            const float gt   = gt_sh[tt];
+            const float beta = beta_sh[tt];
+            const float* kt  = K_sh[tt];
+            const float* qt  = Q_sh[tt];
+
+            float kk[8];
+            float km0 = 0.0f, km1 = 0.0f, km2 = 0.0f, km3 = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const float kvr = kt[l16 + r * 16];
+                kk[r] = kvr;
+                const float s0 = s_reg[r][0] * gt; s_reg[r][0] = s0;
+                const float s1 = s_reg[r][1] * gt; s_reg[r][1] = s1;
+                const float s2 = s_reg[r][2] * gt; s_reg[r][2] = s2;
+                const float s3 = s_reg[r][3] * gt; s_reg[r][3] = s3;
+                km0 = __fmaf_rn(s0, kvr, km0);
+                km1 = __fmaf_rn(s1, kvr, km1);
+                km2 = __fmaf_rn(s2, kvr, km2);
+                km3 = __fmaf_rn(s3, kvr, km3);
+            }
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                km0 += __shfl_xor_sync(0xFFFFFFFFu, km0, off);
+                km1 += __shfl_xor_sync(0xFFFFFFFFu, km1, off);
+                km2 += __shfl_xor_sync(0xFFFFFFFFu, km2, off);
+                km3 += __shfl_xor_sync(0xFFFFFFFFu, km3, off);
+            }
+
+            const float4 v4 = *reinterpret_cast<const float4*>(&V_sh[tt][sw * 4]);
+            const float d0 = (v4.x - km0) * beta;
+            const float d1 = (v4.y - km1) * beta;
+            const float d2 = (v4.z - km2) * beta;
+            const float d3 = (v4.w - km3) * beta;
+
+            float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const float kvr = kk[r];
+                const float qvr = qt[l16 + r * 16];
+                const float s0 = __fmaf_rn(kvr, d0, s_reg[r][0]); s_reg[r][0] = s0;
+                const float s1 = __fmaf_rn(kvr, d1, s_reg[r][1]); s_reg[r][1] = s1;
+                const float s2 = __fmaf_rn(kvr, d2, s_reg[r][2]); s_reg[r][2] = s2;
+                const float s3 = __fmaf_rn(kvr, d3, s_reg[r][3]); s_reg[r][3] = s3;
+                o0 = __fmaf_rn(s0, qvr, o0);
+                o1 = __fmaf_rn(s1, qvr, o1);
+                o2 = __fmaf_rn(s2, qvr, o2);
+                o3 = __fmaf_rn(s3, qvr, o3);
+            }
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                o0 += __shfl_xor_sync(0xFFFFFFFFu, o0, off);
+                o1 += __shfl_xor_sync(0xFFFFFFFFu, o1, off);
+                o2 += __shfl_xor_sync(0xFFFFFFFFu, o2, off);
+                o3 += __shfl_xor_sync(0xFFFFFFFFu, o3, off);
+            }
+            // Write directly into V_sh[tt] (now dead for tt!) -> flushed coalesced once per 16 tokens.
+            if (l16 == 0) {
+                *reinterpret_cast<float4*>(&V_sh[tt][sw * 4]) = make_float4(o0, o1, o2, o3);
+            }
+        }
+        __syncthreads();
+
+        // ---- Phase 2: Coalesced 4-warp burst store of all m x 32 bf16 outputs ----
+        for (int tt = warp; tt < m; tt += 4) {
+            core[(long long)(t0 + tt) * (nh * vd) + (long long)head * vd + bb0 + lane] = f2b(V_sh[tt][lane]);
+        }
+        __syncthreads();
+    }
+
+    // ---- Exit: s_reg[8][4] -> SMEM -> 4 native Blackwell STG.256 (st.global.v8.f32) ----
+    {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            *reinterpret_cast<float4*>(stage_qk + (l16 + r * 16) * 32 + sw * 4) =
+                make_float4(s_reg[r][0], s_reg[r][1], s_reg[r][2], s_reg[r][3]);
+        }
+        __syncthreads();
+        float* S_base = S_head + (long long)lane * vd + warp * 8;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const float* src = stage_qk + (lane + r * 32) * 32 + warp * 8;
+            const float4 a = *reinterpret_cast<const float4*>(src + 0);
+            const float4 b = *reinterpret_cast<const float4*>(src + 4);
+            float tmp8[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+            gdn_stg256_f32(S_base + (long long)r * row32_step, tmp8);
+        }
+    }
 }
 
 // ===========================================================================
@@ -1112,11 +2246,27 @@ __device__ __forceinline__ void delta_step_prefill_q8_impl(
     const long long tile_off = ((long long)head * nchunk + chunk) * tbytes;
     const long long slot_stride = (long long)nh * nchunk * tbytes;
 
-    for (int t = 0; t < N; t++) {
+    int t_start, t_end;
+    if ((int)gridDim.y == N && N > 1 && parent != nullptr) {
+        // Ragged-forest CUDA-graph-safe lane parallelism: one block-y per column; non-root
+        // columns exit immediately while every lane root scans ONLY its own `[t_start, t_end)`.
+        const int t0 = (int)blockIdx.y;
+        const int p0 = (int)(short)((unsigned)parent[t0] & 0xFFFFu);
+        if (p0 != -1) return;
+        t_start = t0;
+        t_end = t0 + 1;
+        while (t_end < N && (int)(short)((unsigned)parent[t_end] & 0xFFFFu) != -1) t_end++;
+    } else {
+        const int lane_len = N / (int)gridDim.y;
+        t_start = (int)blockIdx.y * lane_len;
+        t_end   = t_start + lane_len;
+    }
+
+    for (int t = t_start; t < t_end; t++) {
         const int slot_t = parent ? (int)((unsigned)parent[t] >> 16) : 0;
         const int p_t    = parent ? (int)(short)((unsigned)parent[t] & 0xFFFF) : (t - 1);
         if (p_t == -1) {
-            if (t != 0) __syncthreads();
+            if (t != t_start) __syncthreads();
             gdn_tile_load_q8<WITH_EF>(S_sh, state + (long long)slot_t * slot_stride + tile_off, kd, Srow, kv_mem);
         } else if (p_t != t - 1) {
             __syncthreads();
@@ -1132,14 +2282,14 @@ __device__ __forceinline__ void delta_step_prefill_q8_impl(
                   core + (long long)t * (nh * vd) + (long long)head * vd,
                   key_head, beta, gt, Srow, kv_mem, vbuf, delta, qrow, krow);
 
-        bool last_of_lane = (t == N - 1);
+        bool last_of_lane = (t == t_end - 1);
         if (!last_of_lane && parent) {
             const int next_p = (int)(short)((unsigned)parent[t + 1] & 0xFFFF);
             last_of_lane = (next_p == -1);
         }
-        if (t < N - 1 && mid_s) {
+        if (!last_of_lane && mid_s) {
             unsigned char* mid_tile = mid_s + (long long)t * slot_stride + tile_off;
-            gdn_tile_store_q8<WITH_EF>(mid_tile, S_sh, kd, Srow, kv_mem, !last_of_lane);
+            gdn_tile_store_q8<WITH_EF>(mid_tile, S_sh, kd, Srow, kv_mem, true);
             __syncthreads();
         }
         if (last_of_lane) {

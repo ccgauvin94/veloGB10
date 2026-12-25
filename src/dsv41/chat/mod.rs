@@ -20,6 +20,7 @@ pub mod effort;
 pub mod error;
 pub mod jx;
 pub mod preprocess;
+pub mod prompt;
 pub mod pyjson;
 pub mod render;
 pub mod request;

@@ -56,7 +56,7 @@
 #define D41_ATTN_SPLIT_BLOCKS 2   // 64-key blocks per split (the canonical arithmetic; see below)
 #define D41_ATTN_MAX_BLOCKS 11    // window 2 + compressed 8 + extra 1
 #define D41_ATTN_MAX_SPLITS ((D41_ATTN_MAX_BLOCKS + D41_ATTN_SPLIT_BLOCKS - 1) / D41_ATTN_SPLIT_BLOCKS)
-#define D41_ATTN_MAX_LANES 8
+#define D41_ATTN_MAX_LANES 32
 #define D41_ATTN_THREADS 512      // 16 warps (one per head of the CTA for the softmax)
 #define D41_ATTN_EPI_ROPE 1u      // epilogue: inverse RoPE on dims 448..511
 #define D41_ATTN_EPI_AQ 2u        // epilogue: act_quant (E4M3 + E8M0 per 32) -> bf16 dequantised values
@@ -124,6 +124,7 @@ struct __align__(8) d41_attn_args {
     // leg PA1 (decode entry only; 0 = KA / PV1 / PD1's behaviour): D41_ATTN_X_* flags
     int xflags;
 };
+static_assert(sizeof(d41_attn_args) <= 4096, "d41_attn_args exceeds 4KB CUDA kernel arg limit");
 // leg PA1 (PLAN/DSV41_RX6_REPORT.md 2.1, the parts that keep our bits):
 #define D41_ATTN_X_WPF 1          // L2-prefetch the row's window keys BEFORE griddepcontrol.wait (no data into registers)
 #define D41_ATTN_X_DEFER 2        // every CTA writes its split state (CTA 0 its in-order prefix) as a slot; d41_attn_merge

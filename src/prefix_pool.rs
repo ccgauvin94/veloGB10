@@ -37,6 +37,13 @@
 /// the host-memory watchdog kills the server.
 pub const UMA_PRESSURE_MARGIN_BYTES: u64 = 4u64 << 30;
 
+/// Default maximum parent-child KV row-sharing chain depth (`PFXPOOL2`).
+pub const PFXPOOL2_MAX_DEPTH: usize = 8;
+
+/// Fixed-point scale for Grouped Landlord eviction credit (`credit = tokens * LANDLORD_SCALE`).
+/// Using exact `u64` integer arithmetic guarantees bit-identical victim selection across TP ranks.
+const LANDLORD_SCALE: u64 = 1024;
+
 /// Configured prefix-pool byte cap from `--prefix-pool-gb` (or `default_gb` GiB when unset).
 pub fn cap_bytes_from_opts(default_gb: u64) -> u64 {
     let gb = crate::opts::lookup("prefix-pool-gb")
@@ -62,6 +69,52 @@ pub fn uma_pressure_deficit_live() -> u64 {
         crate::memwatch::watchdog_floor_bytes(),
         UMA_PRESSURE_MARGIN_BYTES,
     )
+}
+
+/// Discrete-GPU VRAM pressure deficit using `(free_vram, total_vram)` plus an extra reserve.
+/// Keeps at least `clamp(total_vram / 12, 3 GiB, 6 GiB) + extra_reserve` free so active decode
+/// lanes, FrontierReplay rings, and CUDA graphs retain headroom.
+pub fn discrete_vram_pressure_deficit(mem_info: Option<(u64, u64)>, extra_reserve: u64) -> u64 {
+    let Some((free, total)) = mem_info else {
+        return 0;
+    };
+    let floor = (total / 12).clamp(3u64 << 30, 6u64 << 30);
+    floor.saturating_add(extra_reserve).saturating_sub(free)
+}
+
+/// Live discrete-GPU VRAM pressure deficit (returns `0` on integrated UMA where unified RAM is tracked).
+pub fn discrete_vram_pressure_deficit_live(extra_vram_reserve: u64) -> u64 {
+    if crate::memwatch::is_integrated_uma() {
+        0
+    } else {
+        discrete_vram_pressure_deficit(crate::memwatch::device_mem_info(), extra_vram_reserve)
+    }
+}
+
+/// Auto-cap helper for `--prefix-pool-gb` that respects explicit user overrides while bounding
+/// default Tier-1 VRAM pools on discrete GPUs so `reserve_bytes` stays free for active lanes.
+pub fn cap_bytes_from_opts_with_vram(
+    default_gb: u64,
+    is_uma: bool,
+    free_vram: Option<u64>,
+    reserve_bytes: u64,
+    max_discrete_bytes: u64,
+) -> u64 {
+    if let Some(gb) = crate::opts::lookup("prefix-pool-gb")
+        .and_then(crate::opts::get)
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        return gb.saturating_mul(1u64 << 30);
+    }
+    if is_uma {
+        return default_gb.saturating_mul(1u64 << 30);
+    }
+    let Some(free) = free_vram else {
+        return default_gb.saturating_mul(1u64 << 30);
+    };
+    free.saturating_sub(reserve_bytes)
+        .min(max_discrete_bytes)
+        .min(default_gb.saturating_mul(1u64 << 30))
 }
 
 /// Deterministic 64-bit FNV-1a digest over VL image identifiers / embedding bytes (`0` for text-only).
@@ -133,6 +186,10 @@ pub struct Entry<B> {
     pub depth: usize,
     /// the lineage of rows 0..toks.len()
     pub segs: Segs,
+    /// Grouped Landlord eviction credit (`toks.len() * LANDLORD_SCALE` on insert/hit; decays
+    /// deterministically by rent charged during evictions/refusals so dead deep sessions cannot
+    /// permanently pin the pool against active shallower traffic).
+    pub credit: u64,
 }
 
 /// Where a prompt can resume from the pool: entry `i`, at `at` tokens; `full` = the entry's own prompt-end state
@@ -160,8 +217,22 @@ impl<B> Pool<B> {
     pub fn is_empty(&self) -> bool { self.entries.is_empty() }
     pub fn on(&self) -> bool { self.cap > 0 }
 
-    /// Is there an entry for exactly these tokens? (capture dedupe)
-    pub fn contains(&self, toks: &[u32]) -> bool { self.entries.iter().any(|e| e.toks[..] == *toks) }
+    /// Is there an entry for these exact tokens (ignoring metadata)? (capture dedupe)
+    pub fn contains(&self, toks: &[u32]) -> bool {
+        self.contains_matching(toks, |_| true)
+    }
+
+    /// Is there an entry for these exact tokens matching `pred(&entry.buf)` (e.g. matching
+    /// VL image digest and KV dtype so two distinct images with identical placeholder tokens
+    /// never collide or suppress each other's cache writes)?
+    pub fn contains_matching<F>(&self, toks: &[u32], mut pred: F) -> bool
+    where
+        F: FnMut(&B) -> bool,
+    {
+        self.entries
+            .iter()
+            .any(|e| e.toks[..] == *toks && pred(&e.buf))
+    }
 
     /// The deepest entry this prompt can resume from: its tokens are a prefix of `prompt` and it holds
     /// at most `end` tokens (the prefill end, plen-1: the last prompt token is the seam step). Ties
@@ -240,13 +311,22 @@ impl<B> Pool<B> {
         }
     }
 
-    /// LRU: a restore from entry `i` counts as a use (of its ancestors too).
+    /// LRU + Grouped Landlord: a restore from entry `i` counts as a use (of its ancestors too)
+    /// and refreshes Landlord credit back to full re-prefill value (`toks.len() * LANDLORD_SCALE`).
     pub fn touch(&mut self, i: usize) {
         self.tick += 1;
         let t = self.tick;
         for id in self.chain(i) {
-            if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) { e.used = t; }
+            if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
+                e.used = t;
+                e.credit = (e.toks.len() as u64).saturating_mul(LANDLORD_SCALE);
+            }
         }
+    }
+
+    /// Current Grouped Landlord credit of entry `i` expressed in equivalent re-prefill tokens.
+    pub fn credit_toks(&self, i: usize) -> Option<usize> {
+        self.entries.get(i).map(|e| (e.credit / LANDLORD_SCALE) as usize)
     }
 
     /// The entry a new capture with row lineage `segs` shares the most leading rows with: (index, rows in common).
@@ -257,6 +337,33 @@ impl<B> Pool<B> {
             if e.depth + 1 > max_depth { continue; }
             let k = common_rows(&e.segs, segs).min(e.toks.len());
             if k > 0 && best.map_or(true, |(_, b)| k > b) { best = Some((i, k)); }
+        }
+        best
+    }
+
+    /// PFXPOOL2 prefix-based parent search for families that key pool entries by exact token prefixes
+    /// (plus a family-specific compatibility predicate such as VL digest / KV mode). Returns
+    /// `(parent_index, parent_len)` for the deepest strict prefix (`0 < e.toks.len() < toks.len()`)
+    /// whose chain depth is `< max_depth`. Ties go to the lowest index (deterministic across TP ranks).
+    pub fn best_parent_by_prefix<F>(&self, toks: &[u32], max_depth: usize, mut pred: F) -> Option<(usize, usize)>
+    where
+        F: FnMut(&B) -> bool,
+    {
+        if max_depth == 0 || toks.len() < 2 {
+            return None;
+        }
+        let mut best: Option<(usize, usize)> = None;
+        for (i, e) in self.entries.iter().enumerate() {
+            let n = e.toks.len();
+            if n == 0 || n >= toks.len() || e.depth + 1 > max_depth {
+                continue;
+            }
+            if toks[..n] != e.toks[..] || !pred(&e.buf) {
+                continue;
+            }
+            if best.map_or(true, |(_, b)| n > b) {
+                best = Some((i, n));
+            }
         }
         best
     }
@@ -277,32 +384,69 @@ impl<B> Pool<B> {
     /// only members not already claimed by an EARLIER (cheaper) pick — the descendant family chosen first frees
     /// its bytes, and the ancestor root then costs only what remains of its subtree.
     pub fn make_room(&mut self, bytes: u64, entrant_toks: usize) -> Option<Vec<Entry<B>>> {
+        self.make_room_keeping(bytes, entrant_toks, None)
+    }
+
+    /// `make_room` while protecting `keep_id` and its entire ancestor chain from eviction (required by
+    /// `PFXPOOL2` delta-row captures so making room for a child never evicts the parent it shares rows from).
+    ///
+    /// Uses **Grouped Landlord** eviction (Premix, 2612.17776 §6.2):
+    /// - Each entry starts with `credit = toks.len() * LANDLORD_SCALE`, refreshed to full on `touch()`.
+    /// - Candidate families are ordered by ascending `(max_credit, total_bytes, oldest_used, root_id)`,
+    ///   requiring `fam_credit <= entrant_toks * LANDLORD_SCALE`.
+    /// - When eviction succeeds, all surviving non-protected entries pay `rent = max_evicted_credit`.
+    /// - When a shallower entrant is refused (`None`), the pool stays untouched AND all non-protected
+    ///   entries pay `rent = entrant_toks * LANDLORD_SCALE` (exact integer decay), so a dead 200K
+    ///   session is evicted once cumulative lost re-prefill work reaches its break-even cost, while
+    ///   an active 200K session refreshed by `touch()` stays permanently protected.
+    /// - 100% deterministic `u64` arithmetic: every TP rank computes identical victims and credits.
+    pub fn make_room_keeping(&mut self, bytes: u64, entrant_toks: usize, keep_id: Option<u64>) -> Option<Vec<Entry<B>>> {
         if self.bytes.saturating_add(bytes) <= self.cap {
             return Some(Vec::new());
         }
+        let protected: Vec<u64> = keep_id
+            .and_then(|pid| self.index_of(pid).map(|i| self.chain(i)))
+            .unwrap_or_default();
+        let entrant_credit = (entrant_toks as u64).saturating_mul(LANDLORD_SCALE);
         let mut need = self.bytes + bytes - self.cap;
         // the plan runs on the untouched pool: each entry as a candidate subtree root -> (root id, members
-        // (tokens, bytes, used, id)); a member already claimed by a chosen victim contributes no cost again
-        let fams: Vec<(u64, Vec<(usize, u64, u64, u64)>)> = self.entries.iter().map(|e| {
+        // (credit, bytes, used, id)); a member already claimed by a chosen victim contributes no cost again
+        let fams: Vec<(u64, Vec<(u64, u64, u64, u64)>)> = self.entries.iter().map(|e| {
             (e.id, self.family(e.id).into_iter().filter_map(|fid| self.entries.iter().find(|x| x.id == fid)
-                .map(|x| (x.toks.len(), x.bytes, x.used, x.id))).collect())
+                .map(|x| (x.credit, x.bytes, x.used, x.id))).collect())
         }).collect();
         let mut gone: Vec<u64> = Vec::new(); // ids claimed by a family already chosen
         let mut roots: Vec<u64> = Vec::new();
+        let mut max_evicted_credit: u64 = 0;
         loop {
             let best = fams.iter().filter_map(|(rid, f)| {
-                let (mut d, mut b, mut u) = (0usize, 0u64, u64::MAX);
-                for (tk, by, us, id) in f {
+                if !protected.is_empty() && f.iter().any(|(_, _, _, id)| protected.contains(id)) {
+                    return None;
+                }
+                let (mut c, mut b, mut u) = (0u64, 0u64, u64::MAX);
+                for (cr, by, us, id) in f {
                     if gone.contains(id) {
                         continue; // already freed by a cheaper descendant family
                     }
-                    d = d.max(*tk);
+                    c = c.max(*cr);
                     b += *by;
                     u = u.min(*us);
                 }
-                (b > 0 && d <= entrant_toks).then_some((d, b, u, *rid))
-            }).min_by_key(|(d, b, u, rid)| (*d, *b, *u, *rid));
-            let Some((_, b, _, rid)) = best else { return None }; // nothing eligible frees enough: refuse
+                (b > 0 && c <= entrant_credit).then_some((c, b, u, *rid))
+            }).min_by_key(|(c, b, u, rid)| (*c, *b, *u, *rid));
+            let Some((c, b, _, rid)) = best else {
+                // Refusal: pool entries stay untouched, but non-protected entries pay Landlord rent
+                // equal to the refused entrant's re-prefill cost so idle deep sessions age out.
+                if entrant_credit > 0 {
+                    for e in &mut self.entries {
+                        if !protected.contains(&e.id) {
+                            e.credit = e.credit.saturating_sub(entrant_credit);
+                        }
+                    }
+                }
+                return None;
+            };
+            max_evicted_credit = max_evicted_credit.max(c);
             need = need.saturating_sub(b);
             roots.push(rid);
             if let Some((_, f)) = fams.iter().find(|(r, _)| *r == rid) {
@@ -318,12 +462,38 @@ impl<B> Pool<B> {
                 out.extend(self.remove_at(i));
             }
         }
+        if max_evicted_credit > 0 {
+            for e in &mut self.entries {
+                if !protected.contains(&e.id) {
+                    e.credit = e.credit.saturating_sub(max_evicted_credit);
+                }
+            }
+        }
         Some(out)
     }
 
     /// Evict the least recently used entry, with its children when it is a root (empty when the pool is).
     pub fn pop_lru(&mut self) -> Vec<Entry<B>> {
         if self.entries.is_empty() { Vec::new() } else { self.evict_lru() }
+    }
+
+    /// Evict the least recently used entry whose family does not contain `keep_id` or any of its ancestors.
+    pub fn pop_lru_keeping(&mut self, keep_id: Option<u64>) -> Vec<Entry<B>> {
+        let Some(pid) = keep_id else {
+            return self.pop_lru();
+        };
+        let protected: Vec<u64> = self.index_of(pid).map_or(Vec::new(), |i| self.chain(i));
+        let victim = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| !self.family(e.id).iter().any(|id| protected.contains(id)))
+            .min_by_key(|(_, e)| (e.used, e.id))
+            .map(|(i, _)| i);
+        match victim {
+            Some(i) => self.remove_at(i),
+            None => Vec::new(),
+        }
     }
 
     /// The LRU entry's id.
@@ -391,7 +561,25 @@ impl<B> Pool<B> {
     /// with its descendants).
     pub fn insert_marked(&mut self, toks: Vec<u32>, bytes: u64, buf: B, marks: Vec<usize>, parent: Option<(u64, usize)>,
                          segs: Segs) -> (u64, Vec<Entry<B>>) {
-        let old = match self.entries.iter().position(|e| e.toks == toks) {
+        self.insert_marked_matching(toks, bytes, buf, marks, parent, segs, |_| true)
+    }
+
+    /// Keyed variant of [`Self::insert_marked`] where equality also requires `same_key(&entry.buf)`
+    /// (preventing VL prompts with distinct `vl_digest` / `kv_dtype` from evicting each other).
+    pub fn insert_marked_matching<F>(
+        &mut self,
+        toks: Vec<u32>,
+        bytes: u64,
+        buf: B,
+        marks: Vec<usize>,
+        parent: Option<(u64, usize)>,
+        segs: Segs,
+        mut same_key: F,
+    ) -> (u64, Vec<Entry<B>>)
+    where
+        F: FnMut(&B) -> bool,
+    {
+        let old = match self.entries.iter().position(|e| e.toks == toks && same_key(&e.buf)) {
             Some(i) => self.remove_at(i),
             None => Vec::new(),
         };
@@ -402,7 +590,8 @@ impl<B> Pool<B> {
         let id = self.next_id;
         self.next_id += 1;
         self.bytes += bytes;
-        self.entries.push(Entry { toks, bytes, used: 0, buf, marks, id, parent, share, depth, segs });
+        let credit = (toks.len() as u64).saturating_mul(LANDLORD_SCALE);
+        self.entries.push(Entry { toks, bytes, used: 0, buf, marks, id, parent, share, depth, segs, credit });
         let i = self.entries.len() - 1;
         self.touch(i);
         (id, old)
@@ -686,6 +875,29 @@ mod tests {
         assert_eq!(evicted.iter().map(|e| e.buf).collect::<Vec<_>>(), vec![1, 2]);
         assert_eq!(p.len(), 1);
         assert_eq!(p.bytes(), 3000);
+        // Discrete VRAM pressure deficit keeps clamp(total / 12, 3 GiB, 6 GiB) + extra_reserve
+        assert_eq!(
+            discrete_vram_pressure_deficit(Some((20 << 30, 96 << 30)), 0),
+            0
+        );
+        // 96 GiB total -> 6 GiB floor; with 4 GiB free and 2 GiB extra -> 4 GiB deficit
+        assert_eq!(
+            discrete_vram_pressure_deficit(Some((4 << 30, 96 << 30)), 2 << 30),
+            4 << 30
+        );
+        // Discrete auto-cap bounds 26 GiB free minus 14 GiB reserve = 12 GiB; 8 GiB free -> 0
+        assert_eq!(
+            cap_bytes_from_opts_with_vram(32, false, Some(26 << 30), 14 << 30, 12 << 30),
+            12 << 30
+        );
+        assert_eq!(
+            cap_bytes_from_opts_with_vram(32, false, Some(8 << 30), 14 << 30, 12 << 30),
+            0
+        );
+        assert_eq!(
+            cap_bytes_from_opts_with_vram(32, true, Some(8 << 30), 14 << 30, 12 << 30),
+            32 << 30
+        );
     }
 
     #[test]
@@ -708,5 +920,120 @@ mod tests {
         assert_eq!(p.lookup_matching(&follow, follow.len(), |&d| d == img_a).map(|x| x.1), Some(64));
         // Text-only prompt MUST miss VL entry
         assert_eq!(p.lookup_matching(&follow, follow.len(), |&d| d == 0), None);
+    }
+
+    #[test]
+    fn best_parent_by_prefix_and_make_room_keeping_protect_ancestors() {
+        let mut p: Pool<(u64, usize)> = Pool::new(2500);
+        // Turn 1: 1000 tokens (1000 B)
+        let (t1, _) = p.insert_marked(t(1000, 0), 1000, (1, 0), vec![], None, vec![(1000, 1)]);
+        // Unrelated shallow entry (900 tokens, 900 B)
+        let (other, _) = p.insert_marked(t(900, 50000), 900, (99, 0), vec![], None, vec![(900, 99)]);
+        assert_eq!(p.bytes(), 1900);
+
+        // Turn 2: 1800 tokens extending Turn 1 -> delta is 800 B, needs 200 B freed.
+        let t2_toks = t(1800, 0);
+        let (pi, plen) = p.best_parent_by_prefix(&t2_toks, PFXPOOL2_MAX_DEPTH, |&(dig, _)| dig == 1).unwrap();
+        assert_eq!((p.get(pi).unwrap().id, plen), (t1, 1000));
+        // Wrong VL digest MUST not match as parent
+        assert!(p.best_parent_by_prefix(&t2_toks, PFXPOOL2_MAX_DEPTH, |&(dig, _)| dig == 2).is_none());
+
+        // `make_room_keeping` MUST evict `other` and keep `t1` alive even if `t1` is older!
+        let ev = p.make_room_keeping(800, 1800, Some(t1)).unwrap();
+        assert_eq!(ev.iter().map(|e| e.id).collect::<Vec<_>>(), vec![other]);
+        assert!(p.index_of(t1).is_some());
+        let (t2, _) = p.insert_marked(t2_toks, 800, (1, 1000), vec![], Some((t1, 1000)), vec![(1800, 2)]);
+        assert_eq!(p.bytes(), 1800); // 1000 + 800 instead of 1000 + 1800 = 2800!
+
+        // Turn 3: 2400 tokens extending Turn 2 -> delta 600 B, total 2400 <= 2500 (no eviction!)
+        let t3_toks = t(2400, 0);
+        let (pi2, plen2) = p.best_parent_by_prefix(&t3_toks, PFXPOOL2_MAX_DEPTH, |&(dig, _)| dig == 1).unwrap();
+        assert_eq!((p.get(pi2).unwrap().id, plen2), (t2, 1800));
+        let ev2 = p.make_room_keeping(600, 2400, Some(t2)).unwrap();
+        assert!(ev2.is_empty());
+        let (t3, _) = p.insert_marked(t3_toks, 600, (1, 1800), vec![], Some((t2, 1800)), vec![(2400, 3)]);
+        let i3 = p.index_of(t3).unwrap();
+        let parts: Vec<(u64, usize, usize)> = p
+            .row_parts(i3, 2400)
+            .unwrap()
+            .into_iter()
+            .map(|(i, lo, hi)| (p.get(i).unwrap().id, lo, hi))
+            .collect();
+        assert_eq!(parts, vec![(t3, 1800, 2400), (t2, 1000, 1800), (t1, 0, 1000)]);
+
+        // `pop_lru_keeping(Some(t3))` MUST NOT evict `t1`, `t2`, or `t3`!
+        assert!(p.pop_lru_keeping(Some(t3)).is_empty());
+        // If another 2000 B entrant tries to make room while keeping `t3`, nothing else can be evicted -> refused!
+        assert!(p.make_room_keeping(2000, 5000, Some(t3)).is_none());
+        assert_eq!(p.len(), 3);
+    }
+
+    #[test]
+    fn grouped_landlord_unpins_dead_deep_session_while_protecting_active_one() {
+        // Premix §6.2: a dead 200K session must NOT pin the cache forever against active 10K turns.
+        let mut p: Pool<u32> = Pool::new(200_000);
+        p.insert(t(200_000, 0), 195_000, 1);
+        // First 19 refusals of 10K sessions decay credit from 200K -> 10K without premature eviction.
+        for k in 0..19 {
+            assert!(p.make_room(10_000, 10_000).is_none(), "refusal #{k} should still protect fresh deep session");
+        }
+        assert_eq!(p.credit_toks(0), Some(10_000));
+        // On the 20th 10K turn (cumulative refused re-prefill == 200K break-even), the dead session is evicted!
+        let ev = p.make_room(10_000, 10_000).expect("dead 200K session must yield once credit decays to 10K");
+        assert_eq!(ev.iter().map(|e| e.buf).collect::<Vec<_>>(), vec![1]);
+        assert!(p.is_empty());
+
+        // Contrast: an ACTIVE 200K session touched periodically stays permanently protected against 10K noise!
+        let mut q: Pool<u32> = Pool::new(200_000);
+        q.insert(t(200_000, 0), 195_000, 2);
+        for round in 0..40 {
+            assert!(q.make_room(10_000, 10_000).is_none(), "active deep session must stay protected at round {round}");
+            if round % 5 == 4 {
+                q.touch(0); // cache hit resets credit back to 200K
+                assert_eq!(q.credit_toks(0), Some(200_000));
+            }
+        }
+        assert_eq!(q.len(), 1);
+    }
+
+    #[test]
+    fn grouped_landlord_eviction_churn_also_ages_idle_deep_session() {
+        // Even when small entries keep evicting each other without refusals, an idle 50K session
+        // eventually yields once 50K worth of smaller evictions have churned past it.
+        let mut p: Pool<u32> = Pool::new(60_000);
+        p.insert(t(50_000, 0), 50_000, 100); // idle 50K session
+        p.insert(t(10_000, 100_000), 10_000, 1); // active 10K slot
+        // 5 rounds of 10K churn (5 * 10K = 50K evicted) drain the idle 50K session's credit to 0.
+        for k in 2..=6u32 {
+            let ev = p.make_room(10_000, 10_000).unwrap();
+            assert_eq!(ev.len(), 1);
+            assert_eq!(ev[0].buf, k - 1);
+            p.insert(t(10_000, k * 100_000), 10_000, k);
+        }
+        let idle_idx = p.entries.iter().position(|e| e.buf == 100).unwrap();
+        assert_eq!(p.credit_toks(idle_idx), Some(0));
+        // Now a new 10K session cleanly evicts the idle 50K session instead of the warm 10K entry!
+        let ev = p.make_room(10_000, 10_000).unwrap();
+        assert_eq!(ev.iter().map(|e| e.buf).collect::<Vec<_>>(), vec![100]);
+    }
+
+    #[test]
+    fn keyed_contains_and_insert_isolate_distinct_vl_digests() {
+        let mut p: Pool<(u64, u64)> = Pool::new(4096);
+        let toks = t(128, 7);
+        assert!(!p.contains_matching(&toks, |&(d, _)| d == 0xAAAA));
+        let (id_a, rep_a) = p.insert_marked_matching(toks.clone(), 512, (0xAAAA, 1), vec![], None, vec![(128, 1)], |&(d, _)| d == 0xAAAA);
+        assert!(rep_a.is_empty());
+        assert!(p.contains_matching(&toks, |&(d, _)| d == 0xAAAA));
+        assert!(!p.contains_matching(&toks, |&(d, _)| d == 0xBBBB));
+
+        let (id_b, rep_b) = p.insert_marked_matching(toks.clone(), 512, (0xBBBB, 2), vec![], None, vec![(128, 2)], |&(d, _)| d == 0xBBBB);
+        assert!(rep_b.is_empty());
+        assert_ne!(id_a, id_b);
+        assert_eq!(p.len(), 2);
+        let hit_a = p.lookup_matching(&toks, toks.len(), |&(d, _)| d == 0xAAAA).unwrap();
+        let hit_b = p.lookup_matching(&toks, toks.len(), |&(d, _)| d == 0xBBBB).unwrap();
+        assert_eq!(p.get(hit_a.0).unwrap().buf.1, 1);
+        assert_eq!(p.get(hit_b.0).unwrap().buf.1, 2);
     }
 }

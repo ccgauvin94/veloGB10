@@ -208,7 +208,7 @@ pub(super) const SPEC_ARM_PROBE_WIN: u32 = 4;
 /// rounds run inside a prefill (`--prefill-interleave`: lanes do not pack there) are not metered; the idle arm is
 /// re-measured once its rate at this count is older than SPEC_V2_REFRESH steps, and after SPEC_ARM_PROBE_FIRST riding
 /// steps when it has no fresh rate at this count.
-pub(super) const SPEC_RATE_NMAX: usize = 16;
+pub(super) const SPEC_RATE_NMAX: usize = 32;
 
 pub(super) const SPEC_V2_FOLD: u32 = 4;
 

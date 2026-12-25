@@ -88,6 +88,39 @@ impl DsparkState {
         max_m: usize,
         max_seq_len: usize,
     ) -> Result<Self> {
+        Self::alloc_for_slot(dev, w, v_local, max_m, max_seq_len, 0)
+    }
+
+    pub fn estimate_slot_bytes(
+        w: &DsparkWeights,
+        v_local: usize,
+        max_m: usize,
+        max_seq_len: usize,
+        slot_idx: usize,
+    ) -> u64 {
+        let cfg = &w.cfg;
+        let h = cfg.hidden_size;
+        let b = cfg.block_size;
+        let win = cfg.sliding_window;
+        let kv_dim = w.kv_heads_local * cfg.head_dim;
+        let nl = cfg.num_hidden_layers;
+        let cap_m = max_m.max(b);
+        let bytes_per_tok = nl * w.kv_heads_local * (cfg.head_dim * 2 + 4);
+        let arch_alloc = crate::hidraft::archive_cap_for_slot(max_seq_len, slot_idx, bytes_per_tok).max(1);
+        let ring_b = (nl * win * kv_dim * 4) as u64;
+        let arch_b = (nl * arch_alloc * (kv_dim * 2 + w.kv_heads_local * 4)) as u64;
+        let scratch_b = ((cap_m * w.fc_in_local + cap_m.min(4096) * (h + 2 * kv_dim) + b * (cfg.n_taps() * h + 2 * h + 2 * w.kv_heads_local * cfg.head_dim + 2 * w.inter_local + v_local)) * 2) as u64;
+        ring_b.saturating_add(arch_b).saturating_add(scratch_b)
+    }
+
+    pub fn alloc_for_slot(
+        dev: &Arc<CudaDevice>,
+        w: &DsparkWeights,
+        v_local: usize,
+        max_m: usize,
+        max_seq_len: usize,
+        slot_idx: usize,
+    ) -> Result<Self> {
         let cfg = &w.cfg;
         let h = cfg.hidden_size;
         let b = cfg.block_size;
@@ -95,7 +128,9 @@ impl DsparkState {
         let kv_dim = w.kv_heads_local * cfg.head_dim;
         let q_dim = w.q_heads_local * cfg.head_dim;
         let cap_m = max_m.max(b);
-        let arch_cap = max_seq_len.max(1);
+        let bytes_per_tok = cfg.num_hidden_layers * w.kv_heads_local * (cfg.head_dim * 2 + 4);
+        let raw_arch_cap = crate::hidraft::archive_cap_for_slot(max_seq_len, slot_idx, bytes_per_tok);
+        let arch_cap = raw_arch_cap.max(1);
 
         let mut k_ring = Vec::with_capacity(cfg.num_hidden_layers);
         let mut v_ring = Vec::with_capacity(cfg.num_hidden_layers);
@@ -114,7 +149,7 @@ impl DsparkState {
 
         Ok(Self {
             ctx_len: 0,
-            max_seq_len: arch_cap,
+            max_seq_len: raw_arch_cap,
             window: win,
             block_size: b,
             n_taps: cfg.n_taps(),
@@ -274,35 +309,35 @@ pub struct BatchDsparkScratch {
     pub base_logits: CudaSlice<u16>,     // [cap_rows, v_local]
     pub topk_val: CudaSlice<f32>,        // [cap_rows * 64]
     pub topk_idx: CudaSlice<i32>,        // [cap_rows * 64]
-    // Compact packed lane metadata (MAX_LANES = 8)
+    // Compact packed lane metadata (`MAX_LANES = 32`)
     pub row_lane: CudaSlice<i32>,        // [cap_rows]
     pub row_off: CudaSlice<i32>,         // [cap_rows]
-    pub lane_row_start: CudaSlice<i32>,  // [8]
-    pub lane_row_len: CudaSlice<i32>,    // [8]
-    pub lane_ctx_len: CudaSlice<i32>,    // [8]
-    pub lane_arch_cap: CudaSlice<i32>,   // [8]
-    pub lane_fc_ptrs: CudaSlice<u64>,    // [8]
-    pub k_ring_ptrs: CudaSlice<u64>,     // [n_layers * 8]
-    pub v_ring_ptrs: CudaSlice<u64>,     // [n_layers * 8]
-    pub k_arch_ptrs: CudaSlice<u64>,     // [n_layers * 8]
-    pub k_arch_sc_ptrs: CudaSlice<u64>,  // [n_layers * 8]
-    pub v_arch_ptrs: CudaSlice<u64>,     // [n_layers * 8]
-    pub v_arch_sc_ptrs: CudaSlice<u64>,  // [n_layers * 8]
+    pub lane_row_start: CudaSlice<i32>,  // [MAX_LANES]
+    pub lane_row_len: CudaSlice<i32>,    // [MAX_LANES]
+    pub lane_ctx_len: CudaSlice<i32>,    // [MAX_LANES]
+    pub lane_arch_cap: CudaSlice<i32>,   // [MAX_LANES]
+    pub lane_fc_ptrs: CudaSlice<u64>,    // [MAX_LANES]
+    pub k_ring_ptrs: CudaSlice<u64>,     // [n_layers * MAX_LANES]
+    pub v_ring_ptrs: CudaSlice<u64>,     // [n_layers * MAX_LANES]
+    pub k_arch_ptrs: CudaSlice<u64>,     // [n_layers * MAX_LANES]
+    pub k_arch_sc_ptrs: CudaSlice<u64>,  // [n_layers * MAX_LANES]
+    pub v_arch_ptrs: CudaSlice<u64>,     // [n_layers * MAX_LANES]
+    pub v_arch_sc_ptrs: CudaSlice<u64>,  // [n_layers * MAX_LANES]
     // W7: Packed parallel multi-lane Markov & confidence buffers (~200 KB total -> 1 launch + 1 packed DtoH!)
     pub markov_ids: CudaSlice<i32>,        // [cap_rows * 256]
     pub markov_base: CudaSlice<f32>,       // [cap_rows * 256]
     pub markov_counts: CudaSlice<i32>,     // [cap_rows * 256]
     pub markov_k_lens: CudaSlice<i32>,     // [cap_rows]
     pub markov_u_rand: CudaSlice<f32>,     // [cap_rows]
-    pub markov_lane_anchor: CudaSlice<i32>,     // [8]
-    pub markov_lane_is_sampled: CudaSlice<i32>, // [8]
-    pub markov_lane_temp: CudaSlice<f32>,       // [8]
-    pub markov_lane_top_p: CudaSlice<f32>,      // [8]
-    pub markov_lane_top_k: CudaSlice<i32>,      // [8]
-    pub markov_lane_min_p: CudaSlice<f32>,      // [8]
-    pub markov_lane_rep: CudaSlice<f32>,        // [8]
-    pub markov_lane_freq: CudaSlice<f32>,       // [8]
-    pub markov_lane_pres: CudaSlice<f32>,       // [8]
+    pub markov_lane_anchor: CudaSlice<i32>,     // [MAX_LANES]
+    pub markov_lane_is_sampled: CudaSlice<i32>, // [MAX_LANES]
+    pub markov_lane_temp: CudaSlice<f32>,       // [MAX_LANES]
+    pub markov_lane_top_p: CudaSlice<f32>,      // [MAX_LANES]
+    pub markov_lane_top_k: CudaSlice<i32>,      // [MAX_LANES]
+    pub markov_lane_min_p: CudaSlice<f32>,      // [MAX_LANES]
+    pub markov_lane_rep: CudaSlice<f32>,        // [MAX_LANES]
+    pub markov_lane_freq: CudaSlice<f32>,       // [MAX_LANES]
+    pub markov_lane_pres: CudaSlice<f32>,       // [MAX_LANES]
     pub markov_out_tok: CudaSlice<i32>,    // [cap_rows]
     pub markov_out_prev: CudaSlice<i32>,   // [cap_rows]
     pub markov_out_q_ids: CudaSlice<i32>,  // [cap_rows * 64]
@@ -381,7 +416,8 @@ pub fn batch_dspark_draft_len(n_prop: usize, block_size: usize) -> usize {
         3 => 5, // 3 * 5 = 15 <= 16
         4 => 4, // 4 * 4 = 16 <= 16
         5 => 3, // 5 * 3 = 15 <= 16
-        _ => 2, // 6..=8 * 2 = 12..=16 <= 16
+        6..=16 => 2, // 6..=16 * 2 <= 32 == MAX_VERIFY
+        _ => 1, // 17..=32 * 1 <= 32 == MAX_VERIFY
     };
     target.min(block_size).max(1)
 }
@@ -428,6 +464,99 @@ pub fn waterfill_draft_alloc(
         surv[li] *= lane_probs[li][alloc[li]].clamp(0.0, 1.0);
         alloc[li] += 1;
         rem_budget -= 1;
+    }
+    alloc
+}
+
+/// BudgetSpec (`arXiv:2612.17739`): discrete CUDA-graph / MMA-tile verify buckets for `kimi31`.
+#[inline]
+pub fn kimi31_ceil_bucket(m: usize) -> usize {
+    const BUCKETS: [usize; 8] = [1, 3, 5, 8, 12, 16, 24, 32];
+    for &b in &BUCKETS {
+        if m <= b {
+            return b;
+        }
+    }
+    m
+}
+
+/// BudgetSpec (`arXiv:2612.17739`) multi-lane waterfill draft allocator:
+/// 1. Applies per-lane, per-depth empirical calibration `lane_cals[i][k]` (monotonic read-time
+///    envelope, `F`-measurable from prior rounds -> lossless at both `T = 0` and `T > 0`!).
+/// 2. Runs marginal-hit waterfill up to `total_m_cap` against `min_marginal_p`.
+/// 3. Fills any free padding slots between `used = n + sum(alloc)` and the executed CUDA-graph
+///    bucket `G = kimi31_ceil_bucket(used).min(total_m_cap)` at 0 ms extra verify cost (threshold 0.05).
+pub fn waterfill_draft_alloc_budgetspec(
+    total_m_cap: usize,
+    lane_probs: &[&[f32]],
+    lane_cals: &[&[f64]],
+    max_rems: &[usize],
+    min_marginal_p: f32,
+) -> Vec<usize> {
+    let n = lane_probs.len().min(max_rems.len());
+    let mut alloc = vec![0usize; n];
+    if n == 0 || total_m_cap <= n {
+        return alloc;
+    }
+    let cal_prob = |i: usize, k: usize| -> f32 {
+        let raw = lane_probs[i][k].clamp(0.0, 1.0) as f64;
+        let cal = lane_cals.get(i).map_or(1.0, |cs| {
+            let mut env = 1.25f64;
+            for j in 0..=k {
+                if let Some(&c) = cs.get(j) {
+                    env = env.min(c);
+                }
+            }
+            env.clamp(0.25, 1.25)
+        });
+        (raw * cal).clamp(0.0, 0.995) as f32
+    };
+    let mut rem_budget = total_m_cap - n;
+    let mut surv = vec![1.0f32; n];
+
+    // Pass 1: standard calibrated waterfill above `min_marginal_p`.
+    while rem_budget > 0 {
+        let mut best_lane: Option<usize> = None;
+        let mut best_gain = -1.0f32;
+        for i in 0..n {
+            let k = alloc[i];
+            if k >= max_rems[i] || k >= lane_probs[i].len() {
+                continue;
+            }
+            let gain = surv[i] * cal_prob(i, k);
+            if gain >= min_marginal_p && gain > best_gain {
+                best_gain = gain;
+                best_lane = Some(i);
+            }
+        }
+        let Some(li) = best_lane else { break };
+        surv[li] *= cal_prob(li, alloc[li]);
+        alloc[li] += 1;
+        rem_budget -= 1;
+    }
+
+    // Pass 2 (BudgetSpec): fill free padding inside the active CUDA-graph bucket `G = ceil_bucket(used)`.
+    let used = n + alloc.iter().sum::<usize>();
+    let bucket_cap = kimi31_ceil_bucket(used).min(total_m_cap);
+    let mut free_pad = bucket_cap.saturating_sub(used);
+    while free_pad > 0 {
+        let mut best_lane: Option<usize> = None;
+        let mut best_gain = -1.0f32;
+        for i in 0..n {
+            let k = alloc[i];
+            if k >= max_rems[i] || k >= lane_probs[i].len() {
+                continue;
+            }
+            let gain = surv[i] * cal_prob(i, k);
+            if gain >= 0.05 && gain > best_gain {
+                best_gain = gain;
+                best_lane = Some(i);
+            }
+        }
+        let Some(li) = best_lane else { break };
+        surv[li] *= cal_prob(li, alloc[li]);
+        alloc[li] += 1;
+        free_pad -= 1;
     }
     alloc
 }
@@ -516,6 +645,11 @@ impl CurveK {
             dspark_rounds: 0,
             copy_rounds: 0,
         }
+    }
+
+    #[inline]
+    pub fn cal_slice(&self) -> &[f64] {
+        &self.cal
     }
 
     #[inline]
@@ -996,6 +1130,13 @@ mod tests {
         assert_eq!(batch_dspark_draft_len(4, 7), 4);
         assert_eq!(batch_dspark_draft_len(5, 7), 3);
         assert_eq!(batch_dspark_draft_len(8, 7), 2);
+        for n in 9..=32 {
+            let dl = batch_dspark_draft_len(n, 7);
+            assert!(dl >= 1 && dl <= 7);
+            assert!(n * dl <= 32, "n={n} dl={dl} exceeds MAX_VERIFY=32");
+        }
+        assert_eq!(batch_dspark_draft_len(17, 7), 1);
+        assert_eq!(batch_dspark_draft_len(32, 7), 1);
 
         // c=8 waterfill at cap=16: 8 roots + 8 drafts = 16 total, favoring high-confidence lanes!
         let p_hi = [0.95f32, 0.90, 0.85, 0.80];
@@ -1013,5 +1154,22 @@ mod tests {
         let alloc4 = waterfill_draft_alloc(16, &[&p4a, &p4b, &p4a, &p4a], &[4, 4, 4, 4], 0.10);
         assert_eq!(alloc4, vec![4, 0, 4, 4]);
         assert_eq!(alloc4.iter().sum::<usize>() + 4, 16);
+    }
+
+    #[test]
+    fn budgetspec_kimi31_waterfill_per_depth_cal_and_free_padding() {
+        assert_eq!(kimi31_ceil_bucket(4), 5);
+        assert_eq!(kimi31_ceil_bucket(6), 8);
+        assert_eq!(kimi31_ceil_bucket(9), 12);
+        // 2 lanes: normal waterfill at threshold 0.40 takes 2 drafts each -> used = 2 + 4 = 6,
+        // which executes in the M=8 graph bucket; BudgetSpec fills the 2 free padding slots (6 -> 8)!
+        let p = [0.85f32, 0.70, 0.25, 0.25];
+        let cal_one = [1.0f64; 7];
+        let alloc = waterfill_draft_alloc_budgetspec(16, &[&p, &p], &[&cal_one, &cal_one], &[4, 4], 0.40);
+        assert_eq!(alloc.iter().sum::<usize>() + 2, 8, "expected free padding fill up to M=8 bucket: {alloc:?}");
+        // Lane 0 with degraded cal_j=0.40 receives fewer slots than calibrated lane 1 (cal_j=1.0).
+        let cal_low = [0.40f64; 7];
+        let alloc_cal = waterfill_draft_alloc_budgetspec(8, &[&p, &p], &[&cal_low, &cal_one], &[4, 4], 0.20);
+        assert!(alloc_cal[1] > alloc_cal[0], "calibrated lane 1 must outrank degraded lane 0: {alloc_cal:?}");
     }
 }

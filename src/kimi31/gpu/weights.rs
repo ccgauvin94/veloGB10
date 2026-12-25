@@ -184,6 +184,7 @@ pub enum RoutedExpertsBank {
         i_local: usize,
         e0: usize,
         e1: usize,
+        tier_layer: Option<usize>,
         w1_w_slab: WeightBuf<u32>,
         w1_word_offs: CudaSlice<u64>, // [n_local] u32 word offset into w1_w_slab
         w1_rx2: CudaSlice<u8>,        // [n_local] rate_x2 in 3..=8
@@ -241,9 +242,22 @@ pub struct Kimi31Weights {
     pub layers: Vec<LayerWeights>,
     pub output_res: AttnResNormPair,
     pub lm_head: LinearWeight,                 // [V_local, H]
+    pub moe_tier: Option<Arc<crate::moe_tier::MoeTierManager>>,
 }
 
 impl Kimi31Weights {
+    /// Effective per-rank TFQ5 intermediate width (`moe_intermediate_size` when EP-tiered,
+    /// else `rank.moe_inter_local()`).
+    pub fn tfq5_i_local(&self) -> usize {
+        for lw in &self.layers {
+            if let MlpWeights::LatentMoe(mw) = &lw.mlp {
+                if let RoutedExpertsBank::Tfq5 { i_local, .. } = mw.experts {
+                    return i_local;
+                }
+            }
+        }
+        self.rank.moe_inter_local()
+    }
     /// Load rank-local weights from the O_DIRECT NVMe stage cache (when warm) or fall back to
     /// reading the full checkpoint / pre-shipped per-rank shard directory.
     pub fn load(pack: &Kimi31Pack, dev: &Arc<CudaDevice>, rank: Rank) -> Result<Self> {
@@ -261,12 +275,21 @@ impl Kimi31Weights {
     ) -> Result<Self> {
         let st_weights = crate::boot_report::Stage::begin("weights");
         let cfg = pack.cfg.clone();
-        if let Ok(Some(cached)) = super::stage::try_load(&pack.dir, &cfg, dev, &rank, bf16_pack, head_dtype) {
-            st_weights.ok();
-            return Ok(cached);
+        let tier_opts = crate::moe_tier::MoeTierOpts::from_cli()?;
+        let force_skip_stage = tier_opts.mode != crate::moe_tier::ExpertTierMode::Auto
+            || tier_opts.vram_budget_bytes.is_some();
+        if !force_skip_stage {
+            if let Ok(Some(cached)) = super::stage::try_load(&pack.dir, &cfg, dev, &rank, bf16_pack, head_dtype) {
+                st_weights.ok();
+                return Ok(cached);
+            }
         }
         let h = cfg.hidden_size;
         let vmm = VmmArena::new(dev).ok();
+        let can_defer_tfq5 = cfg.pack_format.is_tfq5()
+            && tier_opts.mode != crate::moe_tier::ExpertTierMode::Vram
+            && (rank.world == 1 || (tier_opts.ep_enabled() && rank.e1 > rank.e0));
+        let extra_nvme_dirs = crate::tier_io::TierIoOpts::from_opts().nvme_dirs;
 
         // 0. Load shared PWV5 codebook once when pack is AsymTfq5
         let (tfq5_lut_fp16, tfq5_lut_e4m3) = if cfg.pack_format.is_tfq5() {
@@ -336,6 +359,7 @@ impl Kimi31Weights {
                     &rank,
                     &cfg,
                     bf16_pack,
+                    can_defer_tfq5,
                 )?)
             };
 
@@ -382,6 +406,108 @@ impl Kimi31Weights {
         // Drop page-cache pages and trim CUDA pool + host heap so UMA MemAvailable stays maximal!
         pack.evict_cache();
         crate::uma_mem::trim(dev);
+
+        let mut moe_tier: Option<Arc<crate::moe_tier::MoeTierManager>> = None;
+        if can_defer_tfq5 {
+            let mut tfp5_layer_paths: Vec<(usize, std::path::PathBuf)> = Vec::new();
+            for l in 0..cfg.num_hidden_layers {
+                if cfg.is_moe(l) {
+                    let fname = format!("moe_L{l:02}.tffp5");
+                    let p = crate::tier_io::tfp5_stream::resolve_striped_layer_path(
+                        &pack.dir,
+                        &extra_nvme_dirs,
+                        &fname,
+                    );
+                    tfp5_layer_paths.push((l, p));
+                }
+            }
+            let ep_range = if rank.world > 1 {
+                Some((rank.e0, rank.e1))
+            } else {
+                None
+            };
+            if let Some((mgr, metas)) = crate::moe_tier::MoeTierManager::try_init_tfp5_ep_range(
+                dev,
+                vmm.as_ref(),
+                &tfp5_layer_paths,
+                cfg.routed_expert_hidden_size,
+                cfg.moe_intermediate_size,
+                cfg.num_experts_per_token,
+                None,
+                ep_range,
+                &tier_opts,
+            )? {
+                for meta in metas {
+                    if let MlpWeights::LatentMoe(ref mut mw) = layers[meta.layer_idx].mlp {
+                        mw.experts = RoutedExpertsBank::Tfq5 {
+                            i_local: cfg.moe_intermediate_size,
+                            e0: meta.ep_e0,
+                            e1: meta.ep_e0 + meta.e_local,
+                            tier_layer: Some(meta.tier_pos),
+                            w1_w_slab: WeightBuf::upload(dev, None, &[0u32])?,
+                            w1_word_offs: dev.htod_sync_copy(&meta.gt_word_offs)?,
+                            w1_rx2: dev.htod_sync_copy(&meta.gt_rx2)?,
+                            w1_scales: dev.htod_sync_copy(&meta.gt_sc)?,
+                            w1_su: dev.htod_sync_copy(&meta.gt_su)?,
+                            w1_sv: dev.htod_sync_copy(&meta.gt_sv)?,
+                            w3_w_slab: WeightBuf::upload(dev, None, &[0u32])?,
+                            w3_word_offs: dev.htod_sync_copy(&meta.up_word_offs)?,
+                            w3_rx2: dev.htod_sync_copy(&meta.up_rx2)?,
+                            w3_scales: dev.htod_sync_copy(&meta.up_sc)?,
+                            w3_su: dev.htod_sync_copy(&meta.up_su)?,
+                            w3_sv: dev.htod_sync_copy(&meta.up_sv)?,
+                            w2_w_slab: WeightBuf::upload(dev, None, &[0u32])?,
+                            w2_word_offs: dev.htod_sync_copy(&meta.dn_word_offs)?,
+                            w2_rx2: dev.htod_sync_copy(&meta.dn_rx2)?,
+                            w2_scales: dev.htod_sync_copy(&meta.dn_sc)?,
+                            w2_su: dev.htod_sync_copy(&meta.dn_su)?,
+                            w2_sv: dev.htod_sync_copy(&meta.dn_sv)?,
+                        };
+                    }
+                }
+                moe_tier = Some(mgr);
+            } else {
+                // 100% resident VRAM fit -> load full TP-sliced TFQ5 slabs with 0.00% overhead!
+                for l in 0..cfg.num_hidden_layers {
+                    if let MlpWeights::LatentMoe(ref mut mw) = layers[l].mlp {
+                        let tfp5_path = tfq5_layer_path(&pack.dir, l);
+                        let reader = KimiTfp5Reader::open(&tfp5_path)?;
+                        let h_layer = reader.load_tp_slice(
+                            cfg.num_experts,
+                            rank.mi0,
+                            rank.mi1,
+                            cfg.routed_expert_hidden_size,
+                            cfg.moe_intermediate_size,
+                        )?;
+                        mw.experts = RoutedExpertsBank::Tfq5 {
+                            i_local: rank.moe_inter_local(),
+                            e0: 0,
+                            e1: cfg.num_experts,
+                            tier_layer: None,
+                            w1_w_slab: WeightBuf::upload(dev, vmm.as_ref(), &h_layer.w1_w)?,
+                            w1_word_offs: dev.htod_sync_copy(&h_layer.w1_word_offs)?,
+                            w1_rx2: dev.htod_sync_copy(&h_layer.w1_rx2)?,
+                            w1_scales: dev.htod_sync_copy(&h_layer.w1_scales)?,
+                            w1_su: dev.htod_sync_copy(&h_layer.w1_su)?,
+                            w1_sv: dev.htod_sync_copy(&h_layer.w1_sv)?,
+                            w3_w_slab: WeightBuf::upload(dev, vmm.as_ref(), &h_layer.w3_w)?,
+                            w3_word_offs: dev.htod_sync_copy(&h_layer.w3_word_offs)?,
+                            w3_rx2: dev.htod_sync_copy(&h_layer.w3_rx2)?,
+                            w3_scales: dev.htod_sync_copy(&h_layer.w3_scales)?,
+                            w3_su: dev.htod_sync_copy(&h_layer.w3_su)?,
+                            w3_sv: dev.htod_sync_copy(&h_layer.w3_sv)?,
+                            w2_w_slab: WeightBuf::upload(dev, vmm.as_ref(), &h_layer.w2_w)?,
+                            w2_word_offs: dev.htod_sync_copy(&h_layer.w2_word_offs)?,
+                            w2_rx2: dev.htod_sync_copy(&h_layer.w2_rx2)?,
+                            w2_scales: dev.htod_sync_copy(&h_layer.w2_scales)?,
+                            w2_su: dev.htod_sync_copy(&h_layer.w2_su)?,
+                            w2_sv: dev.htod_sync_copy(&h_layer.w2_sv)?,
+                        };
+                    }
+                }
+            }
+            crate::uma_mem::trim(dev);
+        }
         st_weights.ok();
 
         let weights = Self {
@@ -395,8 +521,11 @@ impl Kimi31Weights {
             layers,
             output_res,
             lm_head,
+            moe_tier,
         };
-        super::stage::save(&pack.dir, dev, &weights);
+        if weights.moe_tier.is_none() {
+            super::stage::save(&pack.dir, dev, &weights);
+        }
         Ok(weights)
     }
 }
@@ -740,6 +869,7 @@ fn load_dsa_layer(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_latent_moe_layer(
     pack: &Kimi31Pack,
     dev: &Arc<CudaDevice>,
@@ -749,6 +879,7 @@ fn load_latent_moe_layer(
     rank: &Rank,
     cfg: &Kimi31Config,
     bf16_pack: KimiBf16PackMode,
+    defer_tfq5: bool,
 ) -> Result<LatentMoeWeights> {
     // K-shard BOTH router `gate.weight` [896, H/world] AND `routed_expert_down_proj` [3584, H/world]
     // along columns `[ru0, ru1)` (7168 / {1,2,4,8} = {7168,3584,1792,896}, always 128-aligned!):
@@ -767,37 +898,65 @@ fn load_latent_moe_layer(
     let shared_down = load_linear(pack, dev, vmm, &format!("{p}.shared_experts.down_proj"), None, Some((rank.s0, rank.s1)), bf16_pack)?;
 
     let experts = if cfg.pack_format.is_tfq5() {
-        let tfp5_path = tfq5_layer_path(&pack.dir, layer_idx);
-        let reader = KimiTfp5Reader::open(&tfp5_path)?;
-        let h_layer = reader.load_tp_slice(
-            cfg.num_experts,
-            rank.mi0,
-            rank.mi1,
-            cfg.routed_expert_hidden_size,
-            cfg.moe_intermediate_size,
-        )?;
-        RoutedExpertsBank::Tfq5 {
-            i_local: rank.moe_inter_local(),
-            e0: 0,
-            e1: cfg.num_experts,
-            w1_w_slab: WeightBuf::upload(dev, vmm, &h_layer.w1_w)?,
-            w1_word_offs: dev.htod_sync_copy(&h_layer.w1_word_offs)?,
-            w1_rx2: dev.htod_sync_copy(&h_layer.w1_rx2)?,
-            w1_scales: dev.htod_sync_copy(&h_layer.w1_scales)?,
-            w1_su: dev.htod_sync_copy(&h_layer.w1_su)?,
-            w1_sv: dev.htod_sync_copy(&h_layer.w1_sv)?,
-            w3_w_slab: WeightBuf::upload(dev, vmm, &h_layer.w3_w)?,
-            w3_word_offs: dev.htod_sync_copy(&h_layer.w3_word_offs)?,
-            w3_rx2: dev.htod_sync_copy(&h_layer.w3_rx2)?,
-            w3_scales: dev.htod_sync_copy(&h_layer.w3_scales)?,
-            w3_su: dev.htod_sync_copy(&h_layer.w3_su)?,
-            w3_sv: dev.htod_sync_copy(&h_layer.w3_sv)?,
-            w2_w_slab: WeightBuf::upload(dev, vmm, &h_layer.w2_w)?,
-            w2_word_offs: dev.htod_sync_copy(&h_layer.w2_word_offs)?,
-            w2_rx2: dev.htod_sync_copy(&h_layer.w2_rx2)?,
-            w2_scales: dev.htod_sync_copy(&h_layer.w2_scales)?,
-            w2_su: dev.htod_sync_copy(&h_layer.w2_su)?,
-            w2_sv: dev.htod_sync_copy(&h_layer.w2_sv)?,
+        if defer_tfq5 {
+            RoutedExpertsBank::Tfq5 {
+                i_local: rank.moe_inter_local(),
+                e0: 0,
+                e1: cfg.num_experts,
+                tier_layer: None,
+                w1_w_slab: WeightBuf::upload(dev, None, &[0u32])?,
+                w1_word_offs: dev.htod_sync_copy(&[0u64])?,
+                w1_rx2: dev.htod_sync_copy(&[0u8])?,
+                w1_scales: dev.htod_sync_copy(&[0u16])?,
+                w1_su: dev.htod_sync_copy(&[0u16])?,
+                w1_sv: dev.htod_sync_copy(&[0u16])?,
+                w3_w_slab: WeightBuf::upload(dev, None, &[0u32])?,
+                w3_word_offs: dev.htod_sync_copy(&[0u64])?,
+                w3_rx2: dev.htod_sync_copy(&[0u8])?,
+                w3_scales: dev.htod_sync_copy(&[0u16])?,
+                w3_su: dev.htod_sync_copy(&[0u16])?,
+                w3_sv: dev.htod_sync_copy(&[0u16])?,
+                w2_w_slab: WeightBuf::upload(dev, None, &[0u32])?,
+                w2_word_offs: dev.htod_sync_copy(&[0u64])?,
+                w2_rx2: dev.htod_sync_copy(&[0u8])?,
+                w2_scales: dev.htod_sync_copy(&[0u16])?,
+                w2_su: dev.htod_sync_copy(&[0u16])?,
+                w2_sv: dev.htod_sync_copy(&[0u16])?,
+            }
+        } else {
+            let tfp5_path = tfq5_layer_path(&pack.dir, layer_idx);
+            let reader = KimiTfp5Reader::open(&tfp5_path)?;
+            let h_layer = reader.load_tp_slice(
+                cfg.num_experts,
+                rank.mi0,
+                rank.mi1,
+                cfg.routed_expert_hidden_size,
+                cfg.moe_intermediate_size,
+            )?;
+            RoutedExpertsBank::Tfq5 {
+                i_local: rank.moe_inter_local(),
+                e0: 0,
+                e1: cfg.num_experts,
+                tier_layer: None,
+                w1_w_slab: WeightBuf::upload(dev, vmm, &h_layer.w1_w)?,
+                w1_word_offs: dev.htod_sync_copy(&h_layer.w1_word_offs)?,
+                w1_rx2: dev.htod_sync_copy(&h_layer.w1_rx2)?,
+                w1_scales: dev.htod_sync_copy(&h_layer.w1_scales)?,
+                w1_su: dev.htod_sync_copy(&h_layer.w1_su)?,
+                w1_sv: dev.htod_sync_copy(&h_layer.w1_sv)?,
+                w3_w_slab: WeightBuf::upload(dev, vmm, &h_layer.w3_w)?,
+                w3_word_offs: dev.htod_sync_copy(&h_layer.w3_word_offs)?,
+                w3_rx2: dev.htod_sync_copy(&h_layer.w3_rx2)?,
+                w3_scales: dev.htod_sync_copy(&h_layer.w3_scales)?,
+                w3_su: dev.htod_sync_copy(&h_layer.w3_su)?,
+                w3_sv: dev.htod_sync_copy(&h_layer.w3_sv)?,
+                w2_w_slab: WeightBuf::upload(dev, vmm, &h_layer.w2_w)?,
+                w2_word_offs: dev.htod_sync_copy(&h_layer.w2_word_offs)?,
+                w2_rx2: dev.htod_sync_copy(&h_layer.w2_rx2)?,
+                w2_scales: dev.htod_sync_copy(&h_layer.w2_scales)?,
+                w2_su: dev.htod_sync_copy(&h_layer.w2_su)?,
+                w2_sv: dev.htod_sync_copy(&h_layer.w2_sv)?,
+            }
         }
     } else {
         let probe_e0 = format!("{p}.experts.{}.w1", rank.e0);

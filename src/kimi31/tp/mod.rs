@@ -63,9 +63,13 @@ pub enum Op {
         #[serde(default)]
         sample: Option<crate::kimi31::serve::sample::DsparkSampleCfg>,
     },
-    /// Lockstep multi-turn prefix cache snapshot save into `slot`.
+    /// Lockstep multi-turn prefix cache snapshot save into `slot` (`PFXPOOL2` delta `[row_start..pos)`).
     SavePrefix {
         slot: usize,
+        #[serde(default)]
+        row_start: usize,
+        #[serde(default)]
+        parent_slot: Option<usize>,
     },
     /// Lockstep multi-turn prefix cache snapshot restore from `slot`.
     RestorePrefix {
@@ -111,10 +115,14 @@ pub enum Op {
     CommitAndProposePacked {
         ops: Vec<(usize, usize, usize, Option<(u32, Option<crate::kimi31::serve::sample::DsparkSampleCfg>)>)>,
     },
-    /// K21: Lockstep prefix cache save from `lane` into `slot`.
+    /// K21: Lockstep prefix cache save from `lane` into `slot` (`PFXPOOL2` delta `[row_start..pos)`).
     SavePrefixLane {
         lane: usize,
         slot: usize,
+        #[serde(default)]
+        row_start: usize,
+        #[serde(default)]
+        parent_slot: Option<usize>,
     },
     /// K21: Lockstep prefix cache restore from `slot` into `lane`.
     RestorePrefixLane {
@@ -149,6 +157,32 @@ pub enum Op {
         accepted_path: Vec<usize>,
         #[serde(default)]
         prop: Option<(u32, Option<crate::kimi31::serve::sample::DsparkSampleCfg>)>,
+    },
+    /// Exact full-vocab `T = 1.0` log-softmax stats + probe logit reduction across TP ranks (used only when `logprobs` requested).
+    LogSoftmaxStats {
+        rows: usize,
+        probe_ids: Vec<i32>,
+    },
+    /// Shared CUDA VMM pool (`--kv-pool lazy|full`): boot-time agreement on page-table digest.
+    VmmBootAgree {
+        digest: u64,
+    },
+    /// Shared CUDA VMM pool (`--kv-pool lazy`): evict idle `victims`, privatize `lane` past `keep`, ensure mapped through `want`.
+    VmmPrepare {
+        lane: usize,
+        keep: usize,
+        want: usize,
+        victims: Vec<usize>,
+    },
+    /// Shared CUDA VMM pool (`--kv-pool lazy`): zero-copy active-lane/warm-idle `/btw` fork `src -> dst` at `reuse` tokens,
+    /// copying tiny sidecars (`kv_base`, `idx_k_scale`, `idx_page_bounds`) and restoring KDA + DSpark from `snap_slot`.
+    VmmFork {
+        src: usize,
+        dst: usize,
+        snap_slot: usize,
+        reuse: usize,
+        want: usize,
+        victims: Vec<usize>,
     },
     Shutdown,
 }
@@ -274,6 +308,42 @@ impl TpRank {
             bail!("kimi31 reduce_topk: all ranks returned non-finite logits");
         }
         out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        Ok(out)
+    }
+
+    /// Reduce per-rank 4-float `[lmax, lsum, probe_logit, probe_own]` stats across all TP ranks
+    /// into exact FP64 `(global_lse, Option<probe_logit>)` per row.
+    pub fn reduce_log_softmax_stats(&self, local4: &[f32], rows: usize) -> Result<Vec<(f64, Option<f32>)>> {
+        ensure!(rows >= 1 && local4.len() >= rows * 4, "reduce_log_softmax_stats invalid rows={rows}");
+        let w = self.xport.world;
+        let all: Vec<f32> = if w <= 1 {
+            local4[..rows * 4].to_vec()
+        } else {
+            let mut d_buf = self.argmax_buf.lock().unwrap();
+            let dev = d_buf.device();
+            let total_f32 = w * rows * 4;
+            let mut host = vec![0.0f32; total_f32];
+            let base = self.xport.rank * rows * 4;
+            host[base..base + rows * 4].copy_from_slice(&local4[..rows * 4]);
+            dev.htod_sync_copy_into(&host, &mut d_buf.slice_mut(0..total_f32))?;
+            self.xport.all_reduce_f32_sync(&mut d_buf, total_f32)?;
+            self.xport.check_healthy()?;
+            let red = dev.dtoh_sync_copy(&*d_buf)?;
+            red[..total_f32].to_vec()
+        };
+        let mut out = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let mut shards = Vec::with_capacity(w);
+            let mut probe_logit = None;
+            for rk in 0..w {
+                let b = (rk * rows + r) * 4;
+                shards.push((all[b], all[b + 1]));
+                if all[b + 3] > 0.5 && all[b + 2].is_finite() && all[b + 2] > -1.0e29 {
+                    probe_logit = Some(all[b + 2]);
+                }
+            }
+            out.push((crate::request_opts::merge_lse_shards(&shards), probe_logit));
+        }
         Ok(out)
     }
 
@@ -562,9 +632,11 @@ fn encode_op_bin(op: &Op, out: &mut Vec<u8>) {
             put_u32(out, *anchor);
             put_sample(out, sample);
         }
-        Op::SavePrefix { slot } => {
+        Op::SavePrefix { slot, row_start, parent_slot } => {
             out.push(6);
             put_u32(out, *slot as u32);
+            put_u32(out, *row_start as u32);
+            put_u32(out, parent_slot.map_or(u32::MAX, |p| p as u32));
         }
         Op::RestorePrefix { slot } => {
             out.push(7);
@@ -625,10 +697,12 @@ fn encode_op_bin(op: &Op, out: &mut Vec<u8>) {
                 }
             }
         }
-        Op::SavePrefixLane { lane, slot } => {
+        Op::SavePrefixLane { lane, slot, row_start, parent_slot } => {
             out.push(15);
             put_u32(out, *lane as u32);
             put_u32(out, *slot as u32);
+            put_u32(out, *row_start as u32);
+            put_u32(out, parent_slot.map_or(u32::MAX, |p| p as u32));
         }
         Op::RestorePrefixLane { lane, slot } => {
             out.push(16);
@@ -667,6 +741,34 @@ fn encode_op_bin(op: &Op, out: &mut Vec<u8>) {
                     put_sample(out, samp);
                 }
             }
+        }
+        Op::LogSoftmaxStats { rows, probe_ids } => {
+            out.push(20);
+            put_u32(out, *rows as u32);
+            put_u32(out, probe_ids.len() as u32);
+            for &p in probe_ids { out.extend_from_slice(&p.to_le_bytes()); }
+        }
+        Op::VmmBootAgree { digest } => {
+            out.push(21);
+            out.extend_from_slice(&digest.to_le_bytes());
+        }
+        Op::VmmPrepare { lane, keep, want, victims } => {
+            out.push(22);
+            put_u32(out, *lane as u32);
+            put_u32(out, *keep as u32);
+            put_u32(out, *want as u32);
+            put_u32(out, victims.len() as u32);
+            for &v in victims { put_u32(out, v as u32); }
+        }
+        Op::VmmFork { src, dst, snap_slot, reuse, want, victims } => {
+            out.push(23);
+            put_u32(out, *src as u32);
+            put_u32(out, *dst as u32);
+            put_u32(out, *snap_slot as u32);
+            put_u32(out, *reuse as u32);
+            put_u32(out, *want as u32);
+            put_u32(out, victims.len() as u32);
+            for &v in victims { put_u32(out, v as u32); }
         }
         Op::Shutdown => out.push(9),
     }
@@ -774,7 +876,13 @@ fn decode_op_bin(buf: &[u8]) -> Result<Op> {
             anchor: c.u32()?,
             sample: c.sample()?,
         }),
-        6 => Ok(Op::SavePrefix { slot: c.u32()? as usize }),
+        6 => {
+            let slot = c.u32()? as usize;
+            let row_start = c.u32()? as usize;
+            let ps_raw = c.u32()?;
+            let parent_slot = (ps_raw != u32::MAX).then_some(ps_raw as usize);
+            Ok(Op::SavePrefix { slot, row_start, parent_slot })
+        }
         7 => Ok(Op::RestorePrefix { slot: c.u32()? as usize }),
         8 => {
             let n = c.u32()? as usize;
@@ -835,7 +943,14 @@ fn decode_op_bin(buf: &[u8]) -> Result<Op> {
             }
             Ok(Op::CommitAndProposePacked { ops })
         }
-        15 => Ok(Op::SavePrefixLane { lane: c.u32()? as usize, slot: c.u32()? as usize }),
+        15 => {
+            let lane = c.u32()? as usize;
+            let slot = c.u32()? as usize;
+            let row_start = c.u32()? as usize;
+            let ps_raw = c.u32()?;
+            let parent_slot = (ps_raw != u32::MAX).then_some(ps_raw as usize);
+            Ok(Op::SavePrefixLane { lane, slot, row_start, parent_slot })
+        }
         16 => Ok(Op::RestorePrefixLane { lane: c.u32()? as usize, slot: c.u32()? as usize }),
         17 => Ok(Op::DsparkProposeLane {
             lane: c.u32()? as usize,
@@ -872,6 +987,34 @@ fn decode_op_bin(buf: &[u8]) -> Result<Op> {
                 Some((anchor, samp))
             };
             Ok(Op::CommitTreeAndProposeLane { lane, base_pos, accepted_path, prop })
+        }
+        20 => {
+            let rows = c.u32()? as usize;
+            let n = c.u32()? as usize;
+            let mut probe_ids = Vec::with_capacity(n);
+            for _ in 0..n { probe_ids.push(c.i32()?); }
+            Ok(Op::LogSoftmaxStats { rows, probe_ids })
+        }
+        21 => Ok(Op::VmmBootAgree { digest: c.u64()? }),
+        22 => {
+            let lane = c.u32()? as usize;
+            let keep = c.u32()? as usize;
+            let want = c.u32()? as usize;
+            let nv = c.u32()? as usize;
+            let mut victims = Vec::with_capacity(nv);
+            for _ in 0..nv { victims.push(c.u32()? as usize); }
+            Ok(Op::VmmPrepare { lane, keep, want, victims })
+        }
+        23 => {
+            let src = c.u32()? as usize;
+            let dst = c.u32()? as usize;
+            let snap_slot = c.u32()? as usize;
+            let reuse = c.u32()? as usize;
+            let want = c.u32()? as usize;
+            let nv = c.u32()? as usize;
+            let mut victims = Vec::with_capacity(nv);
+            for _ in 0..nv { victims.push(c.u32()? as usize); }
+            Ok(Op::VmmFork { src, dst, snap_slot, reuse, want, victims })
         }
         tag => bail!("kimi31 tp unknown op tag {tag}"),
     }
@@ -916,6 +1059,17 @@ mod vis_wire_tests {
                 assert_eq!(tokens, vec![1, 2, 3]);
                 assert_eq!(topk_k, 64);
                 assert_eq!(vis_positions, vec![0, 2]);
+            }
+            other => panic!("unexpected op: {other:?}"),
+        }
+
+        let op3 = Op::LogSoftmaxStats { rows: 2, probe_ids: vec![42, -1] };
+        buf.clear();
+        encode_op_bin(&op3, &mut buf);
+        match decode_op_bin(&buf).unwrap() {
+            Op::LogSoftmaxStats { rows, probe_ids } => {
+                assert_eq!(rows, 2);
+                assert_eq!(probe_ids, vec![42, -1]);
             }
             other => panic!("unexpected op: {other:?}"),
         }

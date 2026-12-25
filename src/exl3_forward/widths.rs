@@ -207,7 +207,7 @@ fn dev_sms() -> usize {
         use cudarc::driver::sys;
         let mut dev_h: sys::CUdevice = 0;
         let mut sms: std::ffi::c_int = 0;
-        let ok = unsafe { sys::cuDeviceGet(&mut dev_h, 0) } == sys::CUresult::CUDA_SUCCESS
+        let ok = unsafe { sys::cuDeviceGet(&mut dev_h, crate::tp::ipc_cuda_device()) } == sys::CUresult::CUDA_SUCCESS
             && unsafe { sys::cuDeviceGetAttribute(&mut sms,
                    sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev_h) }
                == sys::CUresult::CUDA_SUCCESS;
@@ -247,7 +247,7 @@ pub(crate) fn pfx1_router_rows8(c: usize, ne: usize, k: usize) -> bool {
     pfx1_on(PFX1_ROWS8) && ne % 64 == 0 && k % 256 == 0 && k > 0
         && match pfx1_rows8_max_override() {
             Some(max) => c <= max,
-            None => c <= PFX1_ROWS8_MAX && c.div_ceil(32) * (ne / 128) < 2 * dev_sms(),
+            None => c <= PFX1_ROWS8_MAX && c.div_ceil(32) * (ne / 128) < 2 * crate::numerics::effective_split_sms(dev_sms()),
         }
 }
 

@@ -382,3 +382,24 @@
         }
         assert!(!s.contains("a thread besides the scheduler touched the device"));
     }
+
+    /// KV occupancy wiring for the Qwen4/trunk server: same gauges as EXL3/DSV41/Inkling, fed from
+    /// the single scheduler thread.
+    #[test]
+    fn qwen4_scheduler_wires_the_kv_gauges() {
+        let life = include_str!("../batch/lifecycle.rs");
+        let decode = include_str!("../batch/decode.rs");
+        let admit = include_str!("../batch/admission.rs");
+        let serve = include_str!("../cli/serve.rs");
+        assert!(life.contains("fn publish_kv(&self)"), "the scheduler must define publish_kv");
+        assert!(life.matches("self.publish_kv();").count() >= 3,
+            "run, run_tp_head and run_tp_mirror publish every step");
+        assert!(life.matches("crate::metrics::kv_pool_add_bytes(").count() >= 3,
+            "trunk K/V, QSA keys and eager draft head are reported");
+        assert!(admit.contains("crate::metrics::kv_pool_add_bytes("),
+            "lazy MTP slab allocation reports draft_head bytes");
+        assert!(decode.contains("self.publish_kv();"),
+            "a finished lane's final position is published before the lane is dropped");
+        assert!(serve.contains("kv_pool_init(max_batch, max_seq_len)"),
+            "the served window and lane count are the capacity denominator");
+    }

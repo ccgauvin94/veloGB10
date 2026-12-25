@@ -8,6 +8,8 @@ This guide walks through bringing up the **Qwen 3.6** family (including **Qwen3.
 
 | Model | Verified Hugging Face Repository | Size | Architecture | Recommended Drafter | Topologies |
 | :--- | :--- | ---: | :--- | :--- | :--- |
+| **Qwen3.6-35B-A3B VeloQ1-3.35bpw** *(Recommended)* | [doth4580/Qwen3.6-35B-A3B-VeloQ1-3.35bpw](https://huggingface.co/doth4580/Qwen3.6-35B-A3B-VeloQ1-3.35bpw) | `16.59 GiB` | `qwen3_5_moe` (`TFP5` + `CHALICE-NVFP4`) | Built-in `MTP.0` (`171–198` `TP=1`, `633` `c=32`, `290` `TP=8`) or [z-lab/Qwen3.6-35B-A3B-DFlash](https://huggingface.co/z-lab/Qwen3.6-35B-A3B-DFlash) | TP=1, 2, 3, 4, 6, 8 |
+| **Loyal-6GB Q2 Ternary (27B)** *(New in `v0.9.0`)* | [doth4580/Loyal-6GB-Q2-Ternary](https://huggingface.co/doth4580/Loyal-6GB-Q2-Ternary) | `~6.0 GiB` | `qwen3_5` (`H1024 Q2` rotated ternary 64L dense) | [z-lab/Qwen3.5-27B-DFlash](https://huggingface.co/z-lab/Qwen3.5-27B-DFlash) or [doth4580/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED](https://huggingface.co/doth4580/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED) | TP=1, TP=2, TP=4 |
 | **Qwen3.6-35B-A3B NVFP4-FULL** | [doth4580/Qwen3.6-35B-A3B-NVFP4-FULL](https://huggingface.co/doth4580/Qwen3.6-35B-A3B-NVFP4-FULL) | `20.9 GB` | `qwen3_5_moe` | [z-lab/Qwen3.6-35B-A3B-DFlash](https://huggingface.co/z-lab/Qwen3.6-35B-A3B-DFlash) (`0.77 GB`) | TP=1, TP=2, TP=4 |
 | **Qwen3.6-35B-A3B NVFP4-MIXED** | [doth4580/Qwen3.6-35B-A3B-NVFP4-MIXED](https://huggingface.co/doth4580/Qwen3.6-35B-A3B-NVFP4-MIXED) | `21.4 GB` | `qwen3_5_moe` | [z-lab/Qwen3.6-35B-A3B-DFlash](https://huggingface.co/z-lab/Qwen3.6-35B-A3B-DFlash) (`0.77 GB`) | TP=1, TP=2, TP=4 |
 | **Qwen3.6-35B-A3B EXL3 3.5 bpw** | [doth4580/Qwen3.6-35B-A3B-exl3-3.5bpw](https://huggingface.co/doth4580/Qwen3.6-35B-A3B-exl3-3.5bpw) | `17.4 GB` | `qwen3_5_moe` (EXL3) | Built-in MTP | TP=1, TP=2, TP=4 |
@@ -16,7 +18,7 @@ This guide walks through bringing up the **Qwen 3.6** family (including **Qwen3.
 | **Qwen3.5-27B NVFP4-FULL** | [doth4580/Qwen3.5-27B-NVFP4-FULL](https://huggingface.co/doth4580/Qwen3.5-27B-NVFP4-FULL) | `15.9 GB` | `qwen3_5` (64L dense) | Built-in MTP | TP=1, TP=2, TP=4 |
 | **Qwen3.5-9B NVFP4-FULL** | [doth4580/Qwen3.5-9B-NVFP4-FULL](https://huggingface.co/doth4580/Qwen3.5-9B-NVFP4-FULL) | `5.7 GB` | `qwen3_5` (dense) | Built-in MTP | TP=1, TP=2, TP=4 |
 | **Qwen3.5-4B / 2B / 0.8B NVFP4-MIXED** | [0.8B](https://huggingface.co/doth4580/Qwen3.5-0.8B-NVFP4-MIXED) · [2B](https://huggingface.co/doth4580/Qwen3.5-2B-NVFP4-MIXED) · [4B](https://huggingface.co/doth4580/Qwen3.5-4B-NVFP4-MIXED) | `0.7–3.3 GB` | `qwen3_5` (dense) | Built-in MTP | TP=1 |
-| **Ornith-1.5-122B NVFP4-mixed** | [doth4580/Ornith-1.5-122B-NVFP4-mixed](https://huggingface.co/doth4580/Ornith-1.5-122B-NVFP4-mixed) | `72.4 GB` | `qwen3_5_moe` (48L, 256E) | Built-in MTP | TP=1, TP=2, TP=4 |
+| **Ornith-1.5-122B NVFP4-mixed** | [doth4580/Ornith-1.5-122B-NVFP4-mixed](https://huggingface.co/doth4580/Ornith-1.5-122B-NVFP4-mixed) | `72.4 GB` | `qwen3_5_moe` (48L, 256E) | Built-in MTP or [incoai/Ornith-1.5-122B-DFlash2](https://huggingface.co/incoai/Ornith-1.5-122B-DFlash2) | TP=1, TP=2, TP=4 |
 | **Kwaipilot-KAT-Coder-V2.5-Dev** | [doth4580/Kwaipilot-KAT-Coder-V2.5-Dev-NVFP4-MIXED](https://huggingface.co/doth4580/Kwaipilot-KAT-Coder-V2.5-Dev-NVFP4-MIXED) | `20.0 GB` | `qwen3_5_moe` (40L, 256E) | Built-in MTP | TP=1, TP=2, TP=4 |
 | **VeriLoop-E2 NVFP4-FULL** | [doth4580/VeriLoop-E2-NVFP4-FULL](https://huggingface.co/doth4580/VeriLoop-E2-NVFP4-FULL) | `16.3 GB` | `qwen3_5` (64L dense) | Built-in MTP | TP=1, TP=2, TP=4 |
 
@@ -29,7 +31,21 @@ This guide walks through bringing up the **Qwen 3.6** family (including **Qwen3.
 
 Install the Hugging Face CLI (`pip install -U huggingface_hub`) and download the model (plus drafter if using Qwen3.6-35B-A3B + DFlash):
 
-### Example A — Qwen3.6-35B-A3B NVFP4 + DFlash *(recommended fast MoE)*
+### Example A0 — `Qwen3.6-35B-A3B-VeloQ1-3.35bpw` (`16.59 GiB`, `TP=1..8`, `633 tok/s` `c=32` on `TP=1`!) & `Loyal-6GB-Q2-Ternary` (`~6.0 GiB` 27B)
+
+```bash
+# Qwen3.6-35B-A3B VeloQ1 3.35 bpw (16.59 GiB — built-in MTP.0 + 27L Vision ViT, scales TP=1..8)
+hf download doth4580/Qwen3.6-35B-A3B-VeloQ1-3.35bpw \
+  --local-dir ./Qwen3.6-35B-A3B-VeloQ1-3.35bpw
+
+# Loyal-6GB Q2 Ternary (27B Qwen3.5 fine-tune in ~6.0 GiB H1024 Walsh-Hadamard rotated ternary format; fits on any 12-16 GB RTX Blackwell GPU too!)
+hf download doth4580/Loyal-6GB-Q2-Ternary \
+  --local-dir ./Loyal-6GB-Q2-Ternary
+hf download z-lab/Qwen3.5-27B-DFlash \
+  --local-dir ./Qwen3.5-27B-DFlash
+```
+
+### Example A — Qwen3.6-35B-A3B NVFP4 + DFlash *(fast full-NVFP4 MoE)*
 
 ```bash
 hf download doth4580/Qwen3.6-35B-A3B-NVFP4-FULL \
@@ -84,6 +100,26 @@ Replace the example RFC 5737 `192.0.2.x` peer addresses below with your own node
 ---
 
 ## 3. Launch commands
+
+### `Qwen3.6-35B-A3B-VeloQ1-3.35bpw` (`TP=1..8`, `32` Concurrent Lanes, `256K` Context) & `Loyal-6GB-Q2-Ternary`
+
+```bash
+# Qwen3.6-35B-A3B VeloQ1 3.35 bpw on TP=1 (171 tok/s Python, 198 tok/s JSON, 633.4 tok/s @ c=32 T=0.7; add --tp 2|4|8 --nodes ... for multi-node up to 289.8 tok/s!)
+./velo_inference --server --host 0.0.0.0 --port 9000 \
+  --model-dir ./Qwen3.6-35B-A3B-VeloQ1-3.35bpw \
+  --max-batch 32 --kv-pool lazy --kv-pool-gb 32 \
+  --max-seq-len 262144 --max-tokens 65536 \
+  --prefix-cache on --lm-head-dtype nvfp4 \
+  --mtp-lanes auto --mtp-depth 4
+
+# Loyal-6GB-Q2-Ternary (27B rotated H1024 Q2 ternary in ~6 GiB, lossless T>0 DFlash speculation, 32 lanes)
+./velo_inference --server --host 0.0.0.0 --port 9000 \
+  --model-dir ./Loyal-6GB-Q2-Ternary \
+  --draft-dir ./Qwen3.5-27B-DFlash \
+  --kv-cache k8v4 --kv-pool lazy --kv-pool-gb 16 \
+  --max-batch 32 --max-seq-len 262144 --max-tokens 65536 \
+  --prefix-cache on
+```
 
 ### Qwen3.6-35B-A3B NVFP4 + DFlash (`--spec-source dflash --draft-dir`)
 

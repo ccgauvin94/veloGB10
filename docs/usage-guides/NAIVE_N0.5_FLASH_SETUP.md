@@ -10,7 +10,7 @@ This guide walks through bringing up **Naive-N0.5-Flash** (309B MoE, EXL3 trelli
 - **Speculative drafter (strongly recommended, passed with `--draft-dir`):**
   - **[NaiveAI/Naive-N0.5-Flash-FP8-Draft](https://huggingface.co/NaiveAI/Naive-N0.5-Flash-FP8-Draft)** — `1.31 GB` (`1.22 GiB`, 5-layer S8 block-7 FP8 drafter). Ships automatically from head to every peer node — you never copy it by hand.
 - **Architecture:** 48 layers (39 SWA + 9 sparse DSA with top-2048 indexer; 1 dense + 47 MoE layers), `64` Q heads, vocab `152,576`, 5-layer S8 block-7 drafter (8 target taps `[1, 7, 14, 20, 26, 32, 39, 45]`).
-- **Supported topologies:** **TP=2, TP=3, TP=4, TP=6, and TP=8** (exceeds a single 128 GB box).
+- **Supported topologies:** **TP=1** *(new in `v0.9.0` via `--expert-tier auto` format-agnostic `BlobTierManager` + Cacheline-2 lookahead)*, **TP=2, TP=3, TP=4, TP=6, and TP=8** (`1..=32` concurrent lanes via `--max-batch 32 --kv-pool lazy`).
 - **Full context:** trained up to **262,144 tokens (256K)** (`--max-seq-len 262144`).
 
 > **The head ships only the shards each node needs — you do not copy the 140 GB pack or drafter to the node machines.**
@@ -109,7 +109,19 @@ Nodes require **no model path and no other flags**. Replace the example RFC 5737
   --prefix-cache on --thermal-guard off
 ```
 
-### TP=2 (1 node + head — minimum footprint)
+### Solo `TP=1` (Single 128 GB GB10 via `v0.9.0` `BlobTierManager` Expert Tiering)
+
+```bash
+./velo_inference --server --host 0.0.0.0 --port 9000 \
+  --model-dir ./Naive-N0.5-Flash-EXL3-3.5bpw \
+  --draft-dir ./Naive-N0.5-Flash-FP8-Draft \
+  --expert-tier auto \
+  --kv-pool lazy --kv-pool-gb 16 \
+  --max-seq-len 262144 --max-batch 32 --max-tokens 65536 \
+  --prefix-cache on --thermal-guard off
+```
+
+### TP=2 (1 node + head — minimum full-resident footprint)
 
 ```bash
 ./velo_inference --server --host 0.0.0.0 --port 9000 \
@@ -195,4 +207,4 @@ Measured live on NVIDIA GB10 nodes over dual-rail 200GbE ConnectX-7 RoCEv2 (`dot
 
 - **Base Model & FP8 Drafter:** NaiveAI ([`NaiveAI/Naive-N0.5-Flash-FP8-Draft`](https://huggingface.co/NaiveAI/Naive-N0.5-Flash-FP8-Draft)).
 - **EXL3 Quantized Packs:** [`doth4580/Naive-N0.5-Flash-EXL3-3.5bpw`](https://huggingface.co/doth4580/Naive-N0.5-Flash-EXL3-3.5bpw) and [`doth4580/Naive-N0.5-Flash-EXL3-4bpw`](https://huggingface.co/doth4580/Naive-N0.5-Flash-EXL3-4bpw).
-- **See also:** [BEST_WAYS_TO_RUN.md](BEST_WAYS_TO_RUN.md), [VELO_FABRIC.md](VELO_FABRIC.md).
+- **See also:** [BEST_WAYS_TO_RUN.md](BEST_WAYS_TO_RUN.md), [VELO_FABRIC.md](../../VELO_FABRIC.md).

@@ -122,11 +122,13 @@ pub fn compute_fingerprint(dir: &Path, family: &str, rank_words: &[u64], tag: &s
     }
     for name in [
         "config.json",
+        "params.json",
         "hf_quant_config.json",
         "quant_config.json",
         "exl3.json",
         "gb10_shard.json",
         "model.safetensors.index.json",
+        "consolidated.safetensors.index.json",
     ] {
         if let Ok(bytes) = fs::read(dir.join(name)) {
             fnv1a_update(&mut h, name.as_bytes());

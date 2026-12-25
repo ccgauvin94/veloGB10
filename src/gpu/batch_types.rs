@@ -38,6 +38,7 @@ pub struct TreeTopo {
                                 // tree/chain). Some(..) packs multiple lanes' chains into one verify.
     pub col_pos_start: Option<Vec<i32>>, // FOREST: per-column prefix boundary (lane committed length).
                                 // None => attention uses pos[0] (single lane / tree, byte-identical).
+    pub gdn_ro: bool,           // Wave 7: read-only GDN forest verify (caller commits via commit_gdn_forest).
 }
 
 /// E2 Fix 2: per-(full-attn layer, slot) bf16 dequant mirror of the packed KV cache (q4, TQ, and
@@ -53,7 +54,7 @@ pub struct KvMirror {
 }
 
 /// Per-FullAttention-layer SealKV storage (`[BF16 Sink-128 | Sealed B=16 Blocks | BF16 Tail-Ring-2048]`)
-/// plus a 64-byte device-resident `SealKvDesc` descriptor whose fixed pointer is passed through
+/// plus a 72-byte device-resident `SealKvDesc` descriptor whose fixed pointer is passed through
 /// `kc_ptr` so CUDA graphs capture stably and never hit the 12-arg launch cap.
 pub struct SealKvLayer {
     pub k_sink: B,
@@ -64,6 +65,7 @@ pub struct SealKvLayer {
     pub desc_dev: cudarc::driver::CudaSlice<u64>,
     pub max_blocks: usize,
     pub blk_bytes: usize,
+    pub k4_sub_mask: u64,
 }
 
 /// Milestone 4 (Item #7): Per-slot 512-token circular recording ring for `FrontierReplay`
@@ -86,6 +88,22 @@ pub struct FrontierReplaySlot {
     /// Qwen4 PLE `[FRONTIER_REPLAY_CAP * resid_width]` `gvn` bf16 (None on non-PLE models).
     pub ple_gvn: Option<B>,
 }
+
+/// Storage dtype for the QSA pooled block-key cache plane (`--qsa-idx-dtype auto|bf16|q8`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QsaIdxDtype {
+    /// BF16 pooled keys (`[kv_slots, stride/ratio, hd_idx]`, 256 B/block at hd_idx=128; 0-ULP exact).
+    Bf16,
+    /// Symmetric per-block INT8 pooled keys (`[kv_slots, stride/ratio, hd_idx]` i8 + `[kv_slots, stride/ratio]` f32 scale; 132 B/block).
+    Q8,
+}
+
+/// Fixed-size per-slot raw-key ring length for the compact pooled-only QSA indexer.
+/// Holds the most recent 4096 raw keys (10 MiB/slot across 10 layers at hd_idx=128) so decode,
+/// SpecTree/Forest verify, and partial-block completion never need a `[stride, hd_idx]` raw plane.
+pub const QSA_RAW_RING: usize = 4096;
+/// Per-slot saved partial-block raw tail capacity (`ratio <= 8`; 20 KiB/slot across 10 layers).
+pub const QSA_CKPT_TAIL_CAP: usize = 8;
 
 pub struct BatchGpuState {
     pub k_cache: Vec<Option<B>>,
@@ -123,6 +141,11 @@ pub struct BatchGpuState {
     /// with the allocation; the assert is the only thing standing between a sizing bug and silent
     /// heap corruption.
     pub state_slots: usize,
+    /// Number of GDN `s_state` slots allocated (`<= state_slots`). When read-only GDN verify
+    /// (`gdn_ro` + deferred rank-1 journal) owns all speculative verify paths, `s_state` omits the
+    /// trailing `n_ckpt` verify-only checkpoint band (`~3.84 GiB` saved at `n_ckpt = 64` on 35B)
+    /// while `conv_state` & `ple` retain the full `state_slots` band.
+    pub s_state_slots: usize,
     /// qwen4_exp PLE recurrent state, per state slot (+1 scratch slot at index `ple_scratch_slot`):
     /// the dilated conv's last L inputs `[slot][L][hc*h]` f32, and the n-gram token ring
     /// `[slot][ngram-1]` i32 (EOS-filled = empty history). Checkpointed / rolled back with the GDN
@@ -130,14 +153,98 @@ pub struct BatchGpuState {
     pub ple_conv_state: Option<S>,
     pub ple_ring: Option<cudarc::driver::CudaSlice<i32>>,
     pub ple_scratch_slot: usize,
-    /// qwen4_exp QSA raw-key cache per full-attention layer, `[kv_slots][stride][hd_idx]` bf16,
-    /// addressed exactly like the KV cache (None on GDN layers / when the indexer is off).
+    /// qwen4_exp QSA raw-key ring per full-attention layer, `[kv_slots][QSA_RAW_RING][hd_idx]` bf16
+    /// (constant 10 MiB/slot independent of `stride`; always stock-allocated outside `kv_pool`).
     pub qsa_keys: Vec<Option<B>>,
+    /// Active storage dtype of the QSA pooled block-key cache plane (`Bf16` or `Q8`).
+    pub qsa_idx_dtype: QsaIdxDtype,
+    /// Unconditional BF16 QSA pooled-key cache plane `[kv_slots][stride/ratio][hd_idx]` bf16
+    /// (Some iff `qsa_enabled && qsa_idx_dtype == Bf16`; backed by `kv_pool` when pooled).
+    pub qsa_pool: Vec<Option<B>>,
+    /// Unconditional symmetric-INT8 QSA pooled-key cache plane `[kv_slots][stride/ratio][hd_idx]` u8
+    /// (Some iff `qsa_enabled && qsa_idx_dtype == Q8`; backed by `kv_pool` when pooled).
+    pub qsa_pool_q8: Vec<Option<cudarc::driver::CudaSlice<u8>>>,
+    /// Per-block f32 scale plane `[kv_slots][stride/ratio]` for `qsa_pool_q8` (always stock-allocated).
+    pub qsa_pool_sc: Vec<Option<S>>,
+    /// Saved partial-block raw-key tail `[kv_slots][QSA_CKPT_TAIL_CAP][hd_idx]` bf16 per FA layer
+    /// paired with `prompt_ckpt_slot` so rewinds past `> QSA_RAW_RING` generated tokens stay 100% exact.
+    pub qsa_ckpt_tail: Vec<Option<B>>,
+    /// Host shadow of the exact prompt-checkpoint length whose partial tail is stored in `qsa_ckpt_tail`
+    /// (`[kv_slots]`; 0 = none saved).
+    pub qsa_ckpt_tail_len: Vec<usize>,
     /// Milestone 4 (Item #7): Lazily populated per-slot `FrontierReplay` rings (indexed by `kv_slot`,
     /// empty/None unless `--prefix-cache on` and `--frontier-replay` is enabled).
     pub frontier_replay: Vec<Option<FrontierReplaySlot>>,
     /// Max number of physical slots allowed to hold a `FrontierReplaySlot` (0 = disabled).
     pub frontier_replay_slots: usize,
+    /// Wave 9 (ST-ATTN-068): Pending committed deferred GDN journal token counts per state slot.
+    /// Zero for all slots except active forest/chain slots currently deferring S materialization.
+    pub gdn_j_len: Vec<i32>,
+    /// Shared KV pool backing the positional planes (`--kv-pool lazy|full`, TP=1
+    /// serving only; see `gpu::kv_pool_geom`). `Some` iff every positional slice
+    /// in this state (`sealed_buf` under SealKV, `k_cache`/`v_cache` under the
+    /// row-major formats, plus `qsa_keys`) is an upgraded pointer over a VMM
+    /// reservation owned by the pool instead of a stock allocation — kernels,
+    /// descriptors and snapshot code see identical VA layout either way. `None`
+    /// (the default) is the stock allocation, byte-for-byte the pre-pool behavior.
+    ///
+    /// MUST stay declared LAST so Rust drops it after every other field.
+    pub kv_pool: Option<Box<KvPool>>,
+}
+
+/// The shared-pool state of a `BatchGpuState`: the `KvVmm` page pool, the plane
+/// geometry, each slot's contiguous mapped extent (`mapped_rows`, 0 = sparse/rescan),
+/// and each slot's high-water mark (`high_water_rows`, upper bound of any page
+/// possibly mapped or aliased so `victim_order` and `kv_pool_truncate` can never
+/// leak pages after privatization or rollback).
+pub struct KvPool {
+    pub vmm: std::sync::Mutex<crate::kv_vmm::KvVmm>,
+    pub geom: super::kv_pool_geom::PoolGeom,
+    pub mapped_rows: Vec<usize>,
+    pub high_water_rows: Vec<usize>,
+}
+
+impl KvPool {
+    pub fn mode(&self) -> crate::kv_vmm::Mode {
+        self.vmm.lock().unwrap().mode()
+    }
+    pub fn lazy(&self) -> bool {
+        self.mode() == crate::kv_vmm::Mode::Lazy
+    }
+}
+
+impl Drop for BatchGpuState {
+    fn drop(&mut self) {
+        // Pooled planes are VMM reservations, not cuMemAlloc allocations: dropping their
+        // CudaSlice would cuMemFree a VMM range (the EXL3 FwdModel::drop rule). Leak the
+        // slice handles and let the pool's own Drop unmap + address-free + release the
+        // physical pages. Field order does the rest: `kv_pool` is declared last, so it
+        // drops after every other field; the leaked slices never dereference again.
+        if self.kv_pool.is_some() {
+            for layer in self.sealkv_layers.iter_mut() {
+                if let Some(sl) = layer.take() {
+                    let SealKvLayer { k_sink, v_sink, k_tail, v_tail, sealed_buf, desc_dev, .. } = sl;
+                    std::mem::forget(sealed_buf);
+                    drop((k_sink, v_sink, k_tail, v_tail, desc_dev));
+                }
+            }
+            for cache in self.k_cache.iter_mut().chain(self.v_cache.iter_mut()) {
+                if let Some(slice) = cache.take() {
+                    std::mem::forget(slice);
+                }
+            }
+            for q in self.qsa_pool.iter_mut() {
+                if let Some(slice) = q.take() {
+                    std::mem::forget(slice);
+                }
+            }
+            for q in self.qsa_pool_q8.iter_mut() {
+                if let Some(slice) = q.take() {
+                    std::mem::forget(slice);
+                }
+            }
+        }
+    }
 }
 
 impl BatchGpuState {

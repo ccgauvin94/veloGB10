@@ -24,10 +24,12 @@ mod df2;
 mod dspark;
 mod gaad;
 mod helpers;
+mod kv_pool;
 mod lifecycle;
 mod mtp_forest;
 mod mtp_lane;
 mod mtp_policy;
+mod turn_compact;
 
 use tokio::sync::mpsc;
 
@@ -184,6 +186,17 @@ struct Lane {
     /// machine's CURRENT state, advanced once per COMMITTED token.
     schema: Option<std::sync::Arc<crate::json_schema::SchemaMask>>,
     schema_state: u32,
+    /// Wave D2: true once the JSON-schema mask is actively constraining tokens (`false` while still
+    /// inside a deferred `<think>` block waiting for `schema.defer_until()`).
+    schema_armed: bool,
+    /// Wave D2: optional per-request thinking-token budget state.
+    think_budget: Option<crate::think_budget::ThinkBudget>,
+    /// Wave D2: optional streaming repetition-loop detector (disabled while `schema_armed`).
+    loop_det: Option<crate::loop_detect::LoopDetector>,
+    /// Wave D2: explicit finish reason override (`"stop"`, `"length"`, `"loop_detected"`).
+    finish_reason: &'static str,
+    /// Wave D4: requested OpenAI `top_logprobs` count (`None` = disabled, zero overhead).
+    logprobs: Option<u8>,
     tx: crate::server::TokTx,
     /// MTP KV cursor: the main-model position of the last committed token = next MTP write pos - 1.
     /// Only meaningful when this lane is served via the MTP path.
@@ -205,6 +218,9 @@ struct Lane {
     /// Wave 2 (#4): Dual-Block Dynamic `B=8`/`B=16` burst latch when loaded at `--df2-block 16`
     /// (`false` = cheap `B=8` graph, `true` = burst `B=16` graph; updated SPMD-identically per step).
     df2_burst_b16: bool,
+    /// B-Tier #21 BudgetSpec (`arXiv:2612.17739`): per-lane SPMD-identical EMA of accepted DWarp
+    /// drafts used by `budgetspec_pre_draft_ragged_l` to assign ragged per-lane draft lengths `L_r`.
+    df2_lane_ema: f32,
     /// Set the moment this lane takes a NON-MTP step. Its MTP KV is now missing entries for every
     /// token decoded since, so the head can never be trusted again for this request.
     ///
@@ -294,7 +310,9 @@ fn pen_draft_extras(drafts: &[u32], cap: usize, pe: usize) -> Vec<i32> {
 
 impl Lane {
     fn has_penalty(&self) -> bool {
-        self.rep_penalty > 1.0 || self.presence_penalty > 0.0 || self.frequency_penalty > 0.0
+        (self.rep_penalty - 1.0).abs() > 1e-6
+            || self.presence_penalty.abs() > 1e-6
+            || self.frequency_penalty.abs() > 1e-6
     }
     /// Commit `t` to the lane's output history (every emit site goes through here).
     fn hist_push(&mut self, t: u32) {
@@ -310,21 +328,35 @@ impl Lane {
         let cut = hist_trim_cut(self.history.len(), (self.pen_total - self.pen_synced) as usize);
         if cut > 0 { self.history.drain(0..cut); }
     }
+    /// True iff this lane's JSON schema is actively masking tokens right now (false when no schema
+    /// or while still inside a deferred thinking block).
+    #[inline]
+    pub(super) fn is_schema_armed(&self) -> bool {
+        self.schema.is_some() && self.schema_armed
+    }
+    /// Token ID that will arm a deferred schema (e.g. `</think>`), or `None` if unconstrained/already armed.
+    #[inline]
+    pub(super) fn schema_defer_tok(&self) -> Option<u32> {
+        if self.schema_armed {
+            None
+        } else {
+            self.schema.as_ref().and_then(|sm| sm.defer_until())
+        }
+    }
+    /// True when a thinking budget is within `MAX_VERIFY` tokens of forcing `</think>` (run Phase-B
+    /// single-token decode at the boundary so the forced close token stays 100% KV-synchronized).
+    #[inline]
+    pub(super) fn think_near_budget(&self) -> bool {
+        self.think_budget.as_ref().is_some_and(|tb| {
+            crate::think_budget::clamp_drafts(crate::gpu::MAX_VERIFY, Some(tb)) < crate::gpu::MAX_VERIFY
+        })
+    }
     /// A lane runs on the MTP path iff its MTP KV was primed at admit AND the policy is currently
-    /// active. Whether it then verifies greedily (bitwise lossless) or stochastically
-    /// (distribution-exact) follows from `self.greedy` alone — that is a property of the REQUEST
-    /// (temperature), never a server setting.
-    ///
-    /// The priming flag matters because the policy can flip mid-flight: a lane admitted while MTP was
-    /// off has no primed MTP KV and must never take the MTP path, and a lane admitted while it was on
-    /// can simply stop (its MTP KV is only ever read by the MTP path, so abandoning it is safe).
+    /// active. Both greedy and sampled (`T > 0`) lanes — including schema-armed lanes — run on MTP.
     fn use_mtp(&self, active: bool) -> bool {
-        // W2: a schema-constrained lane may use the GREEDY MTP chain - its verify columns carry
-        // the schema mask chain and the host clamps the accepted prefix to the schema-valid draft
-        // length. The SAMPLED spec chain (rejection sampling over unmasked draft candidates) is
-        // not — and a wrong-but-fast speculative emission is exactly the failure class W2 exists
-        // wired for schemas: those lanes take the plain (masked) decode path. W2 v1.
-        active && self.mtp_primed && !self.mtp_stale && (self.schema.is_none() || self.greedy)
+        // NUMERICS-BITWISE: the MTP sampled chain verifies by the ratio rule -> sampled lanes decode plain.
+        active && self.mtp_primed && !self.mtp_stale && !self.think_near_budget() && self.logprobs.is_none()
+            && !(crate::numerics::numerics_bitwise() && !self.greedy)
     }
 }
 
@@ -342,9 +374,20 @@ impl Lane {
 /// it is not in `self.lanes`, so it is served by nothing, is not counted in the decode `b`, and is
 /// invisible to the prefix-cache matcher (its `slot_cache`/`slot_ring_len` writes happen at
 /// COMPLETION, which is exactly where they happen today).
+/// Overlapped Host-RAM Tier-2 PrefixPool restore in flight on `(copy_stream, scatter_stream)`.
+/// While active decode lanes run on `s_compute`, `pf_advance()` polls readiness non-blocking
+/// (`cuEventQuery`) so active decode lanes never stall behind the PCIe H2D restore.
+struct PendingHostRestore {
+    pat: usize,
+    sealkv_seal_end: usize,
+    t_start: std::time::Instant,
+}
+
 struct PfCursor {
     /// The physical slot reserved at admission (popped from `free_slots`).
     phys: usize,
+    /// Pending overlapped Host-RAM Tier-2 restore (if still executing on `scatter_stream`).
+    host_restore: Option<PendingHostRestore>,
     prompt: Vec<u32>,
     plen: usize,
     reuse: usize,
@@ -355,6 +398,8 @@ struct PfCursor {
     /// W2 (Phase 13): the request's compiled JSON-schema FSM, carried from `admit()` into the
     /// lane-install tail (`pf_finish`) so the lane starts in the machine's start state.
     schema: Option<std::sync::Arc<crate::json_schema::SchemaMask>>,
+    /// Wave D2: per-request thinking-token budget built at admission (SPMD-identical across TP).
+    think_budget: Option<crate::think_budget::ThinkBudget>,
     /// Speculation decisions taken at ADMISSION (unchanged, §2: `will_use_df2`/`will_use_dspark`
     /// are decided once, never per window).
     will_use_mtp: bool,
@@ -366,6 +411,7 @@ struct PfCursor {
     /// Window-loop state (moved verbatim).
     first_tok: u32,
     first_sent: bool,
+    logprobs: Option<u8>,
     prompt_logprobs: bool,
     prompt_lps: Vec<f32>,
     pf_hash_str: String,
@@ -609,9 +655,10 @@ unsafe impl Send for DflashLane {}
 /// P14 — the DFlash v1 lane's resident state: the 6-layer block drafter, its incremental ctx KV
 /// cache, its own device pool and the consumed ctx feature (one column per committed position).
 ///
-/// The drafter is a single-sequence block model (no batch dim), so the lane is b == 1 only; it is
-/// greedy-only (the block's argmax drafts are verified against the target's argmax — the MTP
-/// chain's losslessness argument, unchanged).
+/// The drafter is a single-sequence block model (no batch dim), so the lane is b == 1 only; it runs
+/// losslessly on both greedy (`T == 0`) and sampled (`T > 0`, exact Sun Alg. 2 block verification)
+/// requests, supports linear prefix-cache carry on `owner_slot`, and adapts verify width (`4/8/16`)
+/// via `--dflash-block auto|4|8|16`.
 pub struct DflashLane {
     pub draf: crate::dflash::DflashDrafter,
     pub kv: crate::dflash::DflashKv,
@@ -624,6 +671,14 @@ pub struct DflashLane {
     /// The span the NEXT draft appends: cache rows `[row0, row0+ncols)`.
     pub row0: usize,
     pub ncols: usize,
+    /// Physical trunk slot whose prefix `[0..kv_valid)` is valid in `kv` and `[0..feat_valid)` is
+    /// valid in `feat` (enables exact linear prefix-cache carry on subsequent turns / repeated prompts).
+    pub owner_slot: Option<usize>,
+    pub kv_valid: usize,
+    pub feat_valid: usize,
+    /// Adaptive verify width (`4`, `8`, or `16`) and acceptance EMA for `--dflash-block auto`.
+    pub eff_block: usize,
+    pub ema_nacc: f32,
 }
 
 /// S5F — one recorded speculation step (the on-engine τ matrix telemetry). `drafts` = the
@@ -709,12 +764,21 @@ pub const PREFILL_CHUNK_CONC_DENSE_LONG: usize = 2048;
 pub const RING_CKPT_STRIDE: usize = 512;
 pub const RING_CKPT_K: usize = 16;
 
-/// PREHARD1 [ISSUES 104]: the serve-path lane cap the trunk (NVFP4, non-EXL3) scheduler shares
-/// with the EXL3 server (MAXBATCH1's `EXL3_MAX_LANES`). One authority: `EXL3_MAX_LANES` is this
-/// constant. At most this many lanes serve at once; a larger `--max-batch` BOOTS ANYWAY at the cap
-/// with one clear line, and further requests wait in the queue (owner ruling 2026-10-10 §1b-bis#8:
-/// apply and show, never refuse).
-pub const SERVE_MAX_LANES: usize = 16;
+/// Per-lane GDN checkpoint ring slots (`16` for `max_batch <= 8`, scaled down as `(128 / max_batch).clamp(1, RING_CKPT_K)`
+/// for higher lane counts so 32-lane boots keep total ring slots bounded at `<= 128`).
+pub const fn ring_ckpt_k_for_batch(max_batch: usize) -> usize {
+    if max_batch > 8 {
+        let scaled = 128 / max_batch;
+        if scaled < 1 { 1 } else if scaled > RING_CKPT_K { RING_CKPT_K } else { scaled }
+    } else {
+        RING_CKPT_K
+    }
+}
+
+/// Serve-path lane cap for the trunk (NVFP4/VeloQ1) scheduler (`32` concurrent lanes; fits
+/// `32 x d=2 = 64 <= MAX_VERIFY` in one CUDA-graphed forest verify!). A larger `--max-batch`
+/// BOOTS ANYWAY at the cap with one clear line, and further requests wait in the queue.
+pub const SERVE_MAX_LANES: usize = 32;
 
 /// PREHARD1 [ISSUES 104]: how many of `busy + waiting` sit beyond what the lane cap can run at
 /// once (pure; the delta of this between loop samples is the over-cap arrival count — a burst on
@@ -821,12 +885,15 @@ pub struct BatchScheduler {
     slot_ckpt_mtp_h: Vec<Option<Vec<half::bf16>>>,
     /// First of `max_batch` state slots holding the prompt checkpoints (lane i -> prompt_ckpt_slot + i).
     prompt_ckpt_slot: usize,
-    /// First of `max_batch * RING_CKPT_K` state slots holding the periodic GDN ring
-    /// checkpoints (lane i, entry j -> ring_ckpt_slot + i*RING_CKPT_K + j). Entry lengths
+    /// First of `max_batch * ring_ckpt_k` state slots holding the periodic GDN ring
+    /// checkpoints (lane i, entry j -> ring_ckpt_slot + i*ring_ckpt_k + j). Entry lengths
     /// live in `slot_ring_len`; 0 = invalid. States are pure functions of tokens [0, len),
     /// so entries with len ≤ the reused prefix stay valid across suffix re-prefills.
     ring_ckpt_slot: usize,
-    /// Absolute lengths of the ring checkpoints per slot (RING_CKPT_K entries; 0 = invalid).
+    /// Per-lane ring checkpoint capacity (`1..=RING_CKPT_K`, scaled at `max_batch > 8` so total
+    /// GDN ring slots remain bounded around `128`).
+    ring_ckpt_k: usize,
+    /// Absolute lengths of the ring checkpoints per slot (`ring_ckpt_k` entries; 0 = invalid).
     slot_ring_len: Vec<Vec<usize>>,
     /// Round-robin write cursor per slot for the ring checkpoints.
     ring_cursor: Vec<usize>,
@@ -844,8 +911,11 @@ pub struct BatchScheduler {
     /// position 1 rescues the chain-killing first-token miss. See mtp_tree_step.
     tree_draft: bool,
     /// Batched MTP verify across lanes (LANES design Step 3c): pack several concurrent lanes' draft
-    /// chains into ONE forest verify. Opt-in; needs the full MAX_VERIFY checkpoint region.
+    /// chains into ONE forest verify. Needs the dynamic `max_verify_live` checkpoint region.
     mtp_lanes: bool,
+    /// Dynamic verify-width / GDN checkpoint band cap (`16..=MAX_VERIFY`, sized from `max_batch`
+    /// when `mtp_lanes` is enabled so `max_batch <= 4` pays zero extra GDN state VRAM).
+    max_verify_live: usize,
     /// P11 W5a: --prefill-sched inline — drain the whole prefill inside admission (the pre-P10
     /// schedule). Default false = the cursor schedule.
     pf_inline: bool,
@@ -865,6 +935,16 @@ pub struct BatchScheduler {
     /// Free host/UMA memory floor (`--prefix-pool-floor-gb`, enforced on TP=1; TP>1 uses the
     /// deterministic `--prefix-pool-gb` cap across all ranks for strict SPMD lockstep).
     prefix_pool_floor_bytes: u64,
+    /// True iff `prefix_pool` stores archived snapshots in flat pinned Host-RAM slabs (`0 B` GPU
+    /// VRAM per entry) restored via the double-buffered 32 MiB GPU Stage-then-Scatter engine.
+    prefix_pool_host_tier: bool,
+    /// Minimum free Host `MemAvailable` kept on TP=1 when `prefix_pool_host_tier` is active.
+    prefix_pool_host_floor_bytes: u64,
+    /// PFXPOOL2: per-slot inherited KV row lineage (`[0..seg_end)`) plus current turn generation id
+    /// for newly written rows `[seg_end..)`, enabling parent-shared KV row storage across turns/forks.
+    slot_segs: Vec<crate::prefix_pool::Segs>,
+    slot_gen: Vec<u64>,
+    next_row_gen: u64,
     /// GPU-side sampling (temp/top-k/top-p/multinomial in `sample_b`) rather than a full-logit dtoh
     /// plus a CPU sampler. Now the default — every run script already set it, and pulling a
     /// 248k-entry logit vector to the host per token is strictly worse. `--cpu-sample=1`
@@ -877,10 +957,15 @@ pub struct BatchScheduler {
     /// Decides for itself whether MTP pays, from a measured cost ratio plus live acceptance.
     /// Greedy vs stochastic verify is NOT part of this — that follows from the request's temperature.
     mtp: MtpPolicy,
-    /// Per-physical-slot MTP KV cache: `[nkv, kv_stride, hd]` bf16 each (packed `[nkv, kv_stride,
-    /// hd/16×9]` bytes under the 4-bit KV cache). Indexed by `Lane::phys`. Empty when MTP is disabled.
-    mtp_kc: Vec<B>,
-    mtp_vc: Vec<B>,
+    /// Contiguous multi-slot MTP KV cache slabs (`[max_batch, nkv, kv_stride, hd]` bf16 each) +
+    /// optional QSA raw-key slab (`[max_batch, qsa_slot_elems]` bf16 on Qwen4). Contiguous layout
+    /// enables batched multi-lane MTP drafting (`mtp_draft_step_argmax_batch`) and batched re-priming
+    /// (`mtp_reprime_batch`) across `c = 2..=16` concurrent lanes in ONE MTP forward.
+    mtp_kc_slab: Option<B>,
+    mtp_vc_slab: Option<B>,
+    mtp_qsa_slab: Option<B>,
+    mtp_kv_slot_elems: usize,
+    mtp_qsa_slot_elems: usize,
     /// Phase P3: True iff full-size `mtp_kc`/`mtp_vc` buffers are allocated (deferred lazily while
     /// DWarp-v2 is active to save ~4.4 GiB VRAM at 327K context).
     mtp_kv_allocated: bool,
@@ -1027,6 +1112,10 @@ pub struct BatchScheduler {
     /// (compensates BF16-trained `conf_head` for target quantization like Asym-TFQ5-3.00/2.33bpw).
     dwarp_cal_p0: f32,
     dwarp_cal_a0: f32,
+    /// BudgetSpec (`arXiv:2612.17739`) per-depth online acceptance calibration (`cal_j = a[j] / p[j]`,
+    /// SPMD-identical across TP ranks, updated only from observed accepted/rejected depths -> lossless `T > 0`).
+    dwarp_cal_p: [f32; 16],
+    dwarp_cal_a: [f32; 16],
     df2_tree_stat_steps: u64,   // df2_tree_step invocations
     df2_tree_stat_rescues: u64, // accepted path crossed into the B branch (the tree's whole point)
     df2_tree_stat_nodes: u64,   // verified tree nodes (cost side: the chain would be depth+1)
@@ -1068,6 +1157,9 @@ pub struct BatchScheduler {
     /// COPY27B (`--copy-span on`, default off): the armed copy arm (proposer config + width cap);
     /// None = the arm is off and no copy code runs.
     copy_arm: Option<crate::exl3_serve::CopyArm>,
+    /// Wave 11 (ST-SPEC-001 + ST-SPEC-035): Cross-request in-memory history bank (16 MiB RAM, 0 VRAM)
+    /// paired with Grace-CPU suffix draft extension (lossless for both `T == 0` and `T > 0`!).
+    copy_rec: Option<crate::copy_record::CopyRecord>,
     /// SpecRouter: SPMD-identical EWMA of DWarp emitted tokens per step (used by SpecRouter to
     /// gate copy-span proposals against neural drafter break-even).
     df2_ema_yield: f32,
@@ -1083,6 +1175,22 @@ pub struct BatchScheduler {
     /// rebuild shipped `WireRequest::schema_spec` identically on worker ranks.
     tp_tokenizer_path: Option<std::path::PathBuf>,
     tp_schema_vocab: Option<crate::json_schema::VocabTable>,
+    /// Wave D2: thinking-budget markers (`<think>` / `</think>`) + `--loop-*` detector config
+    /// (SPMD-synced on `TpConfig` across all TP ranks).
+    think_markers: Option<crate::think_budget::Markers>,
+    loop_detect: Option<(usize, usize)>,
+    /// Shared KV pool (`--kv-pool lazy`): identity of the admission currently waiting
+    /// for pool room, so `velogb10_kv_vmm_waits_total` counts each waiting request
+    /// once even though the gate retries it after every decode round.
+    kv_pool_wait_key: Option<(std::time::Instant, usize)>,
+    /// Idle `<think>`-strip next-turn compaction controller (`--turn-resume` / `--next-turn-prefill`).
+    turn: Option<turn_compact::BatchTurnCompact>,
+    /// Per physical slot: true when `slot_cache[phys]` holds an idle-compacted stripped-reply state
+    /// (allowed to beat the 512-token ring grid under `--prefix-grid-reuse` on Turn N+1 admission).
+    slot_turn_compacted: Vec<bool>,
+    /// Anchor position (`base`) from which `slot_turn_compacted[phys]` was compacted (for accurate
+    /// `velogb10_turn_hit_tokens_total` accounting across `Ckpt`, `Ring(j)`, and `Reset` anchors).
+    slot_turn_base: Vec<usize>,
 }
 
 #[cfg(test)]

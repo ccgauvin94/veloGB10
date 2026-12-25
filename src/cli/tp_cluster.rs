@@ -220,7 +220,10 @@ pub(crate) fn run_cluster_node(args: &[String]) {
     let udp: u16 = parse_arg(args, "--discovery-port").and_then(|s| s.parse().ok()).unwrap_or(29499);
     // resolve + print the RDMA rails at supervisor start: a box with two active port pairs exits HERE
     // (naming them), not when a head connects
-    let _ = gb10_inference::tp::rdma_devs();
+    // Skip RoCE rail probing when explicitly using single-host IPC-SHM transport.
+    if !gb10_inference::tp::is_ipc_transport() {
+        let _ = gb10_inference::tp::rdma_devs();
+    }
 
     // RESIDENT by default (TP item B): supervise one-shot sessions, re-arming after each so the node
     // survives a head restart with zero manual intervention. One process per session is the whole
@@ -330,9 +333,37 @@ fn run_cluster_node_once(port: u16, udp: u16) {
         }
         return;
     }
+    if tpc.exl3_mode.starts_with("glm53-") {
+        if let Err(e) = gb10_inference::glm53::tp::launch::run_node(&tpc, &dir, head_ip, stream) {
+            gb10_inference::boot_report::error(&format!("node glm53 tp error: {e:#}"));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+        }
+        return;
+    }
+    if tpc.exl3_mode.starts_with("hy4-") {
+        if let Err(e) = gb10_inference::hy4::tp::launch::run_node(&tpc, &dir, head_ip, stream) {
+            gb10_inference::boot_report::error(&format!("node hy4 tp error: {e:#}"));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+        }
+        return;
+    }
+    if tpc.exl3_mode.starts_with("nemochonk-") {
+        if let Err(e) = gb10_inference::nemochonk::tp::launch::run_node(&tpc, &dir, head_ip, stream) {
+            gb10_inference::boot_report::error(&format!("node nemochonk tp error: {e:#}"));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+        }
+        return;
+    }
     if tpc.exl3_mode.starts_with("flint-") {
         if let Err(e) = gb10_inference::flint::tp::launch::run_node(&tpc, &dir, head_ip, stream) {
             gb10_inference::boot_report::error(&format!("node flint tp error: {e:#}"));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+        }
+        return;
+    }
+    if tpc.exl3_mode.starts_with("muse-") {
+        if let Err(e) = gb10_inference::muse_glimmer::tp::launch::run_node(&tpc, &dir, head_ip, stream) {
+            gb10_inference::boot_report::error(&format!("node muse_glimmer tp error: {e:#}"));
             gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
         }
         return;
@@ -435,7 +466,9 @@ fn run_cluster_node_once(port: u16, udp: u16) {
 /// shard bytes, KV preallocated at max_seq_len, the startup calibration transient (a single-slot
 /// KV cache at the top context bucket, freed after timing), the q4 mirror budget, and flat pools.
 pub(super) fn mem_budget_report(model_dir: &str, cfg: &gb10_inference::qwen::Config,
-                     tp: bool, max_seq_len: usize, max_batch: usize, kv_mode: gb10_inference::gpu::KVCacheMode) {
+                     tp_world: usize, max_seq_len: usize, max_batch: usize, kv_mode: gb10_inference::gpu::KVCacheMode) {
+    let world = tp_world.max(1);
+    let tp = world > 1;
     let gb = 1u64 << 30;
     let dir = std::path::Path::new(model_dir);
     let mut total = 0u64;
@@ -459,13 +492,17 @@ pub(super) fn mem_budget_report(model_dir: &str, cfg: &gb10_inference::qwen::Con
     let shared_b = (cfg.num_layers.saturating_sub(1)) as u64 * 3
         * cfg.shared_expert_intermediate_size as u64 * h * 9 / 16; // ~0.5625 B/elem incl scales
     let replicated = embed + lm_head_r + shared_b + (256 << 20);
-    let weights = if tp && !shard_dir && total > replicated { (total - replicated) / 2 + replicated } else { total };
+    let weights = if tp && !shard_dir && total > replicated { (total - replicated) / world as u64 + replicated } else { total };
 
     // KV cache: FULL-ATTENTION layers only (GDN layers carry no KV) × 2 (K,V) × TP-local kv heads
     // × hd × elem bytes × max_seq_len × slots.
     let fa_layers = cfg.layer_types.iter()
         .filter(|t| **t == gb10_inference::qwen::LayerType::FullAttention).count() as u64;
-    let nkv = if tp { (cfg.num_kv_heads as u64 / 2).max(1) } else { cfg.num_kv_heads as u64 };
+    let shard_mixers = tp
+        && (gb10_inference::opts::var(gb10_inference::opt!("tp-shard-mixers")).is_ok()
+            || gb10_inference::tp::tp_config().map(|c| c.shard_mixers).unwrap_or(false));
+    let nkv = gb10_inference::gpu::tp_local_kv_heads_for(cfg, world, shard_mixers) as u64;
+    let uniform_kv = gb10_inference::gpu::kv_heads_uniform_for(cfg, world, shard_mixers);
     let hd = cfg.head_dim as u64;
     use gb10_inference::gpu::KVCacheMode as KM;
     // Bytes per element per K/V channel: bf16 = 2; q4 = 12 B/16 elems = 0.75;
@@ -478,16 +515,34 @@ pub(super) fn mem_budget_report(model_dir: &str, cfg: &gb10_inference::qwen::Con
         KM::K8v4 => ((hd / 16) as f64 * 32.0 / (2.0 * hd as f64), true),
         // k8v8: 20 B per 16 elems on BOTH channels = 40/32 = 1.25 B/elem (vs bf16 2.0).
         KM::K8v8 => (1.25, true),
+        // nvfp4: 144 B row per 256 elems both channels = 0.5625 B/elem (4.5 bpw).
+        KM::Nvfp4 => (0.5625, true),
         KM::Tq => {
             let row = if gb10_inference::opts::var(gb10_inference::opt!("kv-tq")).ok().as_deref() == Some("3") { 118.0 } else { 102.0 };
             (row / (2.0 * hd as f64), true)
         }
         KM::SealKvK4v2 => (118.0 / 256.0, true), // 1888 B / 16 tok / 256 (K+V) elems = 0.4609 B/elem (3.69 bpw)
         KM::SealKvK2v2 => (86.0 / 256.0, true),  // 1376 B / 16 tok / 256 (K+V) elems = 0.3359 B/elem (2.69 bpw)
+        KM::SealKvMixed => (102.0 / 256.0, true), // Trans-KV ~50% K4/K2: 1632 B / 16 tok / 256 = 0.3984 B/elem (3.19 bpw)
     };
     let kv_per_slot = fa_layers as f64 * 2.0 * nkv as f64 * hd as f64 * elem_b;
     let slots = (max_batch as u64 + 1).max(1);
-    let kv = kv_per_slot * max_seq_len as f64 * slots as f64;
+    // Shared KV pool (--kv-pool lazy, TP=1 and uniform-KV-shard TP): the positional planes
+    // (SealKV sealed+QSA, row-major K+V+QSA including nvfp4/k8v4) draw from ONE fixed pool
+    // instead of lanes x window; SealKV sink/tail rings stay per-lane.
+    let kv_pool_lazy = (!tp || uniform_kv)
+        && gb10_inference::kv_vmm::requested_mode() == Some(gb10_inference::kv_vmm::Mode::Lazy)
+        && gb10_inference::kv_vmm::pool_bytes_from_opts().is_some();
+    let kv = if kv_pool_lazy {
+        let pool = gb10_inference::kv_vmm::pool_bytes_from_opts().unwrap_or(0) as f64;
+        let rings = if kv_mode.is_sealkv() {
+            fa_layers as f64 * 2.0 * nkv as f64 * hd as f64 * 2.0
+                * (128.0 + 2048.0) * slots as f64
+        } else { 0.0 };
+        pool + rings
+    } else {
+        kv_per_slot * max_seq_len as f64 * slots as f64
+    };
 
     // Startup calibration transient: one KV slot at the top context bucket (freed after timing),
     // same dtype as the serving cache.
@@ -511,12 +566,13 @@ pub(super) fn mem_budget_report(model_dir: &str, cfg: &gb10_inference::qwen::Con
             .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()))
         .map(|kb| kb * 1024).unwrap_or(0);
     let fmt = |b: f64| format!("{b:.1}");
-    let kv_label = match kv_mode { KM::Bf16 => "bf16", KM::Q4 => "q4", KM::Tq => "tq", KM::K8v4 => "k8v4", KM::K8v8 => "k8v8", KM::SealKvK4v2 => "sealkv-k4v2", KM::SealKvK2v2 => "sealkv-k2v2" };
+    let kv_label = match kv_mode { KM::Bf16 => "bf16", KM::Q4 => "q4", KM::Tq => "tq", KM::K8v4 => "k8v4", KM::K8v8 => "k8v8", KM::Nvfp4 => "nvfp4", KM::SealKvK4v2 => "sealkv-k4v2", KM::SealKvK2v2 => "sealkv-k2v2", KM::SealKvMixed => "sealkv-mixed" };
     let dbg_mb = gb10_inference::boot_report::debug();
     if dbg_mb {
-    eprintln!("[mem-budget] {} ({}), max-seq-len {max_seq_len}, batch {max_batch}, kv-cache {}",
+    let topo = if tp { format!("TP={world}, rank-local") } else { "single node".to_string() };
+    eprintln!("[mem-budget] {} ({topo}), max-seq-len {max_seq_len}, batch {max_batch}, kv-cache {}",
               std::path::Path::new(model_dir).file_name().unwrap_or_default().to_string_lossy(),
-              if tp { "TP=2, rank-local" } else { "single node" }, kv_label);
+              kv_label);
     }
     if dbg_mb { eprintln!("  weights (per rank)     ~{} GB", fmt(weights as f64 / gf)); }
     if total == 0 {
@@ -524,7 +580,8 @@ pub(super) fn mem_budget_report(model_dir: &str, cfg: &gb10_inference::qwen::Con
                   std::path::Path::new(model_dir).display());
         eprintln!("  *** partial/stale download, or the wrong format (see the load error below).");
     }
-    if dbg_mb { eprintln!("  KV cache (~{slots} slots)  ~{} GB", fmt(kv / gf)); }
+    let kv_desc = if kv_pool_lazy { "shared pool, asked".to_string() } else { format!("~{slots} slots") };
+    if dbg_mb { eprintln!("  KV cache ({kv_desc})  ~{} GB", fmt(kv / gf)); }
     if dbg_mb { eprintln!("  calibration transient  ~{} GB (startup only, freed)", fmt(calib / gf)); }
     if quantized && dbg_mb { eprintln!("  packed-KV mirror (<=32K) ~{} GB", fmt(mirror / gf)); }
     if dbg_mb {

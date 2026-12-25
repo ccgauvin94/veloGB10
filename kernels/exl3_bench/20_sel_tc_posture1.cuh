@@ -81,7 +81,13 @@ xq_attn_sel_tc(float* __restrict__ pm, float* __restrict__ pl, float* __restrict
         for (int i = 0; i < TE / 2; i++) {
             const int key = k0w + 2 * i;
             const int t = key < nn ? selrow[c0 + key] : -1;
-            if (t >= 0) { okm |= 1u << i; xq_q8_raw(raw[i], kvb + (long long)t * kc.rb, HD, lane * 8); }
+            if (t >= 0) {
+                okm |= 1u << i;
+                const char* rptr = kvb + (long long)t * kc.rb;
+                if (kc.fmt == XQ_KV_NVFP4)    xq_nvfp4_raw(raw[i], rptr, HD, lane * 8);
+                else if (kc.fmt == XQ_KV_Q4K) xq_q4k_raw(raw[i], rptr, HD, lane * 8);
+                else                          xq_q8_raw(raw[i], rptr, HD, lane * 8);
+            }
         }
     };
     if (begin < end) fetch(begin);
@@ -93,7 +99,9 @@ xq_attn_sel_tc(float* __restrict__ pm, float* __restrict__ pl, float* __restrict
             const int key = k0w + 2 * i;
             float f[8];
             if (okm & (1u << i)) {
-                xq_q8_deq8(f, raw[i]);
+                if (kc.fmt == XQ_KV_NVFP4)    xq_nvfp4_deq8(f, raw[i]);
+                else if (kc.fmt == XQ_KV_Q4K) xq_q4k_deq8(f, raw[i]);
+                else                          xq_q8_deq8(f, raw[i]);
             } else {
                 #pragma unroll
                 for (int e = 0; e < 8; e++) f[e] = 0.f;
@@ -335,7 +343,10 @@ xq_attn_sel_tcu(float* __restrict__ pm, float* __restrict__ pl, float* __restric
                     const int t = u < nu ? ublk[u] * ratio + key % ratio : -1;
                     if (t >= 0 && t <= maxpos) {
                         okm |= 1u << i;
-                        xq_q8_raw(raw[i], (kv ? kc.v : kc.k) + (long long)t * kc.rb, HD, lane * 8);
+                        const char* rptr = (kv ? kc.v : kc.k) + (long long)t * kc.rb;
+                        if (kc.fmt == XQ_KV_NVFP4)    xq_nvfp4_raw(raw[i], rptr, HD, lane * 8);
+                        else if (kc.fmt == XQ_KV_Q4K) xq_q4k_raw(raw[i], rptr, HD, lane * 8);
+                        else                          xq_q8_raw(raw[i], rptr, HD, lane * 8);
                     }
                 }
                 #pragma unroll
@@ -345,7 +356,9 @@ xq_attn_sel_tcu(float* __restrict__ pm, float* __restrict__ pl, float* __restric
                     const int key = rs >> 1, kv = rs & 1;
                     float f[8];
                     if (okm & (1u << i)) {
-                        xq_q8_deq8(f, raw[i]);
+                        if (kc.fmt == XQ_KV_NVFP4)    xq_nvfp4_deq8(f, raw[i]);
+                        else if (kc.fmt == XQ_KV_Q4K) xq_q4k_deq8(f, raw[i]);
+                        else                          xq_q8_deq8(f, raw[i]);
                     } else {
                         #pragma unroll
                         for (int e = 0; e < 8; e++) f[e] = 0.f;
@@ -610,7 +623,10 @@ xq_attn_sel_tcu_body(float* __restrict__ pm, float* __restrict__ pl, float* __re
                     const int t = u < nu ? ublk[u] * ratio + key % ratio : -1;
                     if (t >= 0 && t <= maxpos) {
                         okm |= 1u << i;
-                        xq_q8_raw(raw[i], (kv ? kc.v : kc.k) + (long long)t * kc.rb, HD, lane * 8);
+                        const char* rptr = (kv ? kc.v : kc.k) + (long long)t * kc.rb;
+                        if (kc.fmt == XQ_KV_NVFP4)    xq_nvfp4_raw(raw[i], rptr, HD, lane * 8);
+                        else if (kc.fmt == XQ_KV_Q4K) xq_q4k_raw(raw[i], rptr, HD, lane * 8);
+                        else                          xq_q8_raw(raw[i], rptr, HD, lane * 8);
                     }
                 }
                 #pragma unroll
@@ -620,7 +636,9 @@ xq_attn_sel_tcu_body(float* __restrict__ pm, float* __restrict__ pl, float* __re
                     const int key = rs >> 1, kv = rs & 1;
                     float f[8];
                     if (okm & (1u << i)) {
-                        xq_q8_deq8(f, raw[i]);
+                        if (kc.fmt == XQ_KV_NVFP4)    xq_nvfp4_deq8(f, raw[i]);
+                        else if (kc.fmt == XQ_KV_Q4K) xq_q4k_deq8(f, raw[i]);
+                        else                          xq_q8_deq8(f, raw[i]);
                     } else {
                         #pragma unroll
                         for (int e = 0; e < 8; e++) f[e] = 0.f;

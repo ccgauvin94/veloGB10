@@ -17,7 +17,7 @@ set -uo pipefail
 
 MODEL=${1:?usage: scripts/profile.sh <model-dir> [kernel-name]}
 KERNEL=${2:-gemm_mma_fp4_b}
-BIN=${BIN:-./target/release/velo_inference}
+BIN=${BIN:-./target/release/gb10_inference}
 OUT=${OUT:-$(mktemp -d)}
 
 [ -x "$BIN" ] || { echo "no binary at $BIN (cargo build --release)"; exit 1; }

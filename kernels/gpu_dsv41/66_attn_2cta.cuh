@@ -289,20 +289,25 @@ __device__ __forceinline__ void d41a2_block(unsigned char* sm, const d41a_row& r
         const float a0 = __fadd_rn(__fadd_rn(s01_0, sv[0]), sv[D41_ATTN_2CTA_HG * D41A2_SP_STRIDE]);
         const float a1 = __fadd_rn(__fadd_rn(s01_1, sv[1]), sv[D41_ATTN_2CTA_HG * D41A2_SP_STRIDE + 1]);
         const volatile int* kvf = reinterpret_cast<const volatile int*>(sm + D41A2_SM_KV);
-        const float s0 = kvf[k0] != 0 ? __fmul_rn(a0, scale) : -INFINITY;
-        const float s1 = kvf[k0 + 1] != 0 ? __fmul_rn(a1, scale) : -INFINITY;
+        const float scale2 = __fmul_rn(scale, D41A_LOG2E);
+        const float s0 = kvf[k0] != 0 ? __fmul_rn(a0, scale2) : -INFINITY;
+        const float s1 = kvf[k0 + 1] != 0 ? __fmul_rn(a1, scale2) : -INFINITY;
         float bm = fmaxf(s0, s1);
 #pragma unroll
         for (int o = 16; o >= 1; o >>= 1) bm = fmaxf(bm, __shfl_xor_sync(D41A_FULL, bm, o));
-        const float mn = fmaxf(A.om, bm);
-        const float corr = expf(A.om - mn);
-        const float p0 = expf(s0 - mn), p1 = expf(s1 - mn);
-        float bs = __fadd_rn(p0, p1);
+        const float mn = (bm > -1e29f) ? fmaxf(A.om, ceilf(bm)) : A.om;
+        const float corr = d41a_pow2_nonpos(A.om - mn);
+        const float p0 = (s0 > -1e29f) ? d41a_exp2(s0 - mn) : 0.f;
+        const float p1 = (s1 > -1e29f) ? d41a_exp2(s1 - mn) : 0.f;
+        const unsigned p_pack = d41a_pack_bf16x2(p0, p1);
+        const float pr0 = __bfloat162float(__ushort_as_bfloat16((unsigned short)(p_pack & 0xFFFFu)));
+        const float pr1 = __bfloat162float(__ushort_as_bfloat16((unsigned short)(p_pack >> 16)));
+        float bs = __fadd_rn(pr0, pr1);
 #pragma unroll
         for (int o = 16; o >= 1; o >>= 1) bs = __fadd_rn(bs, __shfl_xor_sync(D41A_FULL, bs, o));
         A.ol = __fmaf_rn(A.ol, corr, bs);
         A.om = mn;
-        *reinterpret_cast<volatile unsigned*>(sm + d41a2_swz_p(warp, lane >> 2) + 4 * (lane & 3)) = d41a_pack_bf16x2(p0, p1);
+        *reinterpret_cast<volatile unsigned*>(sm + d41a2_swz_p(warp, lane >> 2) + 4 * (lane & 3)) = p_pack;
         if (lane == 0) { hs[warp] = corr; hs[8 + warp] = mn; hs[16 + warp] = A.ol; }
     }
     __syncthreads();
@@ -367,7 +372,7 @@ __device__ __forceinline__ void d41a2_commit_slot(unsigned char* sm, float* pp, 
             M = ml0.x; Ls = ml0.y;
         }
         const float n = fmaxf(M, sm_m);
-        const float e = expf(M - n), f = expf(sm_m - n);
+        const float e = d41a_pow2_nonpos(M - n), f = d41a_pow2_nonpos(sm_m - n);
         const float Ln = __fmaf_rn(Ls, e, __fmul_rn(sm_l, f));
 #pragma unroll
         for (int b = 0; b < 4; ++b) {
@@ -497,10 +502,10 @@ d41_attn_decode_2cta(const __grid_constant__ d41_attn_args a) {
                         M = ml0.x; Ls = ml0.y;
                     }
                     const float n = fmaxf(M, sm_m);
-                    const float e = expf(M - n), f = expf(sm_m - n);
+                    const float e = d41a_pow2_nonpos(M - n), f = d41a_pow2_nonpos(sm_m - n);
                     const float Ln = __fmaf_rn(Ls, e, __fmul_rn(sm_l, f));
                     const float sink = reinterpret_cast<const float*>(sm + D41A2_SM_SK)[warp];
-                    const float Lf = __fadd_rn(Ln, expf(sink - n));
+                    const float Lf = __fadd_rn(Ln, d41a_exp2(__fmul_rn(sink, D41A_LOG2E) - n));
                     const float* st = reinterpret_cast<const float*>(sm + D41A2_SM_T) + warp * D41A2_O_STRIDE;
                     const float* dst0 = pbx + hl * D41_ATTN_D;
                     const int px = __ldg(a.pos + rx);
@@ -565,7 +570,7 @@ d41_attn_decode_2cta(const __grid_constant__ d41_attn_args a) {
             const float* pp = pbase + (long long)s * D41_ATTN_PART_FLOATS;
             const float2 mls = __ldcg(reinterpret_cast<const float2*>(pp + D41_ATTN_HG * D41_ATTN_D) + hl);
             const float n = fmaxf(M, mls.x);
-            const float e = expf(M - n), f = expf(mls.x - n);
+            const float e = d41a_pow2_nonpos(M - n), f = d41a_pow2_nonpos(mls.x - n);
             Ls = __fmaf_rn(Ls, e, __fmul_rn(mls.y, f));
 #pragma unroll
             for (int b = 0; b < 4; ++b) {
@@ -578,7 +583,7 @@ d41_attn_decode_2cta(const __grid_constant__ d41_attn_args a) {
             M = n;
         }
         const float sink = reinterpret_cast<const float*>(sm + D41A2_SM_SK)[warp];
-        const float Lf = __fadd_rn(Ls, expf(sink - M));
+        const float Lf = __fadd_rn(Ls, d41a_exp2(__fmul_rn(sink, D41A_LOG2E) - M));
         const int px = __ldg(a.pos + rx);
 #pragma unroll
         for (int b = 0; b < 4; ++b) {

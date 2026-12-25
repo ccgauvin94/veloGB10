@@ -88,6 +88,7 @@ pub fn workspace(cfg: &Dsv41Config, world: usize, chunk: usize, cache_mib: u64) 
 pub fn total(cfg: &Dsv41Config, i: &FitInput, lanes: usize, ctx: usize, chunk: usize, cache_mib: u64) -> u64 {
     let rows = chunk.max(crate::dsv41::tp::fwd::HEAD_MAX);
     i.weights + lanes as u64 * mem::lane_bytes(cfg, rows, ctx) + workspace(cfg, i.world, chunk, cache_mib)
+        + mem::spec_bytes(lanes).saturating_sub(mem::SPEC_EST)
 }
 
 /// What the budget allows: what the box can give minus the floor and the margin.
@@ -178,7 +179,8 @@ pub fn resolve_engram_cache_mib(dir: &std::path::Path, world: usize, lanes: usiz
     // default to 1024 MiB (+1.16 GiB Rank 0 UMA margin for KV / prefix pool / vision).
     if def > 1024 && world == 3 {
         if let Ok(c) = super::ship::census_of(dir) {
-            let native = !c.modules.iter().any(|m| matches!(m.format, crate::dsv41::census::LinearFormat::Exl3 { .. }));
+            let native = !c.modules.iter().any(|m| matches!(m.format, crate::dsv41::census::LinearFormat::Exl3 { .. }))
+                && c.tfq5_layers.is_empty();
             if native { def = 1024; }
         }
     }
@@ -229,13 +231,54 @@ pub fn boot_check(dir: &std::path::Path, world: usize, lanes: usize, ctx: usize,
 pub fn loaded_bytes(c: &crate::dsv41::census::Census, sel: &super::plan::RankSelection) -> u64 {
     use crate::dsv41::census::classify::TensorClass as C;
     let vis_on = sel.rank == 0 && crate::dsv41::vision::vision_enabled(&c.cfg);
-    sel.holds.iter().filter(|h| {
+    let st_bytes: u64 = sel.holds.iter().filter(|h| {
         let e = &c.entries[h.entry as usize];
         match e.layer {
             Some(l) => (l as usize) < c.cfg.total_layers() && e.class != C::EngramTable,
             None => matches!(e.class, C::Embed | C::Head | C::FinalNorm) || (vis_on && crate::dsv41::vision::is_vision_global_class(e.class)),
         }
-    }).map(|h| h.bytes).sum()
+    }).map(|h| h.bytes).sum();
+    let trunk_tfq5_bytes: u64 = c.tfq5_layers.iter()
+        .filter(|(&l, _)| (l as usize) < c.cfg.layers)
+        .map(|(_, t)| t.rank_device_bytes(sel.world, sel.rank))
+        .sum();
+    let dspark_tfq5_bytes: u64 = c.tfq5_layers.iter()
+        .filter(|(&l, _)| (l as usize) >= c.cfg.layers && (l as usize) < c.cfg.total_layers())
+        .map(|(_, t)| t.rank_device_bytes(sel.world, sel.rank))
+        .sum();
+    // Phase 3 + 4.2 tiered MoE expert streaming (`TP=1` and EP-sharded `TP>=2`): when trunk TFQ5
+    // weights exceed available VRAM/RAM (or `--expert-tier ssd/ram` / `--expert-vram-gb` is set),
+    // only pinned metadata (~2.5%) + L1 + Tideway staging live in VRAM per rank!
+    let effective_trunk_tfq5 = if trunk_tfq5_bytes > 0 {
+        let tier_opts = crate::moe_tier::MoeTierOpts::from_cli().unwrap_or_default();
+        let ep_ok = sel.world == 1 || tier_opts.ep_enabled();
+        let avail_now = mem::avail().unwrap_or(0);
+        let needs_tier = ep_ok
+            && tier_opts.mode != crate::moe_tier::ExpertTierMode::Vram
+            && (tier_opts.mode != crate::moe_tier::ExpertTierMode::Auto
+                || tier_opts.vram_budget_bytes.is_some()
+                || st_bytes + dspark_tfq5_bytes + trunk_tfq5_bytes + 24 * GIB > avail_now);
+        if needs_tier {
+            let max_layer_b = c.tfq5_layers.iter()
+                .filter(|(&l, _)| (l as usize) < c.cfg.layers)
+                .map(|(_, t)| t.rank_device_bytes(sel.world, sel.rank))
+                .max()
+                .unwrap_or(0);
+            let pinned_meta_est = (trunk_tfq5_bytes / 40).max(256 << 20);
+            let tier_slab_est = match tier_opts.vram_budget_bytes {
+                Some(b) => b,
+                // Reserve minimum 1-layer L1 + 1x Tideway in fit::check so lanes/ctx are never
+                // artificially capped; `TpModel::new_with_vmm` fills all remaining free VRAM with L1.
+                None => max_layer_b.saturating_mul(2),
+            };
+            (pinned_meta_est + tier_slab_est).min(trunk_tfq5_bytes)
+        } else {
+            trunk_tfq5_bytes
+        }
+    } else {
+        trunk_tfq5_bytes
+    };
+    st_bytes + dspark_tfq5_bytes + effective_trunk_tfq5
 }
 
 /// The default prefill chunk (T0 §7: 16K rows, 8K at TP2).
@@ -306,5 +349,17 @@ mod tests {
         assert_eq!(resolve_engram_cache_mib(p, 2, 4, 262144, 2048, Some(2048), None), 2048);
         assert_eq!(resolve_engram_cache_mib(p, 4, 4, 262144, 2048, None, Some("8")), 8192);
         assert_eq!(resolve_engram_cache_mib(p, 4, 4, 262144, 2048, Some(4096), Some("8")), 4096);
+    }
+
+    #[test]
+    fn max_lanes_32_and_spec_bytes_scaling() {
+        assert_eq!(crate::dsv41::serve::MAX_LANES, 32);
+        assert_eq!(crate::dsv41::tp::fwd::MAX_LANES, 32);
+        assert_eq!(crate::dsv41::gpu::attn::MAX_LANES, 32);
+        let c = cfg();
+        let i = inp(60.0, 32, 32768, 2048, 120.0);
+        let t4 = total(&c, &i, 4, 32768, 2048, 2048);
+        let t32 = total(&c, &i, 32, 32768, 2048, 2048);
+        assert_eq!(t32 - t4, 28 * mem::lane_bytes(&c, 2048, 32768) + (mem::spec_bytes(32) - mem::spec_bytes(4)));
     }
 }

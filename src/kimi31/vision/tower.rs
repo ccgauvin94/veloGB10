@@ -268,6 +268,33 @@ impl GpuMoonViTTower {
         use cudarc::cublas::sys::{
             cublasComputeType_t, cublasGemmAlgo_t, cublasOperation_t, cublasStatus_t, cudaDataType_t,
         };
+        if crate::numerics::numerics_bitwise() {
+            use cudarc::cublaslt::sys as ltsys;
+            return crate::numerics::cublaslt_gemm_canonical(
+                self.stream.stream,
+                cublasOperation_t::CUBLAS_OP_T,
+                cublasOperation_t::CUBLAS_OP_N,
+                n as i32,
+                m as i32,
+                k_dim as i32,
+                1.0,
+                w_ptr,
+                ltsys::cudaDataType_t::CUDA_R_16BF,
+                k_dim as i64,
+                0,
+                x_ptr,
+                ltsys::cudaDataType_t::CUDA_R_16BF,
+                k_dim as i64,
+                0,
+                0.0,
+                y_ptr,
+                ltsys::cudaDataType_t::CUDA_R_16BF,
+                n as i64,
+                0,
+                1,
+                ltsys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+            );
+        }
         let alpha: f32 = 1.0;
         let beta: f32 = 0.0;
         let st = unsafe {

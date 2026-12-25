@@ -5,6 +5,7 @@ use crate::dsv4_chat::Json;
 
 use super::error::ChatError;
 use super::jx::{self, get, set, truthy};
+use super::prompt::PromptBuf;
 use super::pyjson::{loads, py_str, to_json};
 
 pub const DSML_TOKEN: &str = "｜DSML｜";
@@ -85,21 +86,34 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
 pub const RESPONSE_FORMAT_TEMPLATE: &str =
     "## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{schema}";
 
-/// `render_tools`: one `json.dumps` line per function object.
-pub fn render_tools(tools: &[Json]) -> String {
+/// `render_tools` with exact special-token spans (`DSML_TOKEN`, `<think>`, `</think>` marked special;
+/// JSON tool schemas kept plain).
+pub fn render_tools_buf(tools: &[Json]) -> PromptBuf {
     let schemas: Vec<String> = tools.iter().map(to_json).collect();
-    fmt_named(
+    let schemas_buf = PromptBuf::plain(&schemas.join("\n"));
+    let dsml_buf = PromptBuf::special(DSML_TOKEN);
+    let tc_block_buf = PromptBuf::plain(TC_BLOCK_NAME);
+    let tc_tag_buf = PromptBuf::plain(TC_TAG_NAME);
+    let tp_tag_buf = PromptBuf::plain(TP_TAG_NAME);
+    let ts_buf = PromptBuf::special(THINKING_START);
+    let te_buf = PromptBuf::special(THINKING_END);
+    PromptBuf::fmt_named(
         TOOLS_TEMPLATE,
         &[
-            ("tool_schemas", schemas.join("\n").as_str()),
-            ("dsml_token", DSML_TOKEN),
-            ("tc_block_name", TC_BLOCK_NAME),
-            ("tool_call_tag_name", TC_TAG_NAME),
-            ("tool_parameter_tag_name", TP_TAG_NAME),
-            ("thinking_start_token", THINKING_START),
-            ("thinking_end_token", THINKING_END),
+            ("tool_schemas", &schemas_buf),
+            ("dsml_token", &dsml_buf),
+            ("tc_block_name", &tc_block_buf),
+            ("tool_call_tag_name", &tc_tag_buf),
+            ("tool_parameter_tag_name", &tp_tag_buf),
+            ("thinking_start_token", &ts_buf),
+            ("thinking_end_token", &te_buf),
         ],
     )
+}
+
+/// `render_tools`: one `json.dumps` line per function object.
+pub fn render_tools(tools: &[Json]) -> String {
+    render_tools_buf(tools).text
 }
 
 /// `_split_tool_name`
@@ -229,8 +243,9 @@ impl InternalCall {
     }
 }
 
-/// `encode_arguments_to_dsml`: JSON strings (also double encoded) become one parameter per key.
-pub fn encode_arguments_to_dsml(call: &InternalCall) -> Result<String, ChatError> {
+/// `encode_arguments_to_dsml` with exact special-token spans (`DSML_TOKEN` special; parameter
+/// values scanned for assistant visual grounding tokens only).
+pub fn encode_arguments_to_dsml_buf(call: &InternalCall) -> Result<PromptBuf, ChatError> {
     let mut arguments = call.arguments.clone();
     if !matches!(arguments, Json::Object(_)) {
         for _ in 0..2 {
@@ -248,32 +263,72 @@ pub fn encode_arguments_to_dsml(call: &InternalCall) -> Result<String, ChatError
         }
     }
     let Json::Object(pairs) = super::pyjson::canon(&arguments) else { unreachable!() };
+    let dsml_buf = PromptBuf::special(DSML_TOKEN);
+    let tag_buf = PromptBuf::plain(TP_TAG_NAME);
     let mut lines = Vec::with_capacity(pairs.len());
     for (k, v) in &pairs {
-        let (is_str, value) = match v {
+        let (is_str, value_str) = match v {
             Json::Str(s) => ("true", s.clone()),
             other => ("false", to_json(other)),
         };
-        lines.push(fmt_named(
+        let key_buf = PromptBuf::plain(k);
+        let is_str_buf = PromptBuf::plain(is_str);
+        let val_buf = PromptBuf::assistant_content(&value_str);
+        lines.push(PromptBuf::fmt_named(
             "<{dsml_token}{tag} name=\"{key}\" string=\"{is_str}\">{value}</{dsml_token}{tag}>",
-            &[("dsml_token", DSML_TOKEN), ("tag", TP_TAG_NAME), ("key", k), ("is_str", is_str), ("value", &value)],
+            &[
+                ("dsml_token", &dsml_buf),
+                ("tag", &tag_buf),
+                ("key", &key_buf),
+                ("is_str", &is_str_buf),
+                ("value", &val_buf),
+            ],
         ));
     }
-    Ok(lines.join("\n"))
+    Ok(PromptBuf::join(&lines, "\n"))
+}
+
+/// `encode_arguments_to_dsml`: JSON strings (also double encoded) become one parameter per key.
+pub fn encode_arguments_to_dsml(call: &InternalCall) -> Result<String, ChatError> {
+    Ok(encode_arguments_to_dsml_buf(call)?.text)
+}
+
+/// The `tool_calls` section of an assistant turn (`"\n\n"` + the calls block) with special spans.
+pub fn render_tool_calls_buf(calls: &[InternalCall]) -> Result<PromptBuf, ChatError> {
+    if calls.is_empty() {
+        return Ok(PromptBuf::new());
+    }
+    let dsml_buf = PromptBuf::special(DSML_TOKEN);
+    let tc_tag_buf = PromptBuf::plain(TC_TAG_NAME);
+    let mut list = Vec::with_capacity(calls.len());
+    for c in calls {
+        let args_buf = encode_arguments_to_dsml_buf(c)?;
+        let name_buf = PromptBuf::plain(&c.encoded_name());
+        list.push(PromptBuf::fmt_named(
+            "<{dsml_token}{tag} name=\"{name}\">\n{arguments}\n</{dsml_token}{tag}>",
+            &[
+                ("dsml_token", &dsml_buf),
+                ("tag", &tc_tag_buf),
+                ("name", &name_buf),
+                ("arguments", &args_buf),
+            ],
+        ));
+    }
+    let joined = PromptBuf::join(&list, "\n");
+    let mut out = PromptBuf::with_capacity(joined.text.len() + 64);
+    out.push_plain("\n\n<");
+    out.push_special(DSML_TOKEN);
+    out.push_plain(TC_BLOCK_NAME);
+    out.push_plain(">\n");
+    out.push_buf(&joined);
+    out.push_plain("\n</");
+    out.push_special(DSML_TOKEN);
+    out.push_plain(TC_BLOCK_NAME);
+    out.push_plain(">");
+    Ok(out)
 }
 
 /// The `tool_calls` section of an assistant turn (`"\n\n"` + the calls block), or empty.
 pub fn render_tool_calls(calls: &[InternalCall]) -> Result<String, ChatError> {
-    if calls.is_empty() {
-        return Ok(String::new());
-    }
-    let mut list = Vec::with_capacity(calls.len());
-    for c in calls {
-        let args = encode_arguments_to_dsml(c)?;
-        list.push(fmt_named(
-            "<{dsml_token}{tag} name=\"{name}\">\n{arguments}\n</{dsml_token}{tag}>",
-            &[("dsml_token", DSML_TOKEN), ("tag", TC_TAG_NAME), ("name", &c.encoded_name()), ("arguments", &args)],
-        ));
-    }
-    Ok(format!("\n\n{}\n{}\n{}", calls_open(), list.join("\n"), calls_close()))
+    Ok(render_tool_calls_buf(calls)?.text)
 }

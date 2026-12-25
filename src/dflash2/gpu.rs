@@ -239,7 +239,7 @@ impl Df2Gpu {
         let cfg = Dflash2Config::default();
         let max_pos = max_c + block() + 1;
 
-        let dev = CudaDevice::new(0).context("CudaDevice")?;
+        let dev = CudaDevice::new(crate::tp::cuda_device_ordinal()).context("CudaDevice")?;
         let stream = fork_blocking_stream(&dev);
 
         let bptx = Ptx::from_src(crate::ptx_embed::GPU_BATCH);

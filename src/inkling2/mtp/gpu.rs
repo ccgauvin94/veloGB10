@@ -821,19 +821,19 @@ impl Default for MtpDraftMeta {
     }
 }
 
-/// Batched commit metadata (`704 B`, matches `a0_mtp.cuh`).
+/// Batched commit metadata (`832 B`, matches `a0_mtp.cuh`).
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct MtpCommitMeta {
     tap_row: [i32; 48],
     lane: [i32; 48],
     pos: [i32; 48],
-    frnn_tap: [i32; 16],
-    frnn_lane: [i32; 16],
+    frnn_tap: [i32; 32],
+    frnn_lane: [i32; 32],
 }
 impl Default for MtpCommitMeta {
     fn default() -> Self {
-        MtpCommitMeta { tap_row: [0; 48], lane: [0; 48], pos: [0; 48], frnn_tap: [0; 16], frnn_lane: [0; 16] }
+        MtpCommitMeta { tap_row: [0; 48], lane: [0; 48], pos: [0; 48], frnn_tap: [0; 32], frnn_lane: [0; 32] }
     }
 }
 
@@ -976,7 +976,7 @@ impl MtpDev {
             }
             return Ok(());
         };
-        if !self.tp_sharded || items.len() <= 1 || tot_rows == 0 || tot_rows > 48 || items.len() > 16 {
+        if !self.tp_sharded || items.len() <= 1 || tot_rows == 0 || tot_rows > 48 || items.len() > 32 {
             for &(li, toff, rows, p0) in items {
                 self.commit_ctx(k, &mut ws[li], &lanes[li], taps + (toff * self.tap_row_bytes()) as u64, rows, p0)?;
             }
@@ -1427,5 +1427,17 @@ impl MtpDev {
             out.push(Draft { toks: tok[1..=steps[l]].iter().map(|&x| x as u32).collect(), conf: conf[..steps[l]].to_vec() });
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MtpCommitMeta;
+
+    #[test]
+    fn mtp_commit_meta_matches_cuda_abi_for_32_lanes() {
+        assert_eq!(std::mem::size_of::<MtpCommitMeta>(), 832);
+        assert_eq!(std::mem::offset_of!(MtpCommitMeta, frnn_tap), 576);
+        assert_eq!(std::mem::offset_of!(MtpCommitMeta, frnn_lane), 704);
     }
 }

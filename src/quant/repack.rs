@@ -131,41 +131,32 @@ pub fn quantize_fp8_bsb(w: &[bf16], m: usize, k: usize) -> (Vec<u8>, Vec<u8>) {
     let nbm = m / 128;
     let mut codes = vec![0u8; m * k];
     let mut sb = vec![0u8; nbm * nkb];
-    let nthreads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).max(1);
-    let bms_per = nbm.div_ceil(nthreads).max(1);
-    std::thread::scope(|sc| {
-        for (t, (cp, sp)) in codes
-            .chunks_mut(bms_per * 128 * k)
-            .zip(sb.chunks_mut(bms_per * nkb))
-            .enumerate()
-        {
-            sc.spawn(move || {
-                let bm0 = t * bms_per;
-                for bm in bm0..(bm0 + bms_per).min(nbm) {
-                    let cl = &mut cp[(bm - bm0) * 128 * k..][..128 * k];
-                    let sl = &mut sp[(bm - bm0) * nkb..][..nkb];
-                    for bk in 0..nkb {
-                        let mut amax = 0.0f32;
-                        for r in 0..128 {
-                            let row = &w[(bm * 128 + r) * k + bk * 128..][..128];
-                            for x in row {
-                                amax = amax.max(x.to_f32().abs());
-                            }
-                        }
-                        amax = amax.max(1e-4);
-                        let s = crate::dsv4_cpu::fast_round_scale(amax, 1.0 / 448.0);
-                        sl[bk] = (s.to_bits() >> 23) as u8; // UE8M0 byte (s is a normal pow2)
-                        let inv = 1.0 / s;
-                        for r in 0..128 {
-                            let src = &w[(bm * 128 + r) * k + bk * 128..][..128];
-                            let dst = &mut cl[r * k + bk * 128..][..128];
-                            for (d, x) in dst.iter_mut().zip(src) {
-                                *d = f32_to_e4m3(x.to_f32() * inv);
-                            }
-                        }
+    let codes_ptr = crate::host_pool::SendMutPtr(codes.as_mut_ptr());
+    let sb_ptr = crate::host_pool::SendMutPtr(sb.as_mut_ptr());
+    crate::host_pool::parallel_for_all_cores(nbm, 1, 0, |bm0, bm1| {
+        for bm in bm0..bm1 {
+            let cl = unsafe { codes_ptr.slice_mut(bm * 128 * k, 128 * k) };
+            let sl = unsafe { sb_ptr.slice_mut(bm * nkb, nkb) };
+            for bk in 0..nkb {
+                let mut amax = 0.0f32;
+                for r in 0..128 {
+                    let row = &w[(bm * 128 + r) * k + bk * 128..][..128];
+                    for x in row {
+                        amax = amax.max(x.to_f32().abs());
                     }
                 }
-            });
+                amax = amax.max(1e-4);
+                let s = crate::dsv4_cpu::fast_round_scale(amax, 1.0 / 448.0);
+                sl[bk] = (s.to_bits() >> 23) as u8; // UE8M0 byte (s is a normal pow2)
+                let inv = 1.0 / s;
+                for r in 0..128 {
+                    let src = &w[(bm * 128 + r) * k + bk * 128..][..128];
+                    let dst = &mut cl[r * k + bk * 128..][..128];
+                    for (d, x) in dst.iter_mut().zip(src) {
+                        *d = f32_to_e4m3(x.to_f32() * inv);
+                    }
+                }
+            }
         }
     });
     (repack_fp8_mma(&codes, m, k), sb)
@@ -195,37 +186,28 @@ fn repack_driver<F: Fn(usize, &mut [u8], &mut [u8]) + Sync>(
 ) {
     let wt_tile = wt.len() / total_tiles.max(1);
     let st_tile = st.len() / total_tiles.max(1);
-    let max_t = if REPACK_THREADING.with(|c| c.get()) {
-        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16)
-    } else { 1 };
-    let nthreads = max_t.min(total_tiles.div_ceil(REPACK_MIN_TILES_PER_THREAD)).max(1);
-    if nthreads <= 1 {
+    let threaded = REPACK_THREADING.with(|c| c.get());
+    if !threaded || total_tiles < REPACK_MIN_TILES_PER_THREAD * 2 {
         for t in 0..total_tiles {
             body(t, &mut wt[t * wt_tile..(t + 1) * wt_tile],
                  if st_tile > 0 { &mut st[t * st_tile..(t + 1) * st_tile] } else { &mut [] });
         }
         return;
     }
-    let per = total_tiles.div_ceil(nthreads);
-    std::thread::scope(|s| {
-        let mut wt_rest: &mut [u8] = wt;
-        let mut st_rest: &mut [u8] = st;
-        let mut begin = 0usize;
-        while begin < total_tiles {
-            let n = per.min(total_tiles - begin);
-            let (wtc, wtl) = wt_rest.split_at_mut(n * wt_tile);
-            let (stc, stl) = st_rest.split_at_mut(n * st_tile);
-            wt_rest = wtl;
-            st_rest = stl;
-            let body = &body;
-            s.spawn(move || {
-                for t in begin..begin + n {
-                    let i = t - begin;
-                    body(t, &mut wtc[i * wt_tile..(i + 1) * wt_tile],
-                         if st_tile > 0 { &mut stc[i * st_tile..(i + 1) * st_tile] } else { &mut [] });
-                }
-            });
-            begin += n;
+    // Dynamic big.LITTLE tile stealing across all online cores (eliminates A725 straggler tail
+    // during cold repack; every output byte is a pure function of tile index = byte-identical).
+    let wt_ptr = crate::host_pool::SendMutPtr(wt.as_mut_ptr());
+    let st_ptr = crate::host_pool::SendMutPtr(st.as_mut_ptr());
+    let chunk = (total_tiles / 128).clamp(256, 2048);
+    crate::host_pool::parallel_for_all_cores(total_tiles, chunk, 0, |t0, t1| {
+        for t in t0..t1 {
+            let wtc = unsafe { wt_ptr.slice_mut(t * wt_tile, wt_tile) };
+            let stc = if st_tile > 0 {
+                unsafe { st_ptr.slice_mut(t * st_tile, st_tile) }
+            } else {
+                &mut []
+            };
+            body(t, wtc, stc);
         }
     });
 }
@@ -278,7 +260,13 @@ pub fn fuse_fp8_len(parts: &[(&[u8], &[f32], usize)], k: usize, nb_k: usize) -> 
     for &(pq, prs, m) in parts {
         assert!(m % MMA_M == 0, "fused segment M={} must be a multiple of {}", m, MMA_M);
         assert_eq!(pq.len(), m * k, "fused segment fp8 size");
-        let want = if nb_k > 0 { (m / 128) * nb_k } else { m };
+        let want = if (nb_k & super::I8G_NBK_TAG) != 0 {
+            m * (nb_k & !super::I8G_NBK_TAG)
+        } else if nb_k > 0 {
+            (m / 128) * nb_k
+        } else {
+            m
+        };
         assert_eq!(prs.len(), want, "fused segment fp8 scale size (nb_k={nb_k})");
         qw.extend_from_slice(pq);
         rs.extend_from_slice(prs);
@@ -289,5 +277,222 @@ pub fn fuse_fp8_len(parts: &[(&[u8], &[f32], usize)], k: usize, nb_k: usize) -> 
 /// Legacy per-row entry point (scale length == m).
 pub fn fuse_fp8(parts: &[(&[u8], &[f32], usize)], k: usize) -> (Vec<u8>, Vec<f32>) {
     fuse_fp8_len(parts, k, 0)
+}
+
+/// Bytes per repacked Q2 k-pair tile: 16 rows × 32 cols × 2 bits/elem = 128 B = [32 lanes][4 B].
+pub const MMA_TILE_Q2_PAIR: usize = 128;
+
+/// Forward mapping for Q2 ternary element `(r, c)` inside a `16 × 32` k-pair tile (`0 <= r < 16`, `0 <= c < 32`).
+/// Returns `(byte_offset_in_128B, bit_offset_in_byte)` where lane reads one contiguous `uint32_t` at `lane * 4`.
+#[inline]
+pub fn q2_pair_slot(r: usize, c: usize) -> (usize, usize) {
+    let (tile, cc) = (c >> 4, c & 15);
+    let (g, hi_row) = (r & 7, r >> 3);
+    let (t, hi_col) = ((cc & 7) >> 1, cc >> 3);
+    let lane = g * 4 + t;
+    let j = hi_row | (hi_col << 1);
+    let e = j * 2 + (cc & 1);
+    let bit_in_u32 = tile * 16 + e * 2;
+    (lane * 4 + (bit_in_u32 >> 3), bit_in_u32 & 7)
+}
+
+/// Permute row-major Q2 ternary codes `[M, K/4]` + group-256 bf16 scales `[M, K/256]` into paired
+/// `m16n8k16` fragment order grouped in 16-byte (`4` k-pair = `K=128`) per-lane `uint4` chunks.
+/// Out: `(wt [M/16 * K/128 * 32 * 16], st [M/16 * K/256 * 16 * 2])`.
+pub fn repack_q2_mma(codes: &[u8], scales_bf16: &[u8], m: usize, k: usize) -> (Vec<u8>, Vec<u8>) {
+    assert!(
+        m % MMA_M == 0 && k % Q2_SCALE_GROUP == 0,
+        "Q2 MMA repack needs M % 16 == 0 and K % {} == 0 (got {m}x{k})",
+        Q2_SCALE_GROUP
+    );
+    let (ntm, nq4, ngroups) = (m / MMA_M, k / 128, k / Q2_SCALE_GROUP);
+    assert_eq!(codes.len(), m * (k / 4), "Q2 repack codes length mismatch");
+    assert_eq!(scales_bf16.len(), m * ngroups * 2, "Q2 repack scales length mismatch");
+    let mut wt = vec![0u8; ntm * nq4 * 512];
+    repack_driver(ntm * nq4, |t, wtc, _| {
+        let (mt, q4) = (t / nq4, t % nq4);
+        for sp in 0..4usize {
+            let c0 = (q4 * 4 + sp) * 32;
+            for r in 0..MMA_M {
+                let src_row = &codes[(mt * MMA_M + r) * (k / 4)..];
+                for cb in 0..8 {
+                    let raw = src_row[c0 / 4 + cb];
+                    for sub in 0..4 {
+                        let q = (raw >> (sub * 2)) & 3;
+                        let (boff, shift) = q2_pair_slot(r, cb * 4 + sub);
+                        let lane = boff >> 2;
+                        let dst_b = lane * 16 + sp * 4 + (boff & 3);
+                        wtc[dst_b] |= q << shift;
+                    }
+                }
+            }
+        }
+    }, &mut wt, &mut []);
+
+    let mut st = vec![0u8; ntm * ngroups * MMA_M * 2];
+    for mt in 0..ntm {
+        for gb in 0..ngroups {
+            let dst = &mut st[(mt * ngroups + gb) * MMA_M * 2..][..MMA_M * 2];
+            for r in 0..MMA_M {
+                let src_idx = ((mt * MMA_M + r) * ngroups + gb) * 2;
+                dst[r * 2] = scales_bf16[src_idx];
+                dst[r * 2 + 1] = scales_bf16[src_idx + 1];
+            }
+        }
+    }
+    (wt, st)
+}
+
+/// Concatenate row-major Q2 ternary tensors along M before MMA repack.
+pub fn fuse_q2(parts: &[(&[u8], &[u8], usize)], k: usize) -> (Vec<u8>, Vec<u8>) {
+    assert!(k % Q2_SCALE_GROUP == 0, "Q2 fuse needs K % {} == 0 (got {k})", Q2_SCALE_GROUP);
+    let ngroups = k / Q2_SCALE_GROUP;
+    let (mut codes, mut scales) = (Vec::new(), Vec::new());
+    for &(pc, ps, m) in parts {
+        assert!(m % MMA_M == 0, "fused Q2 segment M={m} must be a multiple of {MMA_M}");
+        assert_eq!(pc.len(), m * (k / 4), "fused Q2 codes size mismatch");
+        assert_eq!(ps.len(), m * ngroups * 2, "fused Q2 scales size mismatch");
+        codes.extend_from_slice(pc);
+        scales.extend_from_slice(ps);
+    }
+    (codes, scales)
+}
+
+/// Extract a 16-aligned row subset of a row-major Q2 ternary matrix.
+pub fn subset_rows_q2(codes: &[u8], scales_bf16: &[u8], k: usize, rows: &[usize]) -> (Vec<u8>, Vec<u8>) {
+    assert!(k % Q2_SCALE_GROUP == 0 && rows.len() % MMA_M == 0);
+    let c_stride = k / 4;
+    let s_stride = (k / Q2_SCALE_GROUP) * 2;
+    let mut out_c = Vec::with_capacity(rows.len() * c_stride);
+    let mut out_s = Vec::with_capacity(rows.len() * s_stride);
+    for &r in rows {
+        out_c.extend_from_slice(&codes[r * c_stride..][..c_stride]);
+        out_s.extend_from_slice(&scales_bf16[r * s_stride..][..s_stride]);
+    }
+    (out_c, out_s)
+}
+
+/// Repack row-major OCP MXFP8 (`qw [M, K]` F8_E4M3 + `sc [M, K/32]` UE8M0) directly into unified
+/// SM120/SM121 `k32` A-frag panels `we [(M/16)*(K/32)][512 B]` + tile-ordered `st [(M/16)*(K/32)][16 B]`.
+/// Single layout shared by decode/verify (`gemm_mma_mx8_k32_*`), W8A8 prefill (`gemm_mx8_prefill_b`),
+/// W8A16 dequant (`dequant_mx8_k32_b`), and 2-bit draft rescore (`pack_2bit_from_mx8_b`/`draft_rescore_mx8_b`).
+pub fn repack_mx8_k32(qw: &[u8], sc: &[u8], m: usize, k: usize) -> (Vec<u8>, Vec<u8>) {
+    assert!(m % MMA_M == 0 && k % 32 == 0, "MXFP8 k32 repack needs M%16==0 && K%32==0 (got {m}x{k})");
+    let ntm = m / MMA_M;
+    let nk32 = k / 32;
+    assert_eq!(qw.len(), m * k, "MXFP8 qw length mismatch");
+    assert_eq!(sc.len(), m * nk32, "MXFP8 sc length mismatch");
+    let mut we = vec![0u8; ntm * nk32 * 512];
+    let mut st = vec![0u8; ntm * nk32 * 16];
+    let we_ptr = crate::host_pool::SendMutPtr(we.as_mut_ptr());
+    let st_ptr = crate::host_pool::SendMutPtr(st.as_mut_ptr());
+    let work = |mt0: usize, mt1: usize| {
+        for mt in mt0..mt1 {
+            let r_base = mt * 16;
+            for kb in 0..nk32 {
+                let pan = mt * nk32 + kb;
+                let k0 = kb * 32;
+                let dst_w = unsafe { we_ptr.slice_mut(pan * 512, 512) };
+                let dst_s = unsafe { st_ptr.slice_mut(pan * 16, 16) };
+                for r in 0..16 {
+                    dst_s[r] = sc[(r_base + r) * nk32 + kb];
+                }
+                for g in 0..8 {
+                    let row_lo = &qw[(r_base + g) * k + k0..][..32];
+                    let row_hi = &qw[(r_base + g + 8) * k + k0..][..32];
+                    for t in 0..4 {
+                        let lane = g * 4 + t;
+                        let o = lane * 16;
+                        let c = t * 4;
+                        dst_w[o..o + 4].copy_from_slice(&row_lo[c..c + 4]);
+                        dst_w[o + 4..o + 8].copy_from_slice(&row_hi[c..c + 4]);
+                        dst_w[o + 8..o + 12].copy_from_slice(&row_lo[16 + c..20 + c]);
+                        dst_w[o + 12..o + 16].copy_from_slice(&row_hi[16 + c..20 + c]);
+                    }
+                }
+            }
+        }
+    };
+    if ntm * nk32 >= 256 {
+        crate::host_pool::parallel_for_all_cores(ntm, 1, 0, work);
+    } else {
+        work(0, ntm);
+    }
+    (we, st)
+}
+
+/// Concatenate row-major OCP MXFP8 tensors (`qw [m, k]` + `sc [m, k/32]`) along M before k32 repack.
+pub fn fuse_mx8(parts: &[(&[u8], &[u8], usize)], k: usize) -> (Vec<u8>, Vec<u8>) {
+    assert!(k % 32 == 0, "MXFP8 fuse needs K % 32 == 0 (got {k})");
+    let nk32 = k / 32;
+    let total_m: usize = parts.iter().map(|p| p.2).sum();
+    let mut qw = Vec::with_capacity(total_m * k);
+    let mut sc = Vec::with_capacity(total_m * nk32);
+    for &(pq, ps, m) in parts {
+        assert!(m % MMA_M == 0, "fused MXFP8 segment M={m} must be a multiple of {MMA_M}");
+        assert_eq!(pq.len(), m * k, "fused MXFP8 codes size mismatch");
+        assert_eq!(ps.len(), m * nk32, "fused MXFP8 scales size mismatch");
+        qw.extend_from_slice(pq);
+        sc.extend_from_slice(ps);
+    }
+    (qw, sc)
+}
+
+/// Extract a 16-aligned row subset of a row-major OCP MXFP8 matrix.
+pub fn subset_rows_mx8(qw: &[u8], sc: &[u8], k: usize, rows: &[usize]) -> (Vec<u8>, Vec<u8>) {
+    assert!(k % 32 == 0 && rows.len() % MMA_M == 0);
+    let nk32 = k / 32;
+    let mut out_q = Vec::with_capacity(rows.len() * k);
+    let mut out_s = Vec::with_capacity(rows.len() * nk32);
+    for &r in rows {
+        out_q.extend_from_slice(&qw[r * k..][..k]);
+        out_s.extend_from_slice(&sc[r * nk32..][..nk32]);
+    }
+    (out_q, out_s)
+}
+
+#[cfg(test)]
+mod mx8_tests {
+    use super::*;
+
+    #[test]
+    fn repack_mx8_k32_exact_panel_and_scale_layout() {
+        let (m, k) = (32, 64);
+        let nk32 = k / 32;
+        let mut qw = vec![0u8; m * k];
+        let mut sc = vec![0u8; m * nk32];
+        for r in 0..m {
+            for c in 0..k {
+                qw[r * k + c] = ((r * 7 + c * 3 + 11) & 0xFF) as u8;
+            }
+            for kb in 0..nk32 {
+                sc[r * nk32 + kb] = (100 + r + kb * 3) as u8;
+            }
+        }
+        let (we, st) = repack_mx8_k32(&qw, &sc, m, k);
+        assert_eq!(we.len(), m * k);
+        assert_eq!(st.len(), m * nk32);
+        // Verify every panel byte against the SM120/SM121 k32 A-frag + D2bFetchMx8 mapping.
+        for mt in 0..(m / 16) {
+            for kb in 0..nk32 {
+                let pan = mt * nk32 + kb;
+                for sub in 0..16 {
+                    assert_eq!(st[pan * 16 + sub], sc[(mt * 16 + sub) * nk32 + kb]);
+                    let row_g = sub & 7;
+                    let hi_row = sub >> 3;
+                    for col32 in 0..32 {
+                        let hi_col = col32 >> 4;
+                        let t = (col32 & 15) >> 2;
+                        let b = col32 & 3;
+                        let panel_lane = row_g * 4 + t;
+                        let word_idx = (hi_col << 1) | hi_row;
+                        let got = we[pan * 512 + panel_lane * 16 + word_idx * 4 + b];
+                        let want = qw[(mt * 16 + sub) * k + kb * 32 + col32];
+                        assert_eq!(got, want, "mismatch at mt={mt} kb={kb} sub={sub} col32={col32}");
+                    }
+                }
+            }
+        }
+    }
 }
 

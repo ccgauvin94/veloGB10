@@ -175,41 +175,36 @@ pub fn quantize_nvfp4(w: &[bf16], m: usize, k: usize) -> Nvfp4Tensor {
     let mut scales = vec![0u8; m * nblk];
 
     // Rows are independent. 27B has ~14e9 weights to encode, so this is parallelized across rows;
-    // single-threaded it takes minutes per model.
-    let nthreads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).max(1);
-    let rows_per = m.div_ceil(nthreads).max(1);
-    std::thread::scope(|sc| {
-        let qparts = qweight.chunks_mut(rows_per * (k / 2));
-        let sparts = scales.chunks_mut(rows_per * nblk);
-        for (t, (qp, sp)) in qparts.zip(sparts).enumerate() {
-            sc.spawn(move || {
-                let r0 = t * rows_per;
-                let nrows = qp.len() / (k / 2);
-                for r in 0..nrows {
-                    let row = r0 + r;
-                    for b in 0..nblk {
-                        let blk = &w[row * k + b * BLOCK..][..BLOCK];
-                        let bmax = blk.iter().fold(0.0f32, |a, x| a.max(x.to_f32().abs()));
-                        // s_block = e4m3(amax(block) / 6 / s_tensor)
-                        let s_raw = if bmax > 0.0 { bmax / E2M1_MAX / s_tensor } else { 0.0 };
-                        let s_code = f32_to_e4m3(s_raw);
-                        sp[r * nblk + b] = s_code;
+    // Dynamic big.LITTLE work-stealing across all online cores (eliminates A725 straggler tail;
+    // every output row is independent and byte-identical to sequential quantization).
+    let q_ptr = crate::host_pool::SendMutPtr(qweight.as_mut_ptr());
+    let s_ptr = crate::host_pool::SendMutPtr(scales.as_mut_ptr());
+    let row_chunk = (m / 128).clamp(8, 64);
+    crate::host_pool::parallel_for_all_cores(m, row_chunk, 0, |r0, r1| {
+        for row in r0..r1 {
+            let qp = unsafe { q_ptr.slice_mut(row * (k / 2), k / 2) };
+            let sp = unsafe { s_ptr.slice_mut(row * nblk, nblk) };
+            for b in 0..nblk {
+                let blk = &w[row * k + b * BLOCK..][..BLOCK];
+                let bmax = blk.iter().fold(0.0f32, |a, x| a.max(x.to_f32().abs()));
+                // s_block = e4m3(amax(block) / 6 / s_tensor)
+                let s_raw = if bmax > 0.0 { bmax / E2M1_MAX / s_tensor } else { 0.0 };
+                let s_code = f32_to_e4m3(s_raw);
+                sp[b] = s_code;
 
-                        let s = e4m3_to_f32(s_code) * s_tensor;
-                        let inv = if s > 0.0 { 1.0 / s } else { 0.0 };
-                        for i in 0..BLOCK {
-                            let q = f32_to_e2m1(blk[i].to_f32() * inv);
-                            let idx = r * k + b * BLOCK + i;   // index WITHIN this row-chunk
-                            let byte = idx / 2;
-                            if idx % 2 == 0 {
-                                qp[byte] = (qp[byte] & 0xF0) | q;      // low nibble = even index
-                            } else {
-                                qp[byte] = (qp[byte] & 0x0F) | (q << 4);
-                            }
-                        }
+                let s = e4m3_to_f32(s_code) * s_tensor;
+                let inv = if s > 0.0 { 1.0 / s } else { 0.0 };
+                for i in 0..BLOCK {
+                    let q = f32_to_e2m1(blk[i].to_f32() * inv);
+                    let idx = b * BLOCK + i;
+                    let byte = idx / 2;
+                    if idx % 2 == 0 {
+                        qp[byte] = (qp[byte] & 0xF0) | q; // low nibble = even index
+                    } else {
+                        qp[byte] = (qp[byte] & 0x0F) | (q << 4);
                     }
                 }
-            });
+            }
         }
     });
     Nvfp4Tensor { qweight, scales, global_scale, m, k }
@@ -414,35 +409,26 @@ pub fn quantize_fp8_block16(w: &[bf16], m: usize, k: usize) -> Fp8BlockTensor {
     let nblk = k / BLOCK;
     let mut qweight = vec![0u8; m * k];
     let mut scales = vec![0u8; m * nblk];
-    let nthreads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).max(1);
-    let rows_per = m.div_ceil(nthreads).max(1);
-    std::thread::scope(|sc| {
-        let qparts = qweight.chunks_mut(rows_per * k);
-        let sparts = scales.chunks_mut(rows_per * nblk);
-        for (t, (qp, sp)) in qparts.zip(sparts).enumerate() {
-            sc.spawn(move || {
-                let r0 = t * rows_per;
-                let nrows = qp.len() / k;
-                for r in 0..nrows {
-                    let row = r0 + r;
-                    for b in 0..nblk {
-                        let blk = &w[row * k + b * BLOCK..][..BLOCK];
-                        let bmax = blk.iter().fold(0.0f32, |a, x| a.max(x.to_f32().abs()));
-                        // s_block = e4m3(amax(block) / 448 / s_tensor) — mirrors the nvfp4 recipe
-                        // with the payload max (448) in E2M1_MAX's role.
-                        let s_raw = if bmax > 0.0 { bmax / E4M3_MAX / s_tensor } else { 0.0 };
-                        let s_code = f32_to_e4m3(s_raw);
-                        sp[r * nblk + b] = s_code;
+    let q_ptr = crate::host_pool::SendMutPtr(qweight.as_mut_ptr());
+    let s_ptr = crate::host_pool::SendMutPtr(scales.as_mut_ptr());
+    let row_chunk = (m / 128).clamp(8, 64);
+    crate::host_pool::parallel_for_all_cores(m, row_chunk, 0, |r0, r1| {
+        for row in r0..r1 {
+            let qp = unsafe { q_ptr.slice_mut(row * k, k) };
+            let sp = unsafe { s_ptr.slice_mut(row * nblk, nblk) };
+            for b in 0..nblk {
+                let blk = &w[row * k + b * BLOCK..][..BLOCK];
+                let bmax = blk.iter().fold(0.0f32, |a, x| a.max(x.to_f32().abs()));
+                let s_raw = if bmax > 0.0 { bmax / E4M3_MAX / s_tensor } else { 0.0 };
+                let s_code = f32_to_e4m3(s_raw);
+                sp[b] = s_code;
 
-                        let s = e4m3_to_f32(s_code) * s_tensor;
-                        let inv = if s > 0.0 { 1.0 / s } else { 0.0 };
-                        for i in 0..BLOCK {
-                            // local row r within this thread's chunk (mirrors quantize_nvfp4)
-                            qp[r * k + b * BLOCK + i] = f32_to_e4m3(blk[i].to_f32() * inv);
-                        }
-                    }
+                let s = e4m3_to_f32(s_code) * s_tensor;
+                let inv = if s > 0.0 { 1.0 / s } else { 0.0 };
+                for i in 0..BLOCK {
+                    qp[b * BLOCK + i] = f32_to_e4m3(blk[i].to_f32() * inv);
                 }
-            });
+            }
         }
     });
     Fp8BlockTensor { qweight, scales, global_scale, m, k }
@@ -530,28 +516,159 @@ pub fn quantize_fp8(w: &[bf16], m: usize, k: usize) -> Fp8Tensor {
     assert_eq!(w.len(), m * k, "shape mismatch");
     let mut qweight = vec![0u8; m * k];
     let mut row_scale = vec![0.0f32; m];
+    let q_ptr = crate::host_pool::SendMutPtr(qweight.as_mut_ptr());
+    let s_ptr = crate::host_pool::SendMutPtr(row_scale.as_mut_ptr());
+    let row_chunk = (m / 128).clamp(8, 64);
+    crate::host_pool::parallel_for_all_cores(m, row_chunk, 0, |r0, r1| {
+        for row_idx in r0..r1 {
+            let row = &w[row_idx * k..][..k];
+            let amax = row.iter().fold(0.0f32, |a, x| a.max(x.to_f32().abs()));
+            let s = if amax > 0.0 { amax / E4M3_MAX } else { 1.0 };
+            unsafe { s_ptr.write_at(row_idx, s); }
+            let inv = 1.0 / s;
+            let qp = unsafe { q_ptr.slice_mut(row_idx * k, k) };
+            for i in 0..k {
+                qp[i] = f32_to_e4m3(row[i].to_f32() * inv);
+            }
+        }
+    });
+    Fp8Tensor { qweight, row_scale, m, k }
+}
+
+/// Block-128×128 FP8-E4M3 quantization (`w ≈ code * blk_scale[(r/128)*nb_k + (c/128)]`).
+/// Requires `m % 128 == 0 && k % 128 == 0`. Returns `(qweight, blk_scale, nb_k)`.
+pub fn quantize_fp8_blk128(w: &[bf16], m: usize, k: usize) -> (Vec<u8>, Vec<f32>, usize) {
+    assert_eq!(w.len(), m * k, "shape mismatch");
+    assert!(m % 128 == 0 && k % 128 == 0, "quantize_fp8_blk128 needs m,k % 128 == 0, got {m}x{k}");
+    let nb_m = m / 128;
+    let nb_k = k / 128;
+    let mut qweight = vec![0u8; m * k];
+    let mut blk_scale = vec![0.0f32; nb_m * nb_k];
     let nthreads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).max(1);
-    let rows_per = m.div_ceil(nthreads).max(1);
+    let bands_per = nb_m.div_ceil(nthreads).max(1);
     std::thread::scope(|sc| {
-        for (t, (qp, sp)) in qweight.chunks_mut(rows_per * k)
-            .zip(row_scale.chunks_mut(rows_per)).enumerate()
+        for (t, (qp, sp)) in qweight.chunks_mut(bands_per * 128 * k)
+            .zip(blk_scale.chunks_mut(bands_per * nb_k)).enumerate()
         {
             sc.spawn(move || {
-                let r0 = t * rows_per;
-                for r in 0..(qp.len() / k) {
-                    let row = &w[(r0 + r) * k..][..k];
-                    let amax = row.iter().fold(0.0f32, |a, x| a.max(x.to_f32().abs()));
-                    let s = if amax > 0.0 { amax / E4M3_MAX } else { 1.0 };
-                    sp[r] = s;
-                    let inv = 1.0 / s;
-                    for i in 0..k {
-                        qp[r * k + i] = f32_to_e4m3(row[i].to_f32() * inv);
+                let bm0 = t * bands_per;
+                let nb_here = sp.len() / nb_k;
+                for bm_l in 0..nb_here {
+                    let r0 = (bm0 + bm_l) * 128;
+                    for bk in 0..nb_k {
+                        let c0 = bk * 128;
+                        let mut amax = 0.0f32;
+                        for dr in 0..128 {
+                            let row = &w[(r0 + dr) * k + c0..][..128];
+                            for &x in row {
+                                amax = amax.max(x.to_f32().abs());
+                            }
+                        }
+                        let s = if amax > 0.0 { amax / E4M3_MAX } else { 1.0 };
+                        sp[bm_l * nb_k + bk] = s;
+                        let inv = 1.0 / s;
+                        for dr in 0..128 {
+                            let row = &w[(r0 + dr) * k + c0..][..128];
+                            let dst = &mut qp[(bm_l * 128 + dr) * k + c0..][..128];
+                            for i in 0..128 {
+                                dst[i] = f32_to_e4m3(row[i].to_f32() * inv);
+                            }
+                        }
                     }
                 }
             });
         }
     });
-    Fp8Tensor { qweight, row_scale, m, k }
+    (qweight, blk_scale, nb_k)
+}
+
+/// Tag bit in `nb_k` identifying group-128 per-row symmetric INT8 (`W::Int8Grp`, scales `[M, K/128]` f32).
+pub const I8G_NBK_TAG: usize = 1usize << 30;
+
+/// Group-128 per-row symmetric INT8 quantization (`w ≈ ((u8 as i32 - 128) as f32) * grp_scale[r * ng + (c/128)]`).
+/// Requires `m % 16 == 0 && k % 128 == 0`. Returns `(qweight_u8_biased, grp_scale_f32, I8G_NBK_TAG | ng)`.
+pub fn quantize_int8_g128(w: &[bf16], m: usize, k: usize) -> (Vec<u8>, Vec<f32>, usize) {
+    assert_eq!(w.len(), m * k, "shape mismatch");
+    assert!(m % 16 == 0 && k % 128 == 0, "quantize_int8_g128 needs m%16==0 && k%128==0, got {m}x{k}");
+    let ng = k / 128;
+    let mut qweight = vec![128u8; m * k];
+    let mut grp_scale = vec![0.0f32; m * ng];
+    let nthreads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).max(1);
+    let rows_per = m.div_ceil(nthreads).max(1);
+    std::thread::scope(|sc| {
+        for (t, (qp, sp)) in qweight.chunks_mut(rows_per * k)
+            .zip(grp_scale.chunks_mut(rows_per * ng)).enumerate()
+        {
+            sc.spawn(move || {
+                let r0 = t * rows_per;
+                let nr = qp.len() / k;
+                for r in 0..nr {
+                    let row = &w[(r0 + r) * k..][..k];
+                    let qrow = &mut qp[r * k..][..k];
+                    let srow = &mut sp[r * ng..][..ng];
+                    for g in 0..ng {
+                        let c0 = g * 128;
+                        let blk = &row[c0..c0 + 128];
+                        let amax = blk.iter().fold(0.0f32, |a, x| a.max(x.to_f32().abs()));
+                        let s = if amax > 0.0 { amax / 127.0f32 } else { 1.0f32 };
+                        srow[g] = s;
+                        let inv = if amax > 0.0 { 127.0f32 / amax } else { 0.0f32 };
+                        let dst = &mut qrow[c0..c0 + 128];
+                        for i in 0..128 {
+                            let q = (blk[i].to_f32() * inv).round().clamp(-127.0, 127.0) as i32;
+                            dst[i] = (q + 128) as u8;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (qweight, grp_scale, I8G_NBK_TAG | ng)
+}
+
+/// OCP MXFP8 quantization (`w ≈ e4m3(q) * 2^(ue8m0 - 127)`, group size 32 along K).
+/// Requires `m % 16 == 0 && k % 32 == 0`. Returns row-major `(codes [M, K], scales [M, K/32])`.
+pub fn quantize_mxfp8_bf16(w: &[bf16], m: usize, k: usize) -> (Vec<u8>, Vec<u8>) {
+    assert_eq!(w.len(), m * k, "shape mismatch");
+    assert!(m % 16 == 0 && k % 32 == 0, "quantize_mxfp8_bf16 needs m%16==0 && k%32==0, got {m}x{k}");
+    let nk32 = k / 32;
+    let mut codes = vec![0u8; m * k];
+    let mut scales = vec![127u8; m * nk32];
+    let nthreads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).max(1);
+    let rows_per = m.div_ceil(nthreads).max(1);
+    std::thread::scope(|sc| {
+        for (t, (qp, sp)) in codes.chunks_mut(rows_per * k)
+            .zip(scales.chunks_mut(rows_per * nk32)).enumerate()
+        {
+            sc.spawn(move || {
+                let r0 = t * rows_per;
+                let nr = qp.len() / k;
+                for r in 0..nr {
+                    let row = &w[(r0 + r) * k..][..k];
+                    let qrow = &mut qp[r * k..][..k];
+                    let srow = &mut sp[r * nk32..][..nk32];
+                    for g in 0..nk32 {
+                        let c0 = g * 32;
+                        let blk = &row[c0..c0 + 32];
+                        let amax = blk.iter().fold(0.0f32, |a, x| a.max(x.to_f32().abs()));
+                        let (exp_u, inv) = if amax > 0.0 {
+                            let bits = (amax * (1.0f32 / 448.0f32)).max(1.0e-30f32).to_bits();
+                            let eu = ((bits.wrapping_add(0x007F_FFFF)) >> 23).clamp(1, 254);
+                            (eu as u8, f32::from_bits((254u32 - eu) << 23))
+                        } else {
+                            (127u8, 1.0f32)
+                        };
+                        srow[g] = exp_u;
+                        let dst = &mut qrow[c0..c0 + 32];
+                        for i in 0..32 {
+                            dst[i] = f32_to_e4m3(blk[i].to_f32() * inv);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (codes, scales)
 }
 
 pub fn dequantize_fp8(q: &Fp8Tensor) -> Vec<bf16> {
@@ -560,6 +677,44 @@ pub fn dequantize_fp8(q: &Fp8Tensor) -> Vec<bf16> {
         let s = q.row_scale[r];
         for i in 0..q.k {
             out[r * q.k + i] = bf16::from_f32(e4m3_to_f32(q.qweight[r * q.k + i]) * s);
+        }
+    }
+    out
+}
+
+/// Group size along K for 2-bit ternary weights (`0=-1, 1=0, 2=+1`).
+pub const Q2_SCALE_GROUP: usize = 256;
+
+/// One row-major ternary Q2 tensor: `[M, K/4]` packed 2-bit codes (`0=-1, 1=0, 2=+1`,
+/// 4 per byte LSB-first) + `[M, K/256]` bf16 scales stored as raw LE bytes `[M * (K/256) * 2]`.
+pub struct Q2Tensor {
+    pub codes: Vec<u8>,
+    pub scales_bf16: Vec<u8>,
+    pub m: usize,
+    pub k: usize,
+}
+
+/// Dequantize row-major Q2 ternary codes and bf16 group-256 scales back to bf16 `[M, K]`.
+pub fn dequantize_q2_ternary(codes: &[u8], scales_bf16: &[u8], m: usize, k: usize) -> Vec<bf16> {
+    assert!(k % Q2_SCALE_GROUP == 0, "Q2 ternary requires K % {} == 0 (got {k})", Q2_SCALE_GROUP);
+    let ngroups = k / Q2_SCALE_GROUP;
+    assert_eq!(codes.len(), m * (k / 4), "Q2 codes length mismatch");
+    assert_eq!(scales_bf16.len(), m * ngroups * 2, "Q2 scales length mismatch");
+    let mut out = vec![bf16::ZERO; m * k];
+    for r in 0..m {
+        let c_row = &codes[r * (k / 4)..][..k / 4];
+        let s_row = &scales_bf16[r * ngroups * 2..][..ngroups * 2];
+        let o_row = &mut out[r * k..][..k];
+        for g in 0..ngroups {
+            let s = bf16::from_le_bytes([s_row[g * 2], s_row[g * 2 + 1]]).to_f32();
+            let base = g * Q2_SCALE_GROUP;
+            for cb in 0..(Q2_SCALE_GROUP / 4) {
+                let byte = c_row[base / 4 + cb];
+                for sub in 0..4 {
+                    let q = ((byte >> (sub * 2)) & 3) as i32 - 1;
+                    o_row[base + cb * 4 + sub] = bf16::from_f32((q as f32) * s);
+                }
+            }
         }
     }
     out

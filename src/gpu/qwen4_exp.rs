@@ -7,6 +7,44 @@ use super::*;
 // qwen4_exp (Qwen3.8-Flash-Next): hyper-connections + PLE — the GpuModel side of the kernels at the
 // end of kernels/gpu_batch.cu. Everything here is family-gated by `cfg.is_q4()` at the call sites.
 // =====================================================================================================
+/// A device-resident qwen4 PLE table read by `GpuModel::preload_ple_table` while the trunk loaded.
+pub(super) struct PlePreload {
+    meta: crate::ple::PleTableMeta,
+    buf: cudarc::driver::CudaSlice<u8>,
+    /// Seconds the background read took; reported at attach time so the boot log keeps its order.
+    secs: f32,
+}
+
+/// RAII join guard for the background PLE preload thread so any early error during trunk load
+/// cleanly joins the CUDA thread instead of detaching it.
+pub(super) struct PlePreloadGuard(Option<std::thread::JoinHandle<anyhow::Result<PlePreload>>>);
+
+impl PlePreloadGuard {
+    pub(super) fn join(mut self) -> anyhow::Result<PlePreload> {
+        self.0
+            .take()
+            .expect("PlePreloadGuard already joined")
+            .join()
+            .map_err(|_| anyhow::anyhow!("qwen4_exp: PLE preload thread panicked"))?
+    }
+}
+
+impl Drop for PlePreloadGuard {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Resolved placement for the qwen4_exp PLE n-gram table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PleOffloadMode {
+    Device,
+    Ram,
+    Ssd,
+}
+
 impl GpuModel {
     /// `--ple-offload ssd` (env [ple-offload]=ssd): keep the n-gram table on disk and `pread` the
     /// rows each forward needs. Costs one host round-trip per forward (graphs off); saves ~11–31 GB.
@@ -14,15 +52,21 @@ impl GpuModel {
         crate::opts::var(crate::opt!("ple-offload")).map(|v| v.eq_ignore_ascii_case("ssd")).unwrap_or(false)
     }
 
+    /// `--ple-offload ram`: keep the n-gram table in Host DDR5 RAM (zero-copy CUDA-graph `DEVICEMAP`
+    /// on discrete RTX with automatic pageable Host-RAM fallback; saves 11–31 GB VRAM with zero disk I/O).
+    pub fn ple_offload_ram() -> bool {
+        crate::opts::var(crate::opt!("ple-offload")).map(|v| v.eq_ignore_ascii_case("ram")).unwrap_or(false)
+    }
+
     /// `--bf16-pack auto|bf12|raw`: lossless `bf12` (`16b -> 12b`, exact `-25%` VRAM, `0-ULP`
-    /// bit-identical to BF16) packing for stock BF16 weights and BF16 PLE.
-    /// Default (`auto`): enabled on `qwen4_exp` so Stock Gold BF16 fits 100% GPU-resident with
-    /// full CUDA graphs on a single 128 GiB GB10 (~85 GB vs ~114 GB raw BF16).
-    pub fn bf12_pack_enabled(cfg: &Config) -> bool {
+    /// bit-identical to BF16) packing for stock BF16 weights, VeloQ1 Gold BF16/QDA fallbacks, and BF16 PLE.
+    /// Default (`auto`): enabled on `qwen4_exp` AND all `VeloQ1` packs (`brand == "VeloQ1"`) so
+    /// Gold BF16 `lm_head` and QDA-protected fallbacks save 25% VRAM and +33% BW with 0-ULP exactness.
+    pub fn bf12_pack_enabled(cfg: &Config, is_veloq1: bool) -> bool {
         match crate::opts::var(crate::opt!("bf16-pack")).ok().as_deref() {
             Some("bf12") => true,
             Some("raw") => false,
-            _ => cfg.is_q4(),
+            _ => cfg.is_q4() || is_veloq1,
         }
     }
 
@@ -37,13 +81,192 @@ impl GpuModel {
         if self.cfg.gdn_gate_sigmoid { "rmsnorm_gated_sig_b" } else { "rmsnorm_gated_b" }
     }
 
-    /// CUDA-graph decode is impossible when the PLE table is on SSD (the gather is a host round-trip
-    /// inside the forward). Everything else captures as before.
+    /// CUDA-graph decode is impossible when the PLE table requires a host round-trip inside the
+    /// forward (SSD or unpinned pageable Host RAM). Device-resident AND pinned `DEVICEMAP` Host-RAM
+    /// PLE tables execute 100% on GPU and capture CUDA graphs natively!
     pub fn decode_graphs_supported(&self) -> bool {
-        !self.layers.iter().any(|l| matches!(
-            l.ple.as_ref().map(|p| &p.table),
-            Some(PleTable::Ssd(_)) | Some(PleTable::Bf16Ssd(_)) | Some(PleTable::Fp8Ssd { .. })
-        ))
+        !self.layers.iter().any(|l| match l.ple.as_ref().map(|p| &p.table) {
+            Some(PleTable::Ssd(_)) | Some(PleTable::Bf16Ssd(_)) | Some(PleTable::Fp8Ssd { .. }) => true,
+            Some(PleTable::HostRam(b)) | Some(PleTable::Bf16HostRam(b)) | Some(PleTable::Fp8HostRam { buf: b, .. }) => {
+                !b.is_pinned_devicemap()
+            }
+            _ => false,
+        })
+    }
+
+    /// Read the NVFP4 n-gram table straight into a device buffer using `--load-workers` parallel
+    /// slice readers with bounded 16 MiB rolling host buffers (128 MiB total at 8 workers) and
+    /// per-chunk page-cache eviction so UMA memory never spikes during concurrent trunk loading.
+    fn read_ple_device(dev: &Arc<CudaDevice>, meta: &crate::ple::PleTableMeta) -> anyhow::Result<cudarc::driver::CudaSlice<u8>> {
+        use std::os::unix::fs::FileExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let total = meta.total_rows * meta.record_bytes;
+        // Every byte of `[0..total)` is overwritten below before returning, so skip zeroing 11+ GB.
+        let buf = unsafe { dev.alloc::<u8>(total)? };
+        let workers = crate::opts::var(crate::opt!("load-workers")).ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|n| n.clamp(1, 16))
+            .unwrap_or(8);
+        let base = *buf.device_ptr();
+        let chunk = (total / workers).max(1);
+        let abort = AtomicBool::new(false);
+        let mut first_err: Option<anyhow::Error> = None;
+        std::thread::scope(|s| {
+            let mut hs = Vec::new();
+            for w in 0..workers {
+                let lo = w * chunk;
+                if lo >= total { break; }
+                let hi = if w + 1 == workers { total } else { (lo + chunk).min(total) };
+                let path = meta.file.clone();
+                let dev = dev.clone();
+                let abort = &abort;
+                hs.push(s.spawn(move || -> anyhow::Result<()> {
+                    // CUDA contexts are per-thread: bind this reader's thread to the device before
+                    // its H2D copy (cudarc's `bind_to_thread`).
+                    dev.bind_to_thread()?;
+                    let f = std::fs::File::open(&path)?;
+                    // 16 MiB rolling host buffer per worker (128 MiB at 8 workers, not 8 GiB).
+                    let mut hb = vec![0u8; (hi - lo).min(16 << 20)];
+                    let mut off = lo;
+                    while off < hi {
+                        if abort.load(Ordering::Relaxed) {
+                            return Ok(());
+                        }
+                        let n = (hi - off).min(hb.len());
+                        if let Err(e) = f.read_exact_at(&mut hb[..n], off as u64) {
+                            abort.store(true, Ordering::Relaxed);
+                            return Err(e.into());
+                        }
+                        let copy_res = unsafe {
+                            cudarc::driver::result::memcpy_htod_sync(base + off as u64, &hb[..n])
+                        };
+                        // Evict page cache per chunk so UMA hosts do not accumulate 11+ GB of
+                        // stale file cache while trunk shards are loading concurrently.
+                        crate::cluster::evict_file_cache(&f, off as i64, n as i64);
+                        if let Err(e) = copy_res {
+                            abort.store(true, Ordering::Relaxed);
+                            return Err(e.into());
+                        }
+                        off += n;
+                    }
+                    Ok(())
+                }));
+            }
+            for h in hs {
+                match h.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => { first_err.get_or_insert(e); }
+                    Err(_) => {
+                        abort.store(true, Ordering::Relaxed);
+                        first_err.get_or_insert(anyhow::anyhow!("PLE reader thread panicked"));
+                    }
+                }
+            }
+        });
+        if let Some(e) = first_err { return Err(e); }
+        if let Ok(f) = std::fs::File::open(&meta.file) { crate::cluster::evict_file_cache(&f, 0, 0); }
+        Ok(buf)
+    }
+
+    /// Parallel read + row-interleave of ModelOpt sharded NVFP4 PLE (`shard_{0..N-1}.{weight,weight_scale}`)
+    /// directly into a contiguous device-resident `[total_rows * rec_bytes]` buffer.
+    fn read_ple_nvfp4_sharded_device(
+        dev: &Arc<CudaDevice>,
+        meta: &crate::ple::PleNvfp4ShardedMeta,
+    ) -> anyhow::Result<cudarc::driver::CudaSlice<u8>> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let total = meta.total_rows * meta.record_bytes;
+        let buf = dev.alloc_zeros::<u8>(total)?;
+        let base = *buf.device_ptr() as u64;
+        let dim = meta.dim;
+        let rb = meta.record_bytes;
+        let mut tasks: Vec<(usize, usize, &crate::ple::PleNvfp4ShardLoc)> = Vec::with_capacity(meta.shards.len());
+        let mut off = 0usize;
+        for sh in &meta.shards {
+            let nbytes = sh.rows * rb;
+            tasks.push((off, nbytes, sh));
+            off += nbytes;
+        }
+        let workers = crate::opts::var(crate::opt!("load-workers"))
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|n| n.clamp(1, 16))
+            .unwrap_or(8)
+            .min(tasks.len().max(1));
+        let next = AtomicUsize::new(0);
+        let abort = AtomicBool::new(false);
+        let mut first_err: Option<anyhow::Error> = None;
+        std::thread::scope(|s| {
+            let mut hs = Vec::new();
+            for _ in 0..workers {
+                let dev_c = dev.clone();
+                let tasks = &tasks;
+                let next = &next;
+                let abort = &abort;
+                hs.push(s.spawn(move || -> anyhow::Result<()> {
+                    dev_c.bind_to_thread()?;
+                    let mut hb: Vec<u8> = Vec::new();
+                    loop {
+                        if abort.load(Ordering::Relaxed) { return Ok(()); }
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= tasks.len() { break; }
+                        let (dst_off, nbytes, sh) = tasks[i];
+                        if hb.len() != nbytes { hb.resize(nbytes, 0); }
+                        if let Err(e) = crate::ple::PleNvfp4ShardedMeta::interleave_shard_into(sh, dim, rb, &mut hb) {
+                            abort.store(true, Ordering::Relaxed);
+                            return Err(e);
+                        }
+                        let copy_res = unsafe {
+                            cudarc::driver::result::memcpy_htod_sync(base + dst_off as u64, &hb)
+                        };
+                        if let Err(e) = copy_res {
+                            abort.store(true, Ordering::Relaxed);
+                            return Err(e.into());
+                        }
+                    }
+                    Ok(())
+                }));
+            }
+            for h in hs {
+                match h.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => { first_err.get_or_insert(e); }
+                    Err(_) => {
+                        abort.store(true, Ordering::Relaxed);
+                        first_err.get_or_insert(anyhow::anyhow!("PLE sharded NVFP4 reader thread panicked"));
+                    }
+                }
+            }
+        });
+        if let Some(e) = first_err { return Err(e); }
+        Ok(buf)
+    }
+
+    /// Start the device-resident qwen4 PLE table read on a background thread while the trunk loads.
+    /// Validates `meta.total_rows == expected_total_rows` before allocating device memory, and
+    /// returns an RAII `PlePreloadGuard` that joins cleanly on early error paths.
+    pub(super) fn preload_ple_table(
+        dev: &Arc<CudaDevice>,
+        model_dir: &std::path::Path,
+        expected_total_rows: usize,
+    ) -> Option<PlePreloadGuard> {
+        if !model_dir.join("ple_ngram_nvfp4.json").is_file() || Self::ple_offload_ssd() || Self::ple_offload_ram() {
+            return None;
+        }
+        let dev = dev.clone();
+        let dir = model_dir.to_path_buf();
+        std::thread::Builder::new().name("ple-preload".into()).spawn(move || {
+            dev.bind_to_thread()?;
+            let meta = crate::ple::PleTableMeta::load(&dir)?;
+            anyhow::ensure!(
+                meta.total_rows == expected_total_rows,
+                "PLE table has {} rows, config.json implies {} (vocab base / heads mismatch)",
+                meta.total_rows, expected_total_rows
+            );
+            let t = std::time::Instant::now();
+            let buf = Self::read_ple_device(&dev, &meta)?;
+            Ok(PlePreload { meta, buf, secs: t.elapsed().as_secs_f32() })
+        }).ok().map(|h| PlePreloadGuard(Some(h)))
     }
 
     /// Attach the PLE n-gram table to an assembled PLE layer: NVFP4 records (`ple_ngram_nvfp4.json`,
@@ -54,13 +277,20 @@ impl GpuModel {
         ple: &mut GpuPle,
         model_dir: &std::path::Path,
         ple_layer: usize,
-        use_ssd: bool,
+        offload: PleOffloadMode,
         use_bf12: bool,
+        pre: Option<PlePreload>,
     ) -> anyhow::Result<()> {
         let t0 = std::time::Instant::now();
         let heads = ple.hash.ngram_heads();
+        let try_pin = !crate::memwatch::is_integrated_uma();
         if model_dir.join("ple_ngram_nvfp4.json").is_file() {
-            let meta = crate::ple::PleTableMeta::load(model_dir)?;
+            // A boot with sufficient UMA headroom starts this read on a background thread while
+            // the trunk loads (`preload_ple_table`); otherwise it runs here in parallel.
+            let (meta, pre) = match pre {
+                Some(p) => (p.meta, Some((p.buf, p.secs))),
+                None => (crate::ple::PleTableMeta::load(model_dir)?, None),
+            };
             anyhow::ensure!(meta.total_rows == ple.hash.total_rows,
                 "PLE table has {} rows, config.json implies {} (vocab base / heads mismatch)", meta.total_rows, ple.hash.total_rows);
             ple.gs = dev.htod_sync_copy(&meta.shard_global_scales)?;
@@ -68,32 +298,76 @@ impl GpuModel {
             ple.dim = meta.dim;
             ple.rec_bytes = meta.record_bytes;
             ple.stage = dev.alloc_zeros::<u8>(ple.stage_rows * heads * meta.record_bytes)?;
-            if use_ssd {
-                let ssd = crate::ple::PleSsd::open(meta)?;
-                println!("PLE n-gram table: SSD-resident NVFP4 ({}, {} rows, dim={}, {} B/row, {:.2} GB on disk) — rows are read per forward",
-                         ssd.backing_path.display(), ssd.meta.total_rows, ssd.meta.dim, ssd.meta.record_bytes,
-                         (ssd.meta.total_rows * ssd.meta.record_bytes) as f64 / 1e9);
-                ple.table = PleTable::Ssd(ssd);
-            } else {
-                use std::io::Read;
-                let total = meta.total_rows * meta.record_bytes;
-                let buf = dev.alloc_zeros::<u8>(total)?;
-                let mut f = std::fs::File::open(&meta.file)?;
-                let mut chunk = vec![0u8; 1 << 30];
-                let mut off = 0usize;
-                while off < total {
-                    let n = (total - off).min(chunk.len());
-                    f.read_exact(&mut chunk[..n])?;
-                    unsafe {
-                        cudarc::driver::result::memcpy_htod_sync(*buf.device_ptr() + off as u64, &chunk[..n])?;
-                    }
-                    off += n;
+            let total = meta.total_rows * meta.record_bytes;
+            match offload {
+                PleOffloadMode::Ssd => {
+                    let ssd = crate::ple::PleSsd::open(meta)?;
+                    crate::reprintln!("PLE n-gram table: SSD-resident NVFP4 ({}, {} rows, dim={}, {} B/row, {:.2} GB on disk) — rows are read per forward",
+                             ssd.backing_path.display(), ssd.meta.total_rows, ssd.meta.dim, ssd.meta.record_bytes,
+                             (ssd.meta.total_rows * ssd.meta.record_bytes) as f64 / 1e9);
+                    ple.table = PleTable::Ssd(ssd);
                 }
-                crate::cluster::evict_file_cache(&f, 0, 0);
-                dev.synchronize()?;
-                println!("PLE n-gram table: device-resident NVFP4 ({:.2} GB, {} rows, dim={}, {} B/row) in {:.1}s",
-                         total as f64 / 1e9, meta.total_rows, meta.dim, meta.record_bytes, t0.elapsed().as_secs_f32());
-                ple.table = PleTable::Device(buf);
+                PleOffloadMode::Ram => {
+                    let ram = crate::ple::PleHostBuf::load_nvfp4(Some(dev.as_ref()), &meta, try_pin)?;
+                    let mode_s = if ram.is_pinned_devicemap() {
+                        "zero-copy DEVICEMAP, full CUDA graphs, 0 B VRAM"
+                    } else {
+                        "pageable Host RAM, zero disk I/O, 0 B VRAM"
+                    };
+                    crate::reprintln!(
+                        "PLE n-gram table: Host-RAM NVFP4 ({:.2} GB, {} rows, dim={}, {} B/row, {}) in {:.1}s",
+                        total as f64 / 1e9, meta.total_rows, meta.dim, meta.record_bytes, mode_s, t0.elapsed().as_secs_f32()
+                    );
+                    ple.table = PleTable::HostRam(ram);
+                }
+                PleOffloadMode::Device => {
+                    let (buf, secs, how) = match pre {
+                        Some((b, s)) => (b, s, " (background read, overlapped with the trunk load)"),
+                        None => (Self::read_ple_device(dev, &meta)?, t0.elapsed().as_secs_f32(), ""),
+                    };
+                    dev.synchronize()?;
+                    crate::reprintln!("PLE n-gram table: device-resident NVFP4 ({:.2} GB, {} rows, dim={}, {} B/row) in {:.1}s{how}",
+                             total as f64 / 1e9, meta.total_rows, meta.dim, meta.record_bytes, secs);
+                    ple.table = PleTable::Device(buf);
+                }
+            }
+            return Ok(());
+        }
+
+        // Second check: ModelOpt sharded NVFP4 PLE (`shard_{0..127}.{weight,weight_scale}` + `weight_scale_2`).
+        if let Some(meta) = crate::ple::PleNvfp4ShardedMeta::discover(model_dir, ple_layer)? {
+            anyhow::ensure!(meta.total_rows == ple.hash.total_rows,
+                "PLE table has {} rows, config.json implies {} (vocab base / heads mismatch)", meta.total_rows, ple.hash.total_rows);
+            ple.gs = dev.htod_sync_copy(&meta.shard_global_scales)?;
+            ple.rows_per_shard = meta.rows_per_shard;
+            ple.dim = meta.dim;
+            ple.rec_bytes = meta.record_bytes;
+            ple.stage = dev.alloc_zeros::<u8>(ple.stage_rows * heads * meta.record_bytes)?;
+            let total = meta.total_rows * meta.record_bytes;
+            match offload {
+                PleOffloadMode::Device => {
+                    let buf = Self::read_ple_nvfp4_sharded_device(dev, &meta)?;
+                    dev.synchronize()?;
+                    crate::reprintln!(
+                        "PLE n-gram table: device-resident ModelOpt NVFP4 ({:.2} GB, {} rows, dim={}, {} B/row, {} shards) in {:.1}s",
+                        total as f64 / 1e9, meta.total_rows, meta.dim, meta.record_bytes, meta.shards.len(), t0.elapsed().as_secs_f32()
+                    );
+                    ple.table = PleTable::Device(buf);
+                }
+                PleOffloadMode::Ram | PleOffloadMode::Ssd => {
+                    let pin = offload == PleOffloadMode::Ram && try_pin;
+                    let ram = crate::ple::PleHostBuf::load_nvfp4_sharded(Some(dev.as_ref()), &meta, pin)?;
+                    let mode_s = if ram.is_pinned_devicemap() {
+                        "zero-copy DEVICEMAP, full CUDA graphs, 0 B VRAM"
+                    } else {
+                        "pageable Host RAM, zero disk I/O, 0 B VRAM"
+                    };
+                    crate::reprintln!(
+                        "PLE n-gram table: Host-RAM ModelOpt NVFP4 ({:.2} GB, {} rows, dim={}, {} B/row, {}) in {:.1}s",
+                        total as f64 / 1e9, meta.total_rows, meta.dim, meta.record_bytes, mode_s, t0.elapsed().as_secs_f32()
+                    );
+                    ple.table = PleTable::HostRam(ram);
+                }
             }
             return Ok(());
         }
@@ -112,22 +386,43 @@ impl GpuModel {
         ple.dim = meta.dim;
         ple.rec_bytes = meta.record_bytes;
         ple.stage = dev.alloc_zeros::<u8>(4)?; // unused on BF16/FP8 direct-to-emb path
-        if use_ssd {
+        if offload == PleOffloadMode::Ssd {
             let ssd = crate::ple::PleBf16Ssd::open(meta)?;
             let loc = match ssd.staged_path() {
                 Some(p) => format!("local NVMe cache {}", p.display()),
                 None => format!("{} shards", ssd.meta.shards.len()),
             };
             if is_fp8 {
-                println!("PLE n-gram table: SSD-resident FP8 ({loc}, {} rows, dim={}, scale={:.6}, {:.2} GB on disk) — rows are read per forward",
+                crate::reprintln!("PLE n-gram table: SSD-resident FP8 ({loc}, {} rows, dim={}, scale={:.6}, {:.2} GB on disk) — rows are read per forward",
                          ssd.meta.total_rows, ssd.meta.dim, fp8_scale,
                          (ssd.meta.total_rows * ssd.meta.record_bytes) as f64 / 1e9);
                 ple.table = PleTable::Fp8Ssd { ssd, scale: fp8_scale };
             } else {
-                println!("PLE n-gram table: SSD-resident raw BF16 ({loc}, {} rows, dim={}, {:.2} GB on disk) — rows are read per forward",
+                crate::reprintln!("PLE n-gram table: SSD-resident raw BF16 ({loc}, {} rows, dim={}, {:.2} GB on disk) — rows are read per forward",
                          ssd.meta.total_rows, ssd.meta.dim,
                          (ssd.meta.total_rows * ssd.meta.record_bytes) as f64 / 1e9);
                 ple.table = PleTable::Bf16Ssd(ssd);
+            }
+        } else if offload == PleOffloadMode::Ram {
+            let total = meta.total_rows * meta.record_bytes;
+            let ram = crate::ple::PleHostBuf::load_bf16_or_fp8(Some(dev.as_ref()), &meta, try_pin)?;
+            let mode_s = if ram.is_pinned_devicemap() {
+                "zero-copy DEVICEMAP, full CUDA graphs, 0 B VRAM"
+            } else {
+                "pageable Host RAM, zero disk I/O, 0 B VRAM"
+            };
+            if is_fp8 {
+                crate::reprintln!(
+                    "PLE n-gram table: Host-RAM FP8 ({:.2} GB, {} rows, dim={}, scale={:.6}, {}) in {:.1}s",
+                    total as f64 / 1e9, meta.total_rows, meta.dim, fp8_scale, mode_s, t0.elapsed().as_secs_f32()
+                );
+                ple.table = PleTable::Fp8HostRam { buf: ram, scale: fp8_scale };
+            } else {
+                crate::reprintln!(
+                    "PLE n-gram table: Host-RAM raw BF16 ({:.2} GB, {} rows, dim={}, {}) in {:.1}s",
+                    total as f64 / 1e9, meta.total_rows, meta.dim, mode_s, t0.elapsed().as_secs_f32()
+                );
+                ple.table = PleTable::Bf16HostRam(ram);
             }
         } else if !is_fp8 && use_bf12 && meta.dim % 2 == 0 && meta.dim <= 1024 {
             use std::os::unix::fs::FileExt;
@@ -347,7 +642,7 @@ impl GpuModel {
     }
 
     /// Copy a slot's PLE state + ring (snapshot / rollback), on the compute stream.
-    pub(super) fn ple_copy_slot(&self, state: &BatchGpuState, src: usize, dst: usize) {
+    pub fn ple_copy_slot(&self, state: &BatchGpuState, src: usize, dst: usize) {
         self.ple_copy_slot_idx(state, src, dst, 0, 0);
     }
     /// Same, with the destination slot read on device from `dst_ids[idx]` when `dst_ids != 0`.
@@ -387,20 +682,22 @@ impl GpuModel {
                                 hc: &GpuHc, batch: usize, y_base: u64) {
         let cfg = &self.cfg;
         let h = cfg.hidden_size; let hcn = cfg.hc_count; let rw = cfg.resid_width(); let lr = cfg.hc_lowrank;
-        const HC_L2_TILE: usize = 768;
+        let hc_l2_tile: usize = if device_sm_count() > 96 { 1536 } else { 768 };
         let (hc_blk, hc_sm) = if h % 8 == 0 { (256u32, 0u32) } else { (1024u32, 4096u32) };
+        // Fused `hc_inj_norm_winj_b` uses grid=(batch,1,1): saturates SMs on prefill (`batch > MAX_VERIFY`),
+        // whereas at decode/verify (`batch <= MAX_VERIFY`) 4-CTA parallel `hc_inj_norm_b + hc_winj_b` is ~2x faster.
         let use_fused_norm_winj = batch > MAX_VERIFY && h <= 2048 && h % 8 == 0 && hcn == 4;
-        if batch > HC_L2_TILE {
-            // Phase P2 / P5: L2-resident 768-token tiling (`hn` 12 MB + `bq_hn` 6 MB + weights 4 MB < 24 MB L2):
+        if batch > hc_l2_tile {
+            // Phase P2 / P5 / 1C: L2-resident tiling (768 tok on 24 MB GB10 L2; 4096 tok on 96 MB+ RTX L2):
             //   - Fast path (`hc_pre_fused_mx8_tile`): 3 kernels total, ZERO `fp8_quant_pack_mx8_b` launches,
-            //     ZERO `hn` DRAM re-read for quant, ZERO `dd` BF16 round-trip, 96 CTAs = 2.0 waves on 48 SMs!
-            let hn = pool.get_bf16(rw * HC_L2_TILE);
+            //     ZERO `hn` DRAM re-read for quant, ZERO `dd` BF16 round-trip.
+            let hn = pool.get_bf16(rw * hc_l2_tile);
             let mut dd_opt: Option<B> = None;
             let mut uu_opt: Option<B> = None;
             let winj_ptr = hc.inject.as_ref().map(d).unwrap_or(0);
             let mut t0 = 0usize;
             while t0 < batch {
-                let ns = (batch - t0).min(HC_L2_TILE);
+                let ns = (batch - t0).min(hc_l2_tile);
                 let r_ptr = resid_ptr + (t0 * rw * 2) as u64;
                 let o_ptr = out_base + (t0 * h * 2) as u64;
                 let i_ptr = if inj_base != 0 { inj_base + (t0 * hcn * 4) as u64 } else { 0 };
@@ -409,7 +706,7 @@ impl GpuModel {
                     t0 += ns;
                     continue;
                 }
-                let dd = dd_opt.get_or_insert_with(|| pool.get_bf16(lr * HC_L2_TILE));
+                let dd = dd_opt.get_or_insert_with(|| pool.get_bf16(lr * hc_l2_tile));
                 let did_winj = if use_fused_norm_winj {
                     blaunch!(self, "hc_inj_norm_winj_b", (ns as u32, 1, 1), (256, 1, 1), 0,
                         (d(&hn), r_ptr, y_ptr, i_ptr, d(&hc.norm), winj_ptr, h as i32, hcn as i32, ns as i32, fbits(cfg.rms_eps)));
@@ -429,7 +726,7 @@ impl GpuModel {
                     blaunch!(self, "silu_div_b", grid(lr * ns), (256,1,1), 0, (d(dd), hcn as f32, (lr * ns) as i32));
                 }
                 if !self.gemm_fp8_hc_up_mix_prefill(&hc.up, dd, d(&hn), o_ptr, lr, h, hcn, ns) {
-                    let uu = uu_opt.get_or_insert_with(|| pool.get_bf16(rw * HC_L2_TILE));
+                    let uu = uu_opt.get_or_insert_with(|| pool.get_bf16(rw * hc_l2_tile));
                     self.gemm_act(&hc.up, dd, uu, lr, rw, ns);
                     if rw % 8 == 0 {
                         blaunch!(self, "hc_mix_b", (ns as u32,1,1), (hc_blk,1,1), hc_sm,
@@ -450,13 +747,13 @@ impl GpuModel {
                 }
                 t0 += ns;
             }
-            pool.release_bf16(hn, rw * HC_L2_TILE);
-            if let Some(dd) = dd_opt { pool.release_bf16(dd, lr * HC_L2_TILE); }
-            if let Some(uu) = uu_opt { pool.release_bf16(uu, rw * HC_L2_TILE); }
+            pool.release_bf16(hn, rw * hc_l2_tile);
+            if let Some(dd) = dd_opt { pool.release_bf16(dd, lr * hc_l2_tile); }
+            if let Some(uu) = uu_opt { pool.release_bf16(uu, rw * hc_l2_tile); }
             return;
         }
         let hn = pool.get_bf16(rw * batch);
-        if batch >= 64
+        if batch > MAX_VERIFY
             && self.hc_pre_fused_mx8_tile(pool, hc, d(&hn), resid_ptr, y_base, inj_base, out_base, h, hcn, lr, batch)
         {
             pool.release_bf16(hn, rw * batch);
@@ -481,29 +778,115 @@ impl GpuModel {
         if batch <= MAX_VERIFY && h % 16 == 0 && lr % 16 == 0 && rw % 16 == 0
             && !self.is_rotated(&hc.down) && !self.is_rotated(&hc.up)
         {
-            if let (
-                W::Fp8 { data: dw, row_scale: ds, k32: dk32, .. },
-                W::Fp8 { data: uw, row_scale: us, k32: uk32, .. },
-            ) = (&hc.down, &hc.up) {
-                // SK = 6 on M=256 (16 tiles) -> 96 blocks = exact 2.0 waves on 48 SMs (zero wave tail!).
-                let sk = if (rw / if *dk32 { 32 } else { 16 }) >= 6 { 6usize } else { 1usize };
-                let dd_part = pool.get(sk * batch * lr);
-                let kd_name = if *dk32 { "hc_down_sk_fp8_k32_b" } else { "hc_down_sk_fp8_b" };
-                blaunch!(self, kd_name, ((lr / 16) as u32, sk as u32, 1), (256,1,1), 0,
-                    (d(&dd_part), *dw.device_ptr() as u64, d(&hn), lr as i32, rw as i32, batch as i32, sk as i32));
-                // 8-warp `hc_up_mix_fp8_b`: MMA_SMEM = 2048 floats = 8192 B + dd_sh[batch * lr] bf16.
-                let smem = (2048 * 4 + batch * lr * 2) as u32;
-                let ku_name = if *uk32 { "hc_up_mix_fp8_k32_b" } else { "hc_up_mix_fp8_b" };
-                blaunch!(self, ku_name, ((h / 16) as u32, 1, 1), (256,1,1), smem,
-                    (out_base, *uw.device_ptr() as u64, d(us), d(&hn), d(&dd_part), d(ds),
-                     h as i32, hcn as i32, lr as i32, batch as i32, sk as i32));
-                if inj_base != 0 && winj_ptr != 0 {
-                    blaunch!(self, "hc_winj_b", ((batch * hcn) as u32, 1, 1), (256,1,1), 0,
-                        (inj_base, d(&hn), winj_ptr, rw as i32, hcn as i32, batch as i32));
+            if batch <= 16 {
+                if let (
+                    W::Fp8 { data: dw, row_scale: ds, k32: dk32, .. },
+                    W::Fp8 { data: uw, row_scale: us, k32: uk32, .. },
+                ) = (&hc.down, &hc.up) {
+                    // On 48-SM GB10: SK = 6 on M=256 (16 tiles) -> 96 blocks = 2.0 waves (zero tail).
+                    // On high-SM discrete Blackwell GPUs (84..188 SMs): scale SK up to 32 (512 blocks =
+                    // 3.0 waves on 170 SMs, 1 k32-block per warp!). Pure function of `(rw, lr, sms)` ->
+                    // 0.0000000 batch-invariant across all N=1..16.
+                    let sk = hc_down_fp8_sk(lr, rw, *dk32);
+                    let dd_part = pool.get(sk * batch * lr);
+                    let kd_name = if *dk32 { "hc_down_sk_fp8_k32_b" } else { "hc_down_sk_fp8_b" };
+                    blaunch!(self, kd_name, ((lr / 16) as u32, sk as u32, 1), (256,1,1), 0,
+                        (d(&dd_part), *dw.device_ptr() as u64, d(&hn), lr as i32, rw as i32, batch as i32, sk as i32));
+                    // 8-warp `hc_up_mix_fp8_b`: MMA_SMEM = 2048 floats = 8192 B + dd_sh[batch * lr] bf16.
+                    let smem = (2048 * 4 + batch * lr * 2) as u32;
+                    let ku_name = if *uk32 { "hc_up_mix_fp8_k32_b" } else { "hc_up_mix_fp8_b" };
+                    blaunch!(self, ku_name, ((h / 16) as u32, 1, 1), (256,1,1), smem,
+                        (out_base, *uw.device_ptr() as u64, d(us), d(&hn), d(&dd_part), d(ds),
+                         h as i32, hcn as i32, lr as i32, batch as i32, sk as i32));
+                    if !did_winj_small && inj_base != 0 && winj_ptr != 0 {
+                        blaunch!(self, "hc_winj_b", ((batch * hcn) as u32, 1, 1), (256,1,1), 0,
+                            (inj_base, d(&hn), winj_ptr, rw as i32, hcn as i32, batch as i32));
+                    }
+                    pool.release(dd_part, sk * batch * lr);
+                    pool.release_bf16(hn, rw * batch);
+                    return;
                 }
-                pool.release(dd_part, sk * batch * lr);
-                pool.release_bf16(hn, rw * batch);
-                return;
+            }
+            if batch <= 16 {
+                if let (
+                    W::Int8Grp { data: dw, grp_scale: ds, k32: true, .. },
+                    W::Int8Grp { data: uw, grp_scale: us, k32: true, .. },
+                ) = (&hc.down, &hc.up) {
+                    let sk = hc_down_i8g128_sk(lr, rw);
+                    let dd_part = pool.get(sk * batch * lr);
+                    blaunch!(self, "hc_down_sk_i8g128_k32_b", ((lr / 16) as u32, sk as u32, 1), (256, 1, 1), 0,
+                        (d(&dd_part), *dw.device_ptr() as u64, d(ds), d(&hn), lr as i32, rw as i32, batch as i32, sk as i32));
+                    let smem = (2048 * 4 + batch * lr * 2) as u32;
+                    blaunch!(self, "hc_up_mix_i8g128_k32_b", ((h / 16) as u32, 1, 1), (256, 1, 1), smem,
+                        (out_base, *uw.device_ptr() as u64, d(us), d(&hn), d(&dd_part),
+                         h as i32, hcn as i32, lr as i32, batch as i32, sk as i32));
+                    if !did_winj_small && inj_base != 0 && winj_ptr != 0 {
+                        blaunch!(self, "hc_winj_b", ((batch * hcn) as u32, 1, 1), (256, 1, 1), 0,
+                            (inj_base, d(&hn), winj_ptr, rw as i32, hcn as i32, batch as i32));
+                    }
+                    pool.release(dd_part, sk * batch * lr);
+                    pool.release_bf16(hn, rw * batch);
+                    return;
+                }
+            }
+            if batch <= 16 {
+                if let (
+                    W::Mx8 { data: dw, blk_scale: ds, .. },
+                    W::Mx8 { data: uw, blk_scale: us, .. },
+                ) = (&hc.down, &hc.up) {
+                    let sk = hc_down_i8g128_sk(lr, rw);
+                    let dd_part = pool.get(sk * batch * lr);
+                    blaunch!(self, "hc_down_sk_mx8_k32_b", ((lr / 16) as u32, sk as u32, 1), (256, 1, 1), 0,
+                        (d(&dd_part), *dw.device_ptr() as u64, *ds.device_ptr() as u64, d(&hn),
+                         lr as i32, rw as i32, batch as i32, sk as i32));
+                    let smem = (2048 * 4 + batch * lr * 2) as u32;
+                    blaunch!(self, "hc_up_mix_mx8_k32_b", ((h / 16) as u32, 1, 1), (256, 1, 1), smem,
+                        (out_base, *uw.device_ptr() as u64, *us.device_ptr() as u64, d(&hn), d(&dd_part),
+                         h as i32, hcn as i32, lr as i32, batch as i32, sk as i32));
+                    if !did_winj_small && inj_base != 0 && winj_ptr != 0 {
+                        blaunch!(self, "hc_winj_b", ((batch * hcn) as u32, 1, 1), (256, 1, 1), 0,
+                            (inj_base, d(&hn), winj_ptr, rw as i32, hcn as i32, batch as i32));
+                    }
+                    pool.release(dd_part, sk * batch * lr);
+                    pool.release_bf16(hn, rw * batch);
+                    return;
+                }
+            }
+            // 2A: Fused `bf12` HC down-splitK + silu/4 + 4-stream parallel up + sigmoid-mix (4 -> 2 launches,
+            // zero `dd`/`uu` DRAM traffic, 0.0000000 batch-invariant across N=1..=16; for N>16 fall through to
+            // single-weight-read `gemm_bf12_n32/n64_b` instead of re-reading 480 MB of HC weights 2x-4x!).
+            if batch <= 16 && hcn == 4 && lr % 32 == 0 && rw % 32 == 0 && !crate::numerics::numerics_bitwise() {
+                if let (
+                    W::Bf12 { buf: db, esc_off: deo, esc_kv: dek, e_base: deb, m: dm, k: dk, ntiles: dnt },
+                    W::Bf12 { buf: ub, esc_off: ueo, esc_kv: uek, e_base: ueb, m: um, k: uk, ntiles: unt },
+                ) = (&hc.down, &hc.up) {
+                    if *dm == lr && *dk == rw && *dnt == lr / 16 && *um == rw && *uk == lr && *unt == rw / 16 {
+                        let ns_dn = gemm_bf12_nsplit(*dnt, rw).min(16).max(1);
+                        if (*dnt) * ns_dn * 256 <= self.splitk_partials.len() {
+                            let p_dn = d(&self.splitk_partials);
+                            for c0 in (0..batch).step_by(16) {
+                                let cb = 16usize.min(batch - c0);
+                                let hn_c = d(&hn) + (c0 * rw * 2) as u64;
+                                let out_c = out_base + (c0 * h * 2) as u64;
+                                blaunch!(self, "gemm_bf12_splitk_b", (*dnt as u32, ns_dn as u32, 1), (128, 1, 1), 0,
+                                    (p_dn, *db.device_ptr() as u64, *deo.device_ptr() as u64,
+                                     *dek.device_ptr() as u64, *deb, hn_c,
+                                     rw as i32, cb as i32, *dnt as i32, ns_dn as i32));
+                                let smem = (cb * lr * 2) as u32;
+                                blaunch!(self, "hc_up_mix_bf12_b", ((h / 16) as u32, 1, 1), (256, 1, 1), smem,
+                                    (out_c, *ub.device_ptr() as u64, *ueo.device_ptr() as u64,
+                                     *uek.device_ptr() as u64, *ueb, hn_c, p_dn,
+                                     h as i32, lr as i32, cb as i32, ns_dn as i32));
+                            }
+                            if !did_winj_small && inj_base != 0 && winj_ptr != 0 {
+                                blaunch!(self, "hc_winj_b", ((batch * hcn) as u32, 1, 1), (256, 1, 1), 0,
+                                    (inj_base, d(&hn), winj_ptr, rw as i32, hcn as i32, batch as i32));
+                            }
+                            pool.release_bf16(hn, rw * batch);
+                            return;
+                        }
+                    }
+                }
             }
         }
         let mut dd = pool.get_bf16(lr * batch);
@@ -515,8 +898,14 @@ impl GpuModel {
             let mut uu = pool.get_bf16(rw * batch);
             self.gemm_act(&hc.up, &dd, &mut uu, lr, rw, batch);
             if rw % 8 == 0 {
-                blaunch!(self, "hc_mix_b", (batch as u32,1,1), (hc_blk,1,1), hc_sm,
-                    (out_base, 0u64, d(&hn), d(&uu), 0u64, h as i32, hcn as i32, batch as i32));
+                if h % 8 == 0 && (h >> 3) >= 128 && batch <= MAX_VERIFY {
+                    let gy = (h >> 3).div_ceil(64) as u32;
+                    blaunch!(self, "hc_mix_b", (batch as u32, gy, 1), (64, 1, 1), 0,
+                        (out_base, 0u64, d(&hn), d(&uu), 0u64, h as i32, hcn as i32, batch as i32));
+                } else {
+                    blaunch!(self, "hc_mix_b", (batch as u32,1,1), (hc_blk,1,1), hc_sm,
+                        (out_base, 0u64, d(&hn), d(&uu), 0u64, h as i32, hcn as i32, batch as i32));
+                }
             } else {
                 let (inj_ptr, wp): (u64, u64) = if !did_winj_small && inj_base != 0 && winj_ptr != 0 {
                     (inj_base, winj_ptr)
@@ -565,6 +954,39 @@ impl GpuModel {
 
     /// `embed_batch` in the residual layout (see `embed_gather_resid`).
     pub fn embed_batch_resid(&self, tokens: &[u32]) -> B { self.embed_batch_resid_vision(tokens, None, 0) }
+
+    /// Pool-backed twin of [`Self::embed_batch_resid_vision`]: draws `tmp` and `hidden` through
+    /// `pool` so long-context prefill reuses pooled slabs and automatically drops idle pool buffers
+    /// before failing on tight-VRAM GPUs (e.g., 32 GB RTX 5090 at 128K-256K).
+    pub fn embed_batch_resid_vision_pooled(
+        &self,
+        pool: &mut Pool,
+        tokens: &[u32],
+        vision: Option<(&B, &[crate::vision_encoder::ImageSpan])>,
+        pos_start: usize,
+    ) -> B {
+        let h = self.cfg.hidden_size;
+        let b = tokens.len();
+        let toks_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+        let toks_dev = self.dev.htod_sync_copy(&toks_i32).expect("htod tokens");
+        if !self.cfg.is_q4() {
+            let r = pool.get_bf16(h * b);
+            self.embed_gather(d(&r), *toks_dev.device_ptr() as u64, h, b);
+            if let Some((ve, spans)) = vision { self.splice_vision(ve, spans, &r, pos_start, b); }
+            self.sync_stream(); // toks_dev (non-pool) drops at return
+            return r;
+        }
+        let rw = self.cfg.resid_width();
+        let tmp = pool.get_bf16(h * b);
+        self.embed_gather(d(&tmp), *toks_dev.device_ptr() as u64, h, b);
+        if let Some((ve, spans)) = vision { self.splice_vision(ve, spans, &tmp, pos_start, b); }
+        let hidden = pool.get_bf16(rw * b);
+        blaunch!(self, "hc_expand_b", grid(rw * b), (256,1,1), 0,
+            (d(&hidden), d(&tmp), h as i32, self.cfg.hc_count as i32, b as i32));
+        pool.release_bf16(tmp, h * b);
+        self.sync_stream();   // toks_dev (non-pool) drops at return
+        hidden
+    }
 
     /// `embed_batch_resid` with the V3 image-embed splice applied to the token embeddings BEFORE
     /// the hyper-connection expansion (the residual is `[hc*h, n]`; the spans are h-wide rows of
@@ -686,6 +1108,22 @@ impl GpuModel {
                     (d(&emb), d(&ple.stage), d(&ple.ids), d(&ple.gs),
                      ple.rows_per_shard as i32, heads as i32, n as i32, ple.dim as i32, ple.rec_bytes as i32));
             }
+            PleTable::HostRam(ram) => {
+                if let Some(dptr) = ram.dev_ptr() {
+                    blaunch!(self, "ple_gather_rows_b", grid(nrec * rec_u32), (256,1,1), 0,
+                        (d(&ple.stage), dptr, d(&ple.ids), nrec as i32, rec_u32 as i32));
+                } else {
+                    self.sync_stream();
+                    let mut ids = vec![0i64; nrec];
+                    unsafe { cudarc::driver::result::memcpy_dtoh_sync(&mut ids, *ple.ids.device_ptr()).expect("ple ram ids dtoh"); }
+                    let mut host = vec![0u8; nrec * ple.rec_bytes];
+                    ram.gather(&ids, &mut host).expect("PLE Host-RAM gather");
+                    unsafe { cudarc::driver::result::memcpy_htod_sync(*ple.stage.device_ptr(), &host).expect("ple ram stage htod"); }
+                }
+                blaunch!(self, "ple_dequant_rows_b", grid(nrec * nblk), (256,1,1), 0,
+                    (d(&emb), d(&ple.stage), d(&ple.ids), d(&ple.gs),
+                     ple.rows_per_shard as i32, heads as i32, n as i32, ple.dim as i32, ple.rec_bytes as i32));
+            }
             PleTable::Ssd(ssd) => {
                 self.sync_stream();
                 let mut ids = vec![0i64; nrec];
@@ -710,6 +1148,20 @@ impl GpuModel {
                     (d(&emb), d(buf), *esc_off.device_ptr() as u64, *esc_kv.device_ptr() as u64,
                      d(&ple.ids), *e_base, nrec as i32, ple.dim as i32, *bucket_rows as i32));
             }
+            PleTable::Bf16HostRam(ram) => {
+                if let Some(dptr) = ram.dev_ptr() {
+                    let bf16_u32 = ple.dim / 2;
+                    blaunch!(self, "ple_gather_rows_b", grid(nrec * bf16_u32), (256,1,1), 0,
+                        (d(&emb), dptr, d(&ple.ids), nrec as i32, bf16_u32 as i32));
+                } else {
+                    self.sync_stream();
+                    let mut ids = vec![0i64; nrec];
+                    unsafe { cudarc::driver::result::memcpy_dtoh_sync(&mut ids, *ple.ids.device_ptr()).expect("ple bf16 ram ids dtoh"); }
+                    let mut host = vec![0u8; nrec * ple.rec_bytes];
+                    ram.gather(&ids, &mut host).expect("PLE BF16 Host-RAM gather");
+                    unsafe { cudarc::driver::result::memcpy_htod_sync(*emb.device_ptr(), &host).expect("ple bf16 ram emb htod"); }
+                }
+            }
             PleTable::Bf16Ssd(ssd) => {
                 self.sync_stream();
                 let mut ids = vec![0i64; nrec];
@@ -721,6 +1173,21 @@ impl GpuModel {
             PleTable::Fp8Device { data, scale } => {
                 blaunch!(self, "ple_gather_fp8_b", grid(nrec * ple.dim), (256,1,1), 0,
                     (d(&emb), d(data), d(&ple.ids), fbits(*scale), nrec as i32, ple.dim as i32));
+            }
+            PleTable::Fp8HostRam { buf, scale } => {
+                if let Some(dptr) = buf.dev_ptr() {
+                    blaunch!(self, "ple_gather_fp8_b", grid(nrec * ple.dim), (256,1,1), 0,
+                        (d(&emb), dptr, d(&ple.ids), fbits(*scale), nrec as i32, ple.dim as i32));
+                } else {
+                    self.sync_stream();
+                    let mut ids = vec![0i64; nrec];
+                    unsafe { cudarc::driver::result::memcpy_dtoh_sync(&mut ids, *ple.ids.device_ptr()).expect("ple fp8 ram ids dtoh"); }
+                    let mut host = vec![0u8; nrec * ple.rec_bytes];
+                    buf.gather(&ids, &mut host).expect("PLE FP8 Host-RAM gather");
+                    let s = *scale;
+                    let bf: Vec<half::bf16> = host.iter().map(|&b| half::bf16::from_f32(crate::quant::e4m3_to_f32(b) * s)).collect();
+                    unsafe { cudarc::driver::result::memcpy_htod_sync(*emb.device_ptr(), &bf).expect("ple fp8 ram emb htod"); }
+                }
             }
             PleTable::Fp8Ssd { ssd, scale } => {
                 self.sync_stream();
@@ -862,12 +1329,11 @@ impl GpuModel {
     ///   one hyper-connected decoder layer (attention with the head's own KV, MoE)
     /// Returns the OUTPUT STREAMS [rw, batch] — the next draft step's input; `mtp_mix_for_head`
     /// turns them into the LM-head input.
-    pub(super) fn mtp_forward_q4(&self, pool: &mut Pool, hidden: &B, token_ptr: u64,
-                      pos_dev: &cudarc::driver::CudaSlice<i32>,
-                      mtp_kc_ptr: u64, mtp_vc_ptr: u64, max_pc: usize,
+    pub(super) fn mtp_forward_q4_slots(&self, pool: &mut Pool, hidden: &B, token_ptr: u64,
+                      pos_dev: &cudarc::driver::CudaSlice<i32>, slot_ids_ptr: u64,
+                      mtp_kc_ptr: u64, mtp_vc_ptr: u64, mtp_qsa_ptr: u64, max_pc: usize,
                       cos: &S, sin: &S, kv_stride: usize, batch: usize,
                       prefill_pos_start: Option<usize>) -> B {
-        let slot_ids_ptr = *self.mtp_sids.device_ptr() as u64;
         let cfg = &self.cfg;
         let h = cfg.hidden_size; let hcn = cfg.hc_count; let rw = cfg.resid_width();
         let mtp = self.mtp.as_ref().unwrap();
@@ -895,7 +1361,7 @@ impl GpuModel {
         let inj = pool.get(hcn * batch);
         let normed = pool.get_bf16(h * batch);
         self.hc_pre(pool, &normed, Some(&inj), d(&streams), &q.hc.0, batch);
-        let qsa = self.qsa_in_mtp(&mtp.fa, mtp_kc_ptr, kv_stride, *pos_dev.device_ptr() as u64);
+        let qsa = self.qsa_in_mtp_at(&mtp.fa, mtp_kc_ptr, mtp_qsa_ptr, kv_stride, *pos_dev.device_ptr() as u64);
         let ReduceOut::Full(mixer) = self.full_attn_batch(pool, &normed, &mtp.fa, pos_dev, max_pc, kv_stride,
                                          mtp_kc_ptr, mtp_vc_ptr, cos, sin, slot_ids_ptr, batch,
                                          prefill_pos_start, mtp.attn_sharded, KVCacheMode::Bf16, false, qsa) else {

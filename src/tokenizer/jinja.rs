@@ -8,7 +8,7 @@ use super::*;
 /// to the `chat_template` string inside `tokenizer_config.json`. Returns `None`
 /// (so the legacy template is used) only if neither exists or the template fails
 /// to compile.
-pub(super) fn load_chat_env(tokenizer_path: &str) -> Result<Option<(minijinja::Environment<'static>, (String, String, u64), bool, bool)>> {
+pub(super) fn load_chat_env(tokenizer_path: &str) -> Result<Option<(minijinja::Environment<'static>, (String, String, u64), bool, bool, bool)>> {
     let dir = match Path::new(tokenizer_path).parent() { Some(d) => d, None => return Ok(None) };
     // Issue #34: --chat-template <PATH> wins over everything; a named-but-broken file must
     // fail LOUDLY at boot (bail), never silently fall back to the pack's own template —
@@ -59,8 +59,14 @@ pub(super) fn load_chat_env(tokenizer_path: &str) -> Result<Option<(minijinja::E
     // Froggeric-class templates have a string-arguments branch. Valid JSON-object arguments are still parsed
     // into an object (issue #6); the flag only keeps the raw string for arguments that are not an object.
     let raw_tool_args = source.contains("arguments is string");
-    let qwen4_effort_vocab = source.contains("('xhigh', 'high', 'low', 'off')")
-        || source.contains("Supported efforts are xhigh, high, low and off");
+    let custom_override = override_path.is_some();
+    let qwen4_effort_vocab = !custom_override
+        && (source.contains("('xhigh', 'high', 'low', 'off')")
+            || source.contains("Supported efforts are xhigh, high, low and off"));
+    let naive_effort_vocab = !custom_override
+        && !qwen4_effort_vocab
+        && source.contains("reasoning_effort in ['low', 'high']")
+        && source.contains("Reasoning Effort:");
     // HF TRAINING TAGS (v0.7.10 prep): the Qwen3.6 family templates carry `{% generation %}` /
     // `{% endgeneration %}` statements (loss-mask spans for TRAINING only). minijinja has no such
     // statement, so the template fails to compile and the model silently falls back to the legacy
@@ -79,7 +85,7 @@ pub(super) fn load_chat_env(tokenizer_path: &str) -> Result<Option<(minijinja::E
                 crate::deprintln!("[tokenizer] loaded chat template from {} (sha256 {} {} bytes, raw_tool_args_history={})",
                           origin, &digest[..12], nbytes, raw_tool_args);
             }
-            Ok(Some((env, (origin, digest, nbytes), raw_tool_args, qwen4_effort_vocab)))
+            Ok(Some((env, (origin, digest, nbytes), raw_tool_args, qwen4_effort_vocab, naive_effort_vocab)))
         }
         Err(e) => {
             if let Some(op) = override_path.as_deref() {
@@ -139,6 +145,23 @@ fn sort_json_keys(v: serde_json::Value) -> serde_json::Value {
     }
 }
 
+pub(super) fn py_json_dumps(v: &serde_json::Value) -> String {
+    use serde::Serialize;
+    let mut buf: Vec<u8> = Vec::with_capacity(128);
+    let fmt = PyJsonFormatter {
+        item: ", ".to_string(),
+        key: ": ".to_string(),
+        ascii: false,
+    };
+    let mut ser = serde_json::Serializer::with_formatter(&mut buf, fmt);
+    if v.serialize(&mut ser).is_ok() {
+        if let Ok(s) = String::from_utf8(buf) {
+            return s;
+        }
+    }
+    v.to_string()
+}
+
 /// Serialize a minijinja value the way Python's `json.dumps(x, ensure_ascii=..., sort_keys=...,
 /// separators=...)` does. Defaults (no kwargs) are the HF `tojson` defaults: `ensure_ascii=False`,
 /// insertion order, `", "` / `": "`. Used by the `tojson` filter, the only JSON templates emit.
@@ -162,14 +185,20 @@ fn to_python_json(v: &minijinja::value::Value, sort_keys: bool, ascii: bool, sep
 /// Statement-level HF training tags `{% generation %}` / `{% endgeneration %}` (loss-mask spans; inert for
 /// inference) become `{% if true %}` / `{% endif %}`: the tag keeps its own whitespace controls (`-` / `+`
 /// on either side), so the surrounding whitespace is trimmed exactly as Jinja does for any block tag.
-/// Handles every spelling (`{%- generation -%}`, `{% generation %}`, ...).
-pub(super) fn strip_generation_tags(src: &str) -> String {
-    let mut out = String::with_capacity(src.len());
+/// Also parenthesizes Python Jinja2 unparenthesized ternary expressions inside call keyword arguments
+/// (e.g. `namespace(name=tcid if tcid else '')` -> `namespace(name=(tcid if tcid else ''))`), which minijinja
+/// otherwise rejects inside call arg parsing.
+pub(crate) fn strip_generation_tags(src: &str) -> String {
+    let mut out = String::with_capacity(src.len() + 32);
     let mut rest = src;
     while let Some(p) = rest.find("{%") {
-        out.push_str(&rest[..p]);
+        let before = &rest[..p];
+        out.push_str(&parenthesize_expr_tags(before));
         let tail = &rest[p..];
-        let Some(q) = tail.find("%}") else { out.push_str(tail); return out; };
+        let Some(q) = tail.find("%}") else {
+            out.push_str(&parenthesize_expr_tags(tail));
+            return out;
+        };
         let inner = &tail[2..q];
         let l = if inner.starts_with(['-', '+']) { &inner[..1] } else { "" };
         let r = if inner.ends_with(['-', '+']) && inner.len() > l.len() { &inner[inner.len() - 1..] } else { "" };
@@ -177,11 +206,191 @@ pub(super) fn strip_generation_tags(src: &str) -> String {
         match body {
             "generation" => out.push_str(&format!("{{%{l} if true {r}%}}")),
             "endgeneration" => out.push_str(&format!("{{%{l} endif {r}%}}")),
-            _ => out.push_str(&tail[..q + 2]),
+            _ => {
+                out.push_str("{%");
+                out.push_str(l);
+                let mid = &inner[l.len()..inner.len() - r.len()];
+                out.push_str(&parenthesize_kwarg_ternary(mid));
+                out.push_str(r);
+                out.push_str("%}");
+            }
         }
         rest = &tail[q + 2..];
     }
+    out.push_str(&parenthesize_expr_tags(rest));
+    out
+}
+
+fn parenthesize_expr_tags(src: &str) -> String {
+    if !src.contains("{{") {
+        return src.to_string();
+    }
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while let Some(p) = rest.find("{{") {
+        out.push_str(&rest[..p]);
+        let tail = &rest[p..];
+        let Some(q) = tail.find("}}") else { out.push_str(tail); return out; };
+        let inner = &tail[2..q];
+        let l = if inner.starts_with(['-', '+']) { &inner[..1] } else { "" };
+        let r = if inner.ends_with(['-', '+']) && inner.len() > l.len() { &inner[inner.len() - 1..] } else { "" };
+        let body = &inner[l.len()..inner.len() - r.len()];
+        out.push_str("{{");
+        out.push_str(l);
+        out.push_str(&parenthesize_kwarg_ternary(body));
+        out.push_str(r);
+        out.push_str("}}");
+        rest = &tail[q + 2..];
+    }
     out.push_str(rest);
+    out
+}
+
+fn is_ascii_ident(s: &[u8]) -> bool {
+    !s.is_empty()
+        && (s[0].is_ascii_alphabetic() || s[0] == b'_')
+        && s.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+fn parenthesize_kwarg_ternary(tag: &str) -> String {
+    let bytes = tag.as_bytes();
+    if !bytes.contains(&b'=') {
+        return tag.to_string();
+    }
+    #[derive(Clone, Copy)]
+    struct Frame {
+        delim: u8,
+        arg_start: usize,
+        eq_rhs: Option<usize>,
+        saw_if: bool,
+        saw_else: bool,
+    }
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut in_quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            in_quote = Some(b);
+            i += 1;
+            continue;
+        }
+        match b {
+            b'(' | b'[' | b'{' => {
+                stack.push(Frame { delim: b, arg_start: i + 1, eq_rhs: None, saw_if: false, saw_else: false });
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                let want = match b { b')' => b'(', b']' => b'[', _ => b'{' };
+                if let Some(top) = stack.last().copied() {
+                    if top.delim == want {
+                        if want == b'(' {
+                            if let (Some(rhs), true, true) = (top.eq_rhs, top.saw_if, top.saw_else) {
+                                spans.push((rhs, i));
+                            }
+                        }
+                        stack.pop();
+                    }
+                }
+                i += 1;
+            }
+            b',' => {
+                if let Some(top) = stack.last_mut() {
+                    if top.delim == b'(' {
+                        if let (Some(rhs), true, true) = (top.eq_rhs, top.saw_if, top.saw_else) {
+                            spans.push((rhs, i));
+                        }
+                        top.arg_start = i + 1;
+                        top.eq_rhs = None;
+                        top.saw_if = false;
+                        top.saw_else = false;
+                    }
+                }
+                i += 1;
+            }
+            b'=' => {
+                if let Some(top) = stack.last_mut() {
+                    if top.delim == b'(' && top.eq_rhs.is_none() && bytes.get(i + 1) != Some(&b'=') {
+                        let lhs = &bytes[top.arg_start..i];
+                        let trimmed = lhs.iter()
+                            .position(|c| !c.is_ascii_whitespace())
+                            .map(|s| {
+                                let e = lhs.iter().rposition(|c| !c.is_ascii_whitespace()).map_or(s, |r| r + 1);
+                                &lhs[s..e]
+                            })
+                            .unwrap_or(&[]);
+                        if is_ascii_ident(trimmed) {
+                            top.eq_rhs = Some(i + 1);
+                        }
+                    }
+                }
+                i += 1;
+            }
+            _ if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let preceded_by_dot = start > 0 && bytes[start - 1] == b'.';
+                if !preceded_by_dot {
+                    if let Some(top) = stack.last_mut() {
+                        if top.delim == b'(' && top.eq_rhs.is_some() {
+                            let tok = &bytes[start..i];
+                            if tok == b"if" {
+                                top.saw_if = true;
+                            } else if tok == b"else" && top.saw_if {
+                                top.saw_else = true;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    if spans.is_empty() {
+        return tag.to_string();
+    }
+    let mut opens = vec![0usize; bytes.len() + 1];
+    let mut closes = vec![0usize; bytes.len() + 1];
+    for &(s, e) in &spans {
+        opens[s] += 1;
+        closes[e] += 1;
+    }
+    let mut out = String::with_capacity(tag.len() + spans.len() * 2);
+    let mut prev = 0usize;
+    for pos in 0..=bytes.len() {
+        if closes[pos] > 0 || opens[pos] > 0 {
+            if pos > prev {
+                out.push_str(&tag[prev..pos]);
+            }
+            for _ in 0..closes[pos] {
+                out.push(')');
+            }
+            for _ in 0..opens[pos] {
+                out.push('(');
+            }
+            prev = pos;
+        }
+    }
+    if prev < tag.len() {
+        out.push_str(&tag[prev..]);
+    }
     out
 }
 

@@ -21,7 +21,9 @@ use crate::ergo::model::spec::{
     splitmix64_uniform, ErgoDraftBranchB, ErgoDraftProposal, ErgoDraftSampleCfg,
     ErgoSpecController, ErgoSpecStats,
 };
-use crate::ergo::tp::launch::{broadcast_tp_op, ErgoTpOp};
+use crate::ergo::tp::launch::{
+    apply_piggyback, apply_piggyback_batch, broadcast_tp_op, ErgoTpOp,
+};
 use anyhow::Result;
 use std::collections::{HashMap, VecDeque};
 use std::net::TcpStream;
@@ -40,12 +42,15 @@ pub struct ErgoSamplingParams {
     pub frequency_penalty: f32,
     pub presence_penalty: f32,
     pub max_tokens: usize,
+    pub min_tokens: usize,
+    pub ignore_eos: bool,
     pub seed: u64,
     pub stop_strings: Vec<String>,
     pub logprobs: bool,
     pub top_logprobs: usize,
     pub think_budget: Option<usize>,
-    pub loop_detect: bool,
+    pub loop_detect: Option<(usize, usize)>,
+    pub max_calls: Option<usize>,
 }
 
 impl Default for ErgoSamplingParams {
@@ -59,12 +64,18 @@ impl Default for ErgoSamplingParams {
             frequency_penalty: 0.0,
             presence_penalty: 0.0,
             max_tokens: 4096,
+            min_tokens: 0,
+            ignore_eos: false,
             seed: 42,
             stop_strings: Vec::new(),
             logprobs: false,
             top_logprobs: 0,
             think_budget: None,
-            loop_detect: true,
+            loop_detect: Some((
+                crate::loop_detect::DEFAULT_WINDOW,
+                crate::loop_detect::DEFAULT_MIN_REPS,
+            )),
+            max_calls: None,
         }
     }
 }
@@ -101,10 +112,11 @@ pub enum ErgoStreamEvent {
     Reasoning(String),
     Content(String),
     ToolCall(ErgoParsedToolCall),
-    Logprob(ErgoTokenLogprob),
+    Logprob(crate::request_opts::TokenLogprob),
     Done {
         finish_reason: &'static str,
         prompt_tokens: usize,
+        cached_tokens: usize,
         completion_tokens: usize,
     },
     Error(String),
@@ -116,6 +128,7 @@ pub struct ErgoGenRequest {
     pub starts_in_reasoning: bool,
     pub is_raw_completion: bool,
     pub sampling: ErgoSamplingParams,
+    pub schema: Option<Arc<crate::json_schema::SchemaMask>>,
     pub tx: mpsc::Sender<ErgoStreamEvent>,
     pub cancelled: Arc<AtomicBool>,
     pub arrived: Instant,
@@ -851,16 +864,21 @@ pub struct ErgoServeWorker {
 impl ErgoServeWorker {
     /// Spawn the dedicated pinned GPU worker thread running `ErgoGpuEngine` + `ErgoSpecController`
     /// + two-tier `ErgoPrefixCache`/`ErgoKvSnapshotStore` + `kelly_sched` + `thermal` + UMA governor
-    /// + lockstep peer broadcast.
+    /// + 1..=32 lane continuous-batching scheduler + lockstep peer broadcast.
     pub fn spawn(
-        mut engine: ErgoGpuEngine,
-        mut spec: ErgoSpecController,
-        mut peer_streams: Vec<TcpStream>,
+        engine: ErgoGpuEngine,
+        spec: ErgoSpecController,
+        peer_streams: Vec<TcpStream>,
         tok: Arc<ErgoTokenizer>,
         model_name: String,
         max_waiting: usize,
     ) -> Self {
         let max_seq_len = engine.opts.max_seq_len;
+        let max_lanes = engine.kv.max_lanes.clamp(1, crate::ergo::config::MAX_LANES);
+        crate::metrics::kv_pool_init(max_lanes, max_seq_len);
+        crate::metrics::kv_pool_add_bytes(0, engine.kv.total_bytes);
+        crate::metrics::kv_pool_add_bytes(1, 0);
+        crate::metrics::kv_pool_add_bytes(2, 0);
         let (tx, rx) = mpsc::sync_channel::<ErgoGenRequest>(max_waiting.max(16));
         let tok_w = tok.clone();
 
@@ -873,103 +891,11 @@ impl ErgoServeWorker {
         std::thread::Builder::new()
             .name("ergo-gpu-worker".into())
             .spawn(move || {
-                crate::cpu_affinity::pin_worker();
-                let mut prefix_cache = ErgoPrefixCache::new(64);
-                let mut snap_store = ErgoKvSnapshotStore::default();
-                let mut queue: VecDeque<ErgoGenRequest> = VecDeque::new();
-
-                struct AliveGuard;
-                impl Drop for AliveGuard {
-                    fn drop(&mut self) {
-                        m::set_worker_alive(false);
-                    }
+                if !crate::cpu_affinity::pin_tp1_launch_core(5) {
+                    crate::cpu_affinity::pin_worker();
                 }
-                let _guard = AliveGuard;
-
-                loop {
-                    if queue.is_empty() {
-                        match rx.recv_timeout(Duration::from_secs(2)) {
-                            Ok(req) => queue.push_back(req),
-                            Err(mpsc::RecvTimeoutError::Timeout) => {
-                                if !peer_streams.is_empty() {
-                                    if let Err(e) = broadcast_tp_op(&mut peer_streams, &ErgoTpOp::IdleNop) {
-                                        crate::reprintln!("[ergo] peer IdleNop failed: {e:#}");
-                                        break;
-                                    }
-                                    if let Err(e) = engine.xport.check("head idle nop") {
-                                        crate::reprintln!("[ergo] Velo-Fabric idle check failed: {e:#}");
-                                        break;
-                                    }
-                                    m::TP_IDLE_NOPS.fetch_add(1, Ordering::Relaxed);
-                                }
-                                continue;
-                            }
-                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        }
-                    }
-                    while let Ok(req) = rx.try_recv() {
-                        queue.push_back(req);
-                    }
-                    m::QUEUED_REQS.store(queue.len() as u64, Ordering::Relaxed);
-
-                    let policy = crate::kelly_sched::sched_policy();
-                    let now = Instant::now();
-                    let idx = crate::kelly_sched::pick_admission_idx(queue.len(), policy, now, |i| {
-                        let r = &queue[i];
-                        (r.prompt_ids.len() + r.sampling.max_tokens, r.arrived)
-                    })
-                    .unwrap_or(0);
-                    let Some(req) = queue.remove(idx) else {
-                        continue;
-                    };
-                    m::QUEUED_REQS.store(queue.len() as u64, Ordering::Relaxed);
-
-                    if req.cancelled.load(Ordering::Relaxed) {
-                        m::REQ_CANCELLED.fetch_add(1, Ordering::Relaxed);
-                        crate::rprintln!(
-                            "[ergo-req] END id={} cause=client_cancelled_queued pt={} waited={:.2}s",
-                            req.req_id,
-                            req.prompt_ids.len(),
-                            req.arrived.elapsed().as_secs_f64()
-                        );
-                        continue;
-                    }
-
-                    // UMA pressure governor trim before starting new sequence (lockstep PrefixClear!)
-                    if check_pressure() != UmaPressure::Ok {
-                        if !peer_streams.is_empty() {
-                            let _ = broadcast_tp_op(&mut peer_streams, &ErgoTpOp::PrefixClear);
-                        }
-                        snap_store.clear();
-                        let _ = trim(&mut engine.graphs, || prefix_cache.clear_all());
-                    }
-
-                    m::ACTIVE_LANES.store(1, Ordering::Relaxed);
-                    let res = run_single_request(
-                        &mut engine,
-                        &mut spec,
-                        &mut peer_streams,
-                        &mut prefix_cache,
-                        &mut snap_store,
-                        &tok_w,
-                        &req,
-                    );
-                    m::ACTIVE_LANES.store(0, Ordering::Relaxed);
-                    if let Err(e) = res {
-                        m::REQ_ERR.fetch_add(1, Ordering::Relaxed);
-                        crate::rprintln!(
-                            "[ergo-req] END id={} cause=engine_error pt={} elapsed={:.2}s err={:#}",
-                            req.req_id,
-                            req.prompt_ids.len(),
-                            req.arrived.elapsed().as_secs_f64(),
-                            e
-                        );
-                        let _ = req.tx.send(ErgoStreamEvent::Error(format!("{e:#}")));
-                    }
-                }
-                if !peer_streams.is_empty() {
-                    let _ = broadcast_tp_op(&mut peer_streams, &ErgoTpOp::Shutdown);
-                }
+                let mut ctx = ErgoSchedCtx::new(engine, spec, peer_streams, tok_w, max_lanes);
+                ctx.run_loop(rx);
             })
             .expect("spawn ergo-gpu-worker");
 
@@ -977,264 +903,1031 @@ impl ErgoServeWorker {
     }
 }
 
-fn apply_head_piggyback(
-    engine: &ErgoGpuEngine,
-    spec: &ErgoSpecController,
-    prev_commit_m: usize,
-    hist_lane: usize,
-    hist_bump: &[u32],
-) -> Result<()> {
-    if prev_commit_m > 0 {
-        if let Some(ref dspark) = spec.dspark {
-            dspark.commit_taps_async(
-                engine.k,
-                &engine.xport,
-                crate::ergo::gpu::dp(&engine.scratch.dspark_taps),
-                crate::ergo::gpu::dp(&engine.scratch.row_pos),
-                crate::ergo::gpu::dp(&engine.scratch.row_lane),
-                prev_commit_m,
-                engine.opts.dspark_overlap,
-            )?;
-        }
-    }
-    if !hist_bump.is_empty() {
-        engine.hist_bump_lane(hist_lane, hist_bump)?;
-    }
-    Ok(())
+struct ErgoLane {
+    req: ErgoGenRequest,
+    lane_id: usize,
+    start_pos: usize,
+    save_len: usize,
+    save_points: Vec<usize>,
+    cur_pf: usize,
+    in_prefill: bool,
+    penalties: ErgoDecodePenalties,
+    use_vp_top_s: bool,
+    copy_span: crate::copy_span::CopySpan,
+    all_toks: Vec<u32>,
+    schema_tr: Option<crate::json_schema::SchemaTracker>,
+    loop_det: Option<crate::loop_detect::LoopDetector>,
+    parser: ErgoStreamParser,
+    raw_buf_ids: Vec<u32>,
+    raw_emitted_len: usize,
+    generated: Vec<u32>,
+    stop_matcher: crate::request_opts::StopMatcher,
+    calls_emitted: usize,
+    cur_tok: u32,
+    cur_pos: usize,
+    finish_reason: &'static str,
+    stop_cause: String,
+    injected_think_close: bool,
+    think_budget: Option<crate::think_budget::ThinkBudget>,
+    decode_start: Instant,
+    first_tok_at: Option<Instant>,
+    next_prog_toks: usize,
+    utf8_warned: bool,
+    pending_hist_bump: Vec<u32>,
+    req_rounds: usize,
+    req_spec_rounds: usize,
+    req_chain_drafted: usize,
+    req_tree_slots: usize,
+    req_acc_toks: usize,
+    req_br_wins: [usize; 3],
+    req_draft_ms_sum: f64,
+    req_verify_ms_sum: f64,
 }
 
-fn run_single_request(
-    engine: &mut ErgoGpuEngine,
-    spec: &mut ErgoSpecController,
-    peers: &mut [TcpStream],
-    prefix_cache: &mut ErgoPrefixCache,
-    snap_store: &mut ErgoKvSnapshotStore,
-    tok: &ErgoTokenizer,
-    req: &ErgoGenRequest,
-) -> Result<()> {
-    let prompt = &req.prompt_ids;
-    let prompt_len = prompt.len();
-    m::PROMPT_TOKENS.fetch_add(prompt_len as u64, Ordering::Relaxed);
-
-    if prompt_len == 0 || prompt_len >= engine.opts.max_seq_len {
-        let _ = req.tx.send(ErgoStreamEvent::Error(format!(
-            "prompt length {prompt_len} out of [1, {})",
-            engine.opts.max_seq_len
-        )));
-        return Ok(());
+impl ErgoLane {
+    fn new(
+        req: ErgoGenRequest,
+        lane_id: usize,
+        start_pos: usize,
+        save_len: usize,
+        save_points: Vec<usize>,
+        has_dspark: bool,
+        tok: &ErgoTokenizer,
+    ) -> Self {
+        let prompt = &req.prompt_ids;
+        let prompt_len = prompt.len();
+        let penalties = req.sampling.decode_penalties();
+        let use_vp_top_s = req.sampling.temperature > 0.0 || penalties.is_active() || req.sampling.logprobs;
+        let min_copy_n = if has_dspark { crate::copy_span::DEFAULT_MIN_N } else { 6 };
+        let copy_span = crate::copy_span::CopySpan::new(
+            prompt,
+            crate::copy_span::CopySpanCfg::new(min_copy_n)
+                .with_start_w(crate::copy_span::DEFAULT_START_W),
+        );
+        let schema_tr = req.schema.as_ref().map(|sm| crate::json_schema::SchemaTracker::new(sm.clone()));
+        let loop_det = req
+            .sampling
+            .loop_detect
+            .map(|(w, r)| crate::loop_detect::LoopDetector::for_stop_on_loop(w, r));
+        let stop_matcher = crate::request_opts::StopMatcher::new(req.sampling.stop_strings.clone());
+        let parser = ErgoStreamParser::new(req.starts_in_reasoning);
+        let think_budget = req.sampling.think_budget.map(|b| {
+            crate::metrics::think_budget_applied();
+            let markers = crate::think_budget::Markers::new(
+                vec![tok.ctrl.ctrl1_think_open],
+                vec![tok.ctrl.ctrl2_think_close],
+                vec![tok.ctrl.ctrl2_think_close],
+            )
+            .with_cognitive_tokens(|s| tok.encode(s, false).ok());
+            let open_slice = [tok.ctrl.ctrl1_think_open];
+            let init_prompt: &[u32] = if req.starts_in_reasoning {
+                &open_slice
+            } else {
+                prompt
+            };
+            crate::think_budget::ThinkBudget::new(b, markers, init_prompt)
+        });
+        Self {
+            all_toks: prompt.to_vec(),
+            cur_tok: *prompt.last().unwrap(),
+            cur_pos: prompt_len - 1,
+            in_prefill: start_pos < prompt_len - 1,
+            req,
+            lane_id,
+            start_pos,
+            save_len,
+            save_points,
+            cur_pf: start_pos,
+            penalties,
+            use_vp_top_s,
+            copy_span,
+            schema_tr,
+            loop_det,
+            parser,
+            raw_buf_ids: Vec::new(),
+            raw_emitted_len: 0,
+            generated: Vec::new(),
+            stop_matcher,
+            calls_emitted: 0,
+            finish_reason: "length",
+            stop_cause: String::new(),
+            injected_think_close: false,
+            think_budget,
+            decode_start: Instant::now(),
+            first_tok_at: None,
+            next_prog_toks: 1024,
+            utf8_warned: false,
+            pending_hist_bump: Vec::new(),
+            req_rounds: 0,
+            req_spec_rounds: 0,
+            req_chain_drafted: 0,
+            req_tree_slots: 0,
+            req_acc_toks: 0,
+            req_br_wins: [0, 0, 0],
+            req_draft_ms_sum: 0.0,
+            req_verify_ms_sum: 0.0,
+        }
     }
 
-    // Lever 8B: Two-tier prefix cache lookup (Tier 1: hot in lane 0; Tier 2: host-paged UMA snapshot!)
-    let lane_id = 0usize;
-    let start_pos = match prefix_cache.lookup(prompt) {
-        Some(hit) if !hit.needs_snapshot_restore && hit.lane_id == lane_id => hit.matched_tokens,
-        Some(hit) if hit.needs_snapshot_restore && snap_store.contains(hit.block_hash) => {
-            if !peers.is_empty() {
+    #[inline]
+    fn budget_rem(&self) -> Option<usize> {
+        self.think_budget.as_ref().and_then(|tb| tb.room())
+    }
+
+    #[inline]
+    fn schema_armed(&self) -> bool {
+        self.schema_tr.as_ref().is_some_and(|st| st.is_armed())
+    }
+}
+
+struct ErgoSchedCtx {
+    engine: ErgoGpuEngine,
+    spec: ErgoSpecController,
+    peers: Vec<TcpStream>,
+    prefix_cache: ErgoPrefixCache,
+    snap_store: ErgoKvSnapshotStore,
+    copy_rec: crate::copy_record::CopyRecord,
+    tok: Arc<ErgoTokenizer>,
+    slots: Vec<Option<ErgoLane>>,
+    pending_commit_pairs: Vec<(usize, usize)>,
+    prefer_decode_next: bool,
+}
+
+impl ErgoSchedCtx {
+    fn new(
+        engine: ErgoGpuEngine,
+        spec: ErgoSpecController,
+        peers: Vec<TcpStream>,
+        tok: Arc<ErgoTokenizer>,
+        max_lanes: usize,
+    ) -> Self {
+        let vocab = engine.model.cfg.vocab_size as u32;
+        let mut slots = Vec::with_capacity(max_lanes);
+        slots.resize_with(max_lanes, || None);
+        Self {
+            engine,
+            spec,
+            peers,
+            prefix_cache: ErgoPrefixCache::new(64),
+            snap_store: ErgoKvSnapshotStore::default(),
+            copy_rec: crate::copy_record::CopyRecord::memory(
+                crate::copy_record::Identity::from_tokenizer_bytes(b"ergo", vocab),
+                16 << 20,
+                false,
+            ),
+            tok,
+            slots,
+            pending_commit_pairs: Vec::new(),
+            prefer_decode_next: false,
+        }
+    }
+
+    fn flush_pending_commits(&mut self) -> Result<()> {
+        if self.pending_commit_pairs.is_empty() {
+            return Ok(());
+        }
+        let pairs = std::mem::take(&mut self.pending_commit_pairs);
+        if !self.peers.is_empty() {
+            broadcast_tp_op(
+                &mut self.peers,
+                &ErgoTpOp::DsparkCommitBatch {
+                    commit_pairs: pairs.clone(),
+                },
+            )?;
+        }
+        apply_piggyback_batch(&self.engine, &self.spec, &pairs, &[])
+    }
+
+    fn ensure_vmm_room(
+        &mut self,
+        lane_id: usize,
+        keep: usize,
+        want: usize,
+        truncate_first: bool,
+    ) -> Result<bool> {
+        if !self.engine.kv.vmm_lazy() {
+            return Ok(true);
+        }
+        let st = self.engine.k.stream.get();
+        if !truncate_first && self.engine.kv.vmm_mapped_rows(lane_id) >= self.engine.kv.vmm_extent_rows(want) {
+            return Ok(true);
+        }
+        if !self.peers.is_empty() {
+            broadcast_tp_op(
+                &mut self.peers,
+                &ErgoTpOp::VmmPrepare {
+                    lane_id,
+                    keep,
+                    want,
+                    truncate_first,
+                    evict: Vec::new(),
+                },
+            )?;
+        }
+        match self.engine.kv.vmm_prepare(lane_id, keep, want, truncate_first, st) {
+            Ok(()) => return Ok(true),
+            Err(e) if crate::kv_vmm::is_exhausted(&e) => {}
+            Err(e) => return Err(e),
+        }
+
+        let evict: Vec<usize> = (0..self.slots.len())
+            .filter(|&l| l != lane_id && self.slots[l].is_none() && self.engine.kv.vmm_mapped_rows(l) > 0)
+            .collect();
+        if evict.is_empty() {
+            return Ok(false);
+        }
+        for &v in &evict {
+            self.prefix_cache.invalidate_lane(v);
+            crate::kv_vmm::EVICTIONS.fetch_add(1, Ordering::Relaxed);
+        }
+        if !self.peers.is_empty() {
+            broadcast_tp_op(
+                &mut self.peers,
+                &ErgoTpOp::VmmPrepare {
+                    lane_id,
+                    keep,
+                    want,
+                    truncate_first: false,
+                    evict: evict.clone(),
+                },
+            )?;
+        }
+        for v in evict {
+            self.engine.kv.vmm_truncate(v, 0, st)?;
+        }
+        match self.engine.kv.vmm_prepare(lane_id, keep, want, false, st) {
+            Ok(()) => Ok(true),
+            Err(e) if crate::kv_vmm::is_exhausted(&e) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn init_lane_decode_state(&mut self, lane_id: usize) -> Result<()> {
+        let Some(ref mut lane) = self.slots[lane_id] else {
+            return Ok(());
+        };
+        let prompt = lane.req.prompt_ids.clone();
+        if lane.penalties.is_active() {
+            if !self.peers.is_empty() {
                 broadcast_tp_op(
-                    peers,
-                    &ErgoTpOp::PrefixRestore {
+                    &mut self.peers,
+                    &ErgoTpOp::HistReset {
                         lane_id,
-                        block_hash: hit.block_hash,
+                        tokens: prompt.clone(),
                     },
                 )?;
             }
-            let restored = snap_store.restore_lane(
-                engine.k,
-                &engine.kv,
-                spec.dspark.as_ref().map(|d| &d.kv),
-                lane_id,
-                hit.block_hash,
-            )?;
-            prefix_cache.invalidate_lane(lane_id);
-            restored
+            self.engine.hist_reset_lane(lane_id)?;
+            self.engine.hist_bump_lane(lane_id, &prompt)?;
         }
-        _ => {
-            prefix_cache.invalidate_lane(lane_id);
-            0
+        if let Some(ref dspark) = self.spec.dspark {
+            if lane.start_pos == 0 {
+                dspark.reset_hidraft_lane(lane_id);
+            } else {
+                dspark.mark_hidraft_incomplete(lane_id);
+            }
         }
-    };
-
-    // Prefill `[start_pos .. save_points]` -> save pristine Tier-2 UMA snapshots at BOTH the shared
-    // turn boundary (second-to-last `<ctrl100>`, i.e., end of system prompt / prior multi-turn history)
-    // AND `save_len` -> then prefill `[cur_pf .. prompt_len - 1)`!
-    let save_len = ((prompt_len - 1) / PREFIX_BLOCK_TOKENS) * PREFIX_BLOCK_TOKENS;
-    let mut save_points: Vec<usize> = Vec::with_capacity(2);
-    let mut ctrl100_positions = prompt
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &id)| (id == tok.ctrl.ctrl100_turn_close).then_some(i + 1));
-    let mut prev_c100: Option<usize> = None;
-    let mut last_c100: Option<usize> = None;
-    for end_pos in &mut ctrl100_positions {
-        prev_c100 = last_c100;
-        last_c100 = Some(end_pos);
-    }
-    if let Some(turn_end) = prev_c100 {
-        let turn_save = (turn_end / PREFIX_BLOCK_TOKENS) * PREFIX_BLOCK_TOKENS;
-        if turn_save > start_pos && turn_save < save_len {
-            save_points.push(turn_save);
-        }
-    }
-    if save_len > start_pos {
-        save_points.push(save_len);
+        self.spec.reset_lane_sequence(lane_id, &prompt);
+        self.copy_rec.add_prompt(&prompt);
+        lane.decode_start = Instant::now();
+        lane.in_prefill = false;
+        Ok(())
     }
 
-    let mut cur_pf = start_pos;
-    for sp in save_points {
-        if sp <= cur_pf {
-            continue;
-        }
-        let pf_ids: Vec<i32> = prompt[cur_pf..sp].iter().map(|&t| t as i32).collect();
-        if !peers.is_empty() {
-            broadcast_tp_op(
-                peers,
-                &ErgoTpOp::PrefillChunk {
-                    tokens: pf_ids.clone(),
-                    start_pos: cur_pf,
+    fn admit_queued(&mut self, queue: &mut VecDeque<ErgoGenRequest>) -> Result<()> {
+        while self.slots.iter().any(Option::is_none) && !queue.is_empty() {
+            let policy = crate::kelly_sched::sched_policy();
+            let now = Instant::now();
+            let idx = crate::kelly_sched::pick_admission_idx(queue.len(), policy, now, |i| {
+                let r = &queue[i];
+                (r.prompt_ids.len() + r.sampling.max_tokens, r.arrived)
+            })
+            .unwrap_or(0);
+            let Some(req) = queue.remove(idx) else {
+                break;
+            };
+            m::QUEUED_REQS.store(queue.len() as u64, Ordering::Relaxed);
+
+            if req.cancelled.load(Ordering::Relaxed) {
+                m::REQ_CANCELLED.fetch_add(1, Ordering::Relaxed);
+                crate::rprintln!(
+                    "[ergo-req] END id={} cause=client_cancelled_queued pt={} waited={:.2}s",
+                    req.req_id,
+                    req.prompt_ids.len(),
+                    req.arrived.elapsed().as_secs_f64()
+                );
+                continue;
+            }
+
+            let prompt_len = req.prompt_ids.len();
+            if prompt_len == 0 || prompt_len >= self.engine.opts.max_seq_len {
+                let _ = req.tx.send(ErgoStreamEvent::Error(format!(
+                    "prompt length {prompt_len} out of [1, {})",
+                    self.engine.opts.max_seq_len
+                )));
+                continue;
+            }
+
+            if check_pressure() != UmaPressure::Ok || crate::prefix_pool::uma_pressure_deficit_live() > 0 {
+                if !self.peers.is_empty() {
+                    broadcast_tp_op(&mut self.peers, &ErgoTpOp::PrefixClear)?;
+                }
+                self.snap_store.clear();
+                let _ = trim(&mut self.engine.graphs, || self.prefix_cache.clear_all());
+            }
+
+            let lane_id = self
+                .prefix_cache
+                .best_live_lane(&req.prompt_ids, |l| self.slots[l].is_none())
+                .or_else(|| self.slots.iter().position(Option::is_none))
+                .expect("free slot checked above");
+
+            let prompt_want = (prompt_len + 32).min(self.engine.opts.max_seq_len);
+            let hit = self.prefix_cache.lookup_for_lane(lane_id, &req.prompt_ids);
+            let (start_pos, need_restore) = match hit {
+                Some(h) if !h.needs_snapshot_restore && h.lane_id == lane_id => {
+                    (h.matched_tokens, None)
+                }
+                Some(h) if h.needs_snapshot_restore && self.snap_store.contains(h.block_hash) => {
+                    (h.matched_tokens, Some(h.block_hash))
+                }
+                _ => (0, None),
+            };
+
+            let keep_rows = if need_restore.is_some() { 0 } else { start_pos };
+            let truncate_first = keep_rows == 0;
+            if !self.ensure_vmm_room(lane_id, keep_rows, prompt_want, truncate_first)? {
+                if self.slots.iter().any(Option::is_some) {
+                    crate::kv_vmm::WAITS.fetch_add(1, Ordering::Relaxed);
+                    queue.push_front(req);
+                    m::QUEUED_REQS.store(queue.len() as u64, Ordering::Relaxed);
+                    break;
+                }
+                let _ = req.tx.send(ErgoStreamEvent::Error(
+                    "kv-vmm: pool exhausted before request admission".into(),
+                ));
+                continue;
+            }
+
+            let resolved_start = if let Some(bh) = need_restore {
+                if !self.peers.is_empty() {
+                    broadcast_tp_op(
+                        &mut self.peers,
+                        &ErgoTpOp::PrefixRestore {
+                            lane_id,
+                            block_hash: bh,
+                        },
+                    )?;
+                }
+                let restored = self.snap_store.restore_lane(
+                    self.engine.k,
+                    &self.engine.kv,
+                    self.spec.dspark.as_ref().map(|d| &d.kv),
                     lane_id,
-                },
-            )?;
-        }
-        engine.forward_prefill_chunk_with_dspark(&pf_ids, cur_pf, lane_id, spec.dspark.as_ref())?;
-        cur_pf = sp;
+                    bh,
+                )?;
+                self.prefix_cache.invalidate_lane(lane_id);
+                restored
+            } else {
+                if start_pos == 0 {
+                    self.prefix_cache.invalidate_lane(lane_id);
+                }
+                start_pos
+            };
 
-        let bh = hash_prefix_tokens(&prompt[..sp]);
-        if !snap_store.contains(bh) {
-            if !peers.is_empty() {
+            m::PROMPT_TOKENS.fetch_add(prompt_len as u64, Ordering::Relaxed);
+            let save_len = ((prompt_len - 1) / PREFIX_BLOCK_TOKENS) * PREFIX_BLOCK_TOKENS;
+            let mut save_points: Vec<usize> = Vec::with_capacity(2);
+            let mut prev_c100: Option<usize> = None;
+            let mut last_c100: Option<usize> = None;
+            for (i, &id) in req.prompt_ids.iter().enumerate() {
+                if id == self.tok.ctrl.ctrl100_turn_close {
+                    prev_c100 = last_c100;
+                    last_c100 = Some(i + 1);
+                }
+            }
+            if let Some(turn_end) = prev_c100 {
+                let turn_save = (turn_end / PREFIX_BLOCK_TOKENS) * PREFIX_BLOCK_TOKENS;
+                if turn_save > resolved_start && turn_save < save_len {
+                    save_points.push(turn_save);
+                }
+            }
+            if save_len > resolved_start {
+                save_points.push(save_len);
+            }
+
+            let lane = ErgoLane::new(
+                req,
+                lane_id,
+                resolved_start,
+                save_len,
+                save_points,
+                self.spec.dspark.is_some(),
+                &self.tok,
+            );
+            let ready_decode = !lane.in_prefill;
+            self.slots[lane_id] = Some(lane);
+            if ready_decode {
+                self.init_lane_decode_state(lane_id)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn step_prefill_chunk(&mut self, lane_id: usize) -> Result<()> {
+        self.flush_pending_commits()?;
+        let (pf_ids, cur_pf, save_hit, reached_end) = {
+            let lane = self.slots[lane_id].as_ref().expect("prefill lane present");
+            let prompt = &lane.req.prompt_ids;
+            let end_limit = prompt.len() - 1;
+            let next_sp = lane
+                .save_points
+                .iter()
+                .copied()
+                .find(|&sp| sp > lane.cur_pf)
+                .unwrap_or(end_limit)
+                .min(end_limit);
+            let end = (lane.cur_pf + crate::ergo::model::forward::MAX_PREFILL_CHUNK).min(next_sp);
+            let ids: Vec<i32> = prompt[lane.cur_pf..end].iter().map(|&t| t as i32).collect();
+            let hit_sp = (end == next_sp && lane.save_points.contains(&next_sp)).then(|| {
+                (next_sp, hash_prefix_tokens(&prompt[..next_sp]), prompt[..next_sp].to_vec())
+            });
+            (ids, lane.cur_pf, hit_sp, end >= end_limit)
+        };
+
+        if !pf_ids.is_empty() {
+            crate::thermal::pace();
+            if !self.peers.is_empty() {
                 broadcast_tp_op(
-                    peers,
-                    &ErgoTpOp::PrefixSave {
+                    &mut self.peers,
+                    &ErgoTpOp::PrefillChunk {
+                        tokens: pf_ids.clone(),
+                        start_pos: cur_pf,
                         lane_id,
-                        block_hash: bh,
-                        seq_len: sp,
                     },
                 )?;
             }
-            let evicted = snap_store.save_lane(
-                engine.k,
-                &engine.kv,
-                spec.dspark.as_ref().map(|d| &d.kv),
+            self.engine.forward_prefill_chunk_with_dspark(
+                &pf_ids,
+                cur_pf,
                 lane_id,
-                bh,
-                sp,
+                self.spec.dspark.as_ref(),
             )?;
-            prefix_cache.clear_snapshot_flags(&evicted);
-            prefix_cache.register_snapshot(lane_id, &prompt[..sp], bh);
+            crate::thermal::work_done();
         }
-    }
 
-    if prompt_len - 1 > cur_pf {
-        let pf_ids: Vec<i32> = prompt[cur_pf..prompt_len - 1].iter().map(|&t| t as i32).collect();
-        if !peers.is_empty() {
-            broadcast_tp_op(
-                peers,
-                &ErgoTpOp::PrefillChunk {
-                    tokens: pf_ids.clone(),
-                    start_pos: cur_pf,
+        if let Some(lane) = self.slots[lane_id].as_mut() {
+            lane.cur_pf += pf_ids.len();
+        }
+
+        if let Some((sp, bh, pfx_toks)) = save_hit {
+            if !self.snap_store.contains(bh) {
+                let parent_hash = self.snap_store.best_parent_for_tokens(&pfx_toks);
+                if !self.peers.is_empty() {
+                    broadcast_tp_op(
+                        &mut self.peers,
+                        &ErgoTpOp::PrefixSave {
+                            lane_id,
+                            block_hash: bh,
+                            seq_len: sp,
+                            parent_hash,
+                        },
+                    )?;
+                }
+                let evicted = self.snap_store.save_lane_with_parent(
+                    self.engine.k,
+                    &self.engine.kv,
+                    self.spec.dspark.as_ref().map(|d| &d.kv),
                     lane_id,
-                },
-            )?;
+                    bh,
+                    sp,
+                    parent_hash,
+                )?;
+                self.prefix_cache.clear_snapshot_flags(&evicted);
+                self.prefix_cache.register_snapshot(lane_id, &pfx_toks, bh);
+            }
         }
-        engine.forward_prefill_chunk_with_dspark(&pf_ids, cur_pf, lane_id, spec.dspark.as_ref())?;
+
+        if reached_end {
+            self.init_lane_decode_state(lane_id)?;
+        }
+        Ok(())
     }
 
-    let penalties = req.sampling.decode_penalties();
-    let use_vp_top_s = req.sampling.temperature > 0.0 || penalties.is_active() || req.sampling.logprobs;
-
-    // Initialize GPU penalty histogram on all ranks when penalties are active!
-    if penalties.is_active() {
-        if !peers.is_empty() {
-            broadcast_tp_op(
-                peers,
-                &ErgoTpOp::HistReset {
-                    lane_id,
-                    tokens: prompt.to_vec(),
-                },
-            )?;
-        }
-        engine.hist_reset_lane(lane_id)?;
-        engine.hist_bump_lane(lane_id, prompt)?;
-    }
-
-    spec.reset_sequence(prompt);
-    let mut parser = ErgoStreamParser::new(req.starts_in_reasoning);
-    let mut raw_buf_ids: Vec<u32> = Vec::new();
-    let mut raw_emitted_len: usize = 0;
-
-    let mut generated: Vec<u32> = Vec::new();
-    let mut content_acc = String::new();
-    let mut cur_tok = *prompt.last().unwrap();
-    let mut cur_pos = prompt_len - 1;
-    let mut finish_reason: &'static str = "length";
-    let mut stop_cause = String::new();
-    let mut injected_think_close = false;
-    let capture_taps = spec.dspark.is_some();
-    let decode_start = Instant::now();
-    let mut first_tok_at: Option<Instant> = None;
-    let mut next_prog_toks: usize = 1024;
-    let mut utf8_warned = false;
-
-    // Lever 9A: Piggyback previous round's DSpark tap commit & penalty hist_bump onto next RPC!
-    let mut pending_commit_m: usize = 0;
-    let mut pending_hist_bump: Vec<u32> = Vec::new();
-    let mut req_rounds: usize = 0;
-    let mut req_spec_rounds: usize = 0;
-    let mut req_chain_drafted: usize = 0;
-    let mut req_tree_slots: usize = 0;
-    let mut req_acc_toks: usize = 0;
-    let mut req_br_wins: [usize; 3] = [0, 0, 0];
-    let mut req_draft_ms_sum: f64 = 0.0;
-    let mut req_verify_ms_sum: f64 = 0.0;
-
-    while generated.len() < req.sampling.max_tokens && cur_pos + 1 < engine.opts.max_seq_len {
-        if req.cancelled.load(Ordering::Relaxed) {
+    fn finish_lane(&mut self, lane_id: usize, cancelled: bool) {
+        let Some(mut lane) = self.slots[lane_id].take() else {
+            return;
+        };
+        if cancelled {
             m::REQ_CANCELLED.fetch_add(1, Ordering::Relaxed);
-            let tail_ids: Vec<u32> = generated.iter().rev().take(12).copied().collect::<Vec<_>>().into_iter().rev().collect();
-            let tail_txt = tok.decode(&tail_ids, false).unwrap_or_default();
-            let dec_s = first_tok_at.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0).max(1e-6);
+            let tail_ids: Vec<u32> = lane
+                .generated
+                .iter()
+                .rev()
+                .take(12)
+                .copied()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let tail_txt = self.tok.decode(&tail_ids, false).unwrap_or_default();
+            let dec_s = lane
+                .first_tok_at
+                .map(|t| t.elapsed().as_secs_f64())
+                .unwrap_or(0.0)
+                .max(1e-6);
             crate::rprintln!(
                 "[ergo-req] END id={} reason=cancelled cause=client_cancelled_decoding pt={} gen={}/{} pos={}/{} state={} reason_toks={} content_toks={} tool_buf={} dec={:.1}tok/s total={:.2}s last_ids={:?} tail={:?}",
-                req.req_id,
-                prompt_len,
-                generated.len(),
-                req.sampling.max_tokens,
-                cur_pos,
-                engine.opts.max_seq_len,
-                parser.state_str(),
-                parser.reasoning_tokens,
-                parser.content_tokens,
-                parser.tool_buf_len(),
-                generated.len() as f64 / dec_s,
-                req.arrived.elapsed().as_secs_f64(),
+                lane.req.req_id,
+                lane.req.prompt_ids.len(),
+                lane.generated.len(),
+                lane.req.sampling.max_tokens,
+                lane.cur_pos,
+                self.engine.opts.max_seq_len,
+                lane.parser.state_str(),
+                lane.parser.reasoning_tokens,
+                lane.parser.content_tokens,
+                lane.parser.tool_buf_len(),
+                lane.generated.len() as f64 / dec_s,
+                lane.req.arrived.elapsed().as_secs_f64(),
                 tail_ids,
                 tail_txt
             );
-            if cur_pos >= 512 {
-                prefix_cache.invalidate_lane(lane_id);
+            if lane.cur_pos >= 512 {
+                self.prefix_cache.invalidate_lane(lane_id);
             }
+            return;
+        }
+
+        if lane.stop_cause.is_empty() {
+            lane.stop_cause = if lane.generated.len() >= lane.req.sampling.max_tokens {
+                format!("max_tokens_reached({})", lane.req.sampling.max_tokens)
+            } else if lane.cur_pos + 1 >= self.engine.opts.max_seq_len {
+                format!("max_seq_len_reached({})", self.engine.opts.max_seq_len)
+            } else {
+                "loop_exit".to_string()
+            };
+        }
+
+        let rem_stop = lane.stop_matcher.finish();
+        if !rem_stop.is_empty() {
+            let _ = lane.req.tx.send(ErgoStreamEvent::Content(rem_stop));
+        }
+        if let Some(tc) = lane.parser.finish(&self.tok) {
+            if lane.req.sampling.max_calls.map_or(true, |mc| lane.calls_emitted < mc) {
+                let _ = lane.req.tx.send(ErgoStreamEvent::ToolCall(tc));
+            }
+        }
+        if !lane.generated.is_empty() {
+            self.copy_rec.add_reply(&lane.req.prompt_ids, &lane.generated);
+        }
+        if lane.cur_pos >= 512 {
+            self.prefix_cache.invalidate_lane(lane_id);
+        } else if lane.save_len == 0 {
+            self.prefix_cache.insert(lane_id, &lane.req.prompt_ids);
+        }
+
+        let prompt_len = lane.req.prompt_ids.len();
+        let ttft_ms = lane
+            .first_tok_at
+            .map(|t| t.saturating_duration_since(lane.req.arrived).as_secs_f64() * 1000.0)
+            .unwrap_or_else(|| {
+                lane.decode_start
+                    .saturating_duration_since(lane.req.arrived)
+                    .as_secs_f64()
+                    * 1000.0
+            });
+        let dec_s = lane
+            .first_tok_at
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or(0.0)
+            .max(1e-6);
+        let timed_rds = lane.req_rounds.saturating_sub(1).max(1) as f64;
+        let avg_draft_ms = lane.req_draft_ms_sum / timed_rds;
+        let avg_ver_ms = lane.req_verify_ms_sum / timed_rds;
+        let mean_g = if lane.req_rounds > 0 {
+            lane.generated.len() as f64 / lane.req_rounds as f64
+        } else {
+            0.0
+        };
+        let acc_pct = if lane.req_chain_drafted > 0 {
+            100.0 * lane.req_acc_toks as f64 / lane.req_chain_drafted as f64
+        } else {
+            0.0
+        };
+        let tail_ids: Vec<u32> = lane
+            .generated
+            .iter()
+            .rev()
+            .take(12)
+            .copied()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let tail_txt = self.tok.decode(&tail_ids, false).unwrap_or_default();
+        crate::rprintln!(
+            "[ergo-req] END id={} reason={} cause={} pt={} gen={}/{} pos={}/{} state={} reason_toks={} content_toks={} tool_buf={} rds={} spec_rds={} g={:.2} acc={}/{}({:.1}%) tree_slots={} br={}/{}/{} draft_ms={:.2} verify_ms={:.2} ttft={:.1}ms dec={:.2}tok/s total={:.2}s last_ids={:?} tail={:?}",
+            lane.req.req_id,
+            lane.finish_reason,
+            lane.stop_cause,
+            prompt_len,
+            lane.generated.len(),
+            lane.req.sampling.max_tokens,
+            lane.cur_pos,
+            self.engine.opts.max_seq_len,
+            lane.parser.state_str(),
+            lane.parser.reasoning_tokens,
+            lane.parser.content_tokens,
+            lane.parser.tool_buf_len(),
+            lane.req_rounds,
+            lane.req_spec_rounds,
+            mean_g,
+            lane.req_acc_toks,
+            lane.req_chain_drafted,
+            acc_pct,
+            lane.req_tree_slots,
+            lane.req_br_wins[0],
+            lane.req_br_wins[1],
+            lane.req_br_wins[2],
+            avg_draft_ms,
+            avg_ver_ms,
+            ttft_ms,
+            lane.generated.len() as f64 / dec_s,
+            lane.req.arrived.elapsed().as_secs_f64(),
+            tail_ids,
+            tail_txt
+        );
+
+        m::REQ_OK.fetch_add(1, Ordering::Relaxed);
+        crate::metrics::record_prompt_tokens_cached(lane.start_pos as u64);
+        let _ = lane.req.tx.send(ErgoStreamEvent::Done {
+            finish_reason: lane.finish_reason,
+            prompt_tokens: prompt_len,
+            cached_tokens: lane.start_pos,
+            completion_tokens: lane.generated.len(),
+        });
+    }
+
+    fn fail_lane(&mut self, lane_id: usize, err: anyhow::Error) {
+        let Some(lane) = self.slots[lane_id].take() else {
+            return;
+        };
+        m::REQ_ERR.fetch_add(1, Ordering::Relaxed);
+        crate::rprintln!(
+            "[ergo-req] END id={} cause=engine_error pt={} elapsed={:.2}s err={:#}",
+            lane.req.req_id,
+            lane.req.prompt_ids.len(),
+            lane.req.arrived.elapsed().as_secs_f64(),
+            err
+        );
+        if lane.cur_pos >= 512 {
+            self.prefix_cache.invalidate_lane(lane_id);
+        }
+        let _ = lane.req.tx.send(ErgoStreamEvent::Error(format!("{err:#}")));
+    }
+
+    fn emit_step_tokens(
+        &mut self,
+        lane_id: usize,
+        mut step_emitted: Vec<(u32, Option<crate::request_opts::TokenLogprob>)>,
+        active_copy_prop: Option<crate::copy_span::Proposal>,
+        has_drafts: bool,
+        step_acc: usize,
+        budget_rem: Option<usize>,
+    ) -> bool {
+        let max_seq_len = self.engine.opts.max_seq_len;
+        let tok = &self.tok;
+        let lane = self.slots[lane_id].as_mut().expect("active decode lane");
+
+        let _ = budget_rem;
+        if lane.think_budget.is_some() && !step_emitted.is_empty() {
+            let mut cut_at = None;
+            for (idx, (tok_ref, lp_ref)) in step_emitted.iter_mut().enumerate() {
+                let raw = *tok_ref;
+                let ended_before = lane.think_budget.as_ref().map_or(0, |tb| tb.forced);
+                let out = crate::think_budget::filter_tok(&mut lane.think_budget, raw);
+                let ended_after = lane.think_budget.as_ref().map_or(0, |tb| tb.forced);
+                if ended_after > ended_before {
+                    lane.injected_think_close = true;
+                    m::THINK_BUDGET_HITS.fetch_add(1, Ordering::Relaxed);
+                }
+                if out != raw {
+                    *tok_ref = out;
+                    *lp_ref = None;
+                    cut_at = Some(idx + 1);
+                    break;
+                }
+            }
+            if let Some(k) = cut_at {
+                step_emitted.truncate(k);
+            }
+        }
+
+        if !lane.schema_armed() {
+            if let Some(ref st) = lane.schema_tr {
+                if let Some(pos_close) = step_emitted.iter().position(|&(t, _)| st.defer_until() == Some(t)) {
+                    step_emitted.truncate(pos_close + 1);
+                }
+            }
+        }
+
+        let committed_ids: Vec<u32> = step_emitted.iter().map(|&(t, _)| t).collect();
+        if active_copy_prop.is_some() {
+            lane.copy_span.commit(active_copy_prop.as_ref(), step_acc, &committed_ids);
+        } else {
+            if has_drafts {
+                lane.copy_span.note_neural_round(committed_ids.len());
+            }
+            lane.copy_span.commit(None, 0, &committed_ids);
+        }
+        lane.all_toks.extend_from_slice(&committed_ids);
+        if lane.penalties.is_active() {
+            lane.pending_hist_bump.extend(committed_ids.iter().copied());
+        }
+
+        let mut stop_now = false;
+        for (next_tok, maybe_lp) in step_emitted {
+            if lane.first_tok_at.is_none() {
+                lane.first_tok_at = Some(Instant::now());
+            }
+            lane.cur_pos += 1;
+            lane.cur_tok = next_tok;
+            lane.generated.push(next_tok);
+            self.spec.record_lane_tokens(lane_id, &[next_tok]);
+            m::GEN_TOKENS.fetch_add(1, Ordering::Relaxed);
+
+            if let Some(tlp) = maybe_lp {
+                let _ = lane.req.tx.send(ErgoStreamEvent::Logprob(tlp));
+            }
+
+            if lane.req.is_raw_completion {
+                if tok.is_stop(next_tok)
+                    && crate::request_opts::eos_stop_allowed(
+                        lane.generated.len().saturating_sub(1),
+                        lane.req.sampling.min_tokens,
+                        lane.req.sampling.ignore_eos,
+                    )
+                {
+                    lane.finish_reason = "stop";
+                    lane.stop_cause = format!("stop_token(id={next_tok})");
+                    stop_now = true;
+                    break;
+                }
+                if !tok.is_control(next_tok) {
+                    lane.raw_buf_ids.push(next_tok);
+                    if let Ok(full) = tok.decode(&lane.raw_buf_ids, true) {
+                        if full.len() > lane.raw_emitted_len && !full.ends_with('\u{FFFD}') {
+                            let mut st_i = lane.raw_emitted_len;
+                            while st_i > 0 && !full.is_char_boundary(st_i) {
+                                st_i -= 1;
+                            }
+                            let piece = full[st_i..].to_string();
+                            lane.raw_emitted_len = full.len();
+                            if lane.raw_buf_ids.len() >= 128 {
+                                let drop_n = lane.raw_buf_ids.len() - 16;
+                                lane.raw_buf_ids.drain(0..drop_n);
+                                lane.raw_emitted_len = tok.decode(&lane.raw_buf_ids, true).unwrap_or_default().len();
+                            }
+                            let emit = lane.stop_matcher.push(&piece);
+                            if !emit.is_empty() {
+                                let _ = lane.req.tx.send(ErgoStreamEvent::Content(emit));
+                            }
+                            if lane.stop_matcher.stopped {
+                                lane.finish_reason = "stop";
+                                lane.stop_cause = "stop_string".to_string();
+                                stop_now = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else {
+                let prev_state = lane.parser.state_str();
+                let is_ctrl = tok.is_stop(next_tok) || tok.is_control(next_tok);
+                let delta = lane.parser.push_token(next_tok, tok);
+                if is_ctrl {
+                    crate::rprintln!(
+                        "[ergo-req] CTRL id={} pos={} gen={} tok_id={} ({:?}) state={}->{} reason_toks={} content_toks={}",
+                        lane.req.req_id,
+                        lane.cur_pos,
+                        lane.generated.len(),
+                        next_tok,
+                        tok.decode_token_piece(next_tok),
+                        prev_state,
+                        lane.parser.state_str(),
+                        lane.parser.reasoning_tokens,
+                        lane.parser.content_tokens
+                    );
+                }
+                if lane.parser.utf8_hold_streak() >= 8 && !lane.utf8_warned {
+                    lane.utf8_warned = true;
+                    crate::rprintln!(
+                        "[ergo-req] WARN id={} utf8_hold_streak={} pos={} gen={} tok_id={}",
+                        lane.req.req_id,
+                        lane.parser.utf8_hold_streak(),
+                        lane.cur_pos,
+                        lane.generated.len(),
+                        next_tok
+                    );
+                } else if lane.parser.utf8_hold_streak() == 0 {
+                    lane.utf8_warned = false;
+                }
+                match delta {
+                    ErgoStreamDelta::None => {}
+                    ErgoStreamDelta::Reasoning(s) => {
+                        let _ = lane.req.tx.send(ErgoStreamEvent::Reasoning(s));
+                    }
+                    ErgoStreamDelta::Content(s) => {
+                        let emit = lane.stop_matcher.push(&s);
+                        if !emit.is_empty() {
+                            let _ = lane.req.tx.send(ErgoStreamEvent::Content(emit));
+                        }
+                        if lane.stop_matcher.stopped {
+                            lane.finish_reason = "stop";
+                            lane.stop_cause = "stop_string".to_string();
+                            stop_now = true;
+                            break;
+                        }
+                    }
+                    ErgoStreamDelta::ToolCall(tc) => {
+                        if lane.req.sampling.max_calls.map_or(true, |mc| lane.calls_emitted < mc) {
+                            lane.calls_emitted += 1;
+                            let _ = lane.req.tx.send(ErgoStreamEvent::ToolCall(tc));
+                        }
+                    }
+                    ErgoStreamDelta::Stop { finish_reason: fr } => {
+                        if crate::request_opts::eos_stop_allowed(
+                            lane.generated.len().saturating_sub(1),
+                            lane.req.sampling.min_tokens,
+                            lane.req.sampling.ignore_eos,
+                        ) {
+                            lane.finish_reason = fr;
+                            lane.stop_cause = format!("stop_token(id={next_tok})");
+                            stop_now = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if lane.generated.len() >= lane.next_prog_toks {
+                let dec_s = lane
+                    .first_tok_at
+                    .map(|t| t.elapsed().as_secs_f64())
+                    .unwrap_or(0.0)
+                    .max(1e-6);
+                crate::rprintln!(
+                    "[ergo-req] PROG id={} pos={}/{} gen={}/{} state={} reason_toks={} content_toks={} tool_buf={} elapsed={:.1}s dec={:.1}tok/s",
+                    lane.req.req_id,
+                    lane.cur_pos,
+                    max_seq_len,
+                    lane.generated.len(),
+                    lane.req.sampling.max_tokens,
+                    lane.parser.state_str(),
+                    lane.parser.reasoning_tokens,
+                    lane.parser.content_tokens,
+                    lane.parser.tool_buf_len(),
+                    lane.req.arrived.elapsed().as_secs_f64(),
+                    lane.generated.len() as f64 / dec_s
+                );
+                lane.next_prog_toks += 1024;
+            }
+
+            if let Some(ref mut st) = lane.schema_tr {
+                if matches!(
+                    st.step(next_tok),
+                    crate::json_schema::SchemaStep::Complete | crate::json_schema::SchemaStep::Invalid
+                ) {
+                    lane.finish_reason = "stop";
+                    lane.stop_cause = "json_schema_complete".to_string();
+                    stop_now = true;
+                    break;
+                }
+            }
+
+            if !lane.schema_tr.as_ref().is_some_and(|st| st.is_armed()) {
+                if let Some(ref mut ld) = lane.loop_det {
+                    if ld.feed(next_tok) {
+                        m::LOOP_DETECT_HITS.fetch_add(1, Ordering::Relaxed);
+                        lane.finish_reason = "stop";
+                        lane.stop_cause = "loop_detect".to_string();
+                        stop_now = true;
+                        break;
+                    }
+                }
+            }
+            if lane.generated.len() >= lane.req.sampling.max_tokens {
+                lane.finish_reason = "length";
+                lane.stop_cause = format!("max_tokens_reached({})", lane.req.sampling.max_tokens);
+                stop_now = true;
+                break;
+            }
+            if lane.cur_pos + 1 >= max_seq_len {
+                lane.finish_reason = "length";
+                lane.stop_cause = format!("max_seq_len_reached({max_seq_len})");
+                stop_now = true;
+                break;
+            }
+        }
+        stop_now
+    }
+
+    fn take_solo_piggyback(&mut self, lane_id: usize) -> Result<(usize, Vec<u32>)> {
+        let single_lane_only = self
+            .pending_commit_pairs
+            .iter()
+            .enumerate()
+            .all(|(i, &(r, lid))| r == i && lid == lane_id);
+        let commit_now = if single_lane_only {
+            let n = self.pending_commit_pairs.len();
+            self.pending_commit_pairs.clear();
+            n
+        } else {
+            self.flush_pending_commits()?;
+            0
+        };
+        let bump_now = self.slots[lane_id]
+            .as_mut()
+            .map(|l| std::mem::take(&mut l.pending_hist_bump))
+            .unwrap_or_default();
+        Ok((commit_now, bump_now))
+    }
+
+    fn step_solo_decode(&mut self, lane_id: usize) -> Result<()> {
+        let (
+            cur_pos,
+            cur_tok,
+            max_tokens,
+            penalties,
+            use_vp_top_s,
+            budget_rem,
+            schema_armed,
+            max_draft_budget,
+            sampling,
+            gen_len,
+            req_rounds,
+            all_toks,
+        ) = {
+            let l = self.slots[lane_id].as_ref().expect("solo decode lane");
+            let br = l.budget_rem();
+            let sa = l.schema_armed();
+            let mdb = if sa || l.req.sampling.logprobs {
+                0
+            } else {
+                match br {
+                    None => usize::MAX,
+                    Some(0) => 0,
+                    Some(r) => r.saturating_sub(1),
+                }
+            };
+            (
+                l.cur_pos,
+                l.cur_tok,
+                l.req.sampling.max_tokens,
+                l.penalties,
+                l.use_vp_top_s,
+                br,
+                sa,
+                mdb,
+                l.req.sampling.clone(),
+                l.generated.len(),
+                l.req_rounds,
+                l.all_toks.clone(),
+            )
+        };
+
+        if gen_len >= max_tokens || cur_pos + 1 >= self.engine.opts.max_seq_len {
+            self.finish_lane(lane_id, false);
+            return Ok(());
+        }
+
+        let want = (cur_pos + 32).min(self.engine.opts.max_seq_len);
+        if !self.ensure_vmm_room(lane_id, cur_pos, want, false)? {
+            if let Some(l) = self.slots[lane_id].as_mut() {
+                l.finish_reason = "length";
+                l.stop_cause = "kv_pool_exhausted".into();
+            }
+            crate::kv_vmm::LENGTH_ENDS.fetch_add(1, Ordering::Relaxed);
+            self.finish_lane(lane_id, false);
             return Ok(());
         }
 
         crate::thermal::pace();
+        let capture_taps = self.spec.dspark.is_some();
 
-        // Check think_budget: if exceeded while still inside <ctrl1>, inject <ctrl2> cleanly!
-        if !injected_think_close
-            && parser.in_reasoning()
-            && req.sampling.think_budget.is_some_and(|b| parser.reasoning_tokens >= b)
-        {
-            injected_think_close = true;
-            m::THINK_BUDGET_HITS.fetch_add(1, Ordering::Relaxed);
-            cur_tok = tok.ctrl.ctrl2_think_close;
-            let _ = parser.push_token(cur_tok, tok);
-        }
-
-        // Speculative proposal: ALWAYS active for BOTH greedy (`T == 0`) AND sampled (`T > 0` + penalties)!
-        // Lever 5A: Check genuine 6-gram Copy-Span (>= 6 tokens when DSpark loaded, else 4-gram >= 2)
-        // BEFORE DSpark -> `0.002 ms` draft up to `M = 16` full TC verify tile, 100% lossless at `T > 0`!
         let t_draft0 = Instant::now();
-        let draft_prop: ErgoDraftProposal = if spec.allow_spec() {
-            let (copy_min, copy_ng) = if spec.dspark.is_some() { (6, 6) } else { (2, 4) };
-            if let Some(toks) = spec.propose_suffix_copy_min(15, copy_min, copy_ng) {
+        let mut active_copy_prop: Option<crate::copy_span::Proposal> = None;
+        let mut draft_prop: ErgoDraftProposal = if self.spec.allow_lane_spec(lane_id) && max_draft_budget > 0 {
+            let copy_cap = 15usize.min(max_draft_budget);
+            let cs_prop = self.slots[lane_id]
+                .as_mut()
+                .unwrap()
+                .copy_span
+                .propose_with(copy_cap, Some(&mut self.copy_rec));
+            if let Some(prop) = cs_prop {
+                let toks = prop.tokens.clone();
+                active_copy_prop = Some(prop);
                 let sparse_probs = if use_vp_top_s {
                     toks.iter().map(|&t| vec![(t, 1.0f32)]).collect()
                 } else {
@@ -1246,22 +1939,24 @@ fn run_single_request(
                     branch_b: None,
                     branch_c: None,
                 }
-            } else if let Some(ref dspark) = spec.dspark {
-                let commit_now = std::mem::take(&mut pending_commit_m);
-                let bump_now = std::mem::take(&mut pending_hist_bump);
-                let full_hist_ptr = engine.scratch.full_hist_lane_ptr(lane_id, engine.model.cfg.vocab_size);
-                if req.sampling.temperature > 0.0 {
+            } else if self.spec.dspark.is_some() {
+                let (commit_now, bump_now) = self.take_solo_piggyback(lane_id)?;
+                let full_hist_ptr = self
+                    .engine
+                    .scratch
+                    .full_hist_lane_ptr(lane_id, self.engine.model.cfg.vocab_size);
+                let mut dprop = if sampling.temperature > 0.0 {
                     let scfg = ErgoDraftSampleCfg {
-                        temperature: req.sampling.temperature,
-                        top_p: req.sampling.top_p,
-                        top_k: req.sampling.top_k,
-                        min_p: req.sampling.min_p,
-                        seed: req.sampling.seed,
-                        step_idx: generated.len(),
+                        temperature: sampling.temperature,
+                        top_p: sampling.top_p,
+                        top_k: sampling.top_k,
+                        min_p: sampling.min_p,
+                        seed: sampling.seed,
+                        step_idx: gen_len,
                     };
-                    if !peers.is_empty() {
+                    if !self.peers.is_empty() {
                         broadcast_tp_op(
-                            peers,
+                            &mut self.peers,
                             &ErgoTpOp::DsparkDraftSampled {
                                 lane_id,
                                 anchor_tok: cur_tok,
@@ -1273,25 +1968,25 @@ fn run_single_request(
                             },
                         )?;
                     }
-                    apply_head_piggyback(engine, spec, commit_now, lane_id, &bump_now)?;
-                    dspark.draft_block_with_sampling(
-                        engine.k,
-                        &engine.model,
-                        &engine.xport,
+                    apply_piggyback(&self.engine, &self.spec, commit_now, lane_id, &bump_now)?;
+                    self.spec.dspark.as_ref().unwrap().draft_block_with_sampling(
+                        self.engine.k,
+                        &self.engine.model,
+                        &self.engine.xport,
                         lane_id,
                         cur_tok,
                         cur_pos,
-                        &engine.opts,
+                        &self.engine.opts,
                         Some(scfg),
                         penalties,
-                        crate::ergo::gpu::dp(&engine.scratch.lane_hist),
+                        crate::ergo::gpu::dp(&self.engine.scratch.lane_hist),
                         full_hist_ptr,
-                        Some(&mut engine.graphs),
+                        Some(&mut self.engine.graphs),
                     )?
                 } else {
-                    if !peers.is_empty() {
+                    if !self.peers.is_empty() {
                         broadcast_tp_op(
-                            peers,
+                            &mut self.peers,
                             &ErgoTpOp::DsparkDraft {
                                 lane_id,
                                 anchor_tok: cur_tok,
@@ -1302,21 +1997,58 @@ fn run_single_request(
                             },
                         )?;
                     }
-                    apply_head_piggyback(engine, spec, commit_now, lane_id, &bump_now)?;
-                    dspark.draft_block_with_sampling(
-                        engine.k,
-                        &engine.model,
-                        &engine.xport,
+                    apply_piggyback(&self.engine, &self.spec, commit_now, lane_id, &bump_now)?;
+                    self.spec.dspark.as_ref().unwrap().draft_block_with_sampling(
+                        self.engine.k,
+                        &self.engine.model,
+                        &self.engine.xport,
                         lane_id,
                         cur_tok,
                         cur_pos,
-                        &engine.opts,
+                        &self.engine.opts,
                         None,
                         penalties,
-                        crate::ergo::gpu::dp(&engine.scratch.lane_hist),
+                        crate::ergo::gpu::dp(&self.engine.scratch.lane_hist),
                         full_hist_ptr,
-                        Some(&mut engine.graphs),
+                        Some(&mut self.engine.graphs),
                     )?
+                };
+                if dprop.branch_b.is_none()
+                    && self.engine.opts.suffix_draft
+                    && crate::suffix_draft::enabled()
+                    && dprop.tokens.len() < copy_cap
+                {
+                    let room = copy_cap - dprop.tokens.len();
+                    let ext = crate::suffix_draft::extend_greedy_draft(
+                        &all_toks,
+                        &dprop.tokens,
+                        room,
+                        Some(&self.copy_rec),
+                    );
+                    for dt in ext {
+                        dprop.tokens.push(dt);
+                        if use_vp_top_s {
+                            dprop.sparse_probs.push(vec![(dt, 1.0f32)]);
+                        }
+                    }
+                }
+                dprop
+            } else if self.engine.opts.suffix_draft && crate::suffix_draft::enabled() {
+                let toks = crate::suffix_draft::propose_from_ctx(
+                    &all_toks,
+                    copy_cap.min(8),
+                    Some(&self.copy_rec),
+                );
+                let sparse_probs = if use_vp_top_s {
+                    toks.iter().map(|&t| vec![(t, 1.0f32)]).collect()
+                } else {
+                    Vec::new()
+                };
+                ErgoDraftProposal {
+                    tokens: toks,
+                    sparse_probs,
+                    branch_b: None,
+                    branch_c: None,
                 }
             } else {
                 ErgoDraftProposal::default()
@@ -1324,14 +2056,26 @@ fn run_single_request(
         } else {
             ErgoDraftProposal::default()
         };
+
+        if max_draft_budget < usize::MAX {
+            if draft_prop.tokens.len() > max_draft_budget {
+                draft_prop.tokens.truncate(max_draft_budget);
+                draft_prop.sparse_probs.truncate(max_draft_budget);
+            }
+            if max_draft_budget < 15 {
+                draft_prop.branch_b = None;
+                draft_prop.branch_c = None;
+            }
+        }
         if req_rounds > 0 {
-            req_draft_ms_sum += t_draft0.elapsed().as_secs_f64() * 1000.0;
+            if let Some(l) = self.slots[lane_id].as_mut() {
+                l.req_draft_ms_sum += t_draft0.elapsed().as_secs_f64() * 1000.0;
+            }
         }
 
-        let commit_now = std::mem::take(&mut pending_commit_m);
-        let bump_now = std::mem::take(&mut pending_hist_bump);
-
-        let mut step_emitted: Vec<(u32, Option<f32>)> = Vec::new();
+        let (commit_now, bump_now) = self.take_solo_piggyback(lane_id)?;
+        let mut step_emitted: Vec<(u32, Option<crate::request_opts::TokenLogprob>)> = Vec::new();
+        let mut step_full_logits: Option<Vec<f32>> = None;
         let (
             verify_ids,
             verify_pos,
@@ -1341,24 +2085,41 @@ fn run_single_request(
             use_spectr_tree,
             b_start_idx,
             c_start_idx,
-        ) = build_verify_tree_batch(cur_tok, cur_pos, lane_id, &draft_prop, engine.opts.max_seq_len);
+        ) = build_verify_tree_batch(cur_tok, cur_pos, lane_id, &draft_prop, self.engine.opts.max_seq_len);
         let has_drafts = verify_ids.len() > 1;
-
-        let inv_t = if req.sampling.temperature > 0.0 {
-            1.0 / req.sampling.temperature
+        let inv_t = if sampling.temperature > 0.0 {
+            1.0 / sampling.temperature
         } else {
             1.0
         };
-
         let mut winning_branch: usize = 0;
         let mut step_acc: usize = 0;
         let t_ver0 = Instant::now();
 
+        if schema_armed {
+            let bits_opt = self.slots[lane_id]
+                .as_ref()
+                .and_then(|l| l.schema_tr.as_ref())
+                .and_then(|st| st.allowed_bitset())
+                .map(|arc| (*arc).clone());
+            if let Some(bits) = bits_opt {
+                let row_masks = vec![Some(bits)];
+                if !self.peers.is_empty() {
+                    broadcast_tp_op(
+                        &mut self.peers,
+                        &ErgoTpOp::SchemaMask {
+                            row_masks: row_masks.clone(),
+                        },
+                    )?;
+                }
+                self.engine.stage_schema_mask(&row_masks)?;
+            }
+        }
+
         if !use_vp_top_s {
-            // Pure-greedy zero-copy fast path (`T == 0`, no penalties, no logprobs)
-            if !peers.is_empty() {
+            if !self.peers.is_empty() {
                 broadcast_tp_op(
-                    peers,
+                    &mut self.peers,
                     &ErgoTpOp::DecodeStep {
                         tokens: verify_ids.clone(),
                         positions: verify_pos.clone(),
@@ -1373,9 +2134,9 @@ fn run_single_request(
                     },
                 )?;
             }
-            apply_head_piggyback(engine, spec, commit_now, lane_id, &bump_now)?;
+            apply_piggyback(&self.engine, &self.spec, commit_now, lane_id, &bump_now)?;
             let vp = if use_spectr_tree {
-                engine.forward_decode_tree(
+                self.engine.forward_decode_tree(
                     &verify_ids,
                     &verify_pos,
                     &verify_kv_pos,
@@ -1385,10 +2146,13 @@ fn run_single_request(
                     0.0,
                 )?
             } else {
-                engine.forward_decode(&verify_ids, &verify_pos, &verify_lanes, capture_taps, 0.0)?
+                self.engine
+                    .forward_decode(&verify_ids, &verify_pos, &verify_lanes, capture_taps, 0.0)?
             };
             if req_rounds > 0 {
-                req_verify_ms_sum += t_ver0.elapsed().as_secs_f64() * 1000.0;
+                if let Some(l) = self.slots[lane_id].as_mut() {
+                    l.req_verify_ms_sum += t_ver0.elapsed().as_secs_f64() * 1000.0;
+                }
             }
             if use_spectr_tree {
                 let bb = draft_prop.branch_b.as_ref().unwrap();
@@ -1400,11 +2164,10 @@ fn run_single_request(
                     let mut acc = 1usize;
                     for i in 1..draft_prop.tokens.len() {
                         let tp = vp[i][1].to_bits();
+                        step_emitted.push((tp, None));
                         if tp == draft_prop.tokens[i] {
-                            step_emitted.push((tp, None));
                             acc += 1;
                         } else {
-                            step_emitted.push((tp, None));
                             break;
                         }
                     }
@@ -1418,11 +2181,10 @@ fn run_single_request(
                     let mut acc = 1usize;
                     for j in 1..bb.tokens.len() {
                         let tp = vp[b_start_idx + j - 1][1].to_bits();
+                        step_emitted.push((tp, None));
                         if tp == bb.tokens[j] {
-                            step_emitted.push((tp, None));
                             acc += 1;
                         } else {
-                            step_emitted.push((tp, None));
                             break;
                         }
                     }
@@ -1436,11 +2198,10 @@ fn run_single_request(
                     let mut acc = 1usize;
                     for j in 1..c_br.tokens.len() {
                         let tp = vp[c_start_idx + j - 1][1].to_bits();
+                        step_emitted.push((tp, None));
                         if tp == c_br.tokens[j] {
-                            step_emitted.push((tp, None));
                             acc += 1;
                         } else {
-                            step_emitted.push((tp, None));
                             break;
                         }
                     }
@@ -1454,10 +2215,12 @@ fn run_single_request(
                 };
                 if n_acc > 0 {
                     ErgoSpecStats::record_branch_win(winning_branch);
-                    req_br_wins[winning_branch] += 1;
+                    if let Some(l) = self.slots[lane_id].as_mut() {
+                        l.req_br_wins[winning_branch] += 1;
+                    }
                 }
                 step_acc = n_acc;
-                spec.observe_round(draft_prop.tokens.len(), n_acc);
+                self.spec.observe_lane_round(lane_id, draft_prop.tokens.len(), n_acc);
             } else if has_drafts {
                 let mut n_acc = 0usize;
                 for (i, &dt) in draft_prop.tokens.iter().enumerate() {
@@ -1471,23 +2234,23 @@ fn run_single_request(
                     }
                 }
                 if n_acc == draft_prop.tokens.len() {
-                    let bonus = vp[draft_prop.tokens.len()][1].to_bits();
-                    step_emitted.push((bonus, None));
+                    step_emitted.push((vp[draft_prop.tokens.len()][1].to_bits(), None));
                 }
                 if n_acc > 0 {
                     ErgoSpecStats::record_branch_win(0);
-                    req_br_wins[0] += 1;
+                    if let Some(l) = self.slots[lane_id].as_mut() {
+                        l.req_br_wins[0] += 1;
+                    }
                 }
                 step_acc = n_acc;
-                spec.observe_round(draft_prop.tokens.len(), n_acc);
+                self.spec.observe_lane_round(lane_id, draft_prop.tokens.len(), n_acc);
             } else {
                 step_emitted.push((vp[0][1].to_bits(), None));
             }
         } else {
-            // Lever 1: Exact sampled (`T > 0` / penalties / logprobs) via ONE 1-RTT VP-TopS AllGather!
-            if !peers.is_empty() {
+            if !self.peers.is_empty() {
                 broadcast_tp_op(
-                    peers,
+                    &mut self.peers,
                     &ErgoTpOp::DecodeStepVpTopS {
                         tokens: verify_ids.clone(),
                         positions: verify_pos.clone(),
@@ -1503,9 +2266,9 @@ fn run_single_request(
                     },
                 )?;
             }
-            apply_head_piggyback(engine, spec, commit_now, lane_id, &bump_now)?;
+            apply_piggyback(&self.engine, &self.spec, commit_now, lane_id, &bump_now)?;
             let vp_rows = if use_spectr_tree {
-                engine.forward_decode_tree_vp_top_s(
+                self.engine.forward_decode_tree_vp_top_s(
                     &verify_ids,
                     &verify_pos,
                     &verify_kv_pos,
@@ -1516,7 +2279,7 @@ fn run_single_request(
                     penalties,
                 )?
             } else {
-                engine.forward_decode_vp_top_s(
+                self.engine.forward_decode_vp_top_s(
                     &verify_ids,
                     &verify_pos,
                     &verify_lanes,
@@ -1526,7 +2289,9 @@ fn run_single_request(
                 )?
             };
             if req_rounds > 0 {
-                req_verify_ms_sum += t_ver0.elapsed().as_secs_f64() * 1000.0;
+                if let Some(l) = self.slots[lane_id].as_mut() {
+                    l.req_verify_ms_sum += t_ver0.elapsed().as_secs_f64() * 1000.0;
+                }
             }
 
             if use_spectr_tree {
@@ -1536,71 +2301,88 @@ fn run_single_request(
                     draft_prop.branch_b.as_ref(),
                     draft_prop.branch_c.as_ref(),
                     &vp_rows,
-                    &req.sampling,
-                    generated.len(),
+                    &sampling,
+                    gen_len,
                     |row_idx| {
-                        if !peers.is_empty() {
-                            broadcast_tp_op(peers, &ErgoTpOp::GatherLogits { row: row_idx })?;
+                        if !self.peers.is_empty() {
+                            broadcast_tp_op(&mut self.peers, &ErgoTpOp::GatherLogits { row: row_idx })?;
                         }
-                        engine.gather_full_logits_row(row_idx)
+                        self.engine.gather_full_logits_row(row_idx)
                     },
                 )?;
                 winning_branch = win_br;
                 if n_acc > 0 {
-                    req_br_wins[win_br.min(2)] += 1;
+                    if let Some(l) = self.slots[lane_id].as_mut() {
+                        l.req_br_wins[win_br.min(2)] += 1;
+                    }
                 }
-                for (tid, lp) in em {
-                    step_emitted.push((tid, req.sampling.logprobs.then_some(lp)));
+                for (tid, _lp) in em {
+                    step_emitted.push((tid, None));
                 }
                 step_acc = n_acc;
-                spec.observe_round(draft_prop.tokens.len(), n_acc);
+                self.spec.observe_lane_round(lane_id, draft_prop.tokens.len(), n_acc);
             } else if has_drafts {
                 let (em, n_acc) = leviathan_verify_vp_top_s(
                     &draft_prop.tokens,
                     &draft_prop.sparse_probs,
                     &vp_rows,
-                    &req.sampling,
-                    generated.len(),
+                    &sampling,
+                    gen_len,
                     |row_idx| {
-                        if !peers.is_empty() {
-                            broadcast_tp_op(peers, &ErgoTpOp::GatherLogits { row: row_idx })?;
+                        if !self.peers.is_empty() {
+                            broadcast_tp_op(&mut self.peers, &ErgoTpOp::GatherLogits { row: row_idx })?;
                         }
-                        engine.gather_full_logits_row(row_idx)
+                        self.engine.gather_full_logits_row(row_idx)
                     },
                 )?;
                 if n_acc > 0 {
                     ErgoSpecStats::record_branch_win(0);
-                    req_br_wins[0] += 1;
+                    if let Some(l) = self.slots[lane_id].as_mut() {
+                        l.req_br_wins[0] += 1;
+                    }
                 }
-                for (tid, lp) in em {
-                    step_emitted.push((tid, req.sampling.logprobs.then_some(lp)));
+                for (tid, _lp) in em {
+                    step_emitted.push((tid, None));
                 }
                 step_acc = n_acc;
-                spec.observe_round(draft_prop.tokens.len(), n_acc);
+                self.spec.observe_lane_round(lane_id, draft_prop.tokens.len(), n_acc);
             } else {
-                let (q_dist, greedy_lp) = match build_vp_top_s_probs(&vp_rows[0], &req.sampling) {
+                let full_raw_opt = if sampling.logprobs {
+                    if !self.peers.is_empty() {
+                        broadcast_tp_op(&mut self.peers, &ErgoTpOp::GatherLogits { row: 0 })?;
+                    }
+                    Some(self.engine.gather_full_logits_row(0)?)
+                } else {
+                    None
+                };
+                let (q_dist, greedy_lp) = match build_vp_top_s_probs(&vp_rows[0], &sampling) {
                     Some(v) => v,
                     None => {
-                        if !peers.is_empty() {
-                            broadcast_tp_op(peers, &ErgoTpOp::GatherLogits { row: 0 })?;
-                        }
-                        let mut full = engine.gather_full_logits_row(0)?;
-                        let neutral_p = req.sampling.without_penalties();
+                        let mut full = match full_raw_opt.as_ref() {
+                            Some(f) => f.clone(),
+                            None => {
+                                if !self.peers.is_empty() {
+                                    broadcast_tp_op(&mut self.peers, &ErgoTpOp::GatherLogits { row: 0 })?;
+                                }
+                                self.engine.gather_full_logits_row(0)?
+                            }
+                        };
+                        let neutral_p = sampling.without_penalties();
                         build_sampling_probs(&mut full, &HashMap::new(), &neutral_p)
                     }
                 };
-                let (next_tok, lp) = draw_from_probs(&q_dist, greedy_lp, &req.sampling, generated.len());
-                step_emitted.push((next_tok, req.sampling.logprobs.then_some(lp)));
+                let (next_tok, _lp) = draw_from_probs(&q_dist, greedy_lp, &sampling, gen_len);
+                step_full_logits = full_raw_opt;
+                step_emitted.push((next_tok, None));
             }
         }
 
-        // If SpecTr accepted Branch B or Branch C, relocate its accepted KV slots & DSpark taps in lockstep!
         if (winning_branch == 1 || winning_branch == 2) && step_emitted.len() > 1 {
             let n_reloc = step_emitted.len() - 1;
             let reloc_start = if winning_branch == 1 { b_start_idx } else { c_start_idx };
-            if !peers.is_empty() {
+            if !self.peers.is_empty() {
                 broadcast_tp_op(
-                    peers,
+                    &mut self.peers,
                     &ErgoTpOp::RelocateBranchB {
                         lane_id,
                         cur_pos,
@@ -1610,257 +2392,435 @@ fn run_single_request(
                     },
                 )?;
             }
-            engine.relocate_branch_b(lane_id, cur_pos, reloc_start, n_reloc, capture_taps)?;
+            self.engine
+                .relocate_branch_b(lane_id, cur_pos, reloc_start, n_reloc, capture_taps)?;
         }
 
-        req_rounds += 1;
-        if has_drafts {
-            req_spec_rounds += 1;
-            req_chain_drafted += draft_prop.tokens.len();
-            req_tree_slots += verify_ids.len() - 1;
-            req_acc_toks += step_acc;
+        if let Some(l) = self.slots[lane_id].as_mut() {
+            l.req_rounds += 1;
+            if has_drafts {
+                l.req_spec_rounds += 1;
+                l.req_chain_drafted += draft_prop.tokens.len();
+                l.req_tree_slots += verify_ids.len() - 1;
+                l.req_acc_toks += step_acc;
+            }
         }
 
-        // Queue DSpark tap commit & penalty histogram update to piggyback onto the very next round!
+        if sampling.logprobs {
+            if let (Some(full_raw), Some(first)) = (step_full_logits.as_ref(), step_emitted.first_mut()) {
+                first.1 = Some(crate::request_opts::compute_token_logprob_f32(
+                    full_raw,
+                    first.0,
+                    sampling.top_logprobs,
+                ));
+            }
+        }
+
+        let eff_len = if budget_rem == Some(0) && !step_emitted.is_empty() {
+            1
+        } else {
+            step_emitted.len()
+        };
         if capture_taps {
-            pending_commit_m = step_emitted.len();
-        }
-        if penalties.is_active() {
-            pending_hist_bump.extend(step_emitted.iter().map(|&(t, _)| t));
+            for r in 0..eff_len {
+                self.pending_commit_pairs.push((r, lane_id));
+            }
         }
 
         crate::thermal::work_done();
         m::TP_ROUNDS.fetch_add(1, Ordering::Relaxed);
 
-        let mut stop_now = false;
-        for (next_tok, maybe_lp) in step_emitted {
-            if first_tok_at.is_none() {
-                first_tok_at = Some(Instant::now());
-            }
-            cur_pos += 1;
-            cur_tok = next_tok;
-            generated.push(next_tok);
-            spec.record_tokens(&[next_tok]);
-            m::GEN_TOKENS.fetch_add(1, Ordering::Relaxed);
+        if self.emit_step_tokens(
+            lane_id,
+            step_emitted,
+            active_copy_prop,
+            has_drafts,
+            step_acc,
+            budget_rem,
+        ) {
+            self.finish_lane(lane_id, false);
+        }
+        Ok(())
+    }
 
-            if let Some(lp) = maybe_lp {
-                let _ = req.tx.send(ErgoStreamEvent::Logprob(ErgoTokenLogprob {
-                    token: tok.decode_token_piece(next_tok),
-                    token_id: next_tok,
-                    logprob: lp,
-                }));
+    fn step_batch_decode(&mut self, candidate_lanes: &[usize]) -> Result<()> {
+        let mut active_lanes = Vec::with_capacity(candidate_lanes.len());
+        for &lane_id in candidate_lanes {
+            let (cur_pos, gen_len, max_toks) = {
+                let l = self.slots[lane_id].as_ref().expect("batch lane");
+                (l.cur_pos, l.generated.len(), l.req.sampling.max_tokens)
+            };
+            if gen_len >= max_toks || cur_pos + 1 >= self.engine.opts.max_seq_len {
+                self.finish_lane(lane_id, false);
+                continue;
             }
-
-            if req.is_raw_completion {
-                if tok.is_stop(next_tok) {
-                    finish_reason = "stop";
-                    stop_cause = format!("stop_token(id={next_tok})");
-                    stop_now = true;
-                    break;
+            let want = (cur_pos + 32).min(self.engine.opts.max_seq_len);
+            if !self.ensure_vmm_room(lane_id, cur_pos, want, false)? {
+                if let Some(l) = self.slots[lane_id].as_mut() {
+                    l.finish_reason = "length";
+                    l.stop_cause = "kv_pool_exhausted".into();
                 }
-                if !tok.is_control(next_tok) {
-                    raw_buf_ids.push(next_tok);
-                    if let Ok(full) = tok.decode(&raw_buf_ids, true) {
-                        if full.len() > raw_emitted_len && !full.ends_with('\u{FFFD}') {
-                            let mut st_i = raw_emitted_len;
-                            while st_i > 0 && !full.is_char_boundary(st_i) {
-                                st_i -= 1;
+                crate::kv_vmm::LENGTH_ENDS.fetch_add(1, Ordering::Relaxed);
+                self.finish_lane(lane_id, false);
+                continue;
+            }
+            active_lanes.push(lane_id);
+        }
+
+        if active_lanes.is_empty() {
+            return Ok(());
+        }
+        if active_lanes.len() == 1 {
+            return self.step_solo_decode(active_lanes[0]);
+        }
+
+        crate::thermal::pace();
+        let capture_taps = self.spec.dspark.is_some();
+        let rows = active_lanes.len();
+        let mut tokens = Vec::with_capacity(rows);
+        let mut positions = Vec::with_capacity(rows);
+        let mut lanes_i32 = Vec::with_capacity(rows);
+        let mut inv_temps = Vec::with_capacity(rows);
+        let mut penalties = Vec::with_capacity(rows);
+        let srefs: Vec<Option<&crate::json_schema::SchemaTracker>> = active_lanes
+            .iter()
+            .map(|&lane_id| {
+                let l = self.slots[lane_id].as_ref().unwrap();
+                if l.schema_armed() {
+                    l.schema_tr.as_ref()
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let sbits = crate::json_schema::collect_bitsets_parallel(&srefs);
+        let mut any_schema = false;
+        let row_masks: Vec<Option<Vec<u32>>> = sbits
+            .into_iter()
+            .map(|opt| {
+                if let Some(arc) = opt {
+                    any_schema = true;
+                    Some((*arc).clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut hist_bumps: Vec<(usize, Vec<u32>)> = Vec::new();
+        let mut row_meta = Vec::with_capacity(rows);
+
+        for &lane_id in &active_lanes {
+            let l = self.slots[lane_id].as_mut().unwrap();
+            let br = l.budget_rem();
+            tokens.push(l.cur_tok as i32);
+            positions.push(l.cur_pos as i32);
+            lanes_i32.push(lane_id as i32);
+            inv_temps.push(if l.req.sampling.temperature > 0.0 {
+                1.0 / l.req.sampling.temperature
+            } else {
+                1.0
+            });
+            penalties.push(l.penalties);
+            let bump = std::mem::take(&mut l.pending_hist_bump);
+            if !bump.is_empty() {
+                hist_bumps.push((lane_id, bump));
+            }
+            row_meta.push((lane_id, br, l.req.sampling.clone(), l.generated.len()));
+        }
+
+        if any_schema {
+            if !self.peers.is_empty() {
+                broadcast_tp_op(
+                    &mut self.peers,
+                    &ErgoTpOp::SchemaMask {
+                        row_masks: row_masks.clone(),
+                    },
+                )?;
+            }
+            self.engine.stage_schema_mask(&row_masks)?;
+        }
+
+        let commit_pairs = std::mem::take(&mut self.pending_commit_pairs);
+        let t_ver0 = Instant::now();
+        if !self.peers.is_empty() {
+            broadcast_tp_op(
+                &mut self.peers,
+                &ErgoTpOp::DecodeStepBatchVpTopS {
+                    tokens: tokens.clone(),
+                    positions: positions.clone(),
+                    lanes: lanes_i32.clone(),
+                    capture_taps,
+                    inv_temps: inv_temps.clone(),
+                    penalties: penalties.clone(),
+                    commit_pairs: commit_pairs.clone(),
+                    hist_bumps: hist_bumps.clone(),
+                },
+            )?;
+        }
+        apply_piggyback_batch(&self.engine, &self.spec, &commit_pairs, &hist_bumps)?;
+        let vp_rows = self.engine.forward_decode_vp_top_s_rows(
+            &tokens,
+            &positions,
+            &lanes_i32,
+            capture_taps,
+            &inv_temps,
+            &penalties,
+        )?;
+        let ver_ms = t_ver0.elapsed().as_secs_f64() * 1000.0;
+
+        if capture_taps {
+            for (r, &(lane_id, _, _, _)) in row_meta.iter().enumerate() {
+                self.pending_commit_pairs.push((r, lane_id));
+            }
+        }
+
+        let mut sampled_rows = Vec::with_capacity(rows);
+        for (row_idx, (lane_id, budget_rem, sampling, gen_len)) in row_meta.into_iter().enumerate() {
+            let full_raw_opt = if sampling.logprobs {
+                if !self.peers.is_empty() {
+                    broadcast_tp_op(&mut self.peers, &ErgoTpOp::GatherLogits { row: row_idx })?;
+                }
+                Some(self.engine.gather_full_logits_row(row_idx)?)
+            } else {
+                None
+            };
+            let (q_dist, greedy_lp) = match build_vp_top_s_probs(&vp_rows[row_idx], &sampling) {
+                Some(v) => v,
+                None => {
+                    let mut full = match full_raw_opt.as_ref() {
+                        Some(f) => f.clone(),
+                        None => {
+                            if !self.peers.is_empty() {
+                                broadcast_tp_op(&mut self.peers, &ErgoTpOp::GatherLogits { row: row_idx })?;
                             }
-                            let piece = full[st_i..].to_string();
-                            raw_emitted_len = full.len();
-                            if raw_buf_ids.len() >= 128 {
-                                let drop_n = raw_buf_ids.len() - 16;
-                                raw_buf_ids.drain(0..drop_n);
-                                raw_emitted_len = tok.decode(&raw_buf_ids, true).unwrap_or_default().len();
-                            }
-                            content_acc.push_str(&piece);
-                            if check_stop_strings(&content_acc, &req.sampling.stop_strings).is_some() {
-                                finish_reason = "stop";
-                                stop_cause = "stop_string".to_string();
-                                stop_now = true;
+                            self.engine.gather_full_logits_row(row_idx)?
+                        }
+                    };
+                    let neutral_p = sampling.without_penalties();
+                    build_sampling_probs(&mut full, &HashMap::new(), &neutral_p)
+                }
+            };
+            let (next_tok, _lp) = draw_from_probs(&q_dist, greedy_lp, &sampling, gen_len);
+            let maybe_lp = full_raw_opt.as_ref().map(|full_raw| {
+                crate::request_opts::compute_token_logprob_f32(full_raw, next_tok, sampling.top_logprobs)
+            });
+            sampled_rows.push((lane_id, budget_rem, next_tok, maybe_lp));
+        }
+
+        crate::thermal::work_done();
+        m::TP_ROUNDS.fetch_add(1, Ordering::Relaxed);
+
+        for (lane_id, budget_rem, next_tok, maybe_lp) in sampled_rows {
+            if let Some(l) = self.slots[lane_id].as_mut() {
+                if l.req_rounds > 0 {
+                    l.req_verify_ms_sum += ver_ms;
+                }
+                l.req_rounds += 1;
+            }
+            if self.emit_step_tokens(
+                lane_id,
+                vec![(next_tok, maybe_lp)],
+                None,
+                false,
+                0,
+                budget_rem,
+            ) {
+                self.finish_lane(lane_id, false);
+            }
+        }
+        Ok(())
+    }
+
+    fn run_loop(&mut self, rx: mpsc::Receiver<ErgoGenRequest>) {
+        struct AliveGuard;
+        impl Drop for AliveGuard {
+            fn drop(&mut self) {
+                m::set_worker_alive(false);
+            }
+        }
+        let _guard = AliveGuard;
+        let mut queue: VecDeque<ErgoGenRequest> = VecDeque::new();
+
+        loop {
+            let active_kv: Vec<(usize, usize)> = self
+                .slots
+                .iter()
+                .filter_map(|s| s.as_ref().map(|l| (if l.in_prefill { l.cur_pf } else { l.cur_pos }, 0)))
+                .collect();
+            if active_kv.is_empty() {
+                crate::metrics::kv_publish(std::iter::once((0, 0)));
+            } else {
+                crate::metrics::kv_publish(active_kv.into_iter());
+            }
+
+            if self.slots.iter().all(Option::is_none) && queue.is_empty() {
+                m::ACTIVE_LANES.store(0, Ordering::Relaxed);
+                match rx.recv_timeout(Duration::from_secs(2)) {
+                    Ok(req) => queue.push_back(req),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if !self.peers.is_empty() {
+                            if let Err(e) = broadcast_tp_op(&mut self.peers, &ErgoTpOp::IdleNop) {
+                                crate::reprintln!("[ergo] peer IdleNop failed: {e:#}");
                                 break;
                             }
-                            let _ = req.tx.send(ErgoStreamEvent::Content(piece));
+                            if let Err(e) = self.engine.xport.check("head idle nop") {
+                                crate::reprintln!("[ergo] Velo-Fabric idle check failed: {e:#}");
+                                break;
+                            }
+                            m::TP_IDLE_NOPS.fetch_add(1, Ordering::Relaxed);
+                        }
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            while let Ok(req) = rx.try_recv() {
+                queue.push_back(req);
+            }
+            m::QUEUED_REQS.store(queue.len() as u64, Ordering::Relaxed);
+
+            if let Err(e) = self.admit_queued(&mut queue) {
+                crate::reprintln!("[ergo] admission error: {e:#}");
+                for l in 0..self.slots.len() {
+                    if self.slots[l].is_some() {
+                        self.fail_lane(l, anyhow::anyhow!("{e:#}"));
+                    }
+                }
+                continue;
+            }
+
+            for lane_id in 0..self.slots.len() {
+                if self.slots[lane_id]
+                    .as_ref()
+                    .is_some_and(|l| l.req.cancelled.load(Ordering::Relaxed))
+                {
+                    if let Err(e) = self.flush_pending_commits() {
+                        self.fail_lane(lane_id, e);
+                        continue;
+                    }
+                    self.finish_lane(lane_id, true);
+                }
+            }
+
+            let mut prefill_lanes: Vec<usize> = Vec::new();
+            let mut decode_lanes: Vec<usize> = Vec::new();
+            for (l, slot) in self.slots.iter().enumerate() {
+                if let Some(lane) = slot {
+                    if lane.in_prefill {
+                        prefill_lanes.push(l);
+                    } else {
+                        decode_lanes.push(l);
+                    }
+                }
+            }
+            let total_active = prefill_lanes.len() + decode_lanes.len();
+            m::ACTIVE_LANES.store(total_active as u64, Ordering::Relaxed);
+            if total_active == 0 {
+                continue;
+            }
+
+            let run_decode = !decode_lanes.is_empty() && (prefill_lanes.is_empty() || self.prefer_decode_next);
+            if run_decode {
+                self.prefer_decode_next = false;
+                let res = if decode_lanes.len() == 1 && prefill_lanes.is_empty() {
+                    self.step_solo_decode(decode_lanes[0])
+                } else {
+                    self.step_batch_decode(&decode_lanes)
+                };
+                if let Err(e) = res {
+                    for &l in &decode_lanes {
+                        if self.slots[l].is_some() {
+                            self.fail_lane(l, anyhow::anyhow!("{e:#}"));
                         }
                     }
                 }
             } else {
-                let prev_state = parser.state_str();
-                let is_ctrl = tok.is_stop(next_tok) || tok.is_control(next_tok);
-                let delta = parser.push_token(next_tok, tok);
-                if is_ctrl {
-                    crate::rprintln!(
-                        "[ergo-req] CTRL id={} pos={} gen={} tok_id={} ({:?}) state={}->{} reason_toks={} content_toks={}",
-                        req.req_id,
-                        cur_pos,
-                        generated.len(),
-                        next_tok,
-                        tok.decode_token_piece(next_tok),
-                        prev_state,
-                        parser.state_str(),
-                        parser.reasoning_tokens,
-                        parser.content_tokens
-                    );
+                self.prefer_decode_next = true;
+                let target = prefill_lanes[0];
+                if let Err(e) = self.step_prefill_chunk(target) {
+                    self.fail_lane(target, e);
                 }
-                if parser.utf8_hold_streak() >= 8 && !utf8_warned {
-                    utf8_warned = true;
-                    crate::rprintln!(
-                        "[ergo-req] WARN id={} utf8_hold_streak={} pos={} gen={} tok_id={}",
-                        req.req_id,
-                        parser.utf8_hold_streak(),
-                        cur_pos,
-                        generated.len(),
-                        next_tok
-                    );
-                } else if parser.utf8_hold_streak() == 0 {
-                    utf8_warned = false;
-                }
-                match delta {
-                    ErgoStreamDelta::None => {}
-                    ErgoStreamDelta::Reasoning(s) => {
-                        let _ = req.tx.send(ErgoStreamEvent::Reasoning(s));
-                    }
-                    ErgoStreamDelta::Content(s) => {
-                        content_acc.push_str(&s);
-                        if check_stop_strings(&content_acc, &req.sampling.stop_strings).is_some() {
-                            finish_reason = "stop";
-                            stop_cause = "stop_string".to_string();
-                            stop_now = true;
-                            break;
-                        }
-                        let _ = req.tx.send(ErgoStreamEvent::Content(s));
-                    }
-                    ErgoStreamDelta::ToolCall(tc) => {
-                        let _ = req.tx.send(ErgoStreamEvent::ToolCall(tc));
-                    }
-                    ErgoStreamDelta::Stop { finish_reason: fr } => {
-                        finish_reason = fr;
-                        stop_cause = format!("stop_token(id={next_tok})");
-                        stop_now = true;
-                        break;
-                    }
-                }
-            }
-
-            if generated.len() >= next_prog_toks {
-                let dec_s = first_tok_at.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0).max(1e-6);
-                crate::rprintln!(
-                    "[ergo-req] PROG id={} pos={}/{} gen={}/{} state={} reason_toks={} content_toks={} tool_buf={} elapsed={:.1}s dec={:.1}tok/s",
-                    req.req_id,
-                    cur_pos,
-                    engine.opts.max_seq_len,
-                    generated.len(),
-                    req.sampling.max_tokens,
-                    parser.state_str(),
-                    parser.reasoning_tokens,
-                    parser.content_tokens,
-                    parser.tool_buf_len(),
-                    req.arrived.elapsed().as_secs_f64(),
-                    generated.len() as f64 / dec_s
-                );
-                next_prog_toks += 1024;
-            }
-
-            if req.sampling.loop_detect && detect_repetition_loop(&generated) {
-                m::LOOP_DETECT_HITS.fetch_add(1, Ordering::Relaxed);
-                finish_reason = "stop";
-                stop_cause = "loop_detect".to_string();
-                stop_now = true;
-                break;
-            }
-            if generated.len() >= req.sampling.max_tokens {
-                finish_reason = "length";
-                stop_cause = format!("max_tokens_reached({})", req.sampling.max_tokens);
-                stop_now = true;
-                break;
-            }
-            if cur_pos + 1 >= engine.opts.max_seq_len {
-                finish_reason = "length";
-                stop_cause = format!("max_seq_len_reached({})", engine.opts.max_seq_len);
-                stop_now = true;
-                break;
             }
         }
-        if stop_now {
-            break;
+
+        if !self.peers.is_empty() {
+            let _ = broadcast_tp_op(&mut self.peers, &ErgoTpOp::Shutdown);
         }
     }
+}
 
-    if stop_cause.is_empty() {
-        stop_cause = if generated.len() >= req.sampling.max_tokens {
-            format!("max_tokens_reached({})", req.sampling.max_tokens)
-        } else if cur_pos + 1 >= engine.opts.max_seq_len {
-            format!("max_seq_len_reached({})", engine.opts.max_seq_len)
-        } else {
-            "loop_exit".to_string()
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ergo::model::forward::{merge_vp_top_rows_per_row, VP_TOP_STRIDE};
+
+    #[test]
+    fn heterogeneous_vp_top_rows_per_row_scaling() {
+        // 2 TP ranks, 2 rows with distinct temperatures: row 0 inv_t=2.0 (T=0.5), row 1 inv_t=0.5 (T=2.0)
+        let mut flat = vec![0.0f32; 2 * 2 * VP_TOP_STRIDE];
+        let set_row = |flat: &mut [f32], rank: usize, row: usize, mv: f32, gid: u32, se_f64: f64| {
+            let base = (rank * 2 + row) * VP_TOP_STRIDE;
+            flat[base] = mv;
+            flat[base + 1] = f32::from_bits(gid);
+            let bits = se_f64.to_bits();
+            flat[base + 2] = f32::from_bits((bits & 0xFFFF_FFFF) as u32);
+            flat[base + 3] = f32::from_bits((bits >> 32) as u32);
+            flat[base + 4] = f32::NEG_INFINITY;
+            flat[base + 5] = f32::from_bits(1);
+            flat[base + 6] = f32::from_bits(gid);
+            flat[base + 7] = mv;
         };
+        // Row 0: rank 0 max=10 (se=1.0), rank 1 max=9 (se=1.0) -> with inv_t=2.0: 1.0 + exp(-2.0)
+        set_row(&mut flat, 0, 0, 10.0, 11, 1.0);
+        set_row(&mut flat, 1, 0, 9.0, 22, 1.0);
+        // Row 1: rank 0 max=8 (se=1.0), rank 1 max=6 (se=1.0) -> with inv_t=0.5: 1.0 + exp(-1.0)
+        set_row(&mut flat, 0, 1, 8.0, 33, 1.0);
+        set_row(&mut flat, 1, 1, 6.0, 44, 1.0);
+
+        let merged = merge_vp_top_rows_per_row(&flat, 2, 2, &[2.0, 0.5]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].best_id, 11);
+        assert_eq!(merged[1].best_id, 33);
+        assert!((merged[0].sum_exp - (1.0 + (-2.0f64).exp())).abs() < 1e-12);
+        assert!((merged[1].sum_exp - (1.0 + (-1.0f64).exp())).abs() < 1e-12);
     }
 
-    if let Some(tc) = parser.finish(tok) {
-        let _ = req.tx.send(ErgoStreamEvent::ToolCall(tc));
+    #[test]
+    fn ergo_spec_controller_isolates_multiple_lanes() {
+        let mut spec = ErgoSpecController::new(None, true);
+        spec.reset_lane_sequence(0, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        spec.reset_lane_sequence(15, &[10, 20, 30, 40, 50, 60, 70, 80]);
+        spec.reset_lane_sequence(31, &[100, 101, 102, 103, 104, 105, 106, 107]);
+
+        for _ in 0..20 {
+            spec.observe_lane_round(15, 8, 0);
+        }
+        assert!(!spec.allow_lane_spec(15), "lane 15 should enter SpecGuard cooldown");
+        assert!(spec.allow_lane_spec(0), "lane 0 SpecGuard must stay unaffected");
+        assert!(spec.allow_lane_spec(31), "lane 31 SpecGuard must stay unaffected");
     }
 
-    // SWA-512 wrap-around safety: if decode crossed position 512, invalidate Tier-1 in-lane residency
-    // so subsequent requests restore the pristine Tier-2 UMA snapshot saved at `save_len`!
-    if cur_pos >= 512 {
-        prefix_cache.invalidate_lane(lane_id);
-    } else if save_len == 0 {
-        prefix_cache.insert(lane_id, prompt);
+    #[test]
+    fn prefix_cache_lane_aware_prefers_matching_lane_or_snapshot() {
+        let mut pc = ErgoPrefixCache::new(32);
+        let prompt: Vec<u32> = (1..=200).collect();
+        pc.insert(7, &prompt);
+        assert_eq!(pc.best_live_lane(&prompt, |l| l == 7), Some(7));
+        assert_eq!(pc.best_live_lane(&prompt, |l| l != 7), None);
+
+        let hit7 = pc.lookup_for_lane(7, &prompt).unwrap();
+        assert!(!hit7.needs_snapshot_restore);
+        assert_eq!(hit7.lane_id, 7);
+
+        // Without snapshot on another lane, does NOT falsely return Tier-1 live hit on lane 7
+        assert!(pc.lookup_for_lane(12, &prompt).is_none());
+
+        // With snapshot registered on 64-tok block, lane 12 gets Tier-2 snapshot restore hit
+        let bh = hash_prefix_tokens(&prompt[..128]);
+        pc.register_snapshot(7, &prompt[..128], bh);
+        let hit12 = pc.lookup_for_lane(12, &prompt).unwrap();
+        assert!(hit12.needs_snapshot_restore);
+        assert_eq!(hit12.lane_id, 12);
+        assert_eq!(hit12.matched_tokens, 128);
     }
-
-    let ttft_ms = first_tok_at
-        .map(|t| t.saturating_duration_since(req.arrived).as_secs_f64() * 1000.0)
-        .unwrap_or_else(|| decode_start.saturating_duration_since(req.arrived).as_secs_f64() * 1000.0);
-    let dec_s = first_tok_at.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0).max(1e-6);
-    let timed_rds = req_rounds.saturating_sub(1).max(1) as f64;
-    let avg_draft_ms = req_draft_ms_sum / timed_rds;
-    let avg_ver_ms = req_verify_ms_sum / timed_rds;
-    let mean_g = if req_rounds > 0 { generated.len() as f64 / req_rounds as f64 } else { 0.0 };
-    let acc_pct = if req_chain_drafted > 0 {
-        100.0 * req_acc_toks as f64 / req_chain_drafted as f64
-    } else {
-        0.0
-    };
-    let tail_ids: Vec<u32> = generated.iter().rev().take(12).copied().collect::<Vec<_>>().into_iter().rev().collect();
-    let tail_txt = tok.decode(&tail_ids, false).unwrap_or_default();
-    crate::rprintln!(
-        "[ergo-req] END id={} reason={} cause={} pt={} gen={}/{} pos={}/{} state={} reason_toks={} content_toks={} tool_buf={} rds={} spec_rds={} g={:.2} acc={}/{}({:.1}%) tree_slots={} br={}/{}/{} draft_ms={:.2} verify_ms={:.2} ttft={:.1}ms dec={:.2}tok/s total={:.2}s last_ids={:?} tail={:?}",
-        req.req_id,
-        finish_reason,
-        stop_cause,
-        prompt_len,
-        generated.len(),
-        req.sampling.max_tokens,
-        cur_pos,
-        engine.opts.max_seq_len,
-        parser.state_str(),
-        parser.reasoning_tokens,
-        parser.content_tokens,
-        parser.tool_buf_len(),
-        req_rounds,
-        req_spec_rounds,
-        mean_g,
-        req_acc_toks,
-        req_chain_drafted,
-        acc_pct,
-        req_tree_slots,
-        req_br_wins[0],
-        req_br_wins[1],
-        req_br_wins[2],
-        avg_draft_ms,
-        avg_ver_ms,
-        ttft_ms,
-        generated.len() as f64 / dec_s,
-        req.arrived.elapsed().as_secs_f64(),
-        tail_ids,
-        tail_txt
-    );
-
-    m::REQ_OK.fetch_add(1, Ordering::Relaxed);
-    let _ = req.tx.send(ErgoStreamEvent::Done {
-        finish_reason,
-        prompt_tokens: prompt_len,
-        completion_tokens: generated.len(),
-    });
-    Ok(())
 }

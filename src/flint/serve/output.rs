@@ -203,6 +203,7 @@ fn usage_value(prompt: usize, completion: usize, spec: SpecStats) -> Value {
     u.insert("prompt_tokens".into(), json!(prompt));
     u.insert("completion_tokens".into(), json!(completion));
     u.insert("total_tokens".into(), json!(prompt + completion));
+    u.insert("prompt_tokens_details".into(), json!({"cached_tokens": spec.cached_tokens}));
     if spec.drafted > 0 {
         let rejected = spec.drafted.saturating_sub(spec.accepted);
         let mut details = serde_json::Map::new();
@@ -216,7 +217,7 @@ fn usage_value(prompt: usize, completion: usize, spec: SpecStats) -> Value {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn chat_json_with_spec(
+pub fn chat_json_with_spec_lp(
     id: &str,
     created: i64,
     model: &str,
@@ -225,6 +226,7 @@ pub fn chat_json_with_spec(
     prompt_tokens: usize,
     completion_tokens: usize,
     spec: SpecStats,
+    logprobs: Option<Value>,
 ) -> Value {
     let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), Vec::new());
     for d in deltas {
@@ -248,6 +250,7 @@ pub fn chat_json_with_spec(
     let mut choice = json!({
         "index": 0,
         "message": msg,
+        "logprobs": logprobs.unwrap_or(Value::Null),
         "finish_reason": finish_reason(end, calls_len)
     });
     if let Some(sr) = stop_reason(end) {
@@ -263,8 +266,25 @@ pub fn chat_json_with_spec(
     })
 }
 
-fn sse_chunk(id: &str, created: i64, model: &str, delta: Value, finish: Option<&str>, stop: Option<&str>) -> String {
+#[allow(clippy::too_many_arguments)]
+pub fn chat_json_with_spec(
+    id: &str,
+    created: i64,
+    model: &str,
+    deltas: &[Delta],
+    end: End,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    spec: SpecStats,
+) -> Value {
+    chat_json_with_spec_lp(id, created, model, deltas, end, prompt_tokens, completion_tokens, spec, None)
+}
+
+fn sse_chunk_lp(id: &str, created: i64, model: &str, delta: Value, finish: Option<&str>, stop: Option<&str>, logprobs: Option<Value>) -> String {
     let mut choice = json!({"index": 0, "delta": delta, "finish_reason": finish});
+    if let Some(lp) = logprobs {
+        choice["logprobs"] = lp;
+    }
     if let Some(sr) = stop {
         choice["stop_reason"] = json!(sr);
     }
@@ -280,10 +300,14 @@ fn sse_chunk(id: &str, created: i64, model: &str, delta: Value, finish: Option<&
     )
 }
 
+fn sse_chunk(id: &str, created: i64, model: &str, delta: Value, finish: Option<&str>, stop: Option<&str>) -> String {
+    sse_chunk_lp(id, created, model, delta, finish, stop, None)
+}
+
 pub fn role_chunk(id: &str, created: i64, model: &str) -> String {
     sse_chunk(id, created, model, json!({"role": "assistant", "content": ""}), None, None)
 }
-pub fn delta_chunk(id: &str, created: i64, model: &str, d: &Delta) -> String {
+pub fn delta_chunk_lp(id: &str, created: i64, model: &str, d: &Delta, logprobs: Option<Value>) -> String {
     let delta = match d {
         Delta::Reasoning(s) => json!({"reasoning_content": s}),
         Delta::Content(s) => json!({"content": s}),
@@ -291,7 +315,10 @@ pub fn delta_chunk(id: &str, created: i64, model: &str, d: &Delta) -> String {
             json!({"tool_calls": [call_json(Some(*index), cid, name, arguments)]})
         }
     };
-    sse_chunk(id, created, model, delta, None, None)
+    sse_chunk_lp(id, created, model, delta, None, None, logprobs)
+}
+pub fn delta_chunk(id: &str, created: i64, model: &str, d: &Delta) -> String {
+    delta_chunk_lp(id, created, model, d, None)
 }
 pub fn finish_chunk(id: &str, created: i64, model: &str, end: End, calls: usize) -> String {
     sse_chunk(id, created, model, json!({}), Some(finish_reason(end, calls)), stop_reason(end))
@@ -311,7 +338,7 @@ pub fn usage_chunk_with_spec(id: &str, created: i64, model: &str, prompt: usize,
 }
 pub const DONE: &str = "data: [DONE]\n\n";
 
-pub fn text_delta_chunk(id: &str, created: i64, model: &str, text: &str) -> String {
+pub fn text_delta_chunk_lp(id: &str, created: i64, model: &str, text: &str, logprobs: Option<Value>) -> String {
     format!(
         "data: {}\n\n",
         json!({
@@ -319,9 +346,13 @@ pub fn text_delta_chunk(id: &str, created: i64, model: &str, text: &str) -> Stri
             "object": "text_completion",
             "created": created,
             "model": model,
-            "choices": [{"text": text, "index": 0, "logprobs": null, "finish_reason": null}]
+            "choices": [{"text": text, "index": 0, "logprobs": logprobs.unwrap_or(Value::Null), "finish_reason": null}]
         })
     )
+}
+
+pub fn text_delta_chunk(id: &str, created: i64, model: &str, text: &str) -> String {
+    text_delta_chunk_lp(id, created, model, text, None)
 }
 
 pub fn text_finish_chunk(id: &str, created: i64, model: &str, end: End) -> String {
@@ -355,7 +386,8 @@ pub fn text_usage_chunk(id: &str, created: i64, model: &str, prompt: usize, comp
     )
 }
 
-pub fn text_completion_json(
+#[allow(clippy::too_many_arguments)]
+pub fn text_completion_json_lp(
     id: &str,
     created: i64,
     model: &str,
@@ -364,8 +396,9 @@ pub fn text_completion_json(
     prompt: usize,
     completion: usize,
     spec: SpecStats,
+    logprobs: Option<Value>,
 ) -> Value {
-    let mut choice = json!({"text": text, "index": 0, "logprobs": null, "finish_reason": finish_reason(end, 0)});
+    let mut choice = json!({"text": text, "index": 0, "logprobs": logprobs.unwrap_or(Value::Null), "finish_reason": finish_reason(end, 0)});
     if let Some(sr) = stop_reason(end) {
         choice["stop_reason"] = json!(sr);
     }
@@ -377,4 +410,34 @@ pub fn text_completion_json(
         "choices": [choice],
         "usage": usage_value(prompt, completion, spec)
     })
+}
+
+pub fn text_completion_json(
+    id: &str,
+    created: i64,
+    model: &str,
+    text: &str,
+    end: End,
+    prompt: usize,
+    completion: usize,
+    spec: SpecStats,
+) -> Value {
+    text_completion_json_lp(id, created, model, text, end, prompt, completion, spec, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_emits_prompt_tokens_details_cached_tokens() {
+        let j = text_completion_json(
+            "cmpl-1", 123, "Flint-1.1", "hi", End::Stop, 256, 4,
+            SpecStats { drafted: 0, accepted: 0, rounds: 0, cached_tokens: 192 },
+        );
+        assert_eq!(j["usage"]["prompt_tokens"], 256);
+        assert_eq!(j["usage"]["completion_tokens"], 4);
+        assert_eq!(j["usage"]["total_tokens"], 260);
+        assert_eq!(j["usage"]["prompt_tokens_details"]["cached_tokens"], 192);
+    }
 }

@@ -1094,7 +1094,7 @@ extern "C" __global__ void __launch_bounds__(512) g4_topk_topp_sample_ag(
         if (min_p > 0.f) {
             int m_keep = 1;
             for (int m = 1; m < valid; ++m) {
-                if (expf(__fmul_rn(__fsub_rn(s_v[m], max_v), inv_t)) >= min_p) {
+                if (__expf(__fmul_rn(__fsub_rn(s_v[m], max_v), inv_t)) >= min_p) {
                     m_keep = m + 1;
                 } else {
                     break;
@@ -1104,14 +1104,14 @@ extern "C" __global__ void __launch_bounds__(512) g4_topk_topp_sample_ag(
         }
         float sum_p = 0.f;
         for (int m = 0; m < valid; ++m) {
-            sum_p += expf(__fmul_rn(__fsub_rn(s_v[m], max_v), inv_t));
+            sum_p += __expf(__fmul_rn(__fsub_rn(s_v[m], max_v), inv_t));
         }
         int cut = valid;
         if (top_p > 0.f && top_p < 1.0f && sum_p > 0.f) {
             const float thresh = __fmul_rn(top_p, sum_p);
             float cum = 0.f;
             for (int m = 0; m < valid; ++m) {
-                cum += expf(__fmul_rn(__fsub_rn(s_v[m], max_v), inv_t));
+                cum += __expf(__fmul_rn(__fsub_rn(s_v[m], max_v), inv_t));
                 if (cum >= thresh) { cut = m + 1; break; }
             }
         }
@@ -1175,5 +1175,90 @@ extern "C" __global__ void __launch_bounds__(256) g4_apply_schema_mask(
     const uint32_t* W = words + (size_t)row * (size_t)nw;
     if (w >= nw || ((W[w] >> (t & 31)) & 1u) == 0u) {
         logits[(size_t)row * (size_t)vn + (size_t)i] = -__int_as_float(0x7f800000);
+    }
+}
+
+// Exact FP64 local log-softmax stats + probe logit over FP32 logits [rows, vn] (optional softcap).
+// Writes 4 floats per row into rank `rank`'s slot inside `out_packed [world, rows, 4]` (rows * 16 B/rank):
+//   [0] = local_max (-1.0e30f if entire local slice masked/non-finite)
+//   [1] = local_sum_exp_f32 (0.0f if empty)
+//   [2] = probe_logit (softcapped if softcap > 0; 0.0f if not owned or masked)
+//   [3] = probe_own (1.0f if owned & finite > -1e29, else 0.0f)
+// Zero local arrays (0 bytes `.local` spill) + G4_PDL_ENTRY().
+// grid: (rows, 1), block: 256
+extern "C" __global__ void __launch_bounds__(256) g4_log_softmax_stats_f32(
+    const float* __restrict__ logits,
+    const int* __restrict__ probe_ids,
+    float* __restrict__ out_packed,
+    int rows, int vn, int v0, int rank, float softcap
+) {
+    G4_PDL_ENTRY();
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const int tid = threadIdx.x;
+    const float* lr = logits + (size_t)row * (size_t)vn;
+
+    __shared__ float s_max[8];
+    __shared__ double s_sum[256];
+
+    float tmax = -INFINITY;
+    for (int i = tid; i < vn; i += 256) {
+        float v = lr[i];
+        if (isfinite(v) && v > -1.0e29f) {
+            if (softcap > 0.0f) v = softcap * tanhf(v / softcap);
+            if (v > tmax) tmax = v;
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, off));
+    }
+    if ((tid & 31) == 0) s_max[tid >> 5] = tmax;
+    __syncthreads();
+    if (tid == 0) {
+        float g = -INFINITY;
+        for (int w = 0; w < 8; ++w) {
+            if (s_max[w] > g) g = s_max[w];
+        }
+        s_max[0] = g;
+    }
+    __syncthreads();
+    const float lmax = s_max[0];
+
+    double tsum = 0.0;
+    if (isfinite(lmax) && lmax > -1.0e29f) {
+        const double dlmax = (double)lmax;
+        for (int i = tid; i < vn; i += 256) {
+            float v = lr[i];
+            if (isfinite(v) && v > -1.0e29f) {
+                if (softcap > 0.0f) v = softcap * tanhf(v / softcap);
+                tsum += exp((double)v - dlmax);
+            }
+        }
+    }
+    s_sum[tid] = tsum;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) s_sum[tid] += s_sum[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        const size_t base = ((size_t)rank * (size_t)rows + (size_t)row) * 4u;
+        const bool valid = isfinite(lmax) && lmax > -1.0e29f;
+        out_packed[base + 0] = valid ? lmax : -1.0e30f;
+        out_packed[base + 1] = valid ? (float)s_sum[0] : 0.0f;
+        float pl = 0.0f;
+        float pown = 0.0f;
+        const int pid = probe_ids ? probe_ids[row] : -1;
+        if (pid >= v0 && pid < v0 + vn) {
+            float v = lr[pid - v0];
+            if (isfinite(v) && v > -1.0e29f) {
+                if (softcap > 0.0f) v = softcap * tanhf(v / softcap);
+                pl = v;
+                pown = 1.0f;
+            }
+        }
+        out_packed[base + 2] = pl;
+        out_packed[base + 3] = pown;
     }
 }

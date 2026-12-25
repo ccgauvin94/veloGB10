@@ -119,10 +119,14 @@ async fn tokenize(State(app): State<Arc<App>>, body: String) -> Response {
     if has_prompt && has_messages { return tok_bad("provide exactly one of 'prompt' or 'messages'".into()); }
     let a2 = app.clone();
     let mut tokens: Vec<u32> = if has_messages {
-        // the chat request's own preparation (the prompt-length check is the same one a chat request meets, below)
+        // the chat request's own preparation; when truncate_prompt_tokens is set, defer context cap until after truncation
         let mut chat = v.clone();
         if let Some(o) = chat.as_object_mut() { o.remove("truncate_prompt_tokens"); }
-        let r = tokio::task::spawn_blocking(move || prepare(&chat.to_string(), &a2.settings, &a2.tok)).await;
+        let mut st_tok = a2.settings.clone();
+        if truncate.is_some() {
+            st_tok.max_seq_len = usize::MAX;
+        }
+        let r = tokio::task::spawn_blocking(move || prepare(&chat.to_string(), &st_tok, &a2.tok)).await;
         match r {
             Ok(Ok(p)) => p.prompt_ids,
             Ok(Err(e)) => {
@@ -225,7 +229,6 @@ async fn serve_prepared(app: Arc<App>, p: Prepared, prep_guard: super::engine::P
     if !p.seeded { if app.settings.seedless_mode == "prompt-hash" { m::inc(&m::SEEDLESS_HASH) } else { m::inc(&m::SEEDLESS_RANDOM) } }
     if p.thinking { m::inc(&m::THINK_ON) } else { m::inc(&m::THINK_OFF) }
     if p.tools_offered { m::inc(&m::TOOL_REQS) }
-    if p.wants_logprobs { m::inc(&m::LOGPROBS_UNSUPPORTED) }
     if p.unenforced_format { m::inc(&m::SCHEMA_UNENFORCED) }
     if p.stream { m::inc(&m::STREAMED) } else { m::inc(&m::NON_STREAMED) }
     if p.min_tokens > 0 { m::inc(&m::MIN_TOKENS_REQS) }
@@ -235,7 +238,7 @@ async fn serve_prepared(app: Arc<App>, p: Prepared, prep_guard: super::engine::P
     let (tx, rx) = mpsc::unbounded_channel::<Out>();
     let job = Job {
         prompt: p.prompt_ids.clone(), max_new: p.max_new, min_tokens: p.min_tokens, sampling: p.sampling.clone(), seed: p.seed, ignore_eos: p.ignore_eos,
-        starts_in_think: p.thinking, think_budget: p.think_budget, schema: p.schema.clone(), cancel: cancel.clone(), tx, score: false,
+        starts_in_think: p.thinking, think_budget: p.think_budget, schema: p.schema.clone(), logprobs: p.logprobs, cancel: cancel.clone(), tx, score: false,
         vl_types: p.vl_types.clone(), vl_images: p.vl_images.clone(), image_spans: p.image_spans.clone(),
     };
     drop(prep_guard);
@@ -291,7 +294,7 @@ async fn completions(State(app): State<Arc<App>>, body: String) -> Response {
     let _guard = CancelGuard(cancel.clone(), true);
     let (tx, mut rx) = mpsc::unbounded_channel::<Out>();
     let job = Job { prompt: ids.clone(), max_new: 0, min_tokens: 0, sampling: Default::default(), seed: 0, ignore_eos: true, starts_in_think: false, think_budget: None,
-                    schema: None, cancel: cancel.clone(), tx, score: true, vl_types: Vec::new(), vl_images: Vec::new(), image_spans: Vec::new() };
+                    schema: None, logprobs: None, cancel: cancel.clone(), tx, score: true, vl_types: Vec::new(), vl_images: Vec::new(), image_spans: Vec::new() };
     if app.engine.submit(job).is_err() { return api_error(&ApiError { status: 503, kind: "server_error", code: Some("engine_dead"), message: "the engine is not running".into() }); }
     let mut lps = None;
     while let Some(ev) = rx.recv().await {
@@ -311,7 +314,7 @@ async fn completions(State(app): State<Arc<App>>, body: String) -> Response {
         "id": format!("cmpl-score-{}", app.created), "object": "text_completion", "created": app.created, "model": app.settings.model_name,
         "choices": [{"index": 0, "text": tokens.concat(), "finish_reason": "length",
                      "logprobs": {"tokens": tokens, "token_logprobs": token_logprobs, "top_logprobs": serde_json::Value::Null, "text_offset": text_offset}}],
-        "usage": {"prompt_tokens": ids.len(), "completion_tokens": 0, "total_tokens": ids.len()}
+        "usage": {"prompt_tokens": ids.len(), "completion_tokens": 0, "total_tokens": ids.len(), "prompt_tokens_details": {"cached_tokens": 0}}
     });
     json_response(200, body.to_string())
 }
@@ -334,17 +337,27 @@ struct Reply {
     /// `--tool-trace`: the reply's raw bytes
     raw: Vec<u8>,
     trace_on: bool,
+    want_lp: bool,
+    text_shape: bool,
+    pending_lps: Vec<crate::request_opts::TokenLogprob>,
+    content_lps: Vec<crate::request_opts::TokenLogprob>,
 }
 
 impl Reply {
     fn new(p: &Prepared, loop_cfg: Option<(usize, usize)>) -> Self { Self::with_scrub(p, crate::tool_scrub::Mode::from_opt(), loop_cfg) }
 
     fn with_scrub(p: &Prepared, mode: crate::tool_scrub::Mode, loop_cfg: Option<(usize, usize)>) -> Self {
+        let loop_det = if p.schema.is_some() {
+            None
+        } else {
+            loop_cfg.map(|(w, r)| crate::loop_detect::LoopDetector::for_stop_on_loop(w, r))
+        };
         Reply { asm: Assembler::new(p.parse.clone(), p.catalogue.clone(), p.stop_strings.clone()), call_ids: Vec::new(), cached: 0, tokens: 0,
                 reasoning_tokens: 0, first_tok: None, finish: None, failed: None,
-                loop_det: loop_cfg.map(|(w, r)| crate::loop_detect::LoopDetector::for_stop_on_loop(w, r)),
+                loop_det,
                 looped: false,
-                scrub: p.scrub_msgs.as_ref().map(|m| crate::tool_scrub::Scrubber::new(mode, m)), raw: Vec::new(), trace_on: p.trace.is_some() }
+                scrub: p.scrub_msgs.as_ref().map(|m| crate::tool_scrub::Scrubber::new(mode, m)), raw: Vec::new(), trace_on: p.trace.is_some(),
+                want_lp: p.logprobs.is_some(), text_shape: p.text_shape, pending_lps: Vec::new(), content_lps: Vec::new() }
     }
 
     /// The deltas as the client may see them: redacted when `--scrub-tool-secrets` is on (held text is released as it settles;
@@ -382,10 +395,17 @@ impl Reply {
     /// Apply one engine event; returns the reply parts it produced.
     fn on_out(&mut self, out: Out, tok: &QwenTokenizer) -> Vec<Delta> {
         match out {
-            Out::Admitted { cached } => { self.cached = cached; Vec::new() }
+            Out::Admitted { cached } => { self.cached = cached; crate::metrics::record_prompt_tokens_cached(cached as u64); Vec::new() }
+            Out::Logprob(lp) => {
+                if self.want_lp { self.pending_lps.push(lp); }
+                Vec::new()
+            }
             Out::Tok(t) => {
                 self.tokens += 1;
                 self.first_tok.get_or_insert_with(Instant::now);
+                if !self.text_shape && (t == crate::dsv41::chat::special::THINK_START_ID || t == crate::dsv41::chat::special::THINK_END_ID) {
+                    self.pending_lps.clear();
+                }
                 if self.trace_on { self.raw.extend_from_slice(&tok.token_bytes(t, false)); }
                 let ds = self.asm.push_token(tok, t);
                 if ds.iter().any(|d| matches!(d, Delta::Reasoning(_))) {
@@ -475,10 +495,27 @@ async fn full_reply(app: Arc<App>, p: Prepared, mut rx: mpsc::UnboundedReceiver<
     let mut r = Reply::new(&p, app.http.loop_detect);
     while let Some(out) = rx.recv().await {
         let done = matches!(out, Out::Done { .. } | Out::Failed(_));
-        r.on_out(out, &app.tok);
+        let ds = r.on_out(out, &app.tok);
+        for d in &ds {
+            match d {
+                Delta::Content(_) if r.want_lp => r.content_lps.append(&mut r.pending_lps),
+                Delta::Reasoning(_) if p.text_shape && r.want_lp => r.content_lps.append(&mut r.pending_lps),
+                Delta::Reasoning(_) | Delta::Call { .. } => r.pending_lps.clear(),
+                _ => {}
+            }
+        }
         if (r.asm.stopped() || r.looped) && !done {
             cancel.store(true, Ordering::SeqCst);
-            let _ = r.on_out(Out::Done { finish: Finish::Stop, prompt_tokens: 0, completion_tokens: 0 }, &app.tok);
+            let tail = r.on_out(Out::Done { finish: Finish::Stop, prompt_tokens: 0, completion_tokens: 0 }, &app.tok);
+            for d in &tail {
+                if matches!(d, Delta::Content(_)) && r.want_lp {
+                    r.content_lps.append(&mut r.pending_lps);
+                } else if matches!(d, Delta::Reasoning(_)) && p.text_shape && r.want_lp {
+                    r.content_lps.append(&mut r.pending_lps);
+                } else if matches!(d, Delta::Reasoning(_) | Delta::Call { .. }) {
+                    r.pending_lps.clear();
+                }
+            }
             break;
         }
         if done { break; }
@@ -499,12 +536,19 @@ async fn full_reply(app: Arc<App>, p: Prepared, mut rx: mpsc::UnboundedReceiver<
     }
     if p.text_shape {
         let mut text = p.echo_text.clone().unwrap_or_default();
+        let start_off = text.chars().count();
         text.push_str(&r.asm.reasoning);
         text.push_str(&r.asm.content);
-        return json_response(200, o::text_completion_json_sr(&o::new_id("cmpl-"), app.created_now(), &p.model, &text, r.finish_reason(), r.stop_reason(), &r.usage(&p)));
+        let lp_json = r.want_lp.then(|| {
+            crate::request_opts::completion_logprobs_json_ex(&r.content_lps, start_off, |tid| app.tok.token_bytes(tid, false), p.return_tokens_as_token_ids)
+        });
+        return json_response(200, o::text_completion_json_sr_lp(&o::new_id("cmpl-"), app.created_now(), &p.model, &text, r.finish_reason(), r.stop_reason(), lp_json, &r.usage(&p)));
     }
     let cid = o::new_id("chatcmpl-");
-    let body = o::completion_json_sr(&cid, app.created_now(), &p.model, &r.asm, &r.call_ids, r.finish_reason(), r.stop_reason(), &r.usage(&p));
+    let lp_json = r.want_lp.then(|| {
+        crate::request_opts::chat_logprobs_json(&r.content_lps, |tid| app.tok.token_bytes(tid, false))
+    });
+    let body = o::completion_json_sr_lp(&cid, app.created_now(), &p.model, &r.asm, &r.call_ids, r.finish_reason(), r.stop_reason(), lp_json, &r.usage(&p));
     let mut resp = json_response(200, body);
     crate::json_schema::attach_schema_header(&mut resp, p.schema_enforced, p.unenforced_format);
     resp
@@ -539,6 +583,7 @@ fn stream_reply(app: Arc<App>, p: Prepared, mut rx: mpsc::UnboundedReceiver<Out>
         // a completion has no role chunk: it counts as sent, and its first frame follows the first token all the same
         let mut role_sent = text;
         let mut echo_pending = p.echo_text.clone();
+        let mut lp_char_off = echo_pending.as_deref().map_or(0, |s| s.chars().count());
         let ka = app.http.keepalive_secs;
         let mut last = Instant::now();
         let mut alive = true;
@@ -582,15 +627,37 @@ fn stream_reply(app: Arc<App>, p: Prepared, mut rx: mpsc::UnboundedReceiver<Out>
             for d in ds {
                 if text {
                     match d {
-                        Delta::Reasoning(t) | Delta::Content(t) => send!(sse(&o::text_delta_chunk(&cid, created, &model, &t))),
+                        Delta::Reasoning(t) | Delta::Content(t) => {
+                            let lpv = if r.want_lp && !r.pending_lps.is_empty() {
+                                let items = std::mem::take(&mut r.pending_lps);
+                                let v = crate::request_opts::completion_logprobs_json_ex(&items, lp_char_off, |tid| app.tok.token_bytes(tid, false), p.return_tokens_as_token_ids);
+                                lp_char_off += t.chars().count();
+                                Some(v)
+                            } else {
+                                None
+                            };
+                            send!(sse(&o::text_delta_chunk_lp(&cid, created, &model, &t, lpv)));
+                        }
                         Delta::Call { .. } => {}
                     }
                     continue;
                 }
                 let frame = match d {
-                    Delta::Reasoning(t) => o::reasoning_chunk(&cid, created, &model, &t),
-                    Delta::Content(t) => o::content_chunk(&cid, created, &model, &t),
+                    Delta::Reasoning(t) => {
+                        r.pending_lps.clear();
+                        o::reasoning_chunk(&cid, created, &model, &t)
+                    }
+                    Delta::Content(t) => {
+                        let lpv = if r.want_lp && !r.pending_lps.is_empty() {
+                            let items = std::mem::take(&mut r.pending_lps);
+                            Some(crate::request_opts::chat_logprobs_json(&items, |tid| app.tok.token_bytes(tid, false)))
+                        } else {
+                            None
+                        };
+                        o::content_chunk_lp(&cid, created, &model, &t, lpv)
+                    }
                     Delta::Call { index, call } => {
+                        r.pending_lps.clear();
                         let id = r.call_ids.get(index).cloned().unwrap_or_else(|| o::new_id("call_"));
                         o::call_chunk(&cid, created, &model, index, &id, &call)
                     }
