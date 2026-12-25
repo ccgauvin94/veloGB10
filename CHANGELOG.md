@@ -10,9 +10,9 @@
 > initialize the `v0.9.0` layout; all subsequent upgrades work in place via `velo_inference --update`
 > on both `aarch64` and `x86_64`.
 
-## v0.9.0 — Dual-architecture Blackwell (`GB10` + `PREVIEW - BETA` discrete RTX / RTX PRO), `PREVIEW - BETA` Cognitive Runtime, 4 new model families + `Loyal-6GB` ternary, `VeloQ2`, & `13/13` Tiered MoE Streaming
+## v0.9.0 — Dual-architecture Blackwell (`GB10` + `PREVIEW - BETA` discrete RTX / RTX PRO), `PREVIEW - BETA` Cognitive Runtime, 4 new model families, `VeloQ2`, & `13/13` Tiered MoE Streaming
 
-`v0.9.0` is VeloEngine's largest release to date (286+ commits since `v0.8.6`): it unifies **NVIDIA GB10 (`aarch64-sm121`)** and **`PREVIEW - BETA` discrete NVIDIA RTX / RTX PRO Blackwell (`x86_64-sm120f`)** under a single kernel codebase, introduces a zero-VRAM **`PREVIEW - BETA` Cognitive Runtime** (`--cognitive-anti-spin`, `--cognitive-max-think`, `--cognitive-lookup`), adds **four brand-new frontier model families** plus **`Loyal-6GB-Q2-Ternary`**, launches **`VeloQ2`** (`INT8_g128` auto-packed dense + variable-rate `TFP5 v5` MoE) and six new **`VeloQ1`** packs, unlocks **`13/13` Tiered MoE Expert Streaming (`--expert-tier auto`)**, and redesigns `install.sh` and `velo_inference --update` from a clean cross-platform blank slate.
+`v0.9.0` is VeloEngine's largest release to date (286+ commits since `v0.8.6`): it unifies **NVIDIA GB10 (`aarch64-sm121`)** and **`PREVIEW - BETA` discrete NVIDIA RTX / RTX PRO Blackwell (`x86_64-sm120f`)** under a single kernel codebase, introduces a zero-VRAM **`PREVIEW - BETA` Cognitive Runtime** (`--cognitive-anti-spin`, `--cognitive-max-think`, `--cognitive-lookup`), adds **four brand-new frontier model families**, launches **`VeloQ2`** (`INT8_g128` auto-packed dense + variable-rate `TFP5 v5` MoE) and six new **`VeloQ1`** packs, unlocks **`13/13` Tiered MoE Expert Streaming (`--expert-tier auto`)**, and redesigns `install.sh` and `velo_inference --update` from a clean cross-platform blank slate.
 
 ---
 
@@ -52,7 +52,7 @@ Full architecture overview, compatibility matrix, and setup/benchmark reports in
 
 ---
 
-### Four New Model Families + `Loyal-6GB` Rotated Ternary (`All Public on Hugging Face`)
+### Four New Model Families (`All Public on Hugging Face`)
 
 1. **GLM-5.3-Flash & GLM-5.3 (`MLA + DSA + KDA MoE` — [GLM_53_FLASH_SETUP.md](docs/usage-guides/GLM_53_FLASH_SETUP.md)):**
    - Public packs: **[`doth4580/GLM-5.3-Flash-VeloQ1-2.25bpw`](https://huggingface.co/doth4580/GLM-5.3-Flash-VeloQ1-2.25bpw)** (`97.6 GiB` — fits on **1× 128 GB GB10**!), stock [`zai-org/GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash), and speculative drafter **[`doth4580/GLM-5.3-Flash-DFlash2-LiteTree`](https://huggingface.co/doth4580/GLM-5.3-Flash-DFlash2-LiteTree)** (`2.19 GiB` with `LiteTree` residual tree-scoring draft head).
@@ -65,8 +65,8 @@ Full architecture overview, compatibility matrix, and setup/benchmark reports in
    - Live GB10 throughput (`T=1.0`): Nano-95B hits **`59.9 tok/s` Code / `331.2 tok/s` `c=32` (`TP=1`)**, **`576.7 tok/s` `c=32` (`TP=2`)**, and **`136.9 tok/s` `16K` / `640.9 tok/s` `c=32` (`TP=4`)**.
 4. **Meta Muse-Glimmer-1.5-30B (`52L` Dense `30B` Multimodal Text/Image/Video + Official 5L `DFlash2` Assistant — [MUSE_GLIMMER_SETUP.md](docs/usage-guides/MUSE_GLIMMER_SETUP.md)):**
    - Serves ungated public [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) (`17.0 GiB` — fits single `24 GB+` RTX Blackwell cards too!) and [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (`BF12` lossless) + official 5L `DFlash2` assistants across `TP=1..8` (`103–110 tok/s` Math / `61–75 tok/s` Code on `TP=1`; **`184.5 tok/s` Math / `118.1 tok/s` Code / `241–250 tok/s` `c=8`** on `TP=2`; 50L Perception Encoder Image & Video ViT).
-5. **Loyal-6GB-Q2-Ternary (`~6.0 GiB` 27B Rotated `H1024 Q2` Ternary — [QWEN_35_36_FAMILY_SETUP.md](docs/usage-guides/QWEN_35_36_FAMILY_SETUP.md)):**
-   - Public pack **[`doth4580/Loyal-6GB-Q2-Ternary`](https://huggingface.co/doth4580/Loyal-6GB-Q2-Ternary)**: native Blackwell `H1024` Walsh-Hadamard ternary kernels (`TP=1..4`, `32` lanes, lossless `T > 0` DFlash / DFlash2 speculation in `~6 GiB` VRAM).
+
+*Also included:* **[`doth4580/Loyal-6GB-Q2-Ternary`](https://huggingface.co/doth4580/Loyal-6GB-Q2-Ternary)**, a `~6 GiB` 27B rotated `H1024 Q2` ternary pack for the Qwen3.5/3.6 family (`TP=1..4`, see [QWEN_35_36_FAMILY_SETUP.md](docs/usage-guides/QWEN_35_36_FAMILY_SETUP.md)).
 
 ---
 
